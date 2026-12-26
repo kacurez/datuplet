@@ -260,3 +260,108 @@ description used is the one Lakekeeper serves at
 (`LAKEKEEPER__OPENID_PROVIDERS__<ID>__URI`, `__ADDITIONAL_ISSUERS`,
 `__REQUIRE_CONNECTED_ON_STARTUP`) were found in the binary and confirmed by
 running it, not taken from documentation. The scripts were not committed.
+
+## 8. Recheck on Lakekeeper v0.15.3
+
+The newest release is v0.15.3 (2026-12-11); Datuplet pins v0.14.2. Its
+OpenFGA model is `collaboration-4.15`, up from 4.13. The checks from
+sections 3 and 4 were repeated on it, plus an in-place upgrade.
+
+### Model changes, 4.13 to 4.15
+
+Compared file by file from Lakekeeper's repository (`authz/openfga/v4.13`
+at tag v0.14.2 against `v4.15` at v0.15.3):
+
+| Change | Effect for Datuplet |
+|---|---|
+| New privilege `write` on project, warehouse, namespace, table and view, between `select` and `modify`. Commits and file writes need `write`; drop, rename and protection still need `modify`. | A narrower grant for runs than `data_admin`. Tested: `create` plus `write` could create namespaces and tables, commit and write files, and got 403 on dropping or renaming a table it did not create. |
+| `create` no longer implies `describe`. | `describe_effective` is now false for a `create`-only identity. It is still true for every role Datuplet assigns, so the mapping in Q2 is unchanged. |
+| New actions: `can_register_table` (warehouse), `can_change_security_mode` (view), `can_grant_write`, `can_revoke_write`. | None used by Datuplet. |
+
+`project_admin`, `data_admin`, `select`, `describe_effective`, `ownership`
+and server `admin` are defined as before.
+
+Related behaviour change in v0.15.0: vended credentials follow the caller's
+rights. A `select` identity got storage credentials that could read the
+table's files and got 403 on writing them; `write`, `modify` and
+`data_admin` could write inside the table location and nowhere else.
+
+### Model selection is now a setting
+
+v0.15.0 added `LAKEKEEPER__OPENFGA__AUTHORIZATION_MODEL_VERSION` and
+`..._MODEL_PREFIX`. Unset, Lakekeeper installs and uses its own model, as
+before. Set, `migrate` leaves OpenFGA alone and the server uses the named
+model, which may be managed outside Lakekeeper and may contain more than
+Lakekeeper's own, as long as every type and relation the server uses is
+present by name.
+
+Tested on v0.15.3: Lakekeeper's 4.15 model plus one extra type
+`datuplet_pipeline`, written to the same store and pinned as
+`datuplet-4.15`.
+
+- Lakekeeper started on it and the catalog and permissions API behaved as
+  before. `migrate` logged that it skips OpenFGA.
+- The extra type could inherit from project roles: a project `data_admin`
+  could edit the pipeline, a project `select` holder could only view it, and
+  a grant on that one pipeline made the viewer an editor of it without
+  changing what the catalog allowed.
+- A model missing relations is refused at start with the list of missing
+  names.
+- The version value has to be quoted (`"4.15"`); unquoted it is read as a
+  number and Lakekeeper exits.
+
+This is a supported form of what the fork does today. It gives a second
+answer to "where would finer Datuplet permissions go later": the same store,
+with a superset model, instead of a second store. The cost is the one the
+fork has now, made explicit: the superset has to be rebuilt from Lakekeeper's
+model for each Lakekeeper release that adds relations, or Lakekeeper will
+not start.
+
+### Upgrade with the unforked model
+
+A v0.14.2 stack with a project, a warehouse, three grants and a table was
+upgraded in place:
+
+| Step | Result |
+|---|---|
+| Start v0.15.3 `serve` without `migrate` | Exits: `Database is not up to date with binary` (new in v0.15.0) |
+| v0.15.3 `migrate` | Found model 4.13, wrote 4.15, pinned it. No Datuplet step involved. |
+| Grants made on v0.14.2 | All still effective: editor commits and creates, viewer reads only, the run identity still owns its table |
+
+With Datuplet's fork in the store instead, the same `migrate` would write
+Lakekeeper's own 4.15 and make it the active model, which has no `editor`,
+`viewer` or `datuplet_member`. Keeping the fork across this upgrade means
+re-forking to 4.15 and selecting it with the new settings. This is inferred
+from the migration log above and the missing-relations check; Datuplet's
+fork itself was not loaded.
+
+### Everything else repeated
+
+| Check | v0.15.3 |
+|---|---|
+| Fresh install on an empty OpenFGA | Store created, model 4.15 pinned |
+| Grant and revoke through the permissions API | Works; `write` is a new assignment type; no management path was removed (138 before and after) |
+| Revoke to denied | Next request (revoke call 12 to 13 ms) |
+| Direct tuple write into Lakekeeper's store | Effective on the next request, also when no model id is given |
+| Issuer unreachable at start | Still exits |
+| Leftover ownership (section 4) | Still there: after losing `create` and `write`, the run could read, write, commit to and drop the table it created |
+| Datuplet integration tests with the fixture image set to v0.15.3 (`pkg/icebergjob`, `pkg/datagateway/goplane`, `pkg/datupleticeio`, tag `integration`) | 183 passed, 0 failed, 0 skipped. These run Lakekeeper with authentication off. The fixture change was not committed. |
+
+Not tested on v0.15.3: GCS (v0.15.0 moved Lakekeeper to another GCS SDK),
+Kubernetes and Helm (Datuplet pins Lakekeeper chart 0.13.0; the newest chart
+is 0.16.0 and ships app 0.15.1), and the e2e suite.
+
+One lead not followed: Lakekeeper's model notes say that deleting a
+principal deletes its tuples. If that holds for a registered run identity,
+deleting it at cancel would be a third clean-up for section 4.
+
+### Does this change the recommendation
+
+No. Option 1 holds on v0.15.3 and the upgrade test is the case it was meant
+to make routine. Two refinements:
+
+- Grant runs `create` plus `write` (or `select` for read-only runs) instead
+  of `data_admin`. People with the editor role keep `data_admin`.
+- If Datuplet later needs permissions on its own objects, the superset
+  model in the same store is now available alongside a separate store. That
+  choice can wait until the need exists.

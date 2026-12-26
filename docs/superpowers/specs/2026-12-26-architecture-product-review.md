@@ -351,6 +351,10 @@ it. Datuplet's handlers already check upstream relation names, so only the
 two written relations and one check change. The report recommends that
 option; the choice is the maintainer's (D4).
 
+The checks were repeated on Lakekeeper v0.15.3, the newest release, with the
+same results (report section 8). Its model adds a `write` privilege that
+suits run identities better than `data_admin`.
+
 ### 5.6 Incremental processing (to be designed)
 
 The maintainer wants incremental fetching and incremental load to be a
