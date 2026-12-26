@@ -7,13 +7,18 @@ designed so each phase maps to its own upgrade cadence:
 |---|---|---|---|
 | 1 | `datuplet-operators` | rare (K8s admin) | CNPG operator + CRDs |
 | 2 | `datuplet-infra` | rare (ops) | CNPG Postgres Cluster, OpenFGA, MinIO, keygen Job |
-| 3 | `datuplet-app` | every Datuplet release | pipeline-api, pipeline-observer, pipeline-operator, CRDs, reaper, authz-bootstrap + FGA DSL |
+| 3 | `datuplet-app` | every Datuplet release | pipeline-api, pipeline-observer, pipeline-operator, CRDs, reaper |
 | 4 | `datuplet-lakekeeper` | rare (catalog admin) | Lakekeeper subchart + `lakekeeper-config` Secret |
 | 5 | `scripts/register.sh` | once per environment | Warehouse, admin user, project, grants |
 
 This split means Datuplet releases (Phase 3) never touch stateful infra (Phase 2) or the
 Iceberg catalog (Phase 4). The install order is fixed and sequential; each phase depends on
 the previous.
+
+Datuplet ships no authorization model. Lakekeeper's `migrate` (Phase 4) creates the OpenFGA
+store and installs its own model. Until then pipeline-api runs and is Ready, but answers 503
+on routes that need authorization; `register.sh` waits (up to 5 minutes) for
+`GET /healthz/authz` to answer 200.
 
 ## Install the CLI
 
@@ -149,8 +154,9 @@ it is idempotent and safe to re-run.
 
 ## Upgrade
 
-This release has no in-place upgrade path: it moves to Lakekeeper v0.14.2,
-OpenFGA v1.22.1 and FGA model 4.13, so it needs a fresh install.
+This release has no in-place upgrade path: it moves to Lakekeeper v0.15.3,
+OpenFGA v1.22.1 and Lakekeeper's own authorization model (4.15), so it needs a
+fresh install.
 
 `upgrade.sh` re-applies a Datuplet release (Phase 3 only). It applies the
 chart's CRDs first (helm never upgrades crds/), then upgrades datuplet-app:
@@ -168,8 +174,8 @@ Recovery from a failed upgrade is: fix the cause, re-run the same command.
 
 `register.sh` is NOT re-run on upgrade unless adding new warehouses or projects.
 
-FGA model changes are not upgrades: they need a fresh install. See
-`docs/fga-model-upgrades.md`.
+For later Lakekeeper upgrades, see "Lakekeeper upgrades" in
+[docs/dependency-upgrades.md](dependency-upgrades.md).
 
 ## Local development (OrbStack)
 
@@ -204,15 +210,9 @@ Check pending Pods: `kubectl get pods -n datuplet`. Common causes:
 - CNPG cluster not provisioned yet: `kubectl describe cluster -n datuplet pg`.
   CNPG takes 30–60 s to provision the Postgres cluster on first install.
 
-**authz-bootstrap Job fails.**
-Check logs: `kubectl logs job/datuplet-app-authz-bootstrap-1 -n datuplet`.
-Common causes: OpenFGA not yet Ready, or DSL hash mismatch (see `docs/fga-model-upgrades.md`).
-Authz-bootstrap is a pre-install hook in Phase 3; pipeline-api Pods start only after it
-succeeds.
-
-**Phase 4 `wait-for-fga-pin` Job fails.**
-Phase 3's authz-bootstrap has not completed successfully. Ensure Phase 3 is fully installed
-before installing Phase 4. Re-run `./scripts/upgrade.sh --namespace datuplet --phase app` if in doubt.
+**`register.sh` times out waiting for authorization.**
+Check that Phase 4 installed and Lakekeeper's migration ran, then see
+[troubleshooting](troubleshooting.md#2-authorized-routes-answer-503-authz_not_ready).
 
 **CNPG cluster not healthy.**
 `kubectl describe cluster -n datuplet pg`. Look for `managed.roles[]`
@@ -240,5 +240,5 @@ remains a separate opt-in (`allowClientSideQuery=true`). See
 
 - `docs/ad-hoc-query.md` — ad-hoc SQL query service (console, REST, CLI) + how to enable it.
 - `docs/postgres-migrations.md` — DB migration discipline.
-- `docs/fga-model-upgrades.md` — FGA model changes (fresh install only).
+- `docs/dependency-upgrades.md` — dependency and Lakekeeper upgrades.
 - `docs/known-limitations.md` — known limitations for 0.1.

@@ -59,6 +59,17 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **BREAKING: Datuplet no longer ships an OpenFGA model; Lakekeeper v0.15.3;
+  fresh install required.** `lakekeeper migrate` installs Lakekeeper's own
+  model 4.15 (this replaces the 4.13 fork below), with Lakekeeper subchart
+  0.16.0. Roles admin/editor/viewer are `project_admin`/`data_admin`/`select`.
+  Runs and previews are granted only on their warehouse. pipeline-api starts
+  without the model and answers 503 `authz_not_ready` on authorized routes until
+  Lakekeeper has installed it (`GET /healthz/authz`). The authz-bootstrap and
+  wait-for-fga-pin Jobs and `platform.fgaModelVersion` are gone.
+- **Cancelled and finished runs keep no access.** Cancel and the reaper delete
+  every tuple a run holds, ownership included. The reaper CronJob is now enabled
+  by default.
 - **Gateway rejects writes to undeclared buckets.** A component that opens a writer for a bucket not in its `outputs` now gets PermissionDenied and the run fails, instead of the gateway creating that table.
 - **The Go SDK waits up to 60 s for the gateway sidecar at startup** before `GetConfig`, so a gateway that fails at boot now surfaces as `failed to get config` after up to 60 s instead of immediately.
 

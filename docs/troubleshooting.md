@@ -27,30 +27,34 @@ kubectl describe pod <pod-name> -n datuplet
 
 ---
 
-## 2. `authz-bootstrap` Job fails
+## 2. Authorized routes answer 503 `authz_not_ready`
 
-**Symptom.** `helm upgrade --install datuplet-app` hangs or returns a hook
-timeout. `kubectl get pods -n datuplet` shows `authz-bootstrap-*` pod in
-`Error` or `CrashLoopBackOff`.
+**Symptom.** API calls return 503 with `"kind": "authz_not_ready"`, or
+`register.sh` times out waiting for authorization. pipeline-api pods are Ready
+(readiness does not wait for authorization).
 
 **Diagnosis.**
 
 ```bash
-kubectl logs -n datuplet job/datuplet-app-authz-bootstrap-1
+curl -i http://localhost:30081/healthz/authz   # 200 {"authz":"ready"} or 503 {"authz":"not_ready"}
+kubectl logs -n datuplet -l app.kubernetes.io/name=pipeline-api --tail=200 | grep 'authz:'
 ```
+
+pipeline-api retries in the background and logs `authz: not ready, retrying:
+<reason>` when the reason changes; no restart is needed once it is fixed.
 
 **Causes and fixes.**
 
-- OpenFGA Pod is not yet Ready. Wait for it:
-  ```bash
-  kubectl rollout status deploy/openfga -n datuplet
-  ```
-  Then re-run `helm upgrade datuplet-app charts/datuplet-app -n datuplet --wait --wait-for-jobs`.
-- Phase 2 (`datuplet-infra`) is not fully installed. Run
-  `kubectl get pods -n datuplet` and ensure all Phase 2 pods are Running/Completed.
-- DSL hash mismatch: the DSL changed while the sentinel ConfigMap holds the old hash for
-  this version. Model changes need a fresh install; see
-  [docs/fga-model-upgrades.md](fga-model-upgrades.md).
+- Lakekeeper's `migrate` has not run (store or pin not found). Check the
+  `datuplet-lakekeeper` release and its migration Job.
+- Wrong `fgaModel.version` in `datuplet-app` (pin not found, or `lacks required
+  relations`). It must name a model version the deployed Lakekeeper installed
+  (4.15 for v0.15.3).
+- Wrong store name (`FGA store "..." not found`). `platform.openfgaStoreName`
+  must be the same in `datuplet-app` and `datuplet-lakekeeper`.
+- OpenFGA is not reachable or rejects the API key.
+
+While this lasts the reaper skips tuple cleanup and keeps its rows.
 
 ---
 

@@ -12,12 +12,27 @@ checklist per dependency — what CI cannot see.
    - `pkg/datagateway/lakekeeper/` (resolver: table create/load + vended creds)
    - `pkg/catalogwriter/` (REST client + VendedCreds)
    - `pkg/pipelineapi/storage/catalog_proxy.go` (catalog proxy)
-3. The FGA model version (`fgaModel.version` = `platform.fgaModelVersion`)
-   must equal the new Lakekeeper's active model version (4.13 for v0.14.2).
-   A Lakekeeper bump that moves the active version means a re-fork of the
-   model (docs/fga-model-upgrades.md, "Re-forking from upstream Lakekeeper")
-   and a fresh install, never an in-place upgrade.
-4. Gate: `make e2e-k8s` (full suite exercises catalog + STS paths).
+3. Follow "Lakekeeper upgrades" below for the authorization model.
+4. Gate: `make e2e-k8s` (full suite exercises catalog + STS + authz paths).
+
+### Lakekeeper upgrades
+
+Lakekeeper installs and migrates its own authorization model; Datuplet ships
+none. `fgaModel.version` (`charts/datuplet-app/values.yaml`) names the model
+version a Datuplet release is tested with.
+
+1. Upgrade Lakekeeper first (`datuplet-lakekeeper`). pipeline-api keeps working
+   on the older model id. Until step 3, cleanup sweeps only the object types of
+   that older model.
+2. Check the release notes for removed or renamed relations against
+   `authz.RequiredRelations` (`pkg/pipelineapi/authz/resolve.go`).
+3. Release Datuplet naming the new model version. A release that names a
+   version Lakekeeper has not installed answers 503 until it has.
+
+Move together: the image tag in `charts/datuplet-lakekeeper/values.yaml`,
+`fgaModel.version` (also `tests/e2e/values-app.yaml` and the default in
+`tests/e2e/framework/bootstrap.go`), and the fixture images in the
+`integration` tests (`grep -rn lakekeeper/catalog: --include='*_test.go'`).
 
 ## iceberg-go / arrow-go (root, `components/queryengine`, `tests/e2e`)
 1. Pinned at iceberg-go v0.7.0 with arrow-go v18.8.0 (MVS pulls the arrow-go
@@ -46,11 +61,10 @@ checklist per dependency — what CI cannot see.
 ## OpenFGA (charts/datuplet-infra, dep `openfga`)
 1. Diff the chart's values surface (datastore config keys have moved
    between chart minors before).
-2. FGA model semantics are pinned by datuplet's DSL + version tuple —
-   an engine bump does not change them; authz-bootstrap's hash pin
-   guards against silent drift.
-3. Gate: e2e (authz-bootstrap + storage-browse scenarios cover FGA).
-4. Current pins: OpenFGA v1.22.1 (chart 0.3.19), `openfga/cli` v0.8.2 (`fga model write --file` + `--config` verified). The `pkg/pipelineapi/authz` integration test image (`openfga_integration_test.go`) is pinned by hand to the same engine version.
+2. The authorization model is Lakekeeper's, pinned by id; an engine bump does
+   not change it.
+3. Gate: the `integration`-tagged `./pkg/pipelineapi/authz/...` tests + e2e.
+4. Current pins: OpenFGA v1.22.1 (chart 0.3.19). The `pkg/pipelineapi/authz` integration test image (`openfga_integration_test.go`) is pinned by hand to the same engine version.
 
 ## MinIO (charts/datuplet-infra, dep `minio`)
 1. Dev/e2e-only backend (production = external S3/GCS). Diff root-cred
@@ -58,17 +72,13 @@ checklist per dependency — what CI cannot see.
    rootUser/rootPassword for the framework.
 2. Gate: e2e.
 
-## Helper images (chart values: kubectl helper = alpine/k8s, openfga/cli)
+## Helper images (chart values: kubectl helper = alpine/k8s)
 1. Bumps arrive via the Renovate custom regex manager, which scans
-   `charts/*/values.yaml` for the `kubectl:`/`openfgaCli:` keys (datuplet-app,
+   `charts/*/values.yaml` for the `kubectl:` keys (datuplet-app,
    datuplet-infra) and the inline `image: alpine/k8s:...` lines (datuplet-lakekeeper).
    The kubectl toolbox minor should stay within one minor of the cluster
    versions we target (K8s 1.28+).
-2. **Exception:** one hook Job image is NOT values-driven and NOT Renovate-tracked
-   — `charts/datuplet-lakekeeper/templates/bootstrap/wait-for-fga-pin-job.yaml`
-   hardcodes `bitnami/kubectl:latest` in the template. Bump it by hand until it's
-   moved behind a values key (tracked in known-limitations.md).
-3. Gate: e2e (the values-driven hook Jobs use these images).
+2. Gate: e2e (the values-driven hook Jobs use these images).
 
 ## Go modules / Dockerfile bases / GitHub Actions
 Grouped weekly Renovate PRs; `make tidy` discipline applies (multi-module
