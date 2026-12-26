@@ -51,8 +51,8 @@ func (s *Server) handleGetProject(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Authorize via FGA `viewer` on the lakekeeper project. Order: load
-	// project (404 if unknown), check `viewer`, then serialize. The
+	// Authorize via FGA `describe_effective` on the lakekeeper project. Order: load
+	// project (404 if unknown), check it, then serialize. The
 	// 404→403 transition matches the rest of the project-scoped handlers.
 	p, err := s.projects.GetByID(r.Context(), id)
 	if err != nil {

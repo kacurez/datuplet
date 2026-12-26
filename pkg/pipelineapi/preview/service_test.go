@@ -27,6 +27,7 @@ import (
 
 	"github.com/datuplet/datuplet/pkg/catalogwriter"
 	datupletv1 "github.com/datuplet/datuplet/pkg/k8s/api/v1"
+	"github.com/datuplet/datuplet/pkg/pipeline/config"
 	"github.com/datuplet/datuplet/pkg/pipelineapi/auth"
 	"github.com/datuplet/datuplet/pkg/pipelineapi/authz"
 	pipelineapidb "github.com/datuplet/datuplet/pkg/pipelineapi/db"
@@ -156,13 +157,21 @@ func (f *fakeAuthz) own(subject, namespace string) {
 	}] = true
 }
 
-func (f *fakeAuthz) has(subject string) bool {
+// grants returns the relations subject holds on the test warehouse.
+func (f *fakeAuthz) grants(subject string) string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.tuples[authz.Tuple{
-		User: authz.UserObject(subject).String(), Relation: authz.RelationEditor, Object: authz.ProjectObject(testLK),
-	}]
+	var out []string
+	for t := range f.tuples {
+		if t.User == authz.UserObject(subject).String() && t.Object == authz.WarehouseObject(testWarehouse+"-id") {
+			out = append(out, t.Relation)
+		}
+	}
+	sort.Strings(out)
+	return strings.Join(out, ",")
 }
+
+func (f *fakeAuthz) has(subject string) bool { return f.grants(subject) != "" }
 
 func (f *fakeAuthz) count() int {
 	f.mu.Lock()
@@ -450,8 +459,8 @@ func TestCreate_HappyPath(t *testing.T) {
 		t.Errorf("expires_at row=%v resp=%v", p.ExpiresAt, resp.ExpiresAt)
 	}
 
-	if e.az.count() != 1 || !e.az.has(resp.ID.String()) {
-		t.Errorf("want exactly the preview's editor tuple, got %v", e.az.tuples)
+	if e.az.count() != 2 || e.az.grants(resp.ID.String()) != "create,write" {
+		t.Errorf("want exactly create and write on the warehouse, got %v", e.az.tuples)
 	}
 
 	pr := &datupletv1.PipelineRun{}
@@ -511,8 +520,8 @@ func TestCreate_RunningCapPerWorkspace(t *testing.T) {
 	if !errors.Is(err, store.ErrPreviewCap) {
 		t.Fatalf("want ErrPreviewCap, got %v", err)
 	}
-	if e.az.count() != 2 {
-		t.Errorf("tuples = %d, want 2", e.az.count())
+	if e.az.count() != 4 {
+		t.Errorf("tuples = %d, want 4 (two per preview)", e.az.count())
 	}
 	prs := &datupletv1.PipelineRunList{}
 	if err := e.k8s.List(e.ctx, prs, client.InNamespace(testK8sNS)); err != nil {
@@ -664,6 +673,21 @@ func TestCreate_FailureAfterInsertMarksFailed(t *testing.T) {
 	err = e.svc.d.K8s.Get(e.ctx, types.NamespacedName{Name: "runtoken-" + p.ID.String(), Namespace: testK8sNS}, sec)
 	if !apierrors.IsNotFound(err) {
 		t.Errorf("run-token Secret left behind after a failed create: %v", err)
+	}
+}
+
+func TestCreate_ReadOnlyDocGetsSelect(t *testing.T) {
+	e := newEnv(t, roomyCaps)
+	doc := twoStageDoc()
+	doc.Stages = doc.Stages[:1]
+	doc.Stages[0].Components[0].Outputs = nil
+	doc.Stages[0].Components[0].Inputs = &config.InputSpec{Buckets: []string{"raw"}}
+	resp, err := e.svc.Create(e.ctx, CreateRequest{ProjectID: e.pid, UserID: e.uid, Doc: doc})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if got := e.az.grants(resp.ID.String()); got != "select" || e.az.count() != 1 {
+		t.Errorf("grants = %q, all tuples %v; want only select", got, e.az.tuples)
 	}
 }
 

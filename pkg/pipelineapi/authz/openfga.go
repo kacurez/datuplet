@@ -149,7 +149,7 @@ func (a *OpenFGAAuthorizer) BatchCheck(ctx context.Context, queries []CheckQuery
 	errs := make([]error, len(queries))
 	for i, r := range *resp {
 		if r.Error != nil {
-			errs[i] = r.Error
+			errs[i] = a.wrapErr(ctx, r.Error)
 		} else {
 			results[i] = r.GetAllowed()
 		}

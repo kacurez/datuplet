@@ -23,8 +23,8 @@ func TestResolveStoreAndModel(t *testing.T) {
 		{name: "no pin", store: authztest.StoreName, wantErrs: []string{"collaboration-" + authztest.ModelVersion + " not found"}},
 		{
 			name: "missing relations", store: authztest.StoreName, pinned: true,
-			omit:     []string{"project#editor", "server#admin"},
-			wantErrs: []string{"lacks required relations: project#editor, server#admin"},
+			omit:     []string{"project#select", "server#admin"},
+			wantErrs: []string{"lacks required relations: project#select, server#admin"},
 		},
 	}
 	for _, tc := range tests {

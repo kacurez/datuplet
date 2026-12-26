@@ -553,9 +553,9 @@ func adminEnsureProjectAuthz(ctx context.Context, pool *pgxpool.Pool, args []str
 // Datuplet project. The `--role` flag maps as follows:
 //
 //	admin  → project_admin  (lock-out-protected lakekeeper builtin)
-//	editor → editor         (data_admin + describe via union)
-//	user   → editor         (alias for editor — backward compat)
-//	viewer → viewer         (describe only)
+//	editor → data_admin
+//	user   → data_admin     (alias for editor — backward compat)
+//	viewer → select
 //
 // NOTE: revoke is not yet a separate subcommand. To remove a grant, use the
 // OpenFGA management API directly or re-run delete-project + create-project.
@@ -601,17 +601,9 @@ func adminGrant(ctx context.Context, pool *pgxpool.Pool, args []string) error {
 		return fmt.Errorf("project %q has no lakekeeper Project ID — wait for ensure-project-authz to complete", *projectName)
 	}
 
-	// Map --role to the FGA relation.
-	var relation string
-	switch *role {
-	case "admin":
-		relation = "project_admin"
-	case "editor", "user":
-		relation = "editor"
-	case "viewer":
-		relation = "viewer"
-	default:
-		return fmt.Errorf("unknown role %q (valid: admin | editor | user | viewer)", *role)
+	relation, err := roleRelation(*role)
+	if err != nil {
+		return err
 	}
 
 	tuple := authz.Tuple{
@@ -622,9 +614,22 @@ func adminGrant(ctx context.Context, pool *pgxpool.Pool, args []string) error {
 	if err := env.authorizer.WriteTuples(ctx, []authz.Tuple{tuple}); err != nil {
 		return fmt.Errorf("write FGA tuple: %w", err)
 	}
-	fmt.Printf("Granted role %q on %q to %s\n", relation, *projectName, u.Email)
+	fmt.Printf("Granted role %q on %q to %s\n", *role, *projectName, u.Email)
 	fmt.Printf("  FGA tuple: %s %s %s\n", tuple.User, tuple.Relation, tuple.Object.String())
 	return nil
+}
+
+// roleRelation maps a --role value to the project relation it grants.
+func roleRelation(role string) (string, error) {
+	switch role {
+	case "admin":
+		return authz.RelationProjectAdmin, nil
+	case "editor", "user":
+		return authz.RelationDataAdmin, nil
+	case "viewer":
+		return authz.RelationSelect, nil
+	}
+	return "", fmt.Errorf("unknown role %q (valid: admin | editor | user | viewer)", role)
 }
 
 // validateGrantFlags checks the --user / --project / --role / --superadmin

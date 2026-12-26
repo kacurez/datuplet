@@ -85,14 +85,12 @@ func TestObject_TypeNotUserControllable(t *testing.T) {
 }
 
 // TestObjectType_Constants ensures the type-name strings match lakekeeper's
-// shipped collaboration-4.3 model verbatim (no lakekeeper_ prefix).
+// model verbatim.
 func TestObjectType_Constants(t *testing.T) {
 	cases := []struct{ name, got, want string }{
 		{"project", string(TypeProject), "project"},
 		{"warehouse", string(TypeWarehouse), "warehouse"},
 		{"namespace", string(TypeNamespace), "namespace"},
-		{"table", string(TypeTable), "table"},
-		{"view", string(TypeView), "view"},
 		{"user", string(TypeUser), "user"},
 	}
 	for _, tc := range cases {

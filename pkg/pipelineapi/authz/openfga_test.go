@@ -28,12 +28,15 @@ func TestOpenFGAAuthorizer_Check_NetworkUnreachable(t *testing.T) {
 		t.Fatalf("NewOpenFGAAuthorizer: %v", err)
 	}
 
-	_, err = az.Check(context.Background(), UserObject("alice").String(), "viewer", ProjectObject("proj-1"))
+	_, err = az.Check(context.Background(), UserObject("alice").String(), RelationSelect, ProjectObject("proj-1"))
 	if err == nil {
 		t.Fatal("expected error from unreachable host, got nil")
 	}
 	if !errors.Is(err, ErrAuthzUnavailable) {
 		t.Errorf("expected errors.Is(err, ErrAuthzUnavailable) == true, got err = %v", err)
+	}
+	if ok, err := IsProjectMember(context.Background(), az, UserObject("alice").String(), "proj-1"); ok || !errors.Is(err, ErrAuthzUnavailable) {
+		t.Errorf("IsProjectMember = %v, %v; want false, ErrAuthzUnavailable", ok, err)
 	}
 }
 

@@ -570,7 +570,7 @@ func (s *Server) Handler() http.Handler {
 	// Storage routes. When a storage.Service + resolver + authzr
 	// are wired, we register the four read-only /api/v1/storage endpoints
 	// behind the standard auth.WithUser middleware; the handler's own
-	// FGA datuplet_member check enforces per-project access. When unwired
+	// project membership check enforces per-project access. When unwired
 	// (envs absent), register a catch-all 503 under /api/v1/storage/ so
 	// clients get a predictable response instead of a 404.
 	switch {
@@ -597,7 +597,7 @@ func (s *Server) Handler() http.Handler {
 		mux.Handle("GET /api/v1/storage/projects/{pid}/tables/{ns}/{t}/snapshots",
 			s.withUserAuthz(http.HandlerFunc(h.Snapshots)))
 		// The one destructive storage route. Its handler requires FGA
-		// data_admin rather than the datuplet_member the reads use.
+		// data_admin rather than the membership the reads use.
 		mux.Handle("DELETE /api/v1/storage/projects/{pid}/tables/{ns}/{t}",
 			s.withUserAuthz(http.HandlerFunc(h.DeleteTable)))
 		mux.Handle("POST /api/v1/storage/projects/{pid}/tables/{ns}/{t}/compact",

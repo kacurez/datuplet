@@ -2,8 +2,8 @@
 // interface, an OpenFGA SDK wrapper, and a per-request Check cache for
 // pipeline-api's fine-grained authorization.
 //
-// Type names match lakekeeper's shipped collaboration-4.3 FGA model verbatim —
-// see fga_model.fga.
+// Type and relation names are those of Lakekeeper's own model (4.15), which
+// Lakekeeper installs; Datuplet ships no model.
 package authz
 
 import (
@@ -12,7 +12,7 @@ import (
 )
 
 // ObjectType is the FGA type name as it appears in the authorization model
-// (e.g. "project", "table", "user"). Use the typed constructors below —
+// (e.g. "project", "warehouse", "user"). Use the typed constructors below —
 // never construct Object values with raw string concatenation.
 type ObjectType string
 
@@ -20,8 +20,6 @@ const (
 	TypeProject   ObjectType = "project"
 	TypeWarehouse ObjectType = "warehouse"
 	TypeNamespace ObjectType = "namespace"
-	TypeTable     ObjectType = "table"
-	TypeView      ObjectType = "view"
 	TypeUser      ObjectType = "user"
 	TypeServer    ObjectType = "server"
 )
@@ -56,6 +54,10 @@ const lakekeeperUserPrefix = "oidc~"
 // The uuid parameter is the lakekeeper project UUID (stored in
 // projects.lakekeeper_project_id — distinct from the Datuplet project UUID).
 func ProjectObject(uuid string) Object { return Object{kind: string(TypeProject), id: uuid} }
+
+// WarehouseObject returns the FGA object for a lakekeeper warehouse. The id is
+// the lakekeeper warehouse UUID, not its name.
+func WarehouseObject(id string) Object { return Object{kind: string(TypeWarehouse), id: id} }
 
 // NamespaceObject returns the FGA object for a lakekeeper namespace.
 //
@@ -111,15 +113,22 @@ func ParseObject(s string) (Object, error) {
 	return Object{}, fmt.Errorf("authz: ParseObject: missing ':' in %q", s)
 }
 
-// FGA relation names used across the workspace and pipeline-api FGA tuple
-// write paths. These names match lakekeeper's shipped collaboration-4.3
-// FGA model verbatim — changing them requires a coordinated lakekeeper
-// model update.
+// Relations Datuplet writes or checks, by the name Lakekeeper's model gives them.
 const (
-	// RelationEditor grants read + write access to a namespace or project.
-	RelationEditor = "editor"
-	// RelationViewer grants read-only access to a namespace or project.
-	RelationViewer = "viewer"
+	// Project roles. The CLI/UI roles admin, editor and viewer are
+	// project_admin, data_admin and select.
+	RelationProjectAdmin  = "project_admin"
+	RelationSecurityAdmin = "security_admin"
+	RelationDataAdmin     = "data_admin"
+
+	// RelationSelect grants reads, on a project or a warehouse.
+	RelationSelect = "select"
+
+	// Warehouse privileges. write implies select but not create; modify implies
+	// write and adds drop and rename.
+	RelationCreate = "create"
+	RelationWrite  = "write"
+	RelationModify = "modify"
 )
 
 // Tuple is a single FGA relationship tuple (user → relation → object).

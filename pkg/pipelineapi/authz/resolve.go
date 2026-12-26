@@ -16,8 +16,9 @@ import (
 // RequiredRelations lists, per type, the relations Datuplet checks or writes.
 // A model that lacks one of them is refused.
 var RequiredRelations = map[string][]string{
-	"project": {"datuplet_member", "data_admin", "describe_effective", "project_admin", RelationEditor, RelationViewer},
-	"server":  {"admin"},
+	"project":   {RelationProjectAdmin, RelationSecurityAdmin, RelationDataAdmin, RelationSelect, "describe_effective"},
+	"warehouse": {RelationCreate, RelationWrite, RelationSelect, RelationModify},
+	"server":    {"admin"},
 }
 
 // Connect resolves and validates the store and model, then returns an

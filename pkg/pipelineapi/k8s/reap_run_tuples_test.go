@@ -81,7 +81,7 @@ func terminalRun(t *testing.T, pool *pgxpool.Pool, az *authztest.Fake) (uuid.UUI
 	}
 	tup := authz.Tuple{
 		User:     authz.UserObject(runID.String()).String(),
-		Relation: "editor",
+		Relation: "create",
 		Object:   authz.ProjectObject("lk-proj-1"),
 	}
 	if err := store.RecordRunTuples(ctx, pool, runID, []authz.Tuple{tup}); err != nil {
@@ -241,7 +241,7 @@ func TestReapRunTuples_NonTerminalRunIsLeftAlone(t *testing.T) {
 
 	tup := authz.Tuple{
 		User:     authz.UserObject(runID.String()).String(),
-		Relation: "editor",
+		Relation: "create",
 		Object:   authz.ProjectObject("lk-proj-2"),
 	}
 	if err := store.RecordRunTuples(ctx, pool, runID, []authz.Tuple{tup}); err != nil {
@@ -292,7 +292,7 @@ func TestReapRunTuples_OrphanRows(t *testing.T) {
 			orphanID := uuid.New()
 			tup := authz.Tuple{
 				User:     authz.UserObject(orphanID.String()).String(),
-				Relation: "editor",
+				Relation: "create",
 				Object:   authz.ProjectObject("lk-proj-orphan"),
 			}
 			tuplesJSON := []byte(`[{"user":"` + tup.User + `","relation":"` + tup.Relation + `","object":"` + tup.Object.String() + `"}]`)

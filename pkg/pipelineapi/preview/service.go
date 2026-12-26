@@ -145,7 +145,7 @@ func withDefaults(r CreateRequest) (CreateRequest, error) {
 }
 
 // Create rewrites the doc onto scratch namespaces, records the preview,
-// grants its run identity editor on the lakekeeper project and starts the
+// grants its run identity access to the warehouse and starts the
 // PipelineRun. ctx must carry the authenticated user (the run token's actor).
 func (s *Service) Create(ctx context.Context, r CreateRequest) (*CreateResponse, error) {
 	if r.Doc == nil {
@@ -188,6 +188,11 @@ func (s *Service) Create(ctx context.Context, r CreateRequest) (*CreateResponse,
 		}
 	}
 
+	grants, err := runbackend.RunTuples(id.String(), lk, warehouse, rw.Doc)
+	if err != nil {
+		return nil, err
+	}
+
 	p := &store.Preview{
 		ID: id, ProjectID: r.ProjectID, TriggeredBy: r.UserID, Workspace: r.Workspace,
 		Doc: original, RowLimit: r.RowLimit, TimeoutSeconds: r.TimeoutSeconds, TTLSeconds: r.TTLSeconds,
@@ -199,8 +204,8 @@ func (s *Service) Create(ctx context.Context, r CreateRequest) (*CreateResponse,
 	}
 
 	if s.tuplesEnabled(lk) {
-		if err := authz.WriteProjectTuple(ctx, s.d.Authz, id.String(), authz.RelationEditor, lk); err != nil {
-			return nil, s.failCreate(ctx, p, fmt.Errorf("write FGA tuple: %w", err))
+		if err := s.d.Authz.WriteTuples(ctx, grants); err != nil {
+			return nil, s.failCreate(ctx, p, fmt.Errorf("write FGA tuples: %w", err))
 		}
 	}
 	tok, err := tokens.MintRunToken(ctx, s.d.Signer, tokens.RunSpec{
@@ -352,12 +357,6 @@ func (s *Service) DeleteWorkspace(ctx context.Context, projectID uuid.UUID, ws s
 
 func (s *Service) tuplesEnabled(lk string) bool { return lk != "" && s.d.Authz != nil }
 
-func projectEditor(subject, lk string) authz.Tuple {
-	return authz.Tuple{
-		User: authz.UserObject(subject).String(), Relation: authz.RelationEditor, Object: authz.ProjectObject(lk),
-	}
-}
-
 // revokeOwn revokes every tuple the preview's run identity holds. The first
 // clean sweep sets swept_at; one made with the pods gone and
 // authz.FinalSweepGrace after that is final and sets fga_tuple_deleted_at.
@@ -370,8 +369,12 @@ func (s *Service) revokeOwn(ctx context.Context, p *store.Preview, podsGone bool
 		if s.d.Authz == nil {
 			return errors.New("revoke preview tuples: authorization is disabled")
 		}
-		own := projectEditor(p.ID.String(), p.LakekeeperProjectID)
-		if err := authz.RevokeSubject(ctx, s.d.Authz, own.User, []authz.Tuple{own}); err != nil {
+		var grants []authz.Tuple
+		if p.WarehouseID != "" {
+			grants = authz.WarehouseTuples(p.ID.String(), p.WarehouseID,
+				authz.RelationCreate, authz.RelationWrite, authz.RelationSelect)
+		}
+		if err := authz.RevokeSubject(ctx, s.d.Authz, authz.UserObject(p.ID.String()).String(), grants); err != nil {
 			return err
 		}
 	}

@@ -255,20 +255,23 @@ func (s *Service) gone(ctx context.Context, p *store.Preview) (bool, error) {
 	return len(pods.Items) == 0, nil
 }
 
-// purgeNamespaces grants the per-preview sweeper identity editor for the
-// duration of the purge only, then verifies every namespace is empty.
+// purgeNamespaces grants the per-preview sweeper identity modify on the
+// warehouse for the duration of the purge only, then verifies every namespace is empty.
 func (s *Service) purgeNamespaces(ctx context.Context, p *store.Preview) (err error) {
 	sw := sweeperSubjectPrefix + p.ID.String()
 	lk := p.LakekeeperProjectID
 	if s.tuplesEnabled(lk) {
-		if err := authz.WriteProjectTuple(ctx, s.d.Authz, sw, authz.RelationEditor, lk); err != nil {
+		if p.WarehouseID == "" {
+			return &stepError{"tuple", fmt.Errorf("preview %s has no warehouse id", p.ID)}
+		}
+		grants := authz.WarehouseTuples(sw, p.WarehouseID, authz.RelationModify)
+		if err := s.d.Authz.WriteTuples(ctx, grants); err != nil {
 			return &stepError{"tuple", err}
 		}
 		defer func() {
 			bg, cancel := context.WithTimeout(context.WithoutCancel(ctx), detachedTimeout)
 			defer cancel()
-			grant := projectEditor(sw, lk)
-			derr := authz.RevokeSubject(bg, s.d.Authz, grant.User, []authz.Tuple{grant})
+			derr := authz.RevokeSubject(bg, s.d.Authz, authz.UserObject(sw).String(), grants)
 			if derr == nil {
 				return
 			}

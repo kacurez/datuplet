@@ -71,7 +71,7 @@ func TestDeferred_RunRetriesUntilPinned(t *testing.T) {
 	if attempts != 4 {
 		t.Errorf("attempts = %d, want 4", attempts)
 	}
-	if ok, err := d.Check(context.Background(), "user:a", "editor", authz.ProjectObject("p")); ok || err != nil {
+	if ok, err := d.Check(context.Background(), "user:a", authz.RelationSelect, authz.ProjectObject("p")); ok || err != nil {
 		t.Errorf("Check = %v, %v, want a plain denial", ok, err)
 	}
 	if n := strings.Count(logs.String(), "not ready, retrying"); n != 1 {

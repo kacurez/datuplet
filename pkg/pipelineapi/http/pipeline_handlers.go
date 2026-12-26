@@ -44,6 +44,19 @@ import (
 // 503. The reconciler in cmd/pipeline-api/admin.go fills the row in once
 // provisioning succeeds.
 func (s *Server) mustHaveRelation(w http.ResponseWriter, r *http.Request, relation string) (userID, projectID uuid.UUID, ok bool) {
+	return s.mustPass(w, r, func(user, lkProjectID string) (bool, error) {
+		return s.authzr.Check(r.Context(), user, relation, authz.ProjectObject(lkProjectID))
+	})
+}
+
+// mustBeMember is mustHaveRelation for project membership.
+func (s *Server) mustBeMember(w http.ResponseWriter, r *http.Request) (userID, projectID uuid.UUID, ok bool) {
+	return s.mustPass(w, r, func(user, lkProjectID string) (bool, error) {
+		return authz.IsProjectMember(r.Context(), s.authzr, user, lkProjectID)
+	})
+}
+
+func (s *Server) mustPass(w http.ResponseWriter, r *http.Request, check func(user, lkProjectID string) (bool, error)) (userID, projectID uuid.UUID, ok bool) {
 	user, authed := auth.UserFromContext(r.Context())
 	if !authed {
 		writeError(w, http.StatusUnauthorized, "not authenticated")
@@ -68,10 +81,7 @@ func (s *Server) mustHaveRelation(w http.ResponseWriter, r *http.Request, relati
 			"project authz not yet provisioned (lakekeeper project pending)")
 		return
 	}
-	allowed, checkErr := s.authzr.Check(r.Context(),
-		authz.UserObject(user.ID.String()).String(),
-		relation,
-		authz.ProjectObject(proj.LakekeeperProjectID))
+	allowed, checkErr := check(authz.UserObject(user.ID.String()).String(), proj.LakekeeperProjectID)
 	if errors.Is(checkErr, authz.ErrAuthzUnavailable) {
 		writeError(w, http.StatusServiceUnavailable, "authz backend unavailable")
 		return

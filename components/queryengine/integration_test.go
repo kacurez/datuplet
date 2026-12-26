@@ -281,8 +281,8 @@ func provision(ctx context.Context, t *testing.T) *fixture {
 		fmt.Sprintf("LAKEKEEPER__LISTEN_PORT=%d", f.lkPort),
 		fmt.Sprintf("LAKEKEEPER__METRICS_PORT=%d", freePort(t)),
 	}
-	runOneShot(ctx, t, "qe-it-lk-migrate", lkEnv, "quay.io/lakekeeper/catalog:v0.14.2", "migrate")
-	runDetachedEnv(t, "qe-it-lk", lkEnv, "quay.io/lakekeeper/catalog:v0.14.2", "serve")
+	runOneShot(ctx, t, "qe-it-lk-migrate", lkEnv, "quay.io/lakekeeper/catalog:v0.15.3", "migrate")
+	runDetachedEnv(t, "qe-it-lk", lkEnv, "quay.io/lakekeeper/catalog:v0.15.3", "serve")
 	waitHTTP(ctx, t, f.lakekeeperBase()+"/health")
 
 	// 4. Bootstrap + create the S3 warehouse (no JWT — authn disabled).

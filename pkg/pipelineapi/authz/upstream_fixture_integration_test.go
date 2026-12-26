@@ -9,7 +9,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"strings"
 	"testing"
 	"time"
 
@@ -164,11 +163,7 @@ func TestUpstreamModelFixture(t *testing.T) {
 	for _, td := range out.Model.Types {
 		relations[td.Type] = td.Relations
 	}
-	for typ, want := range map[string][]string{
-		"project":   {"project_admin", "security_admin", "data_admin", "select", "describe_effective"},
-		"warehouse": {"create", "write", "select", "modify"},
-		"server":    {"admin"},
-	} {
+	for typ, want := range RequiredRelations {
 		for _, rel := range want {
 			if _, ok := relations[typ][rel]; !ok {
 				t.Errorf("model %s has no relation %s#%s", fga.ModelID, typ, rel)
@@ -177,12 +172,10 @@ func TestUpstreamModelFixture(t *testing.T) {
 	}
 }
 
-// The upstream model has none of the Datuplet roles the code still uses.
-func TestResolveStoreAndModel_UpstreamModelLacksForkRoles(t *testing.T) {
+func TestResolveStoreAndModel_UpstreamModel(t *testing.T) {
 	fga := startUpstreamFGA(t)
-	_, _, err := ResolveStoreAndModel(context.Background(), fga.URL, "", upstreamStoreName, upstreamModelVersion)
-	want := "lacks required relations: project#datuplet_member, project#editor, project#viewer"
-	if err == nil || !strings.HasSuffix(err.Error(), want) {
-		t.Fatalf("err = %v, want suffix %q", err, want)
+	storeID, modelID, err := ResolveStoreAndModel(context.Background(), fga.URL, "", upstreamStoreName, upstreamModelVersion)
+	if err != nil || storeID != fga.StoreID || modelID != fga.ModelID {
+		t.Fatalf("got (%q, %q, %v), want (%q, %q, nil)", storeID, modelID, err, fga.StoreID, fga.ModelID)
 	}
 }

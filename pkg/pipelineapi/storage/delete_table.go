@@ -42,10 +42,10 @@ func isTableGone(err error) bool {
 // This is the only destructive storage route, so it differs from its read-only
 // siblings in three ways:
 //
-//   - Authorization requires FGA "data_admin", not the "datuplet_member" the
+//   - Authorization requires FGA "data_admin", not the membership the
 //     read handlers use. data_admin is the same relation that gates pipeline
-//     PUT and run triggers and resolves upward through `editor`, so a project
-//     viewer cannot delete data they can merely read.
+//     PUT and run triggers; a project viewer (`select`) cannot delete data
+//     they can merely read.
 //   - It PURGES (metadata + data files) rather than dropping metadata only.
 //     A metadata-only drop would strand every parquet file the table wrote:
 //     still paid for, no longer reachable through any catalog.

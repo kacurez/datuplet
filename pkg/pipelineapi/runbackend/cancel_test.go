@@ -47,7 +47,7 @@ func TestCancelRun_SweepsOwnedObjectsAndKeepsRow(t *testing.T) {
 		t.Fatal(err)
 	}
 	user := authz.UserObject(runID.String()).String()
-	grant := authz.Tuple{User: user, Relation: "editor", Object: authz.ProjectObject("lk")}
+	grant := authz.Tuple{User: user, Relation: authz.RelationCreate, Object: authz.WarehouseObject("wh-id")}
 	if err := store.RecordRunTuples(ctx, pool, runID, []authz.Tuple{grant}); err != nil {
 		t.Fatal(err)
 	}
@@ -61,7 +61,7 @@ func TestCancelRun_SweepsOwnedObjectsAndKeepsRow(t *testing.T) {
 	if err := be.CancelRun(ctx, runbackend.CancelRequest{ProjectID: proj.ID, RunID: runID}); err != nil {
 		t.Fatalf("CancelRun: %v", err)
 	}
-	for rel, obj := range map[string]authz.Object{"editor": grant.Object, "ownership": authz.NamespaceObject("ns1")} {
+	for rel, obj := range map[string]authz.Object{grant.Relation: grant.Object, "ownership": authz.NamespaceObject("ns1")} {
 		if ok, _ := az.Check(ctx, user, rel, obj); ok {
 			t.Errorf("%s on %s still held", rel, obj)
 		}

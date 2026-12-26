@@ -201,7 +201,7 @@ func TestJTIForRunID_Deterministic(t *testing.T) {
 // BARE "app-<uuid>" form — no "oidc~"/"user:" prefix — for exactly the reason
 // MintRunToken's raw-UUID sub exists: lakekeeper composes `user:oidc~<sub>`
 // itself, so pre-composing here would yield `user:oidc~user:oidc~app-<uuid>`
-// on the FGA side and never match the `viewer` tuple pipeline-api writes.
+// on the FGA side and never match the `select` tuple pipeline-api writes.
 func TestMintAppToken_ClaimsShape(t *testing.T) {
 	signer := sharedSigner(t)
 	appUUID := "3f9c1b7a-1111-4a2b-9c3d-abcdefabcdef"

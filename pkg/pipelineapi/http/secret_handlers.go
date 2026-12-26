@@ -93,11 +93,10 @@ func (s *Server) missingSecretRefs(ctx context.Context, projectID uuid.UUID, ref
 }
 
 // handleListSecrets is GET /api/v1/projects/{pid}/secrets. Any project
-// member (datuplet_member — satisfied by viewer, editor, or data_admin)
-// may list secret names + their last-updated timestamps. Values are never
+// member may list secret names + their last-updated timestamps. Values are never
 // returned.
 func (s *Server) handleListSecrets(w http.ResponseWriter, r *http.Request) {
-	_, projectID, ok := s.mustHaveRelation(w, r, "datuplet_member")
+	_, projectID, ok := s.mustBeMember(w, r)
 	if !ok {
 		return
 	}

@@ -977,7 +977,7 @@ func (s *Store) Delete(ctx context.Context, appID string) error {
 	return nil
 }
 
-// SetFGARegistered records that the app's `viewer` tuple has been written.
+// SetFGARegistered records that the app's `select` tuple has been written.
 // Separate from Create because the tuple write is an HTTP call to OpenFGA,
 // not a Postgres participant: the row is inserted first, the tuple written
 // second, and this flag flipped third, so a Register that fails half-way

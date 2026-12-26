@@ -63,12 +63,12 @@ func (unauthResolver) UserFor(_ http.ResponseWriter, _ *http.Request) (*store.Us
 func (unauthResolver) Mode() string        { return "test" }
 func (unauthResolver) SupportsLogin() bool { return false }
 
-// allowedFake returns an *authztest.Fake seeded with a datuplet_member grant
+// allowedFake returns an *authztest.Fake seeded with a select grant
 // for stubUser on fixtureLakekeeperProjectID. Use for "membership granted" tests.
 func allowedFake() *authztest.Fake {
 	f := authztest.New()
 	userStr := authz.UserObject(stubUser.ID.String()).String()
-	f.Allow(userStr, "datuplet_member", authz.ProjectObject(fixtureLakekeeperProjectID))
+	f.Allow(userStr, "select", authz.ProjectObject(fixtureLakekeeperProjectID))
 	return f
 }
 

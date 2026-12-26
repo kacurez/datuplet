@@ -5,23 +5,7 @@ import (
 )
 
 // PipelineIntent classifies the high-level access a run needs against
-// lakekeeper. The synthetic run user receives a single role at the
-// lakekeeper-project level; lakekeeper's own model chains the grant
-// to namespaces and tables.
-//
-// The mapping to FGA relations is fixed:
-//
-//	HasWrites=true  → write the `editor` tuple (covers reads + writes)
-//	HasWrites=false → write the `viewer` tuple (read-only)
-//
-// The chain is upward:
-// the leaf `editor` tuple we write is included in `data_admin`'s union
-// (`data_admin: [user, role#assignee] or project_admin or editor`),
-// `data_admin` flows into `describe_effective` and warehouse
-// `modify_effective`, and lakekeeper further chains those through
-// namespace → table `modify_effective` → can_write_data on the catalog side. So a project-level `editor`
-// grant is the simplest correct shape that covers every namespace +
-// table the pipeline references.)
+// lakekeeper. runbackend.RunTuples turns it into grants on the run's warehouse.
 type PipelineIntent struct {
 	// HasWrites is true when any component declares an output. False
 	// for read-only pipelines (input-only — e.g. an export pipeline

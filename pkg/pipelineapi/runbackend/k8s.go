@@ -247,9 +247,10 @@ func (b *K8sBackend) TriggerRun(ctx context.Context, req TriggerRequest) (Trigge
 		warehouse = wh
 	}
 
-	// Derive FGA tuples for the synthetic run user. One project-level
-	// grant; the lakekeeper FGA model chains it to namespaces + tables.
-	tuplesToWrite := buildRunTuples(syntheticSub, lakekeeperProjectID, warehouse, req.Doc)
+	tuplesToWrite, err := RunTuples(syntheticSub, lakekeeperProjectID, warehouse, req.Doc)
+	if err != nil {
+		return TriggerResponse{}, err
+	}
 
 	// --- Step 1: run_tuples row (intent recorded). ---
 	if b.db != nil && len(tuplesToWrite) > 0 {
@@ -450,46 +451,30 @@ func (b *K8sBackend) annotateRunPodsCancelled(ctx context.Context, namespace, ru
 	}
 }
 
-// buildRunTuples derives the FGA tuples for the synthetic run user. One
-// project-level grant; lakekeeper's FGA model chains it through
-// warehouse → namespace → table.
+// RunTuples derives the FGA grants of a run identity (a pipeline run or a
+// preview) on its warehouse; Lakekeeper's model passes them down to namespaces
+// and tables. A doc with outputs gets create and write (write implies reads),
+// a read-only one gets select.
 //
-// `editor` for any pipeline that writes; `viewer` for read-only. Both
-// relations are Datuplet extensions on lakekeeper's `project` type; see
-// pkg/pipelineapi/authz/fga_model.fga.
+// It returns no tuples when the project has no lakekeeper project yet or the
+// doc declares neither inputs nor outputs, and an error when a grant is needed
+// but the warehouse id is unknown.
 //
-// Asymmetry — leaf write, canonical check: we WRITE the leaf relation
-// (`editor` / `viewer`), but pipeline-api handlers and lakekeeper CHECK
-// canonical relations (`data_admin` / `describe_effective`) that resolve UPWARD
-// through the FGA model union (`data_admin: ... or editor`). The leaf
-// shape keeps tuples auditable as Datuplet roles; the upward resolution
-// is what lets a Datuplet `editor` grant satisfy lakekeeper's
-// `can_list_warehouses → can_get_metadata → describe_effective → data_admin`
-// chain on tables. Inverting either side breaks Bug C all over again.
-//
-// Returns nil when the lakekeeper project ID is empty (project not yet
-// provisioned in lakekeeper — soft-degrade) or when the pipeline has no
-// declared inputs/outputs.
-//
-// The synthetic user identity is `user:oidc~<run-uuid>` — produced by
-// authz.UserObject from the run UUID. The same identity is what
-// lakekeeper sees in the JWT's `sub` claim (MintRunToken sets
-// `sub: user:oidc~<run-uuid>`).
-func buildRunTuples(runUUID, lakekeeperProjectID string, _ lakekeeper.Warehouse, parsed *config.Pipeline) []authz.Tuple {
+// The identity is `user:oidc~<run-uuid>`, which is what lakekeeper derives from
+// the run token's `sub` claim.
+func RunTuples(runUUID, lakekeeperProjectID string, warehouse lakekeeper.Warehouse, parsed *config.Pipeline) ([]authz.Tuple, error) {
 	if lakekeeperProjectID == "" {
-		return nil
+		return nil, nil
 	}
 	intent := tokens.PipelineIntentFromPipeline(parsed)
 	if !intent.HasReads && !intent.HasWrites {
-		return nil
+		return nil, nil
 	}
-	relation := authz.RelationViewer
+	if warehouse.ID == "" {
+		return nil, fmt.Errorf("no warehouse id for lakekeeper project %s: cannot grant run access", lakekeeperProjectID)
+	}
 	if intent.HasWrites {
-		relation = authz.RelationEditor
+		return authz.WarehouseTuples(runUUID, warehouse.ID, authz.RelationCreate, authz.RelationWrite), nil
 	}
-	return []authz.Tuple{{
-		User:     authz.UserObject(runUUID).String(),
-		Relation: relation,
-		Object:   authz.ProjectObject(lakekeeperProjectID),
-	}}
+	return authz.WarehouseTuples(runUUID, warehouse.ID, authz.RelationSelect), nil
 }

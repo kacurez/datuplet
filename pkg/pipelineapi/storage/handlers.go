@@ -122,7 +122,7 @@ func writeGateErrResp(w http.ResponseWriter, gerr *projectgate.Error) {
 }
 
 // resolveProject pulls pid from the URL, validates it, enforces
-// FGA datuplet_member authorization via the shared projectgate.Gate, and
+// project membership authorization via the shared projectgate.Gate, and
 // returns the parsed project UUID plus the lakekeeper project UUID (so
 // callers don't have to re-resolve it). On any failure it writes the
 // appropriate HTTP error and returns ok=false; callers must return

@@ -25,29 +25,22 @@ type pgxProjectReader struct {
 }
 
 // NewPgxProjectReader is the cluster-mode adapter used by runServeCluster.
-// authzr must be non-nil; ListForUser calls ListObjects to enumerate
-// projects the user has any relation on before resolving them via Postgres.
+// authzr must be non-nil; ListForUser enumerates the
+// projects the user is a member of before resolving them via Postgres.
 func NewPgxProjectReader(pool *pgxpool.Pool, authzr authz.Authorizer) ProjectReader {
 	return &pgxProjectReader{pool: pool, authzr: authzr}
 }
 
-// ListForUser returns every Datuplet project the user has at least one
-// FGA relation on. It calls ListObjects(user, "datuplet_member",
-// TypeProject) to get the set of lakekeeper Project UUIDs, then does a
+// ListForUser returns every Datuplet project the user is a member of. It gets
+// the lakekeeper Project UUIDs from authz.ListMemberProjects, then does a
 // single reverse-lookup SELECT to turn those UUIDs into full project rows.
-//
-// "datuplet_member" is satisfied by viewer, editor, and project_admin via
-// union — so any user with any access sees their project(s) here.
 //
 // Local mode: the localProjectReader always returns the single hard-coded
 // project; it does NOT call this path.
 func (r *pgxProjectReader) ListForUser(ctx context.Context, userID uuid.UUID) ([]ProjectView, error) {
-	objects, err := r.authzr.ListObjects(ctx,
-		authz.UserObject(userID.String()).String(),
-		"datuplet_member",
-		authz.TypeProject)
+	objects, err := authz.ListMemberProjects(ctx, r.authzr, authz.UserObject(userID.String()).String())
 	if err != nil {
-		return nil, fmt.Errorf("ListForUser: FGA ListObjects: %w", err)
+		return nil, fmt.Errorf("ListForUser: %w", err)
 	}
 	if len(objects) == 0 {
 		return nil, nil

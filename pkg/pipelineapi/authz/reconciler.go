@@ -55,11 +55,21 @@ func WriteProjectTuple(ctx context.Context, a Authorizer, userSubject, relation,
 	return nil
 }
 
+// WarehouseTuples returns one `<userSubject> <relation> warehouse:<id>` tuple
+// per relation. userSubject is bare, as for WriteProjectTuple.
+func WarehouseTuples(userSubject, warehouseID string, relations ...string) []Tuple {
+	out := make([]Tuple, len(relations))
+	for i, rel := range relations {
+		out[i] = Tuple{User: UserObject(userSubject).String(), Relation: rel, Object: WarehouseObject(warehouseID)}
+	}
+	return out
+}
+
 // DeleteProjectTuple removes ONE `<userSubject> <relation> project:<id>`
 // tuple. The counterpart of WriteProjectTuple, and the single-relation
 // form of DeleteProjectTuples.
 //
-// RFC 028's app identity uses this directly: an app only ever holds `viewer`,
+// RFC 028's app identity uses this directly: an app only ever holds `select`,
 // so looping every relation would issue two guaranteed-miss round-trips per
 // app delete.
 func DeleteProjectTuple(ctx context.Context, a Authorizer, userSubject, relation, lakekeeperProjectID string) error {
@@ -90,8 +100,7 @@ func DeleteProjectTuple(ctx context.Context, a Authorizer, userSubject, relation
 // interface (ListObjects is user→object, not object→user), so callers
 // pass the known users explicitly. The admin delete-project flow today
 // only knows the creator — that's the user we wrote the project_admin
-// tuple for; deleting that one tuple is sufficient. Future Slices that
-// add editor/viewer grants must extend this list.
+// tuple for; deleting that one tuple is sufficient.
 func DeleteProjectTuples(ctx context.Context, a Authorizer, lakekeeperProjectID string, userSubjects []string) error {
 	if lakekeeperProjectID == "" {
 		return errors.New("DeleteProjectTuples: lakekeeperProjectID is required")
@@ -100,9 +109,8 @@ func DeleteProjectTuples(ctx context.Context, a Authorizer, lakekeeperProjectID 
 		return nil
 	}
 	for _, sub := range userSubjects {
-		// Cover all three relations that admin grant can write: project_admin
-		// (project creator), editor, and viewer.
-		for _, rel := range []string{"project_admin", RelationEditor, RelationViewer} {
+		// Every relation `admin grant` can write.
+		for _, rel := range []string{RelationProjectAdmin, RelationDataAdmin, RelationSelect} {
 			if err := DeleteProjectTuple(ctx, a, sub, rel, lakekeeperProjectID); err != nil {
 				return err
 			}

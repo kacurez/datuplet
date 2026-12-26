@@ -112,6 +112,12 @@ func TestPurge_PurgesAndDropsNamespaces(t *testing.T) {
 	for _, ns := range resp.ScratchNamespaces {
 		e.cat.seed(ns, "t1", "t2")
 	}
+	e.cat.listHook = func(context.Context) error {
+		if got := e.az.grants("preview-sweeper-" + resp.ID.String()); got != "modify" {
+			t.Errorf("sweeper grants during the purge = %q, want modify", got)
+		}
+		return nil
+	}
 	e.finish(resp.ID, time.Now())
 	e.rec.reset()
 

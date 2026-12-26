@@ -222,14 +222,14 @@ func (h *handler) serveWithAudit(w http.ResponseWriter, r *http.Request, sub str
 		emitAudit(logger, counter, rec)
 	}()
 
-	// 2. Project gate: {pid} → FGA datuplet_member → project-qualified
+	// 2. Project gate: {pid} → project membership → project-qualified
 	//    warehouse. Runs before the body decode — an unauthorized caller
 	//    learns nothing about the body-validation surface.
 	//
 	// RFC 028 P5: warehouse resolution mints a user-impersonation token from
 	// the ctx user, but an app-render request has no *store.User (this route
 	// bypasses auth.WithUser). Stash the app's own catalog credential so the
-	// resolver presents it instead of failing to mint (its viewer grant
+	// resolver presents it instead of failing to mint (its select grant
 	// transitively allows can_list_warehouses). No-op for browser/CLI callers.
 	gateCtx := r.Context()
 	if appPrin != nil {

@@ -16,9 +16,7 @@ import (
 )
 
 // dataAdminFake grants data_admin (the destructive-route relation) for
-// stubUser. The authztest fake is exact-match on relation, so a data_admin
-// grant does NOT imply datuplet_member here and vice versa — which is exactly
-// what makes these tests able to prove WHICH relation the handler checks.
+// stubUser.
 func dataAdminFake() *authztest.Fake {
 	f := authztest.New()
 	f.Allow(authz.UserObject(stubUser.ID.String()).String(), "data_admin", authz.ProjectObject(fixtureLakekeeperProjectID))
@@ -121,7 +119,7 @@ func TestIsTableGone(t *testing.T) {
 
 // TestDeleteTable_StatusCodes pins the gate/refusal outcomes of the
 // destructive route. The first row is the load-bearing one: the route must
-// require data_admin, NOT the datuplet_member that every read handler
+// require data_admin, NOT the membership that every read handler
 // accepts, so a user who can browse a table cannot destroy it. The 501 row
 // (data_admin granted, no lakekeeper configured) guards against ever
 // inventing a walker-based delete; there is no safe walker delete path.
@@ -133,7 +131,7 @@ func TestDeleteTable_StatusCodes(t *testing.T) {
 		pid      string
 		want     int
 	}{
-		// allowedFake grants ONLY datuplet_member — the read-path relation.
+		// allowedFake grants ONLY select, which makes a member.
 		{"membership_alone_is_forbidden", stubResolver{}, allowedFake(), fixtureProjectID, http.StatusForbidden},
 		{"non_member_is_forbidden", stubResolver{}, deniedFake(), fixtureProjectID, http.StatusForbidden},
 		{"unauthenticated", unauthResolver{}, dataAdminFake(), fixtureProjectID, http.StatusUnauthorized},

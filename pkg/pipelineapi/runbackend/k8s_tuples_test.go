@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/google/uuid"
@@ -16,6 +17,7 @@ import (
 	"github.com/datuplet/datuplet/pkg/pipelineapi/authz/authztest"
 	pipelineapidb "github.com/datuplet/datuplet/pkg/pipelineapi/db"
 	pkg8s "github.com/datuplet/datuplet/pkg/pipelineapi/k8s"
+	"github.com/datuplet/datuplet/pkg/pipelineapi/lakekeeper"
 	"github.com/datuplet/datuplet/pkg/pipelineapi/runbackend"
 	"github.com/datuplet/datuplet/pkg/pipelineapi/store"
 )
@@ -30,9 +32,8 @@ func (a *timedOutWrites) WriteTuples(_ context.Context, ts []authz.Tuple) error 
 	return context.DeadlineExceeded
 }
 
-// A timed-out write may still have landed, so the recorded intent must survive
-// for the reaper.
-func TestK8sBackendTriggerRun_WriteTuplesTimeoutKeepsRunTuples(t *testing.T) {
+func tuplePool(t *testing.T) (*pgxpool.Pool, uuid.UUID) {
+	t.Helper()
 	dsn := os.Getenv("TEST_DATABASE_URL")
 	if dsn == "" {
 		t.Skip("TEST_DATABASE_URL not set; skipping DB-backed test")
@@ -56,6 +57,14 @@ func TestK8sBackendTriggerRun_WriteTuplesTimeoutKeepsRunTuples(t *testing.T) {
 	if err := store.SetLakekeeperProjectID(ctx, pool, proj.ID, "lk-project"); err != nil {
 		t.Fatal(err)
 	}
+	return pool, proj.ID
+}
+
+// A timed-out write may still have landed, so the recorded intent must survive
+// for the reaper.
+func TestK8sBackendTriggerRun_WriteTuplesTimeoutKeepsRunTuples(t *testing.T) {
+	pool, projectID := tuplePool(t)
+	ctx := context.Background()
 	doc, err := config.Parse(minimalPipelineDoc())
 	if err != nil {
 		t.Fatalf("parse: %v", err)
@@ -70,7 +79,7 @@ func TestK8sBackendTriggerRun_WriteTuplesTimeoutKeepsRunTuples(t *testing.T) {
 		Authorizer:  az,
 	})
 
-	_, err = be.TriggerRun(ctx, runbackend.TriggerRequest{ProjectID: proj.ID, PipelineName: "p", Doc: doc})
+	_, err = be.TriggerRun(ctx, runbackend.TriggerRequest{ProjectID: projectID, PipelineName: "p", Doc: doc, Warehouse: lakekeeper.Warehouse{Name: "wh", ID: "wh-id"}})
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("TriggerRun err = %v, want context.DeadlineExceeded", err)
 	}
@@ -87,5 +96,71 @@ func TestK8sBackendTriggerRun_WriteTuplesTimeoutKeepsRunTuples(t *testing.T) {
 	}
 	if rec.Committed || !reflect.DeepEqual(rec.Tuples, az.tuples) {
 		t.Errorf("record = %+v, want uncommitted with %+v", rec, az.tuples)
+	}
+}
+
+func TestRunTuples(t *testing.T) {
+	in := &config.InputSpec{Buckets: []string{"raw"}}
+	out := &config.OutputSpec{DefaultBucket: "raw"}
+	doc := func(in *config.InputSpec, out *config.OutputSpec) *config.Pipeline {
+		return &config.Pipeline{Stages: []config.Stage{{Components: []config.Component{{Inputs: in, Outputs: out}}}}}
+	}
+	wh := lakekeeper.Warehouse{Name: "wh", ID: "wh-id"}
+	for _, tc := range []struct {
+		name, project string
+		warehouse     lakekeeper.Warehouse
+		doc           *config.Pipeline
+		want          []string
+		wantErr       bool
+	}{
+		{name: "writes", project: "lk", warehouse: wh, doc: doc(nil, out), want: []string{"create", "write"}},
+		{name: "reads and writes", project: "lk", warehouse: wh, doc: doc(in, out), want: []string{"create", "write"}},
+		{name: "reads only", project: "lk", warehouse: wh, doc: doc(in, nil), want: []string{"select"}},
+		{name: "no tables", project: "lk", doc: doc(nil, nil)},
+		{name: "no lakekeeper project", doc: doc(in, out)},
+		{name: "no warehouse id", project: "lk", warehouse: lakekeeper.Warehouse{Name: "wh"}, doc: doc(in, nil), wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := runbackend.RunTuples("run-1", tc.project, tc.warehouse, tc.doc)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("err = %v, wantErr %v", err, tc.wantErr)
+			}
+			var want []authz.Tuple
+			for _, rel := range tc.want {
+				want = append(want, authz.Tuple{User: "user:oidc~run-1", Relation: rel, Object: authz.WarehouseObject("wh-id")})
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Errorf("got %+v, want %+v", got, want)
+			}
+		})
+	}
+}
+
+func TestK8sBackendTriggerRun_NoWarehouseIDWritesNothing(t *testing.T) {
+	pool, projectID := tuplePool(t)
+	ctx := context.Background()
+	doc, err := config.Parse(minimalPipelineDoc())
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	az := &timedOutWrites{Fake: authztest.New()}
+	be := runbackend.NewK8sBackend(runbackend.K8sOpts{
+		Client:      fake.NewClientBuilder().WithScheme(pkg8s.Scheme()).Build(),
+		RunInserter: stubInserter{},
+		ProjectNS:   stubProjectNS{},
+		Minter:      stubMinter{},
+		DB:          pool,
+		Authorizer:  az,
+	})
+	_, err = be.TriggerRun(ctx, runbackend.TriggerRequest{ProjectID: projectID, PipelineName: "p", Doc: doc})
+	if err == nil || !strings.Contains(err.Error(), "no warehouse id") {
+		t.Fatalf("TriggerRun err = %v, want a missing-id error", err)
+	}
+	var rows int
+	if err := pool.QueryRow(ctx, "SELECT count(*) FROM run_tuples").Scan(&rows); err != nil {
+		t.Fatal(err)
+	}
+	if rows != 0 || az.tuples != nil {
+		t.Errorf("run_tuples rows = %d, tuples written = %v; want none", rows, az.tuples)
 	}
 }
