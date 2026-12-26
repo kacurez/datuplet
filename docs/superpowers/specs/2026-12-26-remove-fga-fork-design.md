@@ -358,3 +358,52 @@ the named creator (`cmd/pipeline-api/admin.go:424`); `register.sh` job-mode
 pods may not match the OpenFGA ingress policy (inferred, not tested);
 `authz/types.go` has unused type constants, one of them wrong
 (`TypeTable = "table"`).
+
+## 13. Design review round 1 (Codex, 2026-12-26)
+
+Verdict: needs changes, 8 Important. The maintainer approved folding them in
+as below. Where this section and an earlier one disagree, this section wins.
+
+1. **Cleanup is two-phase (replaces 5.3 step 3).** Lakekeeper authorizes a
+   create first and writes the ownership tuple later, so an empty read is not
+   final. The `run_tuples` row is kept after the first clean sweep and marked
+   swept; the reaper sweeps the identity again once the run's pods are gone
+   and a grace period (default 2 minutes) has passed, and only then drops the
+   row. Same for previews and finished runs.
+2. **Previews store the warehouse id** in a new `previews.warehouse_id`
+   column, written before any grant. The preview sweeper uses it; it has no
+   user to resolve with.
+3. **Start without the pin (refines 6.2).** All routes are registered at
+   start behind a guard that answers 503 until authorization is ready; the
+   authorizer is a concurrency-safe delegate filled in by the background
+   resolver. Guarded: project, pipeline, run, preview, secret, storage,
+   component-admin, app, both query surfaces and the internal routes.
+   `/auth/me` and `/api/v1/query/token` answer 503 too. Background loops that
+   touch tuples (preview sweeper) start only after authorization is ready.
+4. **One resolve-and-validate helper** is used by serve, the reaper and
+   every admin command that touches OpenFGA; `admin migrate` stays
+   independent. `register.sh` waits, bounded, for authorization. Correction
+   to 6.1: OpenFGA `Read` and `ReadChanges` take no model id; only Check,
+   BatchCheck, ListObjects and Write are pinned. Validation covers the
+   warehouse relations as well.
+5. **Not in scope:** a run row with no PipelineRun is skipped by the reaper
+   forever (`k8s/reap_run_tuples.go:127-131`). Exists today; ledger.
+6. **Resolve the warehouse once** per operation and carry name and id
+   through (`storage/compact_table.go:95-105,205-211`,
+   `runbackend/k8s.go:240-251`).
+7. **Task order (replaces section 10's list):** upstream-model test fixture
+   first; model-independent work next; then one cutover of roles, grants,
+   charts and e2e. See the plan.
+8. **Tests and versions:** authz integration tests join PR CI. Also update
+   `components/queryengine/integration_test.go:284-285`,
+   `components/queryengine/cmd/datuplet-query/integration_test.go:246-247`,
+   `tests/e2e/values-app.yaml:2`, `tests/e2e/framework/users.go:50`.
+
+Nits folded in: delete `datuplet-app.fgaModelComponents`
+(`charts/datuplet-app/templates/_helpers.tpl:18-33`) and the obsolete
+selectors in `charts/datuplet-infra/templates/networkpolicy/openfga-ingress.yaml:40-55`;
+duplicate-error matching also goes at `authz/reconciler.go:61-65,162-168`
+and `cmd/pipeline-api/admin_lakekeeper.go:573,685`.
+
+Ledger (pre-existing, not fixed here): finding 5 above; `register.sh`
+job-mode pods carry no label matching the OpenFGA ingress policy.
