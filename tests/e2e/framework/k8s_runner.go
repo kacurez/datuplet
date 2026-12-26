@@ -35,6 +35,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"time"
 
@@ -391,6 +392,30 @@ func TriggerReaper(ctx context.Context, jobName string) (func(), error) {
 	return func() {
 		_ = exec.Command("kubectl", "delete", "job", "-n", ns, jobName, "--ignore-not-found").Run()
 	}, nil
+}
+
+// WaitReaper waits for a TriggerReaper Job to complete and fails if the Job
+// does.
+func WaitReaper(ctx context.Context, jobName string) error {
+	for {
+		out, err := exec.CommandContext(ctx, "kubectl", "get", "job", "-n", e2eControlNamespace(), jobName,
+			"-o", `jsonpath={.status.conditions[?(@.status=="True")].type}`).Output()
+		if err != nil {
+			return fmt.Errorf("get reaper Job %s: %w", jobName, err)
+		}
+		conditions := strings.Fields(string(out))
+		if slices.Contains(conditions, "Failed") {
+			return fmt.Errorf("reaper Job %s failed", jobName)
+		}
+		if slices.Contains(conditions, "Complete") {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("reaper Job %s did not finish: %w", jobName, ctx.Err())
+		case <-time.After(2 * time.Second):
+		}
+	}
 }
 
 // trackPipeline records a PUT pipeline name once for Cleanup.

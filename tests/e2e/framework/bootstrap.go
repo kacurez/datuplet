@@ -79,6 +79,12 @@ type FGAHarness struct {
 	openFGAURL, openFGAToken string
 }
 
+// String keeps the OpenFGA API key out of %v / %+v output.
+func (h FGAHarness) String() string {
+	return fmt.Sprintf("FGAHarness{store=%s model=%s project=%s warehouse=%s openFGAToken=[redacted]}",
+		h.OpenFGAStoreID, h.OpenFGAModelID, h.LakekeeperProjectID, h.WarehouseName)
+}
+
 // CatalogURI returns LakekeeperBaseURL normalized to carry exactly one
 // `/catalog` suffix — the iceberg REST base pkg/catalogwriter requires
 // (see pkg/catalogwriter/client.go). LakekeeperBaseURL is the bare
