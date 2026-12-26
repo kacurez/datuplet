@@ -36,12 +36,13 @@ func startUpstreamFGA(t *testing.T) upstreamFGA {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 
-	pgPort, httpPort, grpcPort := freePort(t), freePort(t), freePort(t)
+	ports := freePorts(t, 3)
+	pgPort, httpPort, grpcPort := ports[0], ports[1], ports[2]
 
 	startHostContainer(ctx, t, testcontainers.ContainerRequest{
 		Image: upstreamPostgresImage,
 		Env:   map[string]string{"POSTGRES_PASSWORD": "authz-it", "POSTGRES_DB": "lakekeeper"},
-		Cmd:   []string{"-c", fmt.Sprintf("port=%d", pgPort)},
+		Cmd:   []string{"-c", fmt.Sprintf("port=%d", pgPort), "-c", "listen_addresses=127.0.0.1"},
 		WaitingFor: wait.ForExec([]string{"pg_isready", "-h", "127.0.0.1", "-p", fmt.Sprint(pgPort)}).
 			WithStartupTimeout(90 * time.Second),
 	})
@@ -122,20 +123,25 @@ func waitHealthz(ctx context.Context, t *testing.T, url string) {
 	t.Fatalf("timed out waiting for %s", url)
 }
 
-func freePort(t *testing.T) int {
+func freePorts(t *testing.T, n int) []int {
 	t.Helper()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+	ports := make([]int, n)
+	for i := range ports {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer l.Close()
+		ports[i] = l.Addr().(*net.TCPAddr).Port
 	}
-	defer l.Close()
-	return l.Addr().(*net.TCPAddr).Port
+	return ports
 }
 
 func TestUpstreamModelFixture(t *testing.T) {
 	fga := startUpstreamFGA(t)
 
-	resp, err := http.Get(fmt.Sprintf("%s/stores/%s/authorization-models/%s", fga.URL, fga.StoreID, fga.ModelID))
+	client := &http.Client{Timeout: 10 * time.Second}
+	resp, err := client.Get(fmt.Sprintf("%s/stores/%s/authorization-models/%s", fga.URL, fga.StoreID, fga.ModelID))
 	if err != nil {
 		t.Fatalf("get model: %v", err)
 	}

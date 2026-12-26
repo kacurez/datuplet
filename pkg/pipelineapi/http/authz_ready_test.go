@@ -3,10 +3,12 @@ package http_test
 import (
 	"context"
 	"encoding/json"
+	"io"
 	stdhttp "net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -67,10 +69,15 @@ func TestServer_AuthzGuard(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	uiDir := t.TempDir()
+	const index = "<!doctype html><title>ui fixture</title>"
+	if err := os.WriteFile(filepath.Join(uiDir, "index.html"), []byte(index), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	ts := httptest.NewServer(apihttp.NewServer(nil).
 		WithSigner(signer).
 		WithPublicURL("http://pipeline-api").
-		WithStaticDir(t.TempDir()).
+		WithStaticDir(uiDir).
 		WithUserResolver(loginResolver{}).
 		WithAuthorizer(deferred).
 		WithAuthzReady(deferred.Ready()).
@@ -149,7 +156,7 @@ func TestServer_AuthzGuard(t *testing.T) {
 		{"GET", st + "/n/t/snapshots", 403},
 		{"DELETE", st + "/n/t", 403},
 		{"POST", st + "/n/t/compact", 403},
-		{"POST", p + "/query", 0},
+		{"POST", p + "/query", 403},
 		{"POST", "/internal/v1/projects/" + id + "/query", 401},
 		{"POST", "/internal/v1/impersonate", 401},
 		{"POST", "/internal/v1/sessions/verify", 401},
@@ -166,9 +173,29 @@ func TestServer_AuthzGuard(t *testing.T) {
 			t.Errorf("before ready: GET %s = %d, want 200", path, code)
 		}
 	}
-	for method, path := range map[string]string{"POST": "/api/v1/auth/login", "GET": "/ui/"} {
-		if code, _ := request(method, path); code == 503 {
-			t.Errorf("before ready: %s %s = 503, want it unguarded", method, path)
+	for _, c := range []struct {
+		method, path string
+		code         int
+		body         string
+	}{
+		{"POST", "/api/v1/auth/login", 400, "invalid request body"},
+		{"GET", "/ui/", 200, index},
+	} {
+		req, err := stdhttp.NewRequest(c.method, ts.URL+c.path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := stdhttp.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("%s %s: %v", c.method, c.path, err)
+		}
+		body, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if resp.StatusCode != c.code || !strings.Contains(string(body), c.body) {
+			t.Errorf("before ready: %s %s = %d %q, want %d containing %q", c.method, c.path, resp.StatusCode, body, c.code, c.body)
 		}
 	}
 	if code, _ := request("GET", "/healthz/authz"); code != 503 {
@@ -184,7 +211,7 @@ func TestServer_AuthzGuard(t *testing.T) {
 
 	for _, g := range guarded {
 		code, kind := request(g.method, g.path)
-		if kind == "authz_not_ready" || (g.ready != 0 && code != g.ready) {
+		if kind == "authz_not_ready" || code != g.ready {
 			t.Errorf("after ready: %s %s = %d kind %q, want %d", g.method, g.path, code, kind, g.ready)
 		}
 	}

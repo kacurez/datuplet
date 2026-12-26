@@ -237,17 +237,22 @@ func (h *HTTPHandlers) loadRequestedTable(w http.ResponseWriter, r *http.Request
 	if !validateTableIdentifiers(w, ns, name) {
 		return nil, "", false
 	}
-	return h.loadTable(w, r, pid, lkPID, ns, name)
-}
-
-// loadTable is loadRequestedTable after the project + identifier prologue.
-func (h *HTTPHandlers) loadTable(w http.ResponseWriter, r *http.Request, pid uuid.UUID, lkPID, ns, name string) (tbl *table.Table, metaURI string, ok bool) {
+	var warehouse lakekeeper.Warehouse
 	if h.Svc.LakekeeperURL != "" {
-		warehouse, gerr := h.resolveWarehouse(r.Context(), lkPID)
+		wh, gerr := h.resolveWarehouse(r.Context(), lkPID)
 		if gerr != nil {
 			writeGateErrResp(w, gerr)
 			return nil, "", false
 		}
+		warehouse = wh
+	}
+	return h.loadTable(w, r, pid, lkPID, warehouse, ns, name)
+}
+
+// loadTable is loadRequestedTable after the project + identifier prologue.
+// warehouse is unused by the walker fallback.
+func (h *HTTPHandlers) loadTable(w http.ResponseWriter, r *http.Request, pid uuid.UUID, lkPID string, warehouse lakekeeper.Warehouse, ns, name string) (tbl *table.Table, metaURI string, ok bool) {
+	if h.Svc.LakekeeperURL != "" {
 		proxy, err := newCatalogProxy(r.Context(), h.Svc, lkPID, warehouse.Name)
 		if err != nil {
 			writeErrResp(w, http.StatusInternalServerError, "open catalog")
@@ -530,7 +535,7 @@ func (h *HTTPHandlers) Preview(w http.ResponseWriter, r *http.Request) {
 		writeGateErrResp(w, gerr)
 		return
 	}
-	tbl, _, ok := h.loadTable(w, r, pid, lkPID, ns, name)
+	tbl, _, ok := h.loadTable(w, r, pid, lkPID, warehouse, ns, name)
 	if !ok {
 		return
 	}

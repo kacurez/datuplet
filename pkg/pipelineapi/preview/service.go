@@ -361,11 +361,15 @@ func projectEditor(subject, lk string) authz.Tuple {
 // revokeOwn revokes every tuple the preview's run identity holds. The first
 // clean sweep sets swept_at; one made with the pods gone and
 // authz.FinalSweepGrace after that is final and sets fga_tuple_deleted_at.
+// Without an authorizer, a preview with a lakekeeper project is left unmarked.
 func (s *Service) revokeOwn(ctx context.Context, p *store.Preview, podsGone bool) error {
 	if p.FGATupleDeletedAt != nil {
 		return nil
 	}
-	if s.tuplesEnabled(p.LakekeeperProjectID) {
+	if p.LakekeeperProjectID != "" {
+		if s.d.Authz == nil {
+			return errors.New("revoke preview tuples: authorization is disabled")
+		}
 		own := projectEditor(p.ID.String(), p.LakekeeperProjectID)
 		if err := authz.RevokeSubject(ctx, s.d.Authz, own.User, []authz.Tuple{own}); err != nil {
 			return err

@@ -588,7 +588,7 @@ func runServeCluster(ctx context.Context, cfg pipelineapi.Config) error {
 
 	sweepCtx, stopSweep := context.WithCancel(ctx)
 	defer stopSweep()
-	if previewSvc != nil {
+	if previewSvc != nil && authzReady != nil {
 		go runWhenReady(sweepCtx, authzReady, func() { previewSvc.RunSweeper(sweepCtx, 60*time.Second) })
 	}
 
@@ -608,14 +608,12 @@ func runServeCluster(ctx context.Context, cfg pipelineapi.Config) error {
 }
 
 // runWhenReady runs fn once ready is closed, or never if ctx ends first. A nil
-// ready (authorization disabled) does not wait.
+// ready (authorization disabled) never runs fn.
 func runWhenReady(ctx context.Context, ready <-chan struct{}, fn func()) {
-	if ready != nil {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ready:
-		}
+	select {
+	case <-ctx.Done():
+		return
+	case <-ready:
 	}
 	fn()
 }

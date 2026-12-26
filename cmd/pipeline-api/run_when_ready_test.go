@@ -40,8 +40,10 @@ func TestRunWhenReady(t *testing.T) {
 	})
 	t.Run("authorization disabled", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			if !*start(t.Context(), nil) {
-				t.Fatal("did not run")
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if *start(ctx, nil) {
+				t.Fatal("ran without authorization")
 			}
 		})
 	})

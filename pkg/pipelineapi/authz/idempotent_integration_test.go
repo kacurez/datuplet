@@ -30,7 +30,9 @@ func TestTupleWritesAreIdempotent(t *testing.T) {
 	}{
 		{name: "write twice", ops: 2, want: []string{"create", "write"}},
 		{name: "write when one exists", before: []string{"create"}, ops: 1, want: []string{"create", "write"}},
+		{name: "write when only write exists", before: []string{"write"}, ops: 1, want: []string{"create", "write"}},
 		{name: "delete when one is missing", before: []string{"write"}, delete: true, ops: 1},
+		{name: "delete when only create exists", before: []string{"create"}, delete: true, ops: 1},
 		{name: "delete twice", before: []string{"create", "write"}, delete: true, ops: 2},
 	}
 	for _, tc := range cases {

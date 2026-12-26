@@ -98,6 +98,10 @@ func NewLakekeeperWarehouseResolver(cfg WarehouseResolverConfig) func(ctx contex
 			return none, fmt.Errorf("no warehouses registered for project %q (run `pipeline-api admin lakekeeper-bootstrap` first)", lakekeeperProjectID)
 		}
 		// Pick first (single-warehouse posture; multi-warehouse support not yet implemented).
-		return out.Warehouses[0], nil
+		wh := out.Warehouses[0]
+		if wh.ID == "" {
+			return none, fmt.Errorf("warehouse %q of project %q has no id in the lakekeeper response", wh.Name, lakekeeperProjectID)
+		}
+		return wh, nil
 	}
 }
