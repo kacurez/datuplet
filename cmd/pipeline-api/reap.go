@@ -77,7 +77,7 @@ func runReapOnce(args []string) error {
 // GCs the breadcrumb rows).
 //
 // Reads OPENFGA_STORE_NAME + OPENFGA_MODEL_VERSION and calls
-// authz.ResolveStoreAndModel (pin-tuple lookup) to find store_id + model_id.
+// authz.Connect to resolve and validate the store and model.
 // Matches the pipeline-api serve path.
 func buildReaperAuthorizer(ctx context.Context) authz.Authorizer {
 	openfgaURL := os.Getenv("OPENFGA_URL")
@@ -94,14 +94,9 @@ func buildReaperAuthorizer(ctx context.Context) authz.Authorizer {
 		log.Printf("reap-once: OPENFGA_MODEL_VERSION unset (FGA delete step skipped — tuples may linger)")
 		return nil
 	}
-	storeID, modelID, err := authz.ResolveStoreAndModel(ctx, openfgaURL, openfgaAPIKey, storeName, modelVersion)
+	a, err := authz.Connect(ctx, openfgaURL, openfgaAPIKey, storeName, modelVersion, 5*time.Second)
 	if err != nil {
-		log.Printf("reap-once: OpenFGA resolve failed: %v (FGA delete step skipped — tuples may linger)", err)
-		return nil
-	}
-	a, err := authz.NewOpenFGAAuthorizer(openfgaURL, storeID, modelID, openfgaAPIKey, 5*time.Second)
-	if err != nil {
-		log.Printf("reap-once: OpenFGA authorizer: %v (FGA delete step skipped)", err)
+		log.Printf("reap-once: OpenFGA connect failed: %v (FGA delete step skipped — tuples may linger)", err)
 		return nil
 	}
 	return a

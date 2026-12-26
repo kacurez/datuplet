@@ -418,11 +418,15 @@ Flags:
 		if storeName == "" {
 			storeName = "datuplet"
 		}
-		storeID, err := resolveStoreIDByName(context.Background(), fgaURL, apiKey, storeName)
-		if err != nil {
-			return fmt.Errorf("resolve store_id by name: %w", err)
+		modelVersion := os.Getenv("OPENFGA_MODEL_VERSION")
+		if modelVersion == "" {
+			return fmt.Errorf("OPENFGA_MODEL_VERSION is required when OPENFGA_URL is set")
 		}
-		if err := writeServerAdminTuple(context.Background(), fgaURL, apiKey, storeID); err != nil {
+		storeID, modelID, err := authz.ResolveStoreAndModel(context.Background(), fgaURL, apiKey, storeName, modelVersion)
+		if err != nil {
+			return fmt.Errorf("resolve FGA store/model: %w", err)
+		}
+		if err := writeServerAdminTuple(context.Background(), fgaURL, apiKey, storeID, modelID); err != nil {
 			return fmt.Errorf("write server-admin tuple: %w", err)
 		}
 		fmt.Println("  server-admin tuple: written (or already existed)")
@@ -432,7 +436,7 @@ Flags:
 		// the server-admin tuple; non-default projects need an explicit
 		// project-scoped grant or lakekeeper's warehouse-create POST returns 403.
 		if err := grantServiceIdentityProjectAdminIfMissing(context.Background(),
-			fgaURL, apiKey, storeID, bootstrapServiceSubject, *lakekeeperProjectID); err != nil {
+			fgaURL, apiKey, storeID, modelID, bootstrapServiceSubject, *lakekeeperProjectID); err != nil {
 			return err
 		}
 	}
@@ -538,7 +542,7 @@ func lakekeeperWarehouseExists(c *http.Client, base, jwt, projectID, name string
 // granted post-install via `pipeline-api admin grant --user <email>
 // --superadmin`, since resolving email→UUID needs the DB and bootstrap is
 // DB-free by design. The chart hook (T8) / e2e (T10) invoke that grant.
-func writeServerAdminTuple(ctx context.Context, fgaURL, apiKey, storeID string) error {
+func writeServerAdminTuple(ctx context.Context, fgaURL, apiKey, storeID, modelID string) error {
 	c := &http.Client{Timeout: 30 * time.Second}
 
 	serverObj, err := authz.DiscoverServerObject(ctx, fgaURL, apiKey, storeID)
@@ -547,6 +551,7 @@ func writeServerAdminTuple(ctx context.Context, fgaURL, apiKey, storeID string) 
 	}
 
 	body, _ := json.Marshal(map[string]any{
+		"authorization_model_id": modelID,
 		"writes": map[string]any{
 			"on_duplicate": "ignore",
 			"tuple_keys": []map[string]string{
@@ -588,14 +593,14 @@ func writeServerAdminTuple(ctx context.Context, fgaURL, apiKey, storeID string) 
 // flows where the warehouse-create POST against a fresh project would
 // otherwise 403 because the service JWT (sub=pipeline-api-bootstrap) has no
 // project-scoped FGA tuples.
-func grantServiceIdentityProjectAdminIfMissing(ctx context.Context, fgaURL, apiKey, storeID, userSub, projectID string) error {
+func grantServiceIdentityProjectAdminIfMissing(ctx context.Context, fgaURL, apiKey, storeID, modelID, userSub, projectID string) error {
 	if fgaURL == "" {
 		return nil
 	}
 	if projectID == defaultLakekeeperProjectUUID {
 		return nil
 	}
-	has, err := checkProjectAdminTuple(ctx, fgaURL, apiKey, storeID, userSub, projectID)
+	has, err := checkProjectAdminTuple(ctx, fgaURL, apiKey, storeID, modelID, userSub, projectID)
 	if err != nil {
 		return fmt.Errorf("check service-identity project_admin on project:%s: %w", projectID, err)
 	}
@@ -603,7 +608,7 @@ func grantServiceIdentityProjectAdminIfMissing(ctx context.Context, fgaURL, apiK
 	if has {
 		return nil
 	}
-	if err := writeProjectAdminTuple(ctx, fgaURL, apiKey, storeID, userSub, projectID); err != nil {
+	if err := writeProjectAdminTuple(ctx, fgaURL, apiKey, storeID, modelID, userSub, projectID); err != nil {
 		return fmt.Errorf("grant service-identity project_admin on project:%s: %w", projectID, err)
 	}
 	fmt.Printf("  service project_admin: written on project:%s\n", projectID)
@@ -613,9 +618,10 @@ func grantServiceIdentityProjectAdminIfMissing(ctx context.Context, fgaURL, apiK
 // checkProjectAdminTuple issues an FGA Check for
 // (user:oidc~<userSub>, project_admin, project:<projectID>) via the raw
 // OpenFGA REST endpoint. Returns the boolean `allowed` from the response.
-func checkProjectAdminTuple(ctx context.Context, fgaURL, apiKey, storeID, userSub, projectID string) (bool, error) {
+func checkProjectAdminTuple(ctx context.Context, fgaURL, apiKey, storeID, modelID, userSub, projectID string) (bool, error) {
 	c := &http.Client{Timeout: 30 * time.Second}
 	body, _ := json.Marshal(map[string]any{
+		"authorization_model_id": modelID,
 		"tuple_key": map[string]string{
 			"user":     "user:oidc~" + userSub,
 			"relation": "project_admin",
@@ -650,9 +656,10 @@ func checkProjectAdminTuple(ctx context.Context, fgaURL, apiKey, storeID, userSu
 // writeProjectAdminTuple writes (user:oidc~<userSub>, project_admin,
 // project:<projectID>) via the raw OpenFGA REST Write endpoint. An existing
 // tuple is ignored.
-func writeProjectAdminTuple(ctx context.Context, fgaURL, apiKey, storeID, userSub, projectID string) error {
+func writeProjectAdminTuple(ctx context.Context, fgaURL, apiKey, storeID, modelID, userSub, projectID string) error {
 	c := &http.Client{Timeout: 30 * time.Second}
 	body, _ := json.Marshal(map[string]any{
+		"authorization_model_id": modelID,
 		"writes": map[string]any{
 			"on_duplicate": "ignore",
 			"tuple_keys": []map[string]string{
@@ -681,34 +688,6 @@ func writeProjectAdminTuple(ctx context.Context, fgaURL, apiKey, storeID, userSu
 	}
 	b, _ := io.ReadAll(resp.Body)
 	return fmt.Errorf("HTTP %d: %s", resp.StatusCode, b)
-}
-
-func resolveStoreIDByName(ctx context.Context, fgaURL, apiKey, storeName string) (string, error) {
-	c := &http.Client{Timeout: 10 * time.Second}
-	req, _ := http.NewRequestWithContext(ctx, "GET", strings.TrimRight(fgaURL, "/")+"/stores", nil)
-	if apiKey != "" {
-		req.Header.Set("Authorization", "Bearer "+apiKey)
-	}
-	resp, err := c.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-	var sl struct {
-		Stores []struct {
-			ID   string `json:"id"`
-			Name string `json:"name"`
-		} `json:"stores"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&sl); err != nil {
-		return "", err
-	}
-	for _, s := range sl.Stores {
-		if s.Name == storeName {
-			return s.ID, nil
-		}
-	}
-	return "", fmt.Errorf("store %q not found", storeName)
 }
 
 // postJSON POSTs body as JSON with bearer auth and asserts a specific

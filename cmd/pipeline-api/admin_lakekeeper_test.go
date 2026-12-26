@@ -250,11 +250,12 @@ func TestServerAdminTupleWrite(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	err := writeServerAdminTuple(context.Background(), srv.URL, "test-key", "store-uuid")
+	err := writeServerAdminTuple(context.Background(), srv.URL, "test-key", "store-uuid", "model-id")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(writeBody, `"user":"user:oidc~admin"`) ||
+	if !strings.Contains(writeBody, `"authorization_model_id":"model-id"`) ||
+		!strings.Contains(writeBody, `"user":"user:oidc~admin"`) ||
 		!strings.Contains(writeBody, `"object":"server:abc-123-def-456-789a-bcdef0123456"`) {
 		t.Fatalf("expected tuple write, got: %s", writeBody)
 	}
@@ -277,15 +278,18 @@ func TestBootstrapGrantsServiceIdentityProjectAdmin(t *testing.T) {
 		nonDefaultProjectID = "deadbeef-dead-beef-dead-beefdeadbeef"
 		userSub             = bootstrapServiceSubject
 		storeID             = "store-uuid"
+		modelID             = "model-id"
 	)
 
 	t.Run("non-default project, missing tuple => Check then Write", func(t *testing.T) {
 		var checks, writes int
-		var writeBody string
+		var checkBody, writeBody string
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch {
 			case strings.HasSuffix(r.URL.Path, "/check"):
 				checks++
+				b, _ := io.ReadAll(r.Body)
+				checkBody = string(b)
 				_, _ = w.Write([]byte(`{"allowed":false}`))
 			case strings.HasSuffix(r.URL.Path, "/write"):
 				writes++
@@ -300,7 +304,7 @@ func TestBootstrapGrantsServiceIdentityProjectAdmin(t *testing.T) {
 		defer srv.Close()
 
 		if err := grantServiceIdentityProjectAdminIfMissing(context.Background(),
-			srv.URL, "test-key", storeID, userSub, nonDefaultProjectID); err != nil {
+			srv.URL, "test-key", storeID, modelID, userSub, nonDefaultProjectID); err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
 		if checks != 1 {
@@ -308,6 +312,11 @@ func TestBootstrapGrantsServiceIdentityProjectAdmin(t *testing.T) {
 		}
 		if writes != 1 {
 			t.Errorf("writes = %d, want 1", writes)
+		}
+		for _, body := range []string{checkBody, writeBody} {
+			if !strings.Contains(body, `"authorization_model_id":"`+modelID+`"`) {
+				t.Errorf("body does not pin the model: %s", body)
+			}
 		}
 		// The write must target user:oidc~<sub>, relation=project_admin,
 		// object=project:<id>.
@@ -336,7 +345,7 @@ func TestBootstrapGrantsServiceIdentityProjectAdmin(t *testing.T) {
 		defer srv.Close()
 
 		if err := grantServiceIdentityProjectAdminIfMissing(context.Background(),
-			srv.URL, "test-key", storeID, userSub, nonDefaultProjectID); err != nil {
+			srv.URL, "test-key", storeID, modelID, userSub, nonDefaultProjectID); err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
 		if checks != 1 {
@@ -356,7 +365,7 @@ func TestBootstrapGrantsServiceIdentityProjectAdmin(t *testing.T) {
 		defer srv.Close()
 
 		if err := grantServiceIdentityProjectAdminIfMissing(context.Background(),
-			srv.URL, "test-key", storeID, userSub, defaultLakekeeperProjectUUID); err != nil {
+			srv.URL, "test-key", storeID, modelID, userSub, defaultLakekeeperProjectUUID); err != nil {
 			t.Fatalf("unexpected error on default-project skip: %v", err)
 		}
 		if hits != 0 {
@@ -366,7 +375,7 @@ func TestBootstrapGrantsServiceIdentityProjectAdmin(t *testing.T) {
 
 	t.Run("empty fgaURL => skip entirely", func(t *testing.T) {
 		if err := grantServiceIdentityProjectAdminIfMissing(context.Background(),
-			"", "test-key", storeID, userSub, nonDefaultProjectID); err != nil {
+			"", "test-key", storeID, modelID, userSub, nonDefaultProjectID); err != nil {
 			t.Fatalf("unexpected error on empty-fgaURL skip: %v", err)
 		}
 		// Nothing to assert beyond "no panic, no error" — there's no server to count
@@ -399,7 +408,7 @@ func TestBootstrapGrantsServiceIdentityProjectAdmin(t *testing.T) {
 		defer srv.Close()
 
 		if err := grantServiceIdentityProjectAdminIfMissing(context.Background(),
-			srv.URL, "test-key", storeID, userSub, nonDefaultProjectID); err != nil {
+			srv.URL, "test-key", storeID, modelID, userSub, nonDefaultProjectID); err != nil {
 			t.Fatalf("grant: %v", err)
 		}
 		if writes != 1 {

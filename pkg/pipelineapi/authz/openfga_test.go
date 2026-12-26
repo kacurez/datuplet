@@ -3,10 +3,8 @@ package authz
 import (
 	"context"
 	"errors"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"testing"
 	"time"
 )
@@ -59,30 +57,5 @@ func TestOpenFGABearerHeader(t *testing.T) {
 	_, _ = a.Check(context.Background(), "user:test", "view", ProjectObject("proj-1"))
 	if seenAuth != "Bearer secret-key-123" {
 		t.Fatalf("expected Authorization=%q, got %q", "Bearer secret-key-123", seenAuth)
-	}
-}
-
-// TestResolveModelFromEnv verifies that ResolveStoreAndModel fetches the store_id
-// by name and model_id via the version-pin tuple.
-func TestResolveModelFromEnv(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case r.URL.Path == "/stores":
-			fmt.Fprintln(w, `{"stores":[{"id":"store-uuid","name":"datuplet"}]}`)
-		case strings.HasSuffix(r.URL.Path, "/read"):
-			fmt.Fprintln(w, `{"tuples":[{"key":{"user":"auth_model_id:model-uuid"}}]}`)
-		}
-	}))
-	defer srv.Close()
-
-	storeID, modelID, err := ResolveStoreAndModel(context.Background(), srv.URL, "secret", "datuplet", "4.4")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if storeID != "store-uuid" {
-		t.Fatalf("storeID = %q", storeID)
-	}
-	if modelID != "model-uuid" {
-		t.Fatalf("modelID = %q", modelID)
 	}
 }

@@ -99,7 +99,7 @@ func newInternalHarness(t *testing.T) *internalHarness {
 		Token:    mustServiceToken(t, testServiceToken),
 	}
 	mux := http.NewServeMux()
-	ih.RegisterInternal(mux)
+	ih.RegisterInternal(mux, nil)
 	h.mux = mux
 	return h
 }
@@ -698,7 +698,7 @@ func (h *internalHarness) withBearerResolver(want string) *bearerResolver {
 		Token: mustServiceToken(h.t, testServiceToken),
 	}
 	mux := http.NewServeMux()
-	ih.RegisterInternal(mux)
+	ih.RegisterInternal(mux, nil)
 	h.mux = mux
 	return br
 }
@@ -855,7 +855,7 @@ func TestInternalImpersonate_MintFailureIsUnavailable(t *testing.T) {
 		Token: mustServiceToken(t, testServiceToken),
 	}
 	mux := http.NewServeMux()
-	ih.RegisterInternal(mux)
+	ih.RegisterInternal(mux, nil)
 	h.mux = mux
 
 	w := h.do(http.MethodPost, "/internal/v1/impersonate", fmt.Sprintf(`{"app_id":%q}`, appID))

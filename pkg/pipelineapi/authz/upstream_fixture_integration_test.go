@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -83,7 +84,7 @@ func startUpstreamFGA(t *testing.T) upstreamFGA {
 		t.Fatalf("lakekeeper migrate exited %d:\n%s", state.ExitCode, logs)
 	}
 
-	storeID, modelID, err := ResolveStoreAndModel(ctx, baseURL, "", upstreamStoreName, upstreamModelVersion)
+	storeID, modelID, err := resolvePin(ctx, baseURL, "", upstreamStoreName, upstreamModelVersion)
 	if err != nil {
 		t.Fatalf("resolve upstream store and model: %v", err)
 	}
@@ -167,5 +168,15 @@ func TestUpstreamModelFixture(t *testing.T) {
 				t.Errorf("model %s has no relation %s#%s", fga.ModelID, typ, rel)
 			}
 		}
+	}
+}
+
+// The upstream model has none of the Datuplet roles the code still uses.
+func TestResolveStoreAndModel_UpstreamModelLacksForkRoles(t *testing.T) {
+	fga := startUpstreamFGA(t)
+	_, _, err := ResolveStoreAndModel(context.Background(), fga.URL, "", upstreamStoreName, upstreamModelVersion)
+	want := "lacks required relations: project#datuplet_member, project#editor, project#viewer"
+	if err == nil || !strings.HasSuffix(err.Error(), want) {
+		t.Fatalf("err = %v, want suffix %q", err, want)
 	}
 }

@@ -175,9 +175,10 @@ func dialProjectProvisioning(ctx context.Context, pool *pgxpool.Pool, fs *flag.F
 	}
 
 	// Self-discovery fallback: if explicit IDs are missing but name+version
-	// are set, resolve them via FGA REST (mirrors runServe in main.go).
+	// are set, resolve them via FGA REST.
 	// Lets register.sh + ad-hoc admin invocations work with just
 	// OPENFGA_STORE_NAME + OPENFGA_MODEL_VERSION envs from the Pod.
+	validated := false
 	if (*storeID == "" || *modelID == "") && *storeName != "" && *modelVersion != "" {
 		sID, mID, err := authz.ResolveStoreAndModel(ctx, *openfgaURL, *apiKey, *storeName, *modelVersion)
 		if err != nil {
@@ -189,10 +190,16 @@ func dialProjectProvisioning(ctx context.Context, pool *pgxpool.Pool, fs *flag.F
 		if *modelID == "" {
 			*modelID = mID
 		}
+		validated = *storeID == sID && *modelID == mID
 	}
 
 	if *storeID == "" || *modelID == "" {
 		return nil, fmt.Errorf("--openfga-store-id and --openfga-model-id are required (or set OPENFGA_STORE_ID / OPENFGA_MODEL_ID, or OPENFGA_STORE_NAME + OPENFGA_MODEL_VERSION for self-discovery)")
+	}
+	if !validated {
+		if err := authz.ValidateModel(ctx, *openfgaURL, *apiKey, *storeID, *modelID); err != nil {
+			return nil, err
+		}
 	}
 	if *keyID == "" {
 		*keyID = "key-1"

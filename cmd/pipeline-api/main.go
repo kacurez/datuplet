@@ -151,9 +151,11 @@ func runServeCluster(ctx context.Context, cfg pipelineapi.Config) error {
 	// synthetic-run-user tuples) and the HTTP handlers (per-relation Check).
 	// Self-discovers store_id + model_id via OPENFGA_STORE_NAME +
 	// OPENFGA_MODEL_VERSION. Soft-degrades when OPENFGA_MODEL_VERSION is
-	// unset — handler routes that need authz stay unregistered. The
-	// authz-bootstrap pre-install hook guarantees the store + pin tuple
-	// exist before this binary starts.
+	// unset — handler routes that need authz stay unregistered. When it is
+	// set, the store + pin may appear only after this binary starts
+	// (Lakekeeper's migrate writes them, and Lakekeeper needs our OIDC
+	// discovery to serve), so they are resolved in the background and
+	// authz-dependent routes answer 503 until then.
 	var authzr authz.Authorizer
 	// serverAdmin memoizes the FGA server:<uuid> object and answers the
 	// superadmin (server.admin) check for the REST admin endpoints + the
@@ -161,6 +163,8 @@ func runServeCluster(ctx context.Context, cfg pipelineapi.Config) error {
 	// authorizer so it shares the same FGA endpoint/store; nil when authz is
 	// disabled, which leaves the superadmin routes unregistered.
 	var serverAdmin authz.ServerAdminChecker
+	// authzReady is closed once authorization works; nil when it is disabled.
+	var authzReady <-chan struct{}
 	{
 		openfgaURL := os.Getenv("OPENFGA_URL")
 		if openfgaURL == "" {
@@ -174,20 +178,12 @@ func runServeCluster(ctx context.Context, cfg pipelineapi.Config) error {
 		modelVersion := os.Getenv("OPENFGA_MODEL_VERSION")
 
 		if modelVersion != "" {
-			// authz-bootstrap pre-install hook guarantees the FGA store + pin
-			// tuple are present. This call fails fast if the pin is missing —
-			// kubelet restarts the pod with backoff. No retry loop.
-			storeID, modelID, err := authz.ResolveStoreAndModel(ctx, openfgaURL, openfgaAPIKey, storeName, modelVersion)
-			if err != nil {
-				return fmt.Errorf("FGA model pin not found -- did authz-bootstrap run?: %w", err)
-			}
-			a, err := authz.NewOpenFGAAuthorizer(openfgaURL, storeID, modelID, openfgaAPIKey, 5*time.Second)
-			if err != nil {
-				return fmt.Errorf("create OpenFGA authorizer: %w", err)
-			}
-			authzr = a
-			serverAdmin = authz.NewServerAdmin(a, openfgaURL, openfgaAPIKey, storeID)
-			fmt.Printf("  Authz: openfga (%s, store=%s name=%s, model=%s version=%s)\n", openfgaURL, storeID, storeName, modelID, modelVersion)
+			deferred := authz.NewDeferred()
+			go deferred.Run(ctx, func(ctx context.Context) (*authz.OpenFGAAuthorizer, error) {
+				return authz.Connect(ctx, openfgaURL, openfgaAPIKey, storeName, modelVersion, 5*time.Second)
+			}, 2*time.Second, 30*time.Second)
+			authzr, serverAdmin, authzReady = deferred, deferred, deferred.Ready()
+			fmt.Printf("  Authz: openfga (%s, store name=%s, model version=%s), resolving in background\n", openfgaURL, storeName, modelVersion)
 		} else {
 			log.Printf("authz disabled: OPENFGA_MODEL_VERSION not set (project/pipeline/run handlers stay unregistered)")
 		}
@@ -477,6 +473,7 @@ func runServeCluster(ctx context.Context, cfg pipelineapi.Config) error {
 		// signer) — resolveProject soft-degrades to 503 in that case.
 		WithProjectGate(projGate).
 		WithAuthorizer(authzr).
+		WithAuthzReady(authzReady).
 		// Superadmin checker for the REST admin endpoints + the is_superadmin
 		// flag on /api/v1/auth/me. nil (authz disabled) leaves the guard at
 		// 503 and is_superadmin at false.
@@ -592,7 +589,7 @@ func runServeCluster(ctx context.Context, cfg pipelineapi.Config) error {
 	sweepCtx, stopSweep := context.WithCancel(ctx)
 	defer stopSweep()
 	if previewSvc != nil {
-		go previewSvc.RunSweeper(sweepCtx, 60*time.Second)
+		go runWhenReady(sweepCtx, authzReady, func() { previewSvc.RunSweeper(sweepCtx, 60*time.Second) })
 	}
 
 	go func() {
@@ -608,6 +605,19 @@ func runServeCluster(ctx context.Context, cfg pipelineapi.Config) error {
 		return fmt.Errorf("listen: %w", err)
 	}
 	return nil
+}
+
+// runWhenReady runs fn once ready is closed, or never if ctx ends first. A nil
+// ready (authorization disabled) does not wait.
+func runWhenReady(ctx context.Context, ready <-chan struct{}, fn func()) {
+	if ready != nil {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ready:
+		}
+	}
+	fn()
 }
 
 func printUsage() {
@@ -634,7 +644,7 @@ Env:
 //
 // Note: the former `lookupOpenFGAStoreAndModel` helper (latest-model lookup)
 // was removed — pipeline-api now uses `pkg/pipelineapi/authz.ResolveStoreAndModel`
-// which queries the version-pin tuple at startup instead of picking the latest model.
+// which queries the version-pin tuple instead of picking the latest model.
 
 // envIntOr parses the env var as an int, returning def if absent or malformed.
 func envIntOr(key string, def int) int {
