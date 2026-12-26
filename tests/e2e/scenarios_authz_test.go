@@ -162,31 +162,73 @@ func TestAuthz_FinishedRunHoldsNoTuples(t *testing.T) {
 // resolver cannot pick it for this run, and is deleted when the test ends.
 func TestAuthz_RunCannotReadSecondWarehouse(t *testing.T) {
 	h := registrySkipUnlessReady(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
 
-	authzRun(t, ctx, h, runPrefix+"-wh", func(kb *framework.K8sBackend, runID uuid.UUID) {
-		token, err := kb.RunToken(ctx, runID)
-		if err != nil {
-			t.Fatal(err)
-		}
-		second := "e2e-second-" + runID.String()[:8]
-		prefix := seedSecondWarehouse(t, ctx, h, second, "seed", "seed")
+	prefix := runPrefix + "-wh"
+	kb, err := framework.NewK8sBackend(h, prefix)
+	if err != nil {
+		t.Fatalf("init K8s backend: %v", err)
+	}
+	defer kb.Cleanup(context.Background())
 
-		if status := loadStatus(t, ctx, h, aliceToken(t, ctx, h), prefix, "seed", "seed"); status != http.StatusOK {
-			t.Fatalf("control load as alice: HTTP %d", status)
+	templatePath, err := findPipelineTemplate("k8s/authz-cancel.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rendered, err := framework.RenderPipeline(templatePath, framework.TemplateVars{RunPrefix: prefix})
+	if err != nil {
+		t.Fatalf("render pipeline: %v", err)
+	}
+	defer os.Remove(rendered)
+
+	// The holder stage keeps the run live, so no reaper takes its grants away.
+	runIDCh := make(chan uuid.UUID, 1)
+	done := make(chan error, 1)
+	go func() {
+		_, err := kb.RunPipeline(ctx, rendered, framework.RunOpts{
+			StorageType: "s3",
+			Timeout:     8 * time.Minute,
+			OnRunID:     func(id uuid.UUID) { runIDCh <- id },
+		})
+		done <- err
+	}()
+	var runID uuid.UUID
+	select {
+	case runID = <-runIDCh:
+	case err := <-done:
+		t.Fatalf("run ended before its id was observed: %v", err)
+	}
+	defer func() {
+		if err := kb.CancelRun(context.Background(), runID); err != nil {
+			t.Error(err)
 		}
-		if status := loadStatus(t, ctx, h, token, prefix, "seed", "seed"); status != http.StatusNotFound {
-			t.Errorf("load in the second warehouse with the run token: HTTP %d, want 404", status)
-		}
-		if _, status, err := framework.CatalogPrefix(ctx, h, token, second); err != nil || status != http.StatusNotFound {
-			t.Errorf("config of the second warehouse with the run token: HTTP %d, %v, want 404", status, err)
-		}
-		// Control: the token is good, so the refusals are about the warehouse.
-		if _, status, err := framework.CatalogPrefix(ctx, h, token, h.WarehouseName); err != nil || status != http.StatusOK {
-			t.Errorf("config of the run's own warehouse: HTTP %d, %v", status, err)
-		}
-	})
+		<-done
+	}()
+
+	waitForComponentJob(t, kb.Namespace, runID, "holder", 5*time.Minute)
+	waitForRunningPod(t, kb.Namespace, runID, "holder", 2*time.Minute)
+
+	token, err := kb.RunToken(ctx, runID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second := "e2e-second-" + runID.String()[:8]
+	secondPrefix := seedSecondWarehouse(t, ctx, h, second, "seed", "seed")
+
+	if status := loadStatus(t, ctx, h, aliceToken(t, ctx, h), secondPrefix, "seed", "seed"); status != http.StatusOK {
+		t.Fatalf("control load as alice: HTTP %d", status)
+	}
+	if status := loadStatus(t, ctx, h, token, secondPrefix, "seed", "seed"); status != http.StatusNotFound {
+		t.Errorf("load in the second warehouse with the run token: HTTP %d, want 404", status)
+	}
+	if _, status, err := framework.CatalogPrefix(ctx, h, token, second); err != nil || status != http.StatusNotFound {
+		t.Errorf("config of the second warehouse with the run token: HTTP %d, %v, want 404", status, err)
+	}
+	// Control: the token is good, so the refusals are about the warehouse.
+	if _, status, err := framework.CatalogPrefix(ctx, h, token, h.WarehouseName); err != nil || status != http.StatusOK {
+		t.Errorf("config of the run's own warehouse: HTTP %d, %v", status, err)
+	}
 }
 
 // seedSecondWarehouse provisions the warehouse name, creates namespace.table in

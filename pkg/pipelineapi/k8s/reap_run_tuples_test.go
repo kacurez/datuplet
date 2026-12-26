@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -234,14 +235,20 @@ func TestReapOnceWith_SweepsTuplesWhenGCFails(t *testing.T) {
 			pool, done := testReapDB(t)
 			defer done()
 			az := authztest.New()
-			// An orphan ahead of the finished run: probing it needs the API too.
+			// A stale orphan: probing it needs the API too.
+			orphanID := uuid.New()
 			if _, err := pool.Exec(context.Background(),
-				`INSERT INTO run_tuples (run_id, tuples, created_at) VALUES ($1, '[]', now() - interval '1 hour')`, uuid.New()); err != nil {
+				`INSERT INTO run_tuples (run_id, tuples, created_at) VALUES ($1, '[]', now() - interval '1 hour')`, orphanID); err != nil {
 				t.Fatal(err)
 			}
 			runID, _ := terminalRun(t, pool, az)
+			var probeDeadline time.Time
 			c := fake.NewClientBuilder().WithScheme(pkg8s.Scheme()).WithInterceptorFuncs(interceptor.Funcs{
-				List: func(ctx context.Context, _ client.WithWatch, _ client.ObjectList, _ ...client.ListOption) error {
+				List: func(ctx context.Context, _ client.WithWatch, _ client.ObjectList, opts ...client.ListOption) error {
+					sel := (&client.ListOptions{}).ApplyOptions(opts).LabelSelector
+					if sel != nil && strings.Contains(sel.String(), orphanID.String()) {
+						probeDeadline, _ = ctx.Deadline()
+					}
 					return list(ctx)
 				},
 			}).Build()
@@ -251,6 +258,13 @@ func TestReapOnceWith_SweepsTuplesWhenGCFails(t *testing.T) {
 			err := pkg8s.ReapOnceWith(ctx, c, time.Hour, nil, pkg8s.ReapOnceOpts{Pool: pool, Authorizer: az})
 			if err == nil {
 				t.Error("GC error not returned")
+			}
+			parentDeadline, _ := ctx.Deadline()
+			if probeDeadline.IsZero() || !probeDeadline.Before(parentDeadline) {
+				t.Errorf("orphan probe deadline = %v, want one before %v", probeDeadline, parentDeadline)
+			}
+			if ctx.Err() != nil {
+				t.Errorf("parent context done on return: %v", ctx.Err())
 			}
 			if _, swept := tupleRow(t, pool, runID); !swept {
 				t.Error("tuples not swept")
