@@ -358,17 +358,19 @@ func (s *Service) DeleteWorkspace(ctx context.Context, projectID uuid.UUID, ws s
 func (s *Service) tuplesEnabled(lk string) bool { return lk != "" && s.d.Authz != nil }
 
 // revokeOwn revokes every tuple the preview's run identity holds. The first
-// clean sweep sets swept_at; one made with the pods gone and
+// clean sweep sets swept_at; one started with the pods gone and
 // authz.FinalSweepGrace after that is final and sets fga_tuple_deleted_at.
-// Without an authorizer, a preview with a lakekeeper project is left unmarked.
+// Without an authorizer it fails for every preview with a lakekeeper project,
+// even an already revoked one: the purge that follows needs a sweeper grant.
 func (s *Service) revokeOwn(ctx context.Context, p *store.Preview, podsGone bool) error {
+	if p.LakekeeperProjectID != "" && s.d.Authz == nil {
+		return errors.New("revoke preview tuples: authorization is disabled")
+	}
 	if p.FGATupleDeletedAt != nil {
 		return nil
 	}
+	final := podsGone && p.SweptAt != nil && s.d.Now().Sub(*p.SweptAt) >= authz.FinalSweepGrace
 	if p.LakekeeperProjectID != "" {
-		if s.d.Authz == nil {
-			return errors.New("revoke preview tuples: authorization is disabled")
-		}
 		var grants []authz.Tuple
 		if p.WarehouseID != "" {
 			grants = authz.WarehouseTuples(p.ID.String(), p.WarehouseID,
@@ -385,7 +387,7 @@ func (s *Service) revokeOwn(ctx context.Context, p *store.Preview, podsGone bool
 			return err
 		}
 		p.SweptAt = &now
-	case podsGone && now.Sub(*p.SweptAt) >= authz.FinalSweepGrace:
+	case final:
 		if err := store.MarkPreviewTupleDeleted(ctx, s.d.DB, p.ID, now); err != nil {
 			return err
 		}

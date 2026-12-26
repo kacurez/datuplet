@@ -341,7 +341,8 @@ job_admin() {
 
 # ─── Wait for pipeline-api authorization ─────────────────────────────────────
 # pipeline-api resolves the FGA model in the background once Lakekeeper's
-# migrate has installed it; /healthz/authz answers 503 until then.
+# migrate has installed it; /healthz/authz answers 503 until then. It answers
+# 200 {"authz":"disabled"} when no model version is configured: never ready.
 AUTHZ_WAIT_SECONDS=300
 
 wait_for_authz() {
@@ -350,7 +351,13 @@ wait_for_authz() {
     url="http://pipeline-api.${NAMESPACE}.svc.cluster.local:8081/healthz/authz"
   fi
   local probe="end=\$((\$(date +%s)+${AUTHZ_WAIT_SECONDS}))
-until wget -q -T 5 -O /dev/null ${url}; do
+while :; do
+  case \"\$(wget -q -T 5 -O - ${url})\" in
+    *'\"authz\":\"ready\"'*) exit 0 ;;
+    *'\"authz\":\"disabled\"'*)
+      echo 'ERROR: pipeline-api runs with authorization disabled; set fgaModel.version on datuplet-app' >&2
+      exit 2 ;;
+  esac
   [ \$(date +%s) -lt \$end ] || exit 1
   sleep 5
 done"
@@ -369,12 +376,27 @@ done"
     image=$($KUBECTL get deployment -n "$NAMESPACE" "pipeline-api" \
       -o jsonpath='{.spec.template.spec.containers[0].image}')
     job_name="register-wait-authz-$(date +%s)"
-    $KUBECTL create job -n "$NAMESPACE" "$job_name" --image="$image" -- sh -c "$probe"
-    $KUBECTL wait job -n "$NAMESPACE" "$job_name" \
-      --for=condition=complete --timeout="$((AUTHZ_WAIT_SECONDS + 60))s" || ok="false"
+    $KUBECTL create job -n "$NAMESPACE" "$job_name" --image="$image" \
+      --dry-run=client -o json -- sh -c "$probe" \
+    | $KUBECTL patch --local -f - -o json --type=merge -p="{\"spec\": {
+        \"backoffLimit\": 0,
+        \"activeDeadlineSeconds\": $((AUTHZ_WAIT_SECONDS + 60)),
+        \"ttlSecondsAfterFinished\": 600
+      }}" \
+    | $KUBECTL create -n "$NAMESPACE" -f -
+    local conditions="" end=$(($(date +%s) + AUTHZ_WAIT_SECONDS + 90))
+    until [[ "$conditions" == *Complete* || "$conditions" == *Failed* || $(date +%s) -ge $end ]]; do
+      sleep 2
+      conditions=$($KUBECTL get job -n "$NAMESPACE" "$job_name" \
+        -o jsonpath='{.status.conditions[?(@.status=="True")].type}' || true)
+    done
+    if [[ "$conditions" != *Complete* ]]; then
+      $KUBECTL logs -n "$NAMESPACE" "job/${job_name}" >&2 || true
+      ok="false"
+    fi
   fi
   if [[ "$ok" != "true" ]]; then
-    echo "ERROR: pipeline-api authorization not ready after ${AUTHZ_WAIT_SECONDS}s" >&2
+    echo "ERROR: pipeline-api authorization not ready (waited up to ${AUTHZ_WAIT_SECONDS}s)" >&2
     echo "  Is datuplet-lakekeeper installed and its db-migration Job complete?" >&2
     echo "  Check: kubectl logs -n ${NAMESPACE} deployment/pipeline-api" >&2
     exit 1

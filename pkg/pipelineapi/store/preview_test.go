@@ -225,3 +225,26 @@ func TestDeferPreviewExpiry_SkipsCleanedRow(t *testing.T) {
 		t.Errorf("cleaned expires_at moved: %v -> %v", before.ExpiresAt, got.ExpiresAt)
 	}
 }
+
+func TestMarkPreviewSwept_KeepsFirstTime(t *testing.T) {
+	pool, cleanup := testStore(t)
+	defer cleanup()
+	ctx := context.Background()
+	p := newPreview(seedProject(t, pool), "a")
+	if err := store.InsertPreview(ctx, pool, p, store.PreviewCaps{}); err != nil {
+		t.Fatal(err)
+	}
+	first := time.Now().UTC().Truncate(time.Second)
+	for _, at := range []time.Time{first, first.Add(time.Minute)} {
+		if err := store.MarkPreviewSwept(ctx, pool, p.ID, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := store.GetPreview(ctx, pool, p.ProjectID, p.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.SweptAt == nil || !got.SweptAt.Equal(first) {
+		t.Errorf("swept_at = %v, want %v", got.SweptAt, first)
+	}
+}

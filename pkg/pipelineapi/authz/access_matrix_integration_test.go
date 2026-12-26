@@ -56,9 +56,11 @@ func TestUpstreamModel_AccessMatrix(t *testing.T) {
 
 	onProject := func(relation string) []Tuple { return []Tuple{{Relation: relation, Object: ProjectObject("p")}} }
 	onWarehouse := func(relations ...string) []Tuple { return WarehouseTuples("", "w", relations...) }
-	projectRelations := []string{"data_admin", "describe_effective"}
+	projectRelations := []string{"data_admin", "describe_effective", "can_grant_data_admin"}
 	// The privileges lakekeeper's actions read on a warehouse.
 	warehouseRelations := []string{"create_effective", "write_effective", "select_effective", "modify_effective"}
+	tableRelations := []string{"can_get_metadata", "can_read_data", "can_write_data", "can_commit", "can_drop"}
+	readTable, writeTable := tableRelations[:2], tableRelations[:4]
 
 	for _, tc := range []struct {
 		name           string
@@ -67,15 +69,21 @@ func TestUpstreamModel_AccessMatrix(t *testing.T) {
 		project        []string
 		warehouse      []string
 		otherWarehouse []string
+		table          []string
 	}{
-		{"admin", onProject(RelationProjectAdmin), true, projectRelations, warehouseRelations, warehouseRelations},
-		{"editor", onProject(RelationDataAdmin), true, projectRelations, warehouseRelations, warehouseRelations},
-		{"viewer", onProject(RelationSelect), true, []string{"describe_effective"}, []string{"select_effective"}, []string{"select_effective"}},
-		{"app", onProject(RelationSelect), true, []string{"describe_effective"}, []string{"select_effective"}, []string{"select_effective"}},
-		{"security-admin", onProject(RelationSecurityAdmin), true, []string{"describe_effective"}, nil, nil},
-		{"run", onWarehouse(RelationCreate, RelationWrite), false, nil, []string{"create_effective", "write_effective", "select_effective"}, nil},
-		{"read-only-run", onWarehouse(RelationSelect), false, nil, []string{"select_effective"}, nil},
-		{"nobody", nil, false, nil, nil, nil},
+		{"admin", onProject(RelationProjectAdmin), true, projectRelations, warehouseRelations, warehouseRelations, tableRelations},
+		{"editor", onProject(RelationDataAdmin), true, []string{"data_admin", "describe_effective"}, warehouseRelations, warehouseRelations, tableRelations},
+		{"viewer", onProject(RelationSelect), true, []string{"describe_effective"}, []string{"select_effective"}, []string{"select_effective"}, readTable},
+		{"app", onProject(RelationSelect), true, []string{"describe_effective"}, []string{"select_effective"}, []string{"select_effective"}, readTable},
+		{"security-admin", onProject(RelationSecurityAdmin), true, []string{"describe_effective", "can_grant_data_admin"}, nil, nil, []string{"can_get_metadata"}},
+		{"run", onWarehouse(RelationCreate, RelationWrite), false, nil, []string{"create_effective", "write_effective", "select_effective"}, nil, writeTable},
+		{"read-only-run", onWarehouse(RelationSelect), false, nil, []string{"select_effective"}, nil, readTable},
+		// Catalog-only grants on the project do not make a member.
+		{"describe-only", onProject("describe"), false, []string{"describe_effective"}, nil, nil, []string{"can_get_metadata"}},
+		{"create-only", onProject(RelationCreate), false, nil, []string{"create_effective"}, []string{"create_effective"}, nil},
+		{"write-only", onProject(RelationWrite), false, []string{"describe_effective"}, []string{"write_effective", "select_effective"}, []string{"write_effective", "select_effective"}, writeTable},
+		{"modify-only", onProject(RelationModify), false, []string{"describe_effective"}, []string{"write_effective", "select_effective", "modify_effective"}, []string{"write_effective", "select_effective", "modify_effective"}, tableRelations},
+		{"nobody", nil, false, nil, nil, nil, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			user := UserObject(tc.name).String()
@@ -108,6 +116,7 @@ func TestUpstreamModel_AccessMatrix(t *testing.T) {
 			check(matrixProject, projectRelations, tc.project)
 			check(matrixWh, warehouseRelations, tc.warehouse)
 			check(matrixOtherWh, warehouseRelations, tc.otherWarehouse)
+			check(matrixTable, tableRelations, tc.table)
 			for _, g := range tc.grants {
 				check(g.Object.String(), []string{g.Relation}, []string{g.Relation})
 				if g.Object.Type() == TypeWarehouse {

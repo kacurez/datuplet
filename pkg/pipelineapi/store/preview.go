@@ -310,7 +310,7 @@ func OverwritePreviewResult(ctx context.Context, pool *pgxpool.Pool, id uuid.UUI
 // MarkPreviewTupleDeleted records the final one.
 func MarkPreviewSwept(ctx context.Context, pool *pgxpool.Pool, id uuid.UUID, at time.Time) error {
 	if _, err := pool.Exec(ctx,
-		`UPDATE previews SET swept_at = $2 WHERE id = $1`, id, at); err != nil {
+		`UPDATE previews SET swept_at = COALESCE(swept_at, $2) WHERE id = $1`, id, at); err != nil {
 		return fmt.Errorf("mark preview swept: %w", err)
 	}
 	return nil

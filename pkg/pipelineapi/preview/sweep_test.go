@@ -106,6 +106,46 @@ func TestPurge_AfterGraceIsFinal(t *testing.T) {
 	}
 }
 
+// A sweep that starts within the grace period is not final, however long it takes.
+func TestSweep_StartedWithinGraceIsNotFinal(t *testing.T) {
+	e := newEnv(t, roomyCaps)
+	resp := e.create("a")
+	e.finish(resp.ID, time.Now())
+	if err := e.svc.SweepOnce(e.ctx); err != nil {
+		t.Fatal(err)
+	}
+	e.az.deleteErr = func(string) error {
+		e.svc.d.Now = func() time.Time { return time.Now().Add(2 * authz.FinalSweepGrace) }
+		return nil
+	}
+	if err := e.svc.Purge(e.ctx, e.get(resp.ID)); err != nil {
+		t.Fatal(err)
+	}
+	if p := e.get(resp.ID); p.CleanedAt == nil || p.FGATupleDeletedAt != nil {
+		t.Fatalf("sweep that outlasted the grace period: %+v", p)
+	}
+	if err := e.svc.SweepOnce(e.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if p := e.get(resp.ID); p.FGATupleDeletedAt == nil {
+		t.Error("sweep started after the grace period is not final")
+	}
+}
+
+func TestPurge_RemovesTuplesSweeperOwns(t *testing.T) {
+	e := newEnv(t, roomyCaps)
+	resp := e.create("a")
+	e.finish(resp.ID, time.Now())
+	e.az.own("preview-sweeper-"+resp.ID.String(), "created-by-sweeper")
+
+	if err := e.svc.Purge(e.ctx, e.get(resp.ID)); err != nil {
+		t.Fatalf("Purge: %v", err)
+	}
+	if n := e.az.count(); n != 0 {
+		t.Errorf("%d tuples left, want 0", n)
+	}
+}
+
 func TestPurge_PurgesAndDropsNamespaces(t *testing.T) {
 	e := newEnv(t, roomyCaps)
 	resp := e.create("a")

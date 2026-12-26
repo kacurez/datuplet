@@ -110,11 +110,15 @@ func ReapRunTuples(ctx context.Context, pool *pgxpool.Pool, k8sClient client.Cli
 		return fmt.Errorf("ReapRunTuples: iterate: %w", err)
 	}
 
+	// All Kubernetes probes share one budget: rows that need none are swept
+	// even when the API stalls.
+	probeCtx, cancel := halfBudget(ctx)
+	defer cancel()
 	for _, r := range sweepRows {
 		switch {
 		case r.HasRun && terminalDBPhases[r.RunPhase]:
 		case !r.HasRun && r.CreatedAt.Before(cutoff):
-			live, perr := pipelineRunIsLive(ctx, k8sClient, r.RunID)
+			live, perr := pipelineRunIsLive(probeCtx, k8sClient, r.RunID)
 			if perr != nil {
 				log.Printf("pipeline-api reaper: probe PipelineRun run=%s: %v (skip — retry next sweep)", r.RunID, perr)
 				continue
@@ -125,7 +129,7 @@ func ReapRunTuples(ctx context.Context, pool *pgxpool.Pool, k8sClient client.Cli
 		default:
 			continue
 		}
-		if err := sweepRunTuplesRow(ctx, pool, k8sClient, authzr, r); err != nil {
+		if err := sweepRunTuplesRow(ctx, probeCtx, pool, k8sClient, authzr, r); err != nil {
 			log.Printf("pipeline-api reaper: tuples of run=%s: %v (retry next sweep)", r.RunID, err)
 		}
 	}
@@ -133,13 +137,14 @@ func ReapRunTuples(ctx context.Context, pool *pgxpool.Pool, k8sClient client.Cli
 }
 
 // sweepRunTuplesRow performs the phase of ReapRunTuples that r is due for.
-func sweepRunTuplesRow(ctx context.Context, pool *pgxpool.Pool, k8sClient client.Client, authzr authz.Authorizer, r runTupleSweepRow) error {
+// probeCtx bounds its Kubernetes calls.
+func sweepRunTuplesRow(ctx, probeCtx context.Context, pool *pgxpool.Pool, k8sClient client.Client, authzr authz.Authorizer, r runTupleSweepRow) error {
 	final := r.SweptAt != nil
 	if final {
 		if time.Since(*r.SweptAt) < authz.FinalSweepGrace {
 			return nil
 		}
-		gone, err := runPodsGone(ctx, k8sClient, r.RunID)
+		gone, err := runPodsGone(probeCtx, k8sClient, r.RunID)
 		if err != nil || !gone {
 			return err
 		}

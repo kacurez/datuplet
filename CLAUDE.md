@@ -47,7 +47,7 @@ Test gates — `go test ./...` must stay green on a bare machine:
   unless `TEST_DATABASE_URL` points at a Postgres, e.g.
   `postgres://postgres:test@localhost:55432/test?sslmode=disable`.
 - `//go:build integration` tests need Docker (testcontainers). CI runs
-  `go test -tags=integration ./pkg/datagateway/goplane/... ./pkg/datupleticeio/... ./pkg/pipelineapi/authz/...`
+  `go test -tags=integration ./pkg/datagateway/goplane/... ./pkg/datupleticeio/... ./pkg/pipelineapi/authz/... ./pkg/pipelineapi/preview/...`
   (Postgres + Lakekeeper + silo fixtures, fake-gcs-server, OpenFGA).
 - The e2e suite (`tests/e2e/`, its own module) gates on `E2E_K8S=1`; without
   it every scenario SKIPs. `E2E_REQUIRE=1` turns a bootstrap failure into a
@@ -82,7 +82,7 @@ OrbStack dev loop (namespace `datuplet`; `K8S_NS=datuplet-e2e` retargets):
 `.github/workflows/pr.yml` runs on every PR and push to `main`:
 
 1. `go vet ./...`, `go test -count=1 ./...`, then the `integration`-tagged
-   goplane/datupleticeio/authz tests.
+   goplane/datupleticeio/authz/preview tests.
 2. `helm dependency build` + `helm lint` + `helm template`, once per chart.
 3. `scripts/verify-versions.sh` — chart versions and component tag in sync.
 4. `make sync-component-schemas` + `git diff --exit-code` on the chart copies.

@@ -26,12 +26,11 @@ import (
 
 	"github.com/testcontainers/testcontainers-go"
 	"github.com/testcontainers/testcontainers-go/wait"
+
+	"github.com/datuplet/datuplet/pkg/pipelineapi/authz/lakekeepertest"
 )
 
-const (
-	openfgaImage = "openfga/openfga:v1.22.1"
-	openfgaPort  = "8080/tcp"
-)
+const openfgaPort = "8080/tcp"
 
 // startOpenFGA starts an openfga container and returns its base HTTP URL.
 // The container is registered for cleanup via t.Cleanup.
@@ -41,7 +40,7 @@ func startOpenFGA(t *testing.T) string {
 
 	c, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
 		ContainerRequest: testcontainers.ContainerRequest{
-			Image:        openfgaImage,
+			Image:        lakekeepertest.OpenFGAImage,
 			ExposedPorts: []string{openfgaPort},
 			Cmd:          []string{"run"},
 			WaitingFor:   wait.ForHTTP("/healthz").WithPort(openfgaPort),
@@ -106,12 +105,7 @@ func uploadMinimalModel(t *testing.T, baseURL, storeID string) string {
 						"this": {}
 					},
 					"data_admin": {
-						"union": {
-							"child": [
-								{"this": {}},
-								{"computedUserset": {"relation": "select"}}
-							]
-						}
+						"this": {}
 					}
 				},
 				"metadata": {
@@ -185,6 +179,9 @@ func TestOpenFGA_RoundTrip(t *testing.T) {
 	}
 	if !allowed {
 		t.Error("Check after Write: expected allowed=true, got false")
+	}
+	if allowed, err := authzr.Check(ctx, user.String(), RelationDataAdmin, proj); err != nil || allowed {
+		t.Errorf("Check data_admin with select only = %v, %v; want denied", allowed, err)
 	}
 
 	// Delete the tuple.

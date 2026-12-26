@@ -275,8 +275,8 @@ func (b *K8sBackend) TriggerRun(ctx context.Context, req TriggerRequest) (Trigge
 		PipelineID:  req.PipelineID,
 		TriggeredBy: req.UserID,
 	}); err != nil {
-		// FGA tuples + run_tuples row remain; the reaper will sweep
-		// them on the committed=false predicate.
+		// FGA tuples + run_tuples row remain; the reaper sweeps them as an
+		// orphan (no runs row, older than 30 min).
 		return TriggerResponse{}, fmt.Errorf("insert run: %w", err)
 	}
 
@@ -314,9 +314,9 @@ func (b *K8sBackend) TriggerRun(ctx context.Context, req TriggerRequest) (Trigge
 	// --- Step 4: mark run_tuples committed. ---
 	if b.db != nil && len(tuplesToWrite) > 0 {
 		if err := store.MarkRunTuplesCommitted(ctx, b.db, runID); err != nil {
-			// Non-fatal — the reaper's self-heal observes the live runs row
-			// and bumps committed=true on its sweep. Log and proceed.
-			log.Printf("pipeline-api: mark run_tuples committed (run=%s): %v (non-fatal — reaper self-heals)", runID, err)
+			// Non-fatal: nothing reads the flag for cleanup, and the reaper
+			// sweeps the row once the run is terminal. It never sets committed.
+			log.Printf("pipeline-api: mark run_tuples committed (run=%s): %v (non-fatal)", runID, err)
 		}
 	}
 

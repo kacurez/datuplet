@@ -100,10 +100,11 @@ func GetRunTuples(ctx context.Context, pool *pgxpool.Pool, runID uuid.UUID) (*Ru
 	return &RunTupleRecord{RunID: runID, Tuples: tuples, Committed: committed}, nil
 }
 
-// MarkRunTuplesSwept records a clean sweep of the run's tuples. The row stays
-// until the reaper's final sweep.
+// MarkRunTuplesSwept records the first clean sweep of the run's tuples; later
+// calls keep that time, so repeated cancels do not extend the grace period.
+// The row stays until the reaper's final sweep.
 func MarkRunTuplesSwept(ctx context.Context, pool *pgxpool.Pool, runID uuid.UUID) error {
-	if _, err := pool.Exec(ctx, `UPDATE run_tuples SET swept_at = now() WHERE run_id = $1`, runID); err != nil {
+	if _, err := pool.Exec(ctx, `UPDATE run_tuples SET swept_at = COALESCE(swept_at, now()) WHERE run_id = $1`, runID); err != nil {
 		return fmt.Errorf("MarkRunTuplesSwept: update: %w", err)
 	}
 	return nil

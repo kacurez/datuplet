@@ -109,6 +109,26 @@ func elapseGrace(t *testing.T, pool *pgxpool.Pool) {
 	}
 }
 
+func TestMarkRunTuplesSwept_KeepsFirstTime(t *testing.T) {
+	pool, done := testReapDB(t)
+	defer done()
+	ctx := context.Background()
+	runID, _ := terminalRun(t, pool, authztest.New())
+	sweptAt := func() (at time.Time) {
+		t.Helper()
+		if err := store.MarkRunTuplesSwept(ctx, pool, runID); err != nil {
+			t.Fatal(err)
+		}
+		if err := pool.QueryRow(ctx, `SELECT swept_at FROM run_tuples WHERE run_id = $1`, runID).Scan(&at); err != nil {
+			t.Fatal(err)
+		}
+		return at
+	}
+	if first, second := sweptAt(), sweptAt(); !second.Equal(first) {
+		t.Errorf("swept_at moved from %v to %v", first, second)
+	}
+}
+
 func holds(t *testing.T, az *authztest.Fake, tup authz.Tuple) bool {
 	t.Helper()
 	ok, err := az.Check(context.Background(), tup.User, tup.Relation, tup.Object)
@@ -206,22 +226,36 @@ func TestReapRunTuples_KeepsRowUntilClean(t *testing.T) {
 }
 
 func TestReapOnceWith_SweepsTuplesWhenGCFails(t *testing.T) {
-	pool, done := testReapDB(t)
-	defer done()
-	az := authztest.New()
-	runID, _ := terminalRun(t, pool, az)
-	c := fake.NewClientBuilder().WithScheme(pkg8s.Scheme()).WithInterceptorFuncs(interceptor.Funcs{
-		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
-			return errors.New("apiserver down")
-		},
-	}).Build()
+	for name, list := range map[string]func(context.Context) error{
+		"error": func(context.Context) error { return errors.New("apiserver down") },
+		"stall": func(ctx context.Context) error { <-ctx.Done(); return ctx.Err() },
+	} {
+		t.Run(name, func(t *testing.T) {
+			pool, done := testReapDB(t)
+			defer done()
+			az := authztest.New()
+			// An orphan ahead of the finished run: probing it needs the API too.
+			if _, err := pool.Exec(context.Background(),
+				`INSERT INTO run_tuples (run_id, tuples, created_at) VALUES ($1, '[]', now() - interval '1 hour')`, uuid.New()); err != nil {
+				t.Fatal(err)
+			}
+			runID, _ := terminalRun(t, pool, az)
+			c := fake.NewClientBuilder().WithScheme(pkg8s.Scheme()).WithInterceptorFuncs(interceptor.Funcs{
+				List: func(ctx context.Context, _ client.WithWatch, _ client.ObjectList, _ ...client.ListOption) error {
+					return list(ctx)
+				},
+			}).Build()
 
-	err := pkg8s.ReapOnceWith(context.Background(), c, time.Hour, nil, pkg8s.ReapOnceOpts{Pool: pool, Authorizer: az})
-	if err == nil {
-		t.Error("GC error not returned")
-	}
-	if _, swept := tupleRow(t, pool, runID); !swept {
-		t.Error("tuples not swept")
+			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+			defer cancel()
+			err := pkg8s.ReapOnceWith(ctx, c, time.Hour, nil, pkg8s.ReapOnceOpts{Pool: pool, Authorizer: az})
+			if err == nil {
+				t.Error("GC error not returned")
+			}
+			if _, swept := tupleRow(t, pool, runID); !swept {
+				t.Error("tuples not swept")
+			}
+		})
 	}
 }
 

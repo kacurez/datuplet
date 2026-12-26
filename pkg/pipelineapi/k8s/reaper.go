@@ -212,11 +212,23 @@ func reapOrphanSecrets(ctx context.Context, c client.Client, cutoff time.Time) e
 	return nil
 }
 
+// halfBudget bounds a step to half the time left on ctx, so that a stalled
+// Kubernetes API cannot use up what the steps after it need.
+func halfBudget(ctx context.Context) (context.Context, context.CancelFunc) {
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return context.WithCancel(ctx)
+	}
+	return context.WithTimeout(ctx, time.Until(deadline)/2)
+}
+
 // ReapOnceWith runs ReapOnce + the run_tuples sweep in one pass. The sweep
-// runs even when ReapOnce fails. K8s-side errors are returned (the caller may
-// want to fail the CronJob); run_tuples errors are logged.
+// runs even when ReapOnce fails or stalls. K8s-side errors are returned (the
+// caller may want to fail the CronJob); run_tuples errors are logged.
 func ReapOnceWith(ctx context.Context, c client.Client, maxAge time.Duration, u RunStatusUpdater, opts ReapOnceOpts) error {
-	gcErr := ReapOnce(ctx, c, maxAge, u)
+	gcCtx, cancel := halfBudget(ctx)
+	gcErr := ReapOnce(gcCtx, c, maxAge, u)
+	cancel()
 	if opts.Pool != nil {
 		if err := ReapRunTuples(ctx, opts.Pool, c, opts.Authorizer); err != nil {
 			log.Printf("pipeline-api reaper: run_tuples sweep: %v (non-fatal — retrying next cycle)", err)

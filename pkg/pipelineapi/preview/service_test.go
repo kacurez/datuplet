@@ -726,6 +726,17 @@ func TestSweep_WithoutAuthorizerKeepsCleanupPending(t *testing.T) {
 	if p := e.get(resp.ID); p.SweptAt != nil || p.FGATupleDeletedAt != nil || p.CleanedAt != nil {
 		t.Errorf("cleanup advanced: swept %v, tuple deleted %v, cleaned %v", p.SweptAt, p.FGATupleDeletedAt, p.CleanedAt)
 	}
+
+	// A retry after a purge that failed past the final sweep.
+	if err := store.MarkPreviewTupleDeleted(e.ctx, e.pool, resp.ID, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.svc.Purge(e.ctx, e.get(resp.ID)); err == nil {
+		t.Error("Purge of a revoked preview succeeded without an authorizer")
+	}
+	if p := e.get(resp.ID); p.CleanedAt != nil {
+		t.Error("revoked preview marked cleaned without an authorizer")
+	}
 }
 
 func TestSweep_WithoutAuthorizerCleansPreviewWithoutLakekeeperProject(t *testing.T) {

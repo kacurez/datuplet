@@ -108,7 +108,7 @@ spec:
                 - name: OPENFGA_STORE_NAME
                   value: {{ .Values.platform.openfgaStoreName | quote }}
                 - name: OPENFGA_MODEL_VERSION
-                  value: {{ .Values.fgaModel.version | quote }}
+                  value: {{ required "fgaModel.version is required: the Lakekeeper OpenFGA model version" .Values.fgaModel.version | quote }}
               resources:
                 requests:
                   memory: "64Mi"
