@@ -330,6 +330,12 @@ Suggested task order, each reviewed by Codex:
 
 ## 11. Decisions for the maintainer
 
+Decided 2026-12-26: the maintainer accepts the recommendations for Q1 to Q4
+("whatever works for not forking the model") and confirms there is nothing
+to migrate: change everything directly, no compatibility shims. Q5 stays
+open. Plan execution: one subagent per task, each on a model chosen for the
+task.
+
 | # | Question | Recommendation |
 |---|---|---|
 | Q1 | Member check: exact union (4.2), or the simpler `describe_effective` that also admits catalog-only grants? | Union |
