@@ -62,10 +62,9 @@ type ReapOnceOpts struct {
 	// run_tuples sweep; nil disables that step (test/dev posture).
 	Pool *pgxpool.Pool
 
-	// Authorizer is the FGA backend used to DELETE tuples for
-	// terminal-phase + orphan run_tuples rows. Nil disables FGA
-	// writes; the row-level cleanup still runs so the breadcrumb
-	// table doesn't grow unbounded.
+	// Authorizer is the FGA backend used to sweep the tuples of
+	// terminal-phase + orphan runs. Nil means OpenFGA is unavailable:
+	// the rows are kept for the next sweep.
 	Authorizer authz.Authorizer
 }
 
@@ -213,22 +212,15 @@ func reapOrphanSecrets(ctx context.Context, c client.Client, cutoff time.Time) e
 	return nil
 }
 
-// ReapOnceWith runs ReapOnce + the run_tuples sweep in one pass.
-// K8s-side errors are returned (the caller may want to fail
-// the CronJob); run_tuples errors log + soldier on so a transient FGA
-// outage doesn't leave PipelineRuns un-reaped.
-//
-// Pass opts.Pool=nil to skip the run_tuples step entirely (the binary's
-// "OpenFGA unreachable" soft-degrade); pass opts.Authorizer=nil to skip
-// only the FGA DeleteTuples call while still GC'ing the row.
+// ReapOnceWith runs ReapOnce + the run_tuples sweep in one pass. The sweep
+// runs even when ReapOnce fails. K8s-side errors are returned (the caller may
+// want to fail the CronJob); run_tuples errors are logged.
 func ReapOnceWith(ctx context.Context, c client.Client, maxAge time.Duration, u RunStatusUpdater, opts ReapOnceOpts) error {
-	if err := ReapOnce(ctx, c, maxAge, u); err != nil {
-		return err
-	}
+	gcErr := ReapOnce(ctx, c, maxAge, u)
 	if opts.Pool != nil {
 		if err := ReapRunTuples(ctx, opts.Pool, c, opts.Authorizer); err != nil {
 			log.Printf("pipeline-api reaper: run_tuples sweep: %v (non-fatal — retrying next cycle)", err)
 		}
 	}
-	return nil
+	return gcErr
 }

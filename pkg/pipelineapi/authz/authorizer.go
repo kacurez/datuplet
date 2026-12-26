@@ -42,4 +42,9 @@ type Authorizer interface {
 	// Deleting non-existent tuples is an error in transaction mode — callers
 	// should track what was written.
 	DeleteTuples(ctx context.Context, tuples []Tuple) error
+
+	// SweepSubject deletes every tuple whose user is exactly user, whatever
+	// the object. clean is true once a full read found none; false when tuples
+	// kept appearing. Callers normally want RevokeSubject.
+	SweepSubject(ctx context.Context, user string) (clean bool, err error)
 }

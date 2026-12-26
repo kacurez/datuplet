@@ -60,9 +60,6 @@ func runReapOnce(args []string) error {
 		return fmt.Errorf("k8s client: %w", err)
 	}
 
-	// Build an OpenFGA authorizer for the run_tuples sweep. Soft-degrade
-	// when OPENFGA_* are unset: still run the K8s + run_tuples-row GC, just
-	// skip the DeleteTuples call. Matches the cluster-mode `serve` posture.
 	authzr := buildReaperAuthorizer(ctx)
 	updater := pkg8s.NewDBRunUpdater(pool)
 	return pkg8s.ReapOnceWith(ctx, c, *maxAge, updater, pkg8s.ReapOnceOpts{
@@ -72,9 +69,8 @@ func runReapOnce(args []string) error {
 }
 
 // buildReaperAuthorizer mirrors the cluster-mode `serve` construction
-// path. Returns nil on any error so the caller falls into soft-degrade
-// (the new run_tuples sweep skips the FGA DeleteTuples step but still
-// GCs the breadcrumb rows).
+// path. Returns nil on any error: the run_tuples sweep is then skipped
+// and its rows are kept for the next tick.
 //
 // Reads OPENFGA_STORE_NAME + OPENFGA_MODEL_VERSION and calls
 // authz.Connect to resolve and validate the store and model.
@@ -91,12 +87,12 @@ func buildReaperAuthorizer(ctx context.Context) authz.Authorizer {
 	}
 	modelVersion := os.Getenv("OPENFGA_MODEL_VERSION")
 	if modelVersion == "" {
-		log.Printf("reap-once: OPENFGA_MODEL_VERSION unset (FGA delete step skipped — tuples may linger)")
+		log.Printf("reap-once: OPENFGA_MODEL_VERSION unset (run_tuples sweep skipped, rows kept)")
 		return nil
 	}
 	a, err := authz.Connect(ctx, openfgaURL, openfgaAPIKey, storeName, modelVersion, 5*time.Second)
 	if err != nil {
-		log.Printf("reap-once: OpenFGA connect failed: %v (FGA delete step skipped — tuples may linger)", err)
+		log.Printf("reap-once: OpenFGA connect failed: %v (run_tuples sweep skipped, rows kept)", err)
 		return nil
 	}
 	return a

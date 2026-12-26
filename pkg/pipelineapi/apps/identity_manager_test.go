@@ -109,6 +109,8 @@ func (r *recorderAuthz) DeleteTuples(_ context.Context, ts []authz.Tuple) error 
 	return nil
 }
 
+func (r *recorderAuthz) SweepSubject(context.Context, string) (bool, error) { panic("unused") }
+
 func (r *recorderAuthz) opsSnapshot() []string {
 	r.mu.Lock()
 	defer r.mu.Unlock()

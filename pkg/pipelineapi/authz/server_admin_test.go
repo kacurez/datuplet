@@ -45,6 +45,9 @@ func (s *stubAuthorizer) ListObjects(context.Context, string, string, ObjectType
 
 func (s *stubAuthorizer) WriteTuples(context.Context, []Tuple) error  { return nil }
 func (s *stubAuthorizer) DeleteTuples(context.Context, []Tuple) error { return nil }
+func (s *stubAuthorizer) SweepSubject(context.Context, string) (bool, error) {
+	return true, nil
+}
 
 var _ Authorizer = (*stubAuthorizer)(nil)
 

@@ -105,6 +105,14 @@ func (d *Deferred) DeleteTuples(ctx context.Context, tuples []Tuple) error {
 	return l.DeleteTuples(ctx, tuples)
 }
 
+func (d *Deferred) SweepSubject(ctx context.Context, user string) (bool, error) {
+	l := d.live.Load()
+	if l == nil {
+		return false, ErrAuthzNotReady
+	}
+	return l.SweepSubject(ctx, user)
+}
+
 func (d *Deferred) ServerObject(ctx context.Context) (string, error) {
 	l := d.live.Load()
 	if l == nil {

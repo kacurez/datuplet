@@ -36,6 +36,7 @@ func TestDeferred_FailsClosedUntilConnected(t *testing.T) {
 		"ListObjects":   func() error { _, err := d.ListObjects(ctx, "u", "r", "project"); return err },
 		"WriteTuples":   func() error { return d.WriteTuples(ctx, nil) },
 		"DeleteTuples":  func() error { return d.DeleteTuples(ctx, nil) },
+		"SweepSubject":  func() error { _, err := d.SweepSubject(ctx, "u"); return err },
 		"ServerObject":  func() error { _, err := d.ServerObject(ctx); return err },
 		"IsServerAdmin": func() error { _, err := d.IsServerAdmin(ctx, "u"); return err },
 	}

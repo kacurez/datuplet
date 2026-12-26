@@ -2,8 +2,8 @@
 pipeline-api reaper CronJob.
 
 Runs `pipeline-api reap-once` on a schedule to sweep terminal/orphaned
-PipelineRuns and their FGA tuples. suspend: true by default. Schedule
-defaults to every 5 minutes (cron schedule: minute=every-5, rest=star).
+PipelineRuns and their FGA tuples. Schedule defaults to
+every 5 minutes (cron schedule: minute=every-5, rest=star).
 
 reap-once uses DB + K8s + FGA only — no storage access.
 
@@ -38,7 +38,7 @@ metadata:
     app.kubernetes.io/component: pipeline-api-reaper
 spec:
   schedule: {{ ((.Values.pipelineApi).reaper).schedule | default "*/5 * * * *" | quote }}
-  suspend: true
+  suspend: {{ ((.Values.pipelineApi).reaper).suspend | default false }}
   concurrencyPolicy: Forbid
   successfulJobsHistoryLimit: 3
   failedJobsHistoryLimit: 3

@@ -103,5 +103,17 @@ func (f *Fake) DeleteTuples(_ context.Context, tuples []authz.Tuple) error {
 	return nil
 }
 
+// SweepSubject implements authz.Authorizer.
+func (f *Fake) SweepSubject(_ context.Context, user string) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for k := range f.tuples {
+		if k.user == user {
+			delete(f.tuples, k)
+		}
+	}
+	return true, nil
+}
+
 // Compile-time assertion.
 var _ authz.Authorizer = (*Fake)(nil)

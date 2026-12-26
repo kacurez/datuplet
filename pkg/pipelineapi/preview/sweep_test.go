@@ -14,9 +14,10 @@ import (
 
 	"github.com/datuplet/datuplet/pkg/catalogwriter"
 	"github.com/datuplet/datuplet/pkg/pipelineapi/authz"
+	"github.com/datuplet/datuplet/pkg/pipelineapi/store"
 )
 
-func TestSweep_DeletesTupleAtTerminal(t *testing.T) {
+func TestSweep_RevokesAtTerminal(t *testing.T) {
 	e := newEnv(t, roomyCaps)
 	resp := e.create("a")
 	e.seedTables(resp)
@@ -27,7 +28,7 @@ func TestSweep_DeletesTupleAtTerminal(t *testing.T) {
 		t.Fatalf("SweepOnce: %v", err)
 	}
 	p := e.get(resp.ID)
-	if p.FGATupleDeletedAt == nil || p.CleanedAt != nil {
+	if p.SweptAt == nil || p.FGATupleDeletedAt != nil || p.CleanedAt != nil {
 		t.Errorf("row = %+v", p)
 	}
 	if e.az.has(resp.ID.String()) {
@@ -40,6 +41,68 @@ func TestSweep_DeletesTupleAtTerminal(t *testing.T) {
 		if ev == "open" || strings.HasPrefix(ev, "purge ") {
 			t.Errorf("unexpected catalog call %q", ev)
 		}
+	}
+}
+
+// A tuple written after the first clean sweep is removed by the final one,
+// which needs both the purge (pods gone) and the grace period.
+func TestSweep_FinalSweepAfterPurgeAndGrace(t *testing.T) {
+	e := newEnv(t, roomyCaps)
+	resp := e.create("a")
+	own := resp.ID.String()
+	sweep := func(after time.Duration) *store.Preview {
+		t.Helper()
+		e.svc.d.Now = func() time.Time { return time.Now().Add(after) }
+		if err := e.svc.SweepOnce(e.ctx); err != nil {
+			t.Fatalf("SweepOnce: %v", err)
+		}
+		return e.get(resp.ID)
+	}
+	e.finish(resp.ID, time.Now())
+	if p := sweep(0); p.SweptAt == nil || p.FGATupleDeletedAt != nil {
+		t.Fatalf("first sweep: %+v", p)
+	}
+
+	e.az.own(own, "late")
+	if p := sweep(2 * authz.FinalSweepGrace); p.FGATupleDeletedAt != nil || e.az.count() != 1 {
+		t.Fatalf("final sweep ran before the purge: %+v", p)
+	}
+	e.svc.d.Now = time.Now
+	if err := e.svc.Purge(e.ctx, e.get(resp.ID)); err != nil {
+		t.Fatalf("Purge: %v", err)
+	}
+	if p := e.get(resp.ID); p.CleanedAt == nil || p.FGATupleDeletedAt != nil || e.az.count() != 0 {
+		t.Fatalf("purge within the grace period: %+v, tuples=%d", p, e.az.count())
+	}
+
+	e.az.own(own, "later")
+	if p := sweep(0); p.FGATupleDeletedAt != nil {
+		t.Fatal("completed within the grace period")
+	}
+	e.az.unclean = true
+	e.svc.d.Now = func() time.Time { return time.Now().Add(2 * authz.FinalSweepGrace) }
+	if err := e.svc.SweepOnce(e.ctx); err == nil || e.get(resp.ID).FGATupleDeletedAt != nil {
+		t.Fatalf("unclean final sweep accepted: err=%v", err)
+	}
+	e.az.unclean = false
+	if p := sweep(2 * authz.FinalSweepGrace); p.FGATupleDeletedAt == nil || e.az.count() != 0 {
+		t.Fatalf("final sweep: %+v, tuples=%d", p, e.az.count())
+	}
+}
+
+func TestPurge_AfterGraceIsFinal(t *testing.T) {
+	e := newEnv(t, roomyCaps)
+	resp := e.create("a")
+	e.finish(resp.ID, time.Now())
+	if err := e.svc.SweepOnce(e.ctx); err != nil {
+		t.Fatal(err)
+	}
+	e.svc.d.Now = func() time.Time { return time.Now().Add(2 * authz.FinalSweepGrace) }
+	if err := e.svc.Purge(e.ctx, e.get(resp.ID)); err != nil {
+		t.Fatal(err)
+	}
+	if p := e.get(resp.ID); p.CleanedAt == nil || p.FGATupleDeletedAt == nil {
+		t.Errorf("row = %+v", p)
 	}
 }
 
@@ -56,7 +119,7 @@ func TestPurge_PurgesAndDropsNamespaces(t *testing.T) {
 		t.Fatalf("Purge: %v", err)
 	}
 	p := e.get(resp.ID)
-	if p.CleanedAt == nil || p.FGATupleDeletedAt == nil || p.Phase != "Succeeded" {
+	if p.CleanedAt == nil || p.SweptAt == nil || p.Phase != "Succeeded" {
 		t.Errorf("row = %+v", p)
 	}
 	if e.cat.total() != 0 || len(e.cat.tables) != 0 {
@@ -215,7 +278,7 @@ func TestSweep_ExpiresRunningPreview(t *testing.T) {
 		t.Fatalf("SweepOnce: %v", err)
 	}
 	p := e.get(resp.ID)
-	if p.Phase != "Expired" || p.CleanedAt == nil || p.FGATupleDeletedAt == nil {
+	if p.Phase != "Expired" || p.CleanedAt == nil || p.SweptAt == nil {
 		t.Errorf("row = %+v", p)
 	}
 	if e.pipelineRunExists(resp.ID) || e.az.count() != 0 || e.cat.total() != 0 {

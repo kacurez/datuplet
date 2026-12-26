@@ -59,8 +59,9 @@ func (f *fakeAuthz) BatchCheck(context.Context, []authz.CheckQuery) ([]bool, []e
 func (f *fakeAuthz) ListObjects(context.Context, string, string, authz.ObjectType) ([]authz.Object, error) {
 	panic("unused")
 }
-func (f *fakeAuthz) WriteTuples(context.Context, []authz.Tuple) error  { panic("unused") }
-func (f *fakeAuthz) DeleteTuples(context.Context, []authz.Tuple) error { panic("unused") }
+func (f *fakeAuthz) WriteTuples(context.Context, []authz.Tuple) error   { panic("unused") }
+func (f *fakeAuthz) SweepSubject(context.Context, string) (bool, error) { panic("unused") }
+func (f *fakeAuthz) DeleteTuples(context.Context, []authz.Tuple) error  { panic("unused") }
 
 // fakeProjects is the ProjectLookup seam: it maps the Datuplet project UUID
 // to a lakekeeper project id without needing the row to be provisioned.

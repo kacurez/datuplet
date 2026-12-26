@@ -201,7 +201,7 @@ func NewK8sBackend(opts K8sOpts) *K8sBackend {
 //   - 2 then crash: FGA tuples exist + row committed=false → reaper deletes both at age >30 min.
 //   - 3 then crash: everything live, just committed=false → reaper LEAVES IT ALONE (Case 2 — non-terminal run).
 //     The committed flag is never flipped by the reaper; the run completes through the
-//     normal informer path and CompleteRun deletes the breadcrumb. The committed=true
+//     normal informer path and the reaper deletes the breadcrumb. The committed=true
 //     UPDATE in step 4 is best-effort observability, not a correctness gate.
 //
 // Plus the existing flow:
@@ -327,7 +327,7 @@ func (b *K8sBackend) TriggerRun(ctx context.Context, req TriggerRequest) (Trigge
 // renewal window. Operation ordering on cancel:
 //
 //  1. Pre-checks (run exists, project match).
-//  2. authzr.DeleteTuples for the run's FGA tuples + DELETE run_tuples row.
+//  2. authz.RevokeSubject: every FGA tuple the run holds; marks run_tuples swept.
 //     This is the AUTHORITATIVE step: DG/TC's next lakekeeper RPC fails
 //     with PermissionDenied within ~5s (the STS-credential renewal cycle).
 //     Errors here log and continue — the reaper picks up stragglers.
@@ -353,11 +353,8 @@ func (b *K8sBackend) CancelRun(ctx context.Context, req CancelRequest) error {
 	alreadyTerminal := terminalPhases[run.Phase]
 
 	// --- Step 2: FGA tuple delete FIRST. ---
-	// We do this even when the runs row is "already terminal" — the
-	// reaper-saves-us metric counts terminal-phase rows whose FGA
-	// tuples didn't get cleaned up by the primary path. Repeating the
-	// cleanup here is idempotent (missing tuples are
-	// ignored).
+	// We do this even when the runs row is "already terminal": the
+	// cleanup is idempotent.
 	{
 		bgCtx, bgCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		b.cleanupRunTuples(bgCtx, req.RunID)
@@ -403,21 +400,11 @@ func (b *K8sBackend) CancelRun(ctx context.Context, req CancelRequest) error {
 	return nil
 }
 
-// CompleteRun is invoked when a run reaches a terminal phase via the
-// normal informer path (Succeeded / Failed / Expired). Drops the run's
-// FGA tuples + the run_tuples row; failure logs and continues.
-// CompleteRun is idempotent.
-func (b *K8sBackend) CompleteRun(ctx context.Context, runID uuid.UUID) {
-	bgCtx, bgCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	defer bgCancel()
-	b.cleanupRunTuples(bgCtx, runID)
-}
-
-// cleanupRunTuples reads the run_tuples recovery row, asks FGA to delete
-// the recorded tuples, and drops the row. Best-effort: any failure logs
-// and continues (the reaper sweeps stragglers on its own schedule).
+// cleanupRunTuples revokes every FGA tuple the run holds and marks its
+// run_tuples row swept. Best-effort: on failure the row stays unswept and the
+// reaper retries; the reaper also does the final sweep and drops the row.
 func (b *K8sBackend) cleanupRunTuples(ctx context.Context, runID uuid.UUID) {
-	if b.db == nil {
+	if b.db == nil || b.authzr == nil {
 		return
 	}
 	rec, err := store.GetRunTuples(ctx, b.db, runID)
@@ -428,16 +415,12 @@ func (b *K8sBackend) cleanupRunTuples(ctx context.Context, runID uuid.UUID) {
 	if rec == nil {
 		return
 	}
-	if b.authzr != nil && len(rec.Tuples) > 0 {
-		if err := b.authzr.DeleteTuples(ctx, rec.Tuples); err != nil {
-			log.Printf("pipeline-api: cleanup FGA delete (run=%s): %v (non-fatal — reaper retries)", runID, err)
-			// Don't drop the row when the delete failed — the reaper's
-			// next sweep will retry.
-			return
-		}
+	if err := authz.RevokeSubject(ctx, b.authzr, authz.UserObject(runID.String()).String(), rec.Tuples); err != nil {
+		log.Printf("pipeline-api: cleanup FGA tuples (run=%s): %v (non-fatal — reaper retries)", runID, err)
+		return
 	}
-	if err := store.DeleteRunTuples(ctx, b.db, runID); err != nil {
-		log.Printf("pipeline-api: cleanup DELETE run_tuples (run=%s): %v", runID, err)
+	if err := store.MarkRunTuplesSwept(ctx, b.db, runID); err != nil {
+		log.Printf("pipeline-api: cleanup (run=%s): %v (non-fatal — reaper retries)", runID, err)
 	}
 }
 

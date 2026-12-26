@@ -120,7 +120,7 @@ func unlockSweep(ctx context.Context, conn *pgxpool.Conn) {
 	}
 }
 
-// SweepOnce deletes the run-identity tuples of terminal previews and purges
+// SweepOnce sweeps the run-identity tuples of terminal previews and purges
 // expired ones. A failing row is logged and counted, never stopping the others.
 func (s *Service) SweepOnce(ctx context.Context) error {
 	failures := 0
@@ -130,12 +130,12 @@ func (s *Service) SweepOnce(ctx context.Context) error {
 		log.Printf("pipeline-api: preview sweep %s (preview=%s): %v", step, id, err)
 	}
 
-	terminal, err := store.ListPreviewsNeedingTupleDelete(ctx, s.d.DB, sweepBatch)
+	terminal, err := store.ListPreviewsNeedingSweep(ctx, s.d.DB, s.d.Now().Add(-authz.FinalSweepGrace), sweepBatch)
 	if err != nil {
 		return err
 	}
 	for i := range terminal {
-		if err := s.deleteOwnTuple(ctx, &terminal[i]); err != nil {
+		if err := s.revokeOwn(ctx, &terminal[i], terminal[i].CleanedAt != nil); err != nil {
 			fail("tuple", terminal[i].ID, err)
 		}
 	}
@@ -176,18 +176,15 @@ func (s *Service) deferPurge(ctx context.Context, id uuid.UUID) {
 	}
 }
 
-// Purge stops the preview, waits for its pods to go, then purges and drops
-// every scratch namespace under a transient sweeper identity, and marks the
-// preview cleaned (Expired when it never finished).
+// Purge stops the preview, waits for its pods to go, sweeps its tuples, then
+// purges and drops every scratch namespace under a transient sweeper identity,
+// and marks the preview cleaned (Expired when it never finished).
 func (s *Service) Purge(ctx context.Context, p *store.Preview) error {
 	expired := !isTerminal(p.Phase)
 	if expired {
 		if err := s.stop(ctx, p); err != nil {
 			return &stepError{"cancel", err}
 		}
-	}
-	if err := s.deleteOwnTuple(ctx, p); err != nil {
-		return &stepError{"tuple", err}
 	}
 	if err := s.deletePipelineRun(ctx, p); err != nil {
 		return err
@@ -197,6 +194,9 @@ func (s *Service) Purge(ctx context.Context, p *store.Preview) error {
 	}
 	if err := s.waitGone(ctx, p); err != nil {
 		return err
+	}
+	if err := s.revokeOwn(ctx, p, true); err != nil {
+		return &stepError{"tuple", err}
 	}
 	if err := s.purgeNamespaces(ctx, p); err != nil {
 		return err
@@ -267,7 +267,8 @@ func (s *Service) purgeNamespaces(ctx context.Context, p *store.Preview) (err er
 		defer func() {
 			bg, cancel := context.WithTimeout(context.WithoutCancel(ctx), detachedTimeout)
 			defer cancel()
-			derr := authz.DeleteProjectTuple(bg, s.d.Authz, sw, authz.RelationEditor, lk)
+			grant := projectEditor(sw, lk)
+			derr := authz.RevokeSubject(bg, s.d.Authz, grant.User, []authz.Tuple{grant})
 			if derr == nil {
 				return
 			}

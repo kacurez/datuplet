@@ -235,7 +235,7 @@ func (s *Service) Create(ctx context.Context, r CreateRequest) (*CreateResponse,
 }
 
 // failCreate removes whatever K8s objects a failed create left, marks the
-// preview FailedApplication and drops its tuple, on a context detached from
+// preview FailedApplication and revokes its tuples, on a context detached from
 // the request. It returns cause.
 func (s *Service) failCreate(ctx context.Context, p *store.Preview, cause error) error {
 	bg, cancel := context.WithTimeout(context.WithoutCancel(ctx), detachedTimeout)
@@ -252,7 +252,7 @@ func (s *Service) failCreate(ctx context.Context, p *store.Preview, cause error)
 	}); err != nil {
 		log.Printf("pipeline-api: preview %s: mark failed: %v", p.ID, err)
 	}
-	if err := s.deleteOwnTuple(bg, p); err != nil {
+	if err := s.revokeOwn(bg, p, false); err != nil {
 		log.Printf("pipeline-api: preview %s: %v (sweeper retries)", p.ID, err)
 	}
 	return cause
@@ -295,7 +295,7 @@ func (s *Service) cancel(ctx context.Context, p *store.Preview) error {
 // left to the sweeper), then signals its pods and deletes its PipelineRun.
 func (s *Service) stop(ctx context.Context, p *store.Preview) error {
 	bg, cancel := context.WithTimeout(context.WithoutCancel(ctx), tupleDeleteTimeout)
-	err := s.deleteOwnTuple(bg, p)
+	err := s.revokeOwn(bg, p, false)
 	cancel()
 	if err != nil {
 		log.Printf("pipeline-api: preview %s: %v (sweeper retries)", p.ID, err)
@@ -352,22 +352,38 @@ func (s *Service) DeleteWorkspace(ctx context.Context, projectID uuid.UUID, ws s
 
 func (s *Service) tuplesEnabled(lk string) bool { return lk != "" && s.d.Authz != nil }
 
-// deleteOwnTuple removes the preview's run-identity editor tuple and records
-// that it is gone. A preview without a tuple is recorded as gone too.
-func (s *Service) deleteOwnTuple(ctx context.Context, p *store.Preview) error {
+func projectEditor(subject, lk string) authz.Tuple {
+	return authz.Tuple{
+		User: authz.UserObject(subject).String(), Relation: authz.RelationEditor, Object: authz.ProjectObject(lk),
+	}
+}
+
+// revokeOwn revokes every tuple the preview's run identity holds. The first
+// clean sweep sets swept_at; one made with the pods gone and
+// authz.FinalSweepGrace after that is final and sets fga_tuple_deleted_at.
+func (s *Service) revokeOwn(ctx context.Context, p *store.Preview, podsGone bool) error {
 	if p.FGATupleDeletedAt != nil {
 		return nil
 	}
 	if s.tuplesEnabled(p.LakekeeperProjectID) {
-		if err := authz.DeleteProjectTuple(ctx, s.d.Authz, p.ID.String(), authz.RelationEditor, p.LakekeeperProjectID); err != nil {
-			return fmt.Errorf("delete FGA tuple: %w", err)
+		own := projectEditor(p.ID.String(), p.LakekeeperProjectID)
+		if err := authz.RevokeSubject(ctx, s.d.Authz, own.User, []authz.Tuple{own}); err != nil {
+			return err
 		}
 	}
 	now := s.d.Now().UTC()
-	if err := store.MarkPreviewTupleDeleted(ctx, s.d.DB, p.ID, now); err != nil {
-		return err
+	switch {
+	case p.SweptAt == nil:
+		if err := store.MarkPreviewSwept(ctx, s.d.DB, p.ID, now); err != nil {
+			return err
+		}
+		p.SweptAt = &now
+	case podsGone && now.Sub(*p.SweptAt) >= authz.FinalSweepGrace:
+		if err := store.MarkPreviewTupleDeleted(ctx, s.d.DB, p.ID, now); err != nil {
+			return err
+		}
+		p.FGATupleDeletedAt = &now
 	}
-	p.FGATupleDeletedAt = &now
 	return nil
 }
 

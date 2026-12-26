@@ -13,9 +13,8 @@ import (
 	"github.com/datuplet/datuplet/pkg/pipelineapi/authz"
 )
 
-// RunTupleRecord is the read-back shape of a run_tuples row. Used by the
-// run-completion path and the reaper to reconstruct the FGA tuples that
-// need DELETing.
+// RunTupleRecord is the read-back shape of a run_tuples row. Used by cancel
+// to reconstruct the FGA tuples that need DELETing.
 type RunTupleRecord struct {
 	RunID     uuid.UUID
 	Tuples    []authz.Tuple
@@ -75,9 +74,7 @@ func MarkRunTuplesCommitted(ctx context.Context, pool *pgxpool.Pool, runID uuid.
 	return nil
 }
 
-// GetRunTuples reads back the recovery row for runID. Used by the
-// run-completion path to know which FGA tuples to DELETE before
-// dropping the row.
+// GetRunTuples reads back the recovery row for runID.
 //
 // Returns (nil, nil) when no row exists — a no-tuples run (the trigger
 // derived an empty intent) doesn't even insert a row.
@@ -103,11 +100,17 @@ func GetRunTuples(ctx context.Context, pool *pgxpool.Pool, runID uuid.UUID) (*Ru
 	return &RunTupleRecord{RunID: runID, Tuples: tuples, Committed: committed}, nil
 }
 
-// DeleteRunTuples removes the run_tuples row. Called after the FGA
-// tuples have been DELETEd at run-completion.
-//
-// Best-effort: a non-existent row returns nil. The reaper sweeps any
-// orphan rows on its own schedule.
+// MarkRunTuplesSwept records a clean sweep of the run's tuples. The row stays
+// until the reaper's final sweep.
+func MarkRunTuplesSwept(ctx context.Context, pool *pgxpool.Pool, runID uuid.UUID) error {
+	if _, err := pool.Exec(ctx, `UPDATE run_tuples SET swept_at = now() WHERE run_id = $1`, runID); err != nil {
+		return fmt.Errorf("MarkRunTuplesSwept: update: %w", err)
+	}
+	return nil
+}
+
+// DeleteRunTuples removes the run_tuples row, after the reaper's final sweep.
+// A non-existent row returns nil.
 func DeleteRunTuples(ctx context.Context, pool *pgxpool.Pool, runID uuid.UUID) error {
 	if pool == nil {
 		return fmt.Errorf("DeleteRunTuples: pool is required")

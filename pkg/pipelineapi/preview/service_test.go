@@ -82,6 +82,7 @@ type fakeAuthz struct {
 	mu        sync.Mutex
 	tuples    map[authz.Tuple]bool
 	deleteErr func(user string) error
+	unclean   bool
 }
 
 func (f *fakeAuthz) Check(context.Context, string, string, authz.Object) (bool, error) {
@@ -122,6 +123,30 @@ func (f *fakeAuthz) DeleteTuples(_ context.Context, ts []authz.Tuple) error {
 		delete(f.tuples, t)
 	}
 	return nil
+}
+
+func (f *fakeAuthz) SweepSubject(_ context.Context, user string) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.unclean {
+		return false, nil
+	}
+	for t := range f.tuples {
+		if t.User == user {
+			f.rec.add("sweep " + user)
+			delete(f.tuples, t)
+		}
+	}
+	return true, nil
+}
+
+// own gives subject the ownership tuple lakekeeper writes for a creator.
+func (f *fakeAuthz) own(subject, namespace string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.tuples[authz.Tuple{
+		User: authz.UserObject(subject).String(), Relation: "ownership", Object: authz.NamespaceObject(namespace),
+	}] = true
 }
 
 func (f *fakeAuthz) has(subject string) bool {
@@ -484,19 +509,20 @@ func TestCancel_RevokesAndStops(t *testing.T) {
 	e := newEnv(t, roomyCaps)
 	resp := e.create("a")
 	e.addPod(resp.ID)
+	e.az.own(resp.ID.String(), "ns1")
 
 	if err := e.svc.Cancel(e.ctx, e.pid, resp.ID); err != nil {
 		t.Fatalf("Cancel: %v", err)
 	}
 	p := e.get(resp.ID)
-	if p.Phase != "Cancelled" || p.Message != "cancelled by user" || p.CompletedAt == nil || p.FGATupleDeletedAt == nil {
+	if p.Phase != "Cancelled" || p.Message != "cancelled by user" || p.CompletedAt == nil || p.SweptAt == nil || p.FGATupleDeletedAt != nil {
 		t.Errorf("row = %+v", p)
 	}
 	if want := p.CompletedAt.Add(time.Hour); p.ExpiresAt.Sub(want).Abs() > time.Second {
 		t.Errorf("expires_at = %v, want ~%v", p.ExpiresAt, want)
 	}
-	if e.az.has(resp.ID.String()) {
-		t.Error("preview tuple still present")
+	if e.az.count() != 0 {
+		t.Error("preview tuples still present")
 	}
 	if e.pipelineRunExists(resp.ID) {
 		t.Error("PipelineRun still present")
@@ -526,7 +552,7 @@ func TestDeleteWorkspace_OnlyThatWorkspace(t *testing.T) {
 	}
 	for _, r := range []*CreateResponse{a1, a2} {
 		p := e.get(r.ID)
-		if p.CleanedAt == nil || p.Phase != "Cancelled" || p.FGATupleDeletedAt == nil {
+		if p.CleanedAt == nil || p.Phase != "Cancelled" || p.SweptAt == nil {
 			t.Errorf("workspace a preview not torn down: %+v", p)
 		}
 	}
@@ -610,8 +636,8 @@ func TestCreate_FailureAfterInsertMarksFailed(t *testing.T) {
 	}
 	p := rows[0]
 	if p.Phase != "FailedApplication" || !strings.Contains(p.Message, "apiserver down") ||
-		p.CompletedAt == nil || p.FGATupleDeletedAt == nil {
-		t.Errorf("row = phase %q message %q completed %v tuple_deleted %v", p.Phase, p.Message, p.CompletedAt, p.FGATupleDeletedAt)
+		p.CompletedAt == nil || p.SweptAt == nil {
+		t.Errorf("row = phase %q message %q completed %v swept %v", p.Phase, p.Message, p.CompletedAt, p.SweptAt)
 	}
 	if e.az.count() != 0 {
 		t.Errorf("tuple left behind: %v", e.az.tuples)
