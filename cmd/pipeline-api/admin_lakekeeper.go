@@ -530,8 +530,7 @@ func lakekeeperWarehouseExists(c *http.Client, base, jwt, projectID, name string
 // writeServerAdminTuple writes (user:oidc~admin, admin, server:<uuid>) to the
 // FGA store after lakekeeper bootstrap. Discovers server:<uuid> via /changes
 // pagination (lakekeeper writes a single server:<uuid> tuple on first bootstrap).
-// Idempotent: re-write of an existing tuple returns 400 "already exists" and is
-// treated as success.
+// Idempotent: a tuple that already exists is ignored.
 //
 // Option A (RFC 026 §4.5): this writes ONLY the legacy literal
 // `user:oidc~admin` subject (for lakekeeper's own console). The UUID-subject
@@ -549,6 +548,7 @@ func writeServerAdminTuple(ctx context.Context, fgaURL, apiKey, storeID string) 
 
 	body, _ := json.Marshal(map[string]any{
 		"writes": map[string]any{
+			"on_duplicate": "ignore",
 			"tuple_keys": []map[string]string{
 				{"user": "user:oidc~admin", "relation": "admin", "object": serverObj},
 			},
@@ -570,9 +570,6 @@ func writeServerAdminTuple(ctx context.Context, fgaURL, apiKey, storeID string) 
 		return nil
 	}
 	b, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode == 400 && bytes.Contains(b, []byte("already exists")) {
-		return nil
-	}
 	return fmt.Errorf("HTTP %d: %s", resp.StatusCode, b)
 }
 
@@ -584,8 +581,8 @@ func writeServerAdminTuple(ctx context.Context, fgaURL, apiKey, storeID string) 
 //     (the server-admin tuple already covers it) or when fgaURL is empty
 //     (local-mode-without-FGA test path).
 //   - Issue an FGA Check. If allowed=true, return.
-//   - Otherwise Write the tuple. "Already exists" errors are tolerated
-//     (concurrent bootstraps, partial prior runs).
+//   - Otherwise Write the tuple. An existing tuple is ignored (concurrent
+//     bootstraps, partial prior runs).
 //
 // This unblocks `pipeline-api admin lakekeeper-bootstrap --lakekeeper-project-id=<non-default>`
 // flows where the warehouse-create POST against a fresh project would
@@ -651,12 +648,13 @@ func checkProjectAdminTuple(ctx context.Context, fgaURL, apiKey, storeID, userSu
 }
 
 // writeProjectAdminTuple writes (user:oidc~<userSub>, project_admin,
-// project:<projectID>) via the raw OpenFGA REST Write endpoint. A 400
-// "already exists" response is treated as success (idempotent).
+// project:<projectID>) via the raw OpenFGA REST Write endpoint. An existing
+// tuple is ignored.
 func writeProjectAdminTuple(ctx context.Context, fgaURL, apiKey, storeID, userSub, projectID string) error {
 	c := &http.Client{Timeout: 30 * time.Second}
 	body, _ := json.Marshal(map[string]any{
 		"writes": map[string]any{
+			"on_duplicate": "ignore",
 			"tuple_keys": []map[string]string{
 				{
 					"user":     "user:oidc~" + userSub,
@@ -682,9 +680,6 @@ func writeProjectAdminTuple(ctx context.Context, fgaURL, apiKey, storeID, userSu
 		return nil
 	}
 	b, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode == 400 && bytes.Contains(b, []byte("already exists")) {
-		return nil
-	}
 	return fmt.Errorf("HTTP %d: %s", resp.StatusCode, b)
 }
 

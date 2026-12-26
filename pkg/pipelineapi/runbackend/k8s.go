@@ -260,12 +260,8 @@ func (b *K8sBackend) TriggerRun(ctx context.Context, req TriggerRequest) (Trigge
 	// --- Step 2: WriteTuples to FGA. ---
 	if b.authzr != nil && len(tuplesToWrite) > 0 {
 		if err := b.authzr.WriteTuples(ctx, tuplesToWrite); err != nil {
-			// Best-effort cleanup of the recovery row so a retry isn't
-			// blocked by a primary-key conflict. Detached ctx so a client
-			// disconnect doesn't strand the row.
-			cleanupCtx, cancelCleanup := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-			_ = store.DeleteRunTuples(cleanupCtx, b.db, runID)
-			cancelCleanup()
+			// The run_tuples row stays: a timed-out write may still have
+			// landed, and the reaper needs the row to delete it.
 			return TriggerResponse{}, fmt.Errorf("write FGA tuples: %w", err)
 		}
 	}
@@ -359,8 +355,8 @@ func (b *K8sBackend) CancelRun(ctx context.Context, req CancelRequest) error {
 	// We do this even when the runs row is "already terminal" — the
 	// reaper-saves-us metric counts terminal-phase rows whose FGA
 	// tuples didn't get cleaned up by the primary path. Repeating the
-	// cleanup here is idempotent (no-op via isMissingTupleErr inside
-	// authz.DeleteProjectTuples / cleanupRunTuples).
+	// cleanup here is idempotent (missing tuples are
+	// ignored).
 	{
 		bgCtx, bgCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		b.cleanupRunTuples(bgCtx, req.RunID)

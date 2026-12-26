@@ -115,7 +115,7 @@ func (f *fakeAuthz) DeleteTuples(_ context.Context, ts []authz.Tuple) error {
 			}
 		}
 		if !f.tuples[t] {
-			return errors.New("cannot delete a tuple which does not exist")
+			continue
 		}
 		f.rec.add("delete " + t.User)
 		delete(f.tuples, t)

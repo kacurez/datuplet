@@ -45,9 +45,7 @@ import (
 // of every write/delete/check, which is what lets the tests assert the exact
 // tuple shape rather than "some tuple was written".
 //
-// writeErr/deleteErr inject backend failures — in particular the OpenFGA
-// "already exists" / "cannot delete a tuple which does not exist" wordings the
-// idempotency swallows key off.
+// writeErr/deleteErr inject backend failures.
 type recorderAuthz struct {
 	mu        sync.Mutex
 	tuples    map[string]struct{}
@@ -266,12 +264,8 @@ func TestIdentityManager_RegisterWritesViewerTuple(t *testing.T) {
 	}
 }
 
-// TestIdentityManager_RegisterUnregisterBackendErrors: OpenFGA errors on a
-// strict duplicate tuple (a retried create, or a second upload after a
-// half-failed registration) and on deleting a tuple that is already gone (a
-// retried delete, which would otherwise leave the app rows undeletable) —
-// both must be swallowed. Any other FGA failure must propagate (the caller
-// answers 503, and the delete route MUST keep the rows).
+// TestIdentityManager_RegisterUnregisterBackendErrors: an FGA failure must
+// propagate (the caller answers 503, and the delete route MUST keep the rows).
 func TestIdentityManager_RegisterUnregisterBackendErrors(t *testing.T) {
 	tests := []struct {
 		name        string
@@ -281,19 +275,10 @@ func TestIdentityManager_RegisterUnregisterBackendErrors(t *testing.T) {
 		wantContain string // the error must wrap this backend cause
 	}{
 		{
-			name:       "register tolerates already-existing tuple",
-			backendErr: "rpc error: cannot write a tuple which already exists: user: 'user:oidc~app-x'",
-		},
-		{
 			name:        "register propagates backend error",
 			backendErr:  "openfga: connection refused",
 			wantErr:     true,
 			wantContain: "connection refused",
-		},
-		{
-			name:       "unregister tolerates missing tuple",
-			unregister: true,
-			backendErr: "rpc error: cannot delete a tuple which does not exist: user: 'user:oidc~app-x'",
 		},
 		{
 			name:       "unregister propagates backend error",

@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
-	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -163,11 +162,8 @@ func ReapRunTuples(ctx context.Context, pool *pgxpool.Pool, k8sClient client.Cli
 func cleanupRunTuplesRow(ctx context.Context, pool *pgxpool.Pool, authzr authz.Authorizer, r runTupleSweepRow) {
 	if authzr != nil && len(r.Tuples) > 0 {
 		if err := authzr.DeleteTuples(ctx, r.Tuples); err != nil {
-			if !isMissingTupleErr(err) {
-				log.Printf("pipeline-api reaper: DeleteTuples run=%s: %v (retry next sweep)", r.RunID, err)
-				return
-			}
-			// missing-tuple is benign — proceed to drop the row.
+			log.Printf("pipeline-api reaper: DeleteTuples run=%s: %v (retry next sweep)", r.RunID, err)
+			return
 		}
 	}
 	if _, err := pool.Exec(ctx, `DELETE FROM run_tuples WHERE run_id = $1`, r.RunID); err != nil {
@@ -230,16 +226,3 @@ func decodeRunTuples(raw []byte) ([]authz.Tuple, error) {
 	}
 	return out, nil
 }
-
-// isMissingTupleErr mirrors authz.isMissingTupleErr (which is unexported
-// in that package) — a duplicate-tuple delete is a no-op semantically,
-// but the reaper has to recognize the wrapped wire-shape OpenFGA
-// returns. Keep the strings aligned with authz/reconciler.go.
-func isMissingTupleErr(err error) bool {
-	if err == nil {
-		return false
-	}
-	s := err.Error()
-	return strings.Contains(s, "cannot delete a tuple which does not exist")
-}
-

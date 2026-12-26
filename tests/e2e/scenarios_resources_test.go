@@ -52,14 +52,6 @@ func execPipelineAPIAdmin(ctx context.Context, args ...string) (string, error) {
 	return string(out), err
 }
 
-// isFGAAlreadyExists reports whether a `pipeline-api admin grant` invocation
-// failed only because the tuple was already written (idempotent re-run).
-// Mirrors framework.isAlreadyExistsErr / cmd/pipeline-api/admin_authz.go.
-func isFGAAlreadyExists(out string) bool {
-	return strings.Contains(out, "already exists") ||
-		strings.Contains(out, "cannot write a tuple")
-}
-
 // grantAdminSuperadmin grants FGA platform superadmin (server.admin) to the
 // e2e admin identity (admin@datuplet.local) via
 // `pipeline-api admin grant --user <admin> --superadmin`, run inside the
@@ -82,9 +74,6 @@ func grantAdminSuperadmin() error {
 		"--user="+queryAdminEmail, "--superadmin",
 		"--lakekeeper-url="+lkURL, "--openfga-url="+fgaURL)
 	if err != nil {
-		if isFGAAlreadyExists(out) {
-			return nil
-		}
 		return fmt.Errorf("admin grant --superadmin: %w\noutput: %s", err, out)
 	}
 	return nil
@@ -239,7 +228,7 @@ func ensureResourcesAPIFixture(t *testing.T) (projectID, adminSession, nonadminS
 		fgaURL := fmt.Sprintf("http://openfga.%s.svc.cluster.local:8080", queryE2ENamespace)
 		if out, err := execPipelineAPIAdmin(ctx, "grant",
 			"--user="+resourcesNonadminEmail, "--project="+h.LakekeeperProjectName, "--role=editor",
-			"--lakekeeper-url="+lkURL, "--openfga-url="+fgaURL); err != nil && !isFGAAlreadyExists(out) {
+			"--lakekeeper-url="+lkURL, "--openfga-url="+fgaURL); err != nil {
 			resourcesAPISetupErr = fmt.Errorf("grant editor: %w\n%s", err, out)
 			return
 		}

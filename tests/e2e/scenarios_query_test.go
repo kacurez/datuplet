@@ -533,8 +533,7 @@ func findPipelineTemplate(relPath string) (string, error) {
 //
 // Mechanism: fetch the admin user's UUID from pipeline-api /auth/me, then
 // call h.Authorizer.WriteTuples to write the FGA tuple directly (same
-// pattern as SeedFGAGrants in framework/bootstrap.go). Idempotent: the
-// already-exists check matches the pattern in isAlreadyExistsErr.
+// pattern as SeedFGAGrants in framework/bootstrap.go). Idempotent.
 func ensureAdminFGAGrant(t *testing.T, h *framework.FGAHarness, session string) {
 	t.Helper()
 	if h == nil || session == "" {

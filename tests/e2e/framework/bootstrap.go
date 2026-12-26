@@ -283,8 +283,7 @@ func SetupFGABootstrap(ctx context.Context, cfg FGABootstrapConfig) (*FGAHarness
 }
 
 // seedProjectGrant writes one project-relation tuple for a DB user UUID on the
-// e2e lakekeeper project. Idempotent: an already-exists error is treated as
-// success. The relation is the Datuplet project relation (project_admin |
+// e2e lakekeeper project. Idempotent. The relation is the Datuplet project relation (project_admin |
 // editor | viewer per pkg/pipelineapi/authz/reconciler.go) that chains into
 // lakekeeper's canonical read/write relations.
 func seedProjectGrant(ctx context.Context, h *FGAHarness, userUUID, relation string) error {
@@ -297,9 +296,6 @@ func seedProjectGrant(ctx context.Context, h *FGAHarness, userUUID, relation str
 		Object:   authz.ProjectObject(h.LakekeeperProjectID),
 	}
 	if err := h.Authorizer.WriteTuples(ctx, []authz.Tuple{tuple}); err != nil {
-		if isAlreadyExistsErr(err) {
-			return nil // already present — idempotent
-		}
 		return fmt.Errorf("write %s tuple for user %s: %w", relation, userUUID, err)
 	}
 	return nil
@@ -315,7 +311,7 @@ func seedProjectGrant(ctx context.Context, h *FGAHarness, userUUID, relation str
 // grant the query-worker's catalog JWT (sub=<admin-uuid>) gets 403 from
 // lakekeeper on ATTACH.
 //
-// Idempotent: already-exists errors are silently ignored.
+// Idempotent.
 func SeedAdminFGAGrant(ctx context.Context, h *FGAHarness, adminUserUUID string) error {
 	return seedProjectGrant(ctx, h, adminUserUUID, "project_admin")
 }
@@ -329,15 +325,13 @@ func SeedAdminFGAGrant(ctx context.Context, h *FGAHarness, adminUserUUID string)
 // caller's FGA grant (the DuckDB posture deliberately does not block iceberg
 // writes — see components/queryengine/lockdown_deny_integration_test.go).
 //
-// Idempotent: already-exists errors are silently ignored.
+// Idempotent.
 func SeedViewerFGAGrant(ctx context.Context, h *FGAHarness, userUUID string) error {
 	return seedProjectGrant(ctx, h, userUUID, "viewer")
 }
 
 // SeedFGAGrants writes one project-relation tuple per TestUser whose
-// Relation is non-empty. Idempotent: tuples that already exist
-// (re-running the suite) are silently skipped via the
-// already-exists-error pattern from cmd/pipeline-api/admin_authz.go.
+// Relation is non-empty. Idempotent.
 func SeedFGAGrants(ctx context.Context, h *FGAHarness) error {
 	if h == nil || h.Authorizer == nil {
 		return errors.New("SeedFGAGrants: harness not initialised")
@@ -359,22 +353,8 @@ func SeedFGAGrants(ctx context.Context, h *FGAHarness) error {
 		return nil
 	}
 
-	// OpenFGA's Write rejects the whole batch on any duplicate. Try the
-	// batch first; on any error, fall through to single-tuple writes
-	// that swallow already-exists. This matches the bootstrap pattern
-	// in cmd/pipeline-api/admin_authz.go::fgaWriteModelVersionTuples.
-	if err := h.Authorizer.WriteTuples(ctx, tuples); err == nil {
-		return nil
-	}
-	for _, t := range tuples {
-		one := []authz.Tuple{t}
-		if err := h.Authorizer.WriteTuples(ctx, one); err != nil {
-			if isAlreadyExistsErr(err) {
-				continue
-			}
-			return fmt.Errorf("write tuple %s %s %s: %w",
-				t.User, t.Relation, t.Object, err)
-		}
+	if err := h.Authorizer.WriteTuples(ctx, tuples); err != nil {
+		return fmt.Errorf("write seed tuples: %w", err)
 	}
 	return nil
 }
@@ -522,18 +502,4 @@ func lookupFGAModel(ctx context.Context, baseURL, storeID, version, token string
 		}
 	}
 	return "", fmt.Errorf("no model pinned for version %q — run `pipeline-api admin authz-bootstrap` first", version)
-}
-
-// isAlreadyExistsErr returns true when the OpenFGA write came back
-// with the canonical "tuple already exists" shape. Mirrors
-// cmd/pipeline-api/admin_authz.go::isTupleAlreadyExistsError.
-func isAlreadyExistsErr(err error) bool {
-	if err == nil {
-		return false
-	}
-	s := err.Error()
-	return strings.Contains(s, "cannot write a tuple") ||
-		strings.Contains(s, "already exists") ||
-		strings.Contains(s, "write_failed_due_to_invalid_input") ||
-		strings.Contains(s, "invalid_argument")
 }

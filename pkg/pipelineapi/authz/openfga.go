@@ -185,20 +185,7 @@ func (a *OpenFGAAuthorizer) ListObjects(ctx context.Context, user string, relati
 	return out, nil
 }
 
-// WriteTuples implements Authorizer.
-//
-// Idempotency: OpenFGA's Write API is transactional and returns
-// `write_failed_due_to_invalid_input` with a "tuple to be written
-// already existed" message when ANY tuple in the batch is already
-// present. For single-tuple writes (the only production caller shape —
-// adminGrant, WriteAdminTuple, run-trigger paths each pass exactly one
-// tuple) we treat that as success: re-writing a content-addressed
-// (user, relation, object) triple is semantically a no-op, and
-// callers genuinely want "ensure this tuple exists" rather than
-// "fail if already there". For multi-tuple batches the error is still
-// surfaced — silently swallowing would mask a missed write among
-// already-existing peers, which we cannot disambiguate from the
-// error message alone.
+// WriteTuples implements Authorizer. Tuples that already exist are ignored.
 func (a *OpenFGAAuthorizer) WriteTuples(ctx context.Context, tuples []Tuple) error {
 	if len(tuples) == 0 {
 		return nil
@@ -214,30 +201,16 @@ func (a *OpenFGAAuthorizer) WriteTuples(ctx context.Context, tuples []Tuple) err
 			Object:   t.Object.String(),
 		}
 	}
-	_, err := a.fga.WriteTuples(ctx).Body(body).Execute()
+	_, err := a.fga.WriteTuples(ctx).Body(body).Options(client.ClientWriteOptions{
+		Conflict: client.ClientWriteConflictOptions{OnDuplicateWrites: client.CLIENT_WRITE_REQUEST_ON_DUPLICATE_WRITES_IGNORE},
+	}).Execute()
 	if err != nil {
-		if len(tuples) == 1 && isTupleAlreadyExistsErr(err) {
-			return nil
-		}
 		return a.wrapErr(ctx, err)
 	}
 	return nil
 }
 
-// isTupleAlreadyExistsErr detects OpenFGA's "tuple already exists"
-// signal. The Go SDK surfaces it as a generic error whose Error()
-// string contains the canonical OpenFGA message text. We also accept
-// the alternate phrasing emitted by some OpenFGA versions.
-func isTupleAlreadyExistsErr(err error) bool {
-	if err == nil {
-		return false
-	}
-	s := err.Error()
-	return strings.Contains(s, "tuple to be written already existed") ||
-		strings.Contains(s, "cannot write a tuple which already exists")
-}
-
-// DeleteTuples implements Authorizer.
+// DeleteTuples implements Authorizer. Tuples that do not exist are ignored.
 func (a *OpenFGAAuthorizer) DeleteTuples(ctx context.Context, tuples []Tuple) error {
 	if len(tuples) == 0 {
 		return nil
@@ -253,7 +226,9 @@ func (a *OpenFGAAuthorizer) DeleteTuples(ctx context.Context, tuples []Tuple) er
 			Object:   t.Object.String(),
 		}
 	}
-	_, err := a.fga.DeleteTuples(ctx).Body(body).Execute()
+	_, err := a.fga.DeleteTuples(ctx).Body(body).Options(client.ClientWriteOptions{
+		Conflict: client.ClientWriteConflictOptions{OnMissingDeletes: client.CLIENT_WRITE_REQUEST_ON_MISSING_DELETES_IGNORE},
+	}).Execute()
 	if err != nil {
 		return a.wrapErr(ctx, err)
 	}

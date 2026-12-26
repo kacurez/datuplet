@@ -14,7 +14,6 @@ package authztest
 
 import (
 	"context"
-	"fmt"
 	"sync"
 
 	"github.com/datuplet/datuplet/pkg/pipelineapi/authz"
@@ -99,11 +98,7 @@ func (f *Fake) DeleteTuples(_ context.Context, tuples []authz.Tuple) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	for _, t := range tuples {
-		key := fakeTupleKey{t.User, t.Relation, t.Object.String()}
-		if _, ok := f.tuples[key]; !ok {
-			return fmt.Errorf("tuple not found: %v %v %v", t.User, t.Relation, t.Object)
-		}
-		delete(f.tuples, key)
+		delete(f.tuples, fakeTupleKey{t.User, t.Relation, t.Object.String()})
 	}
 	return nil
 }

@@ -374,7 +374,7 @@ func TestBootstrapGrantsServiceIdentityProjectAdmin(t *testing.T) {
 		// the helper's defensive skip is belt-and-braces.
 	})
 
-	t.Run("write 'already exists' is tolerated", func(t *testing.T) {
+	t.Run("write asks OpenFGA to ignore duplicates", func(t *testing.T) {
 		var writes int
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch {
@@ -382,15 +382,25 @@ func TestBootstrapGrantsServiceIdentityProjectAdmin(t *testing.T) {
 				_, _ = w.Write([]byte(`{"allowed":false}`))
 			case strings.HasSuffix(r.URL.Path, "/write"):
 				writes++
-				w.WriteHeader(400)
-				_, _ = w.Write([]byte(`{"code":"write_failed_due_to_invalid_input","message":"cannot write a tuple which already exists"}`))
+				var body struct {
+					Writes struct {
+						OnDuplicate string `json:"on_duplicate"`
+					} `json:"writes"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+					t.Errorf("decode write body: %v", err)
+				}
+				if body.Writes.OnDuplicate != "ignore" {
+					t.Errorf("on_duplicate = %q, want ignore", body.Writes.OnDuplicate)
+				}
+				_, _ = w.Write([]byte(`{}`))
 			}
 		}))
 		defer srv.Close()
 
 		if err := grantServiceIdentityProjectAdminIfMissing(context.Background(),
 			srv.URL, "test-key", storeID, userSub, nonDefaultProjectID); err != nil {
-			t.Fatalf("expected idempotent 'already exists' write to be swallowed, got: %v", err)
+			t.Fatalf("grant: %v", err)
 		}
 		if writes != 1 {
 			t.Errorf("writes = %d, want 1", writes)
