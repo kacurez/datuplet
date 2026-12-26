@@ -66,11 +66,9 @@ func TestListProjects_OnlyUserMemberships(t *testing.T) {
 	if err := store.SetLakekeeperProjectID(ctx, pool, pA.ID, lkID); err != nil {
 		t.Fatalf("SetLakekeeperProjectID: %v", err)
 	}
-	fakeAuthz.Allow(
-		authz.UserObject(alice.ID.String()).String(),
-		"datuplet_member",
-		authz.ProjectObject(lkID),
-	)
+	for _, rel := range []string{"select", "data_admin"} {
+		fakeAuthz.Allow(authz.UserObject(alice.ID.String()).String(), rel, authz.ProjectObject(lkID))
+	}
 
 	req, _ := stdhttp.NewRequest("GET", ts.URL+"/api/v1/projects", nil)
 	req.AddCookie(cookie)

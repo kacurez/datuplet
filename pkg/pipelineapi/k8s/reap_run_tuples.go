@@ -5,17 +5,18 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
-	"strings"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	datupletv1 "github.com/datuplet/datuplet/pkg/k8s/api/v1"
 	"github.com/datuplet/datuplet/pkg/pipelineapi/authz"
 	"github.com/datuplet/datuplet/pkg/pipelineapi/metrics"
+	"github.com/datuplet/datuplet/pkg/pipelineapi/store"
 )
 
 // orphanRunTuplesAge is the breadcrumb-staleness threshold for the
@@ -39,43 +40,38 @@ var terminalDBPhases = map[string]bool{
 }
 
 // runTupleSweepRow is the join row returned by the reaper's scan over
-// run_tuples LEFT JOIN runs. The reaper interprets it via three
-// disjoint cases:
-//
-//  1. runs row exists, terminal phase → DeleteTuples + DELETE row
-//     (and bump terminal_with_tuples metric — should be 0 in steady
-//     state; non-zero indicates a primary-cancel-path leak).
-//  2. runs row exists, NON-terminal phase → leave alone (run still in
-//     flight, primary path will clean up at completion).
-//  3. runs row missing AND created_at < now() - 30m → orphan; check
-//     for a live PipelineRun by run-id label, and if absent
-//     DeleteTuples + DELETE row (bump orphan metric).
+// run_tuples LEFT JOIN runs.
 type runTupleSweepRow struct {
 	RunID     uuid.UUID
 	Tuples    []authz.Tuple
 	HasRun    bool
 	RunPhase  string
 	CreatedAt time.Time
+	SweptAt   *time.Time
 }
 
-// ReapRunTuples iterates run_tuples and reconciles against the runs table
-// + live PipelineRuns. Idempotent —
-// re-running on the same data is a no-op.
+// ReapRunTuples revokes the FGA tuples of finished runs in two phases. A row
+// qualifies when its run is terminal, or when it is an orphan: no runs row,
+// older than orphanRunTuplesAge and no live PipelineRun. Then:
 //
-// authzr=nil disables FGA writes (soft-degrade for environments where
-// the OpenFGA deploy isn't reachable); the row-level cleanup still runs
-// for terminal rows so the breadcrumb table doesn't grow without bound.
+//  1. never swept → sweep the run identity and mark the row swept (cancel
+//     may have done this already);
+//  2. swept at least authz.FinalSweepGrace ago and no pod of the run left →
+//     sweep again and drop the row.
 //
-// k8sClient may be nil when running outside the cluster (e.g. in unit
-// tests); the orphan-PipelineRun probe is then skipped and orphans are
-// determined purely by the runs-row + age predicate.
+// A sweep that fails or does not come back clean leaves the row as it is for
+// the next tick. A nil authzr (OpenFGA unavailable) keeps every row.
 func ReapRunTuples(ctx context.Context, pool *pgxpool.Pool, k8sClient client.Client, authzr authz.Authorizer) error {
-	if pool == nil {
-		return fmt.Errorf("ReapRunTuples: pool is required")
+	if pool == nil || k8sClient == nil {
+		return fmt.Errorf("ReapRunTuples: pool and k8sClient are required")
+	}
+	if authzr == nil {
+		log.Printf("pipeline-api reaper: OpenFGA unavailable, keeping run_tuples rows for the next sweep")
+		return nil
 	}
 
 	rows, err := pool.Query(ctx, `
-		SELECT rt.run_id, rt.tuples, rt.created_at,
+		SELECT rt.run_id, rt.tuples, rt.created_at, rt.swept_at,
 		       (r.id IS NOT NULL) AS has_run,
 		       COALESCE(r.phase, '') AS run_phase
 		  FROM run_tuples rt
@@ -93,10 +89,11 @@ func ReapRunTuples(ctx context.Context, pool *pgxpool.Pool, k8sClient client.Cli
 			id        uuid.UUID
 			raw       []byte
 			createdAt time.Time
+			sweptAt   *time.Time
 			hasRun    bool
 			runPhase  string
 		)
-		if err := rows.Scan(&id, &raw, &createdAt, &hasRun, &runPhase); err != nil {
+		if err := rows.Scan(&id, &raw, &createdAt, &sweptAt, &hasRun, &runPhase); err != nil {
 			return fmt.Errorf("ReapRunTuples: scan: %w", err)
 		}
 		tuples, err := decodeRunTuples(raw)
@@ -106,73 +103,76 @@ func ReapRunTuples(ctx context.Context, pool *pgxpool.Pool, k8sClient client.Cli
 		}
 		sweepRows = append(sweepRows, runTupleSweepRow{
 			RunID: id, Tuples: tuples,
-			HasRun: hasRun, RunPhase: runPhase, CreatedAt: createdAt,
+			HasRun: hasRun, RunPhase: runPhase, CreatedAt: createdAt, SweptAt: sweptAt,
 		})
 	}
 	if err := rows.Err(); err != nil {
 		return fmt.Errorf("ReapRunTuples: iterate: %w", err)
 	}
 
+	// All Kubernetes probes share one budget: rows that need none are swept
+	// even when the API stalls.
+	probeCtx, cancel := halfBudget(ctx)
+	defer cancel()
 	for _, r := range sweepRows {
 		switch {
 		case r.HasRun && terminalDBPhases[r.RunPhase]:
-			// Case 1: terminal-phase row left behind by a cancel/complete
-			// path that crashed before deleting the FGA tuples. Reaper
-			// finishes the cleanup and bumps the "saved us" metric.
-			if len(r.Tuples) > 0 {
-				metrics.ReaperRunTuplesTerminalWithTuplesTotal.Inc()
-			}
-			cleanupRunTuplesRow(ctx, pool, authzr, r)
-
-		case r.HasRun:
-			// Case 2: non-terminal — primary path owns this. Leave alone.
-			continue
-
 		case !r.HasRun && r.CreatedAt.Before(cutoff):
-			// Case 3: orphan candidate — runs row never landed (or was
-			// reaped at 24h while the run_tuples row escaped CASCADE
-			// because it's keyed on the runs FK and the runs row got
-			// archived rather than deleted). Probe the K8s API to make
-			// sure no PipelineRun by this run-id is still live.
-			if k8sClient != nil {
-				live, perr := pipelineRunIsLive(ctx, k8sClient, r.RunID)
-				if perr != nil {
-					log.Printf("pipeline-api reaper: probe PipelineRun run=%s: %v (skip — retry next sweep)", r.RunID, perr)
-					continue
-				}
-				if live {
-					continue
-				}
+			live, perr := pipelineRunIsLive(probeCtx, k8sClient, r.RunID)
+			if perr != nil {
+				log.Printf("pipeline-api reaper: probe PipelineRun run=%s: %v (skip — retry next sweep)", r.RunID, perr)
+				continue
 			}
-			cleanupRunTuplesRow(ctx, pool, authzr, r)
-			metrics.ReaperRunTuplesOrphanedTotal.Inc()
-
+			if live {
+				continue
+			}
 		default:
-			// !HasRun and not yet past the orphan deadline — too young
-			// to GC. Leave alone; next sweep will pick it up if still
-			// stuck.
 			continue
+		}
+		if err := sweepRunTuplesRow(ctx, probeCtx, pool, k8sClient, authzr, r); err != nil {
+			log.Printf("pipeline-api reaper: tuples of run=%s: %v (retry next sweep)", r.RunID, err)
 		}
 	}
 	return nil
 }
 
-// cleanupRunTuplesRow asks FGA to delete the recorded tuples (idempotent
-// — missing tuples are ignored) and then drops the run_tuples row.
-// Errors log + return; the row stays so the next sweep retries.
-func cleanupRunTuplesRow(ctx context.Context, pool *pgxpool.Pool, authzr authz.Authorizer, r runTupleSweepRow) {
-	if authzr != nil && len(r.Tuples) > 0 {
-		if err := authzr.DeleteTuples(ctx, r.Tuples); err != nil {
-			if !isMissingTupleErr(err) {
-				log.Printf("pipeline-api reaper: DeleteTuples run=%s: %v (retry next sweep)", r.RunID, err)
-				return
-			}
-			// missing-tuple is benign — proceed to drop the row.
+// sweepRunTuplesRow performs the phase of ReapRunTuples that r is due for.
+// probeCtx bounds its Kubernetes calls.
+func sweepRunTuplesRow(ctx, probeCtx context.Context, pool *pgxpool.Pool, k8sClient client.Client, authzr authz.Authorizer, r runTupleSweepRow) error {
+	final := r.SweptAt != nil
+	if final {
+		if time.Since(*r.SweptAt) < authz.FinalSweepGrace {
+			return nil
+		}
+		gone, err := runPodsGone(probeCtx, k8sClient, r.RunID)
+		if err != nil || !gone {
+			return err
 		}
 	}
-	if _, err := pool.Exec(ctx, `DELETE FROM run_tuples WHERE run_id = $1`, r.RunID); err != nil {
-		log.Printf("pipeline-api reaper: DELETE run_tuples run=%s: %v", r.RunID, err)
+	if err := authz.RevokeSubject(ctx, authzr, authz.UserObject(r.RunID.String()).String(), r.Tuples); err != nil {
+		return err
 	}
+	if !final {
+		if r.HasRun {
+			metrics.ReaperRunTuplesTerminalWithTuplesTotal.Inc()
+		}
+		return store.MarkRunTuplesSwept(ctx, pool, r.RunID)
+	}
+	if err := store.DeleteRunTuples(ctx, pool, r.RunID); err != nil {
+		return err
+	}
+	if !r.HasRun {
+		metrics.ReaperRunTuplesOrphanedTotal.Inc()
+	}
+	return nil
+}
+
+func runPodsGone(ctx context.Context, c client.Client, runID uuid.UUID) (bool, error) {
+	pods := &corev1.PodList{}
+	if err := c.List(ctx, pods, client.MatchingLabels{"datuplet.io/run-id": runID.String()}); err != nil {
+		return false, fmt.Errorf("list pods: %w", err)
+	}
+	return len(pods.Items) == 0, nil
 }
 
 // pipelineRunIsLive reports whether a PipelineRun labelled with
@@ -199,9 +199,7 @@ func pipelineRunIsLive(ctx context.Context, c client.Client, runID uuid.UUID) (b
 	return len(list.Items) > 0, nil
 }
 
-// decodeRunTuples mirrors store.decodeAuthzTuples but lives here so the
-// reaper doesn't have to import the store package (small duplication
-// kept narrow on purpose). Same on-wire shape as
+// decodeRunTuples mirrors store.decodeAuthzTuples. Same on-wire shape as
 // pkg/pipelineapi/store/run_tuples.go.
 func decodeRunTuples(raw []byte) ([]authz.Tuple, error) {
 	if len(raw) == 0 {
@@ -230,16 +228,3 @@ func decodeRunTuples(raw []byte) ([]authz.Tuple, error) {
 	}
 	return out, nil
 }
-
-// isMissingTupleErr mirrors authz.isMissingTupleErr (which is unexported
-// in that package) — a duplicate-tuple delete is a no-op semantically,
-// but the reaper has to recognize the wrapped wire-shape OpenFGA
-// returns. Keep the strings aligned with authz/reconciler.go.
-func isMissingTupleErr(err error) bool {
-	if err == nil {
-		return false
-	}
-	s := err.Error()
-	return strings.Contains(s, "cannot delete a tuple which does not exist")
-}
-

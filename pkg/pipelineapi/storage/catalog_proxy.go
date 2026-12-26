@@ -104,7 +104,7 @@ func (p *catalogProxy) purgeTable(ctx context.Context, ns, tbl string) error {
 // (the YAML's bucket name is forwarded as the namespace; lakekeeper
 // allocates a namespace under the warehouse root for each one).
 //
-// Trust boundary: pipeline-api's FGA datuplet_member check is the
+// Trust boundary: pipeline-api's project membership check is the
 // authoritative project-scoping gate in resolveProject. The caller must
 // already have passed that check before reaching this method. There is
 // intentionally no metadata-location filter here — lakekeeper's UUID-keyed

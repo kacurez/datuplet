@@ -203,7 +203,7 @@ kill-port-forward-minio-k8s: ## Kill the MinIO K8s port-forward
 test: ## Run all unit tests
 	go test -v ./...
 
-test-authz-integration: ## Run the OpenFGA authz integration tests against the chart's FGA model (needs Docker)
+test-authz-integration: ## Run the OpenFGA authz integration tests against the upstream Lakekeeper model fixture (needs Docker)
 	go test -v -count=1 -tags=integration ./pkg/pipelineapi/authz/... -run 'TestOpenFGA'
 
 e2e: e2e-k8s ## Run e2e (K8s tier — the only supported deployment surface)
@@ -232,9 +232,9 @@ e2e-k8s-deploy: ## Deploy + test + teardown (images must already be present on t
 	# driven by the RFC 024 W1 single tested install entrypoint below.
 	# Phases 2-4 are strict order:
 	#   - infra owns CNPG + OpenFGA + MinIO + keygen (no Datuplet code)
-	#   - app owns pipeline-api/observer/operator + authz-bootstrap (writes FGA pin)
-	#   - lakekeeper installs after app finishes (its wait-for-fga-pin pre-install
-	#     Job polls the pin tuple authz-bootstrap wrote)
+	#   - app owns pipeline-api/observer/operator (authz not ready yet)
+	#   - lakekeeper installs after app (its migrate creates the FGA store,
+	#     model and pin; register.sh waits for pipeline-api to resolve them)
 	./scripts/install.sh --namespace datuplet-e2e --from-source \
 	  -f-operators tests/e2e/values-operators.yaml \
 	  -f-infra tests/e2e/values-infra.yaml \

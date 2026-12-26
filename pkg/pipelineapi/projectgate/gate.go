@@ -1,6 +1,6 @@
 // Package projectgate centralizes the per-request prologue shared by the
 // storage handlers and the query proxy: pid parse → lakekeeper-project-ID
-// map → FGA datuplet_member check → warehouse resolution, with one bounded
+// map → FGA project membership → warehouse resolution, with one bounded
 // error taxonomy (bad_request / forbidden / unavailable / internal).
 package projectgate
 
@@ -12,16 +12,17 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/datuplet/datuplet/pkg/pipelineapi/authz"
+	"github.com/datuplet/datuplet/pkg/pipelineapi/lakekeeper"
 )
 
 // Gate owns the project-scoped request prologue shared by the storage
 // handlers and the query proxy: pid parse → lakekeeper-project-ID map →
-// FGA datuplet_member → warehouse resolution, with ONE error taxonomy.
+// FGA project membership → warehouse resolution, with ONE error taxonomy.
 type Gate struct {
 	LakekeeperProjectIDFor func(ctx context.Context, datupletProjectID uuid.UUID) (string, error)
 	Authorizer             authz.Authorizer
-	// WarehouseFor returns the BARE warehouse name for a lakekeeper project.
-	WarehouseFor func(ctx context.Context, lakekeeperProjectID string) (string, error)
+	// WarehouseFor returns the warehouse, with its BARE name, for a lakekeeper project.
+	WarehouseFor func(ctx context.Context, lakekeeperProjectID string) (lakekeeper.Warehouse, error)
 }
 
 // Error carries the HTTP mapping for a failed gate step. Kind doubles as
@@ -38,18 +39,25 @@ type Error struct {
 // refactor.
 
 // Authorize validates pid, maps it to the lakekeeper project ID, and
-// enforces FGA datuplet_member for userID — the read-path bar shared by
+// enforces project membership for userID — the read-path bar shared by
 // every storage handler and the query proxy.
 func (g *Gate) Authorize(ctx context.Context, userID, pid string) (uuid.UUID, string, *Error) {
-	return g.AuthorizeRelation(ctx, userID, pid, "datuplet_member")
+	return g.authorize(ctx, pid, func(lkPID string) (bool, error) {
+		return authz.IsProjectMember(ctx, g.Authorizer, authz.UserObject(userID).String(), lkPID)
+	})
 }
 
 // AuthorizeRelation is Authorize with an explicit FGA relation, for routes
 // that need a higher bar than membership. Destructive storage operations use
 // "data_admin" — the same relation gating pipeline PUT and run triggers,
-// which resolves upward through `editor` in the FGA model, so a project
-// viewer is correctly excluded.
+// which a project viewer (`select`) does not hold.
 func (g *Gate) AuthorizeRelation(ctx context.Context, userID, pid, relation string) (uuid.UUID, string, *Error) {
+	return g.authorize(ctx, pid, func(lkPID string) (bool, error) {
+		return g.Authorizer.Check(ctx, authz.UserObject(userID).String(), relation, authz.ProjectObject(lkPID))
+	})
+}
+
+func (g *Gate) authorize(ctx context.Context, pid string, check func(lkPID string) (bool, error)) (uuid.UUID, string, *Error) {
 	parsed, err := uuid.Parse(pid)
 	if err != nil {
 		return uuid.Nil, "", &Error{Status: http.StatusBadRequest, Kind: "bad_request", Msg: "invalid project id"}
@@ -64,8 +72,7 @@ func (g *Gate) AuthorizeRelation(ctx context.Context, userID, pid, relation stri
 	if err != nil || lkPID == "" {
 		return uuid.Nil, "", &Error{Status: http.StatusServiceUnavailable, Kind: "unavailable", Msg: "project authz not yet provisioned"}
 	}
-	userStr := authz.UserObject(userID).String()
-	allowed, err := g.Authorizer.Check(ctx, userStr, relation, authz.ProjectObject(lkPID))
+	allowed, err := check(lkPID)
 	if err != nil {
 		if errors.Is(err, authz.ErrAuthzUnavailable) {
 			return uuid.Nil, "", &Error{Status: http.StatusServiceUnavailable, Kind: "unavailable", Msg: "authz backend unavailable"}
@@ -78,16 +85,17 @@ func (g *Gate) AuthorizeRelation(ctx context.Context, userID, pid, relation stri
 	return parsed, lkPID, nil
 }
 
-// Warehouse resolves the bare warehouse name for an authorized lkPID.
-func (g *Gate) Warehouse(ctx context.Context, lakekeeperProjectID string) (string, *Error) {
+// Warehouse resolves the warehouse for an authorized lkPID.
+func (g *Gate) Warehouse(ctx context.Context, lakekeeperProjectID string) (lakekeeper.Warehouse, *Error) {
+	var none lakekeeper.Warehouse
 	if g.WarehouseFor == nil {
-		return "", &Error{Status: http.StatusServiceUnavailable, Kind: "unavailable", Msg: "no warehouse resolver configured"}
+		return none, &Error{Status: http.StatusServiceUnavailable, Kind: "unavailable", Msg: "no warehouse resolver configured"}
 	}
-	name, err := g.WarehouseFor(ctx, lakekeeperProjectID)
-	if err != nil || name == "" {
-		return "", &Error{Status: http.StatusServiceUnavailable, Kind: "unavailable", Msg: "no warehouse registered for project"}
+	wh, err := g.WarehouseFor(ctx, lakekeeperProjectID)
+	if err != nil || wh.Name == "" {
+		return none, &Error{Status: http.StatusServiceUnavailable, Kind: "unavailable", Msg: "no warehouse registered for project"}
 	}
-	return name, nil
+	return wh, nil
 }
 
 // QualifiedWarehouse = Authorize + Warehouse + "lkPID/name" composition
@@ -97,9 +105,9 @@ func (g *Gate) QualifiedWarehouse(ctx context.Context, userID, pid string) (stri
 	if gerr != nil {
 		return "", gerr
 	}
-	name, gerr := g.Warehouse(ctx, lkPID)
+	wh, gerr := g.Warehouse(ctx, lkPID)
 	if gerr != nil {
 		return "", gerr
 	}
-	return lkPID + "/" + name, nil
+	return lkPID + "/" + wh.Name, nil
 }

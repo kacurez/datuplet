@@ -181,9 +181,14 @@ type InternalHandlers struct {
 // middleware (the shape Handlers.Register uses) on purpose: it makes it
 // structurally impossible to register an internal route without
 // authentication. There is no "bare" registration mode for this surface.
-func (h *InternalHandlers) RegisterInternal(mux *http.ServeMux) {
+// mw, if not nil, runs in front of the gate and cannot replace it.
+func (h *InternalHandlers) RegisterInternal(mux *http.ServeMux, mw func(http.Handler) http.Handler) {
 	route := func(pattern string, fn http.HandlerFunc) {
-		mux.Handle(pattern, h.requireServiceToken(fn))
+		handler := h.requireServiceToken(fn)
+		if mw != nil {
+			handler = mw(handler)
+		}
+		mux.Handle(pattern, handler)
 	}
 	route("GET /internal/v1/apps/{pid}/{name}/resolve", h.handleResolve)
 	route("GET /internal/v1/bundles/{hash}", h.handleBundle)

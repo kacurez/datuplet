@@ -5,16 +5,14 @@
 //
 // Cluster-mode handler tests use this fake to write FGA tuples for the
 // relations mustHaveRelation checks. Because the fake is exact-match
-// only (no chain inheritance), tests seed the canonical relations the
-// handlers query directly — `data_admin` for writes, `describe_effective` for
-// reads — not the leaf Datuplet roles (`editor` / `viewer`) that would
-// chain into them in real OpenFGA. See seedProjectAuthz in
+// only (no chain inheritance), tests seed the relations the handlers query
+// directly — `data_admin` for writes, `describe_effective` for reads, `select`
+// for membership — even where one implies another in real OpenFGA. See seedProjectAuthz in
 // pkg/pipelineapi/http/run_handlers_test.go for the seeding pattern.
 package authztest
 
 import (
 	"context"
-	"fmt"
 	"sync"
 
 	"github.com/datuplet/datuplet/pkg/pipelineapi/authz"
@@ -99,13 +97,21 @@ func (f *Fake) DeleteTuples(_ context.Context, tuples []authz.Tuple) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	for _, t := range tuples {
-		key := fakeTupleKey{t.User, t.Relation, t.Object.String()}
-		if _, ok := f.tuples[key]; !ok {
-			return fmt.Errorf("tuple not found: %v %v %v", t.User, t.Relation, t.Object)
-		}
-		delete(f.tuples, key)
+		delete(f.tuples, fakeTupleKey{t.User, t.Relation, t.Object.String()})
 	}
 	return nil
+}
+
+// SweepSubject implements authz.Authorizer.
+func (f *Fake) SweepSubject(_ context.Context, user string) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for k := range f.tuples {
+		if k.user == user {
+			delete(f.tuples, k)
+		}
+	}
+	return true, nil
 }
 
 // Compile-time assertion.

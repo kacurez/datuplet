@@ -266,8 +266,8 @@ export async function deleteSecret(projectId, key) {
 // and returns the queryengine Result JSON: { schema:[{name,type}], rows:[[...]],
 // truncated:bool, stats:{duration_ms,...} }.
 //
-// The route is project-scoped (RFC 025 §4.6): pipeline-api enforces FGA
-// datuplet_member on `projectId` and resolves the lakekeeper warehouse for
+// The route is project-scoped (RFC 025 §4.6): pipeline-api enforces
+// project membership on `projectId` and resolves the lakekeeper warehouse for
 // that project per request. `opts` may carry { timeoutS, maxRows, maxBytes }
 // (clamped server-side).
 //

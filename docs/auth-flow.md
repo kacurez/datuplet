@@ -5,8 +5,14 @@ pipeline through data being committed to a table. Each section covers one
 *leg* of the journey: who acts, what token they carry, where the trust
 boundary sits, which FGA relation is checked, and what can go wrong.
 
-For the FGA model that governs the grant chains described here, see
-[`pkg/pipelineapi/authz/fga_model.fga`](../pkg/pipelineapi/authz/fga_model.fga).
+Datuplet ships no authorization model. Lakekeeper installs its own into the
+OpenFGA store during `lakekeeper migrate` (model 4.15 with v0.15.3), and
+Datuplet checks and writes relations of that model. `fgaModel.version` in the
+app chart names the version the release is tested with.
+
+pipeline-api resolves that model in the background after it starts. Until it
+has, every route that needs authorization answers 503 `authz_not_ready`;
+`GET /healthz/authz` reports the state.
 
 ---
 
@@ -29,8 +35,25 @@ user:oidc~<alice-uuid>    (Alice's FGA identity)
 user:oidc~<run-uuid>      (synthetic run identity)
 ```
 
-Every FGA grant targets a *lakekeeper Project UUID* (`project:<lkP>`), **not**
-the Datuplet project UUID. The mapping is stored in `projects.lakekeeper_project_id`.
+FGA grants target a *lakekeeper* object, never the Datuplet project UUID:
+people and apps are granted on the lakekeeper project (`project:<lkP>`, mapped
+in `projects.lakekeeper_project_id`), runs and previews on their warehouse
+(`warehouse:<id>`).
+
+| Who | Relation | Object |
+|-----|----------|--------|
+| Person with role `admin` | `project_admin` | project |
+| Person with role `editor` | `data_admin` | project |
+| Person with role `viewer` | `select` | project |
+| Run or preview with outputs | `create` + `write` | its warehouse |
+| Read-only run or preview | `select` | its warehouse |
+| Preview sweeper, while purging | `modify` | the warehouse |
+| App | `select` | project |
+
+A **member** of a project holds `data_admin`, `select` or `security_admin` on
+it (one batch check). Catalog-only grants such as `describe` or `create` do not
+make a member. A grant made directly in Lakekeeper with one of those three
+relations does.
 
 ---
 
@@ -68,9 +91,8 @@ It parses `{P}`, fetches `projects.lakekeeper_project_id`, then calls
 `authzr.Check(user, "data_admin", authz.ProjectObject(lkP))`.
 
 **FGA check:** `(user:oidc~<alice>, data_admin, project:<lkP>)`.
-The `editor` leaf tuple written at project grant time chains into `data_admin`
-through the lakekeeper FGA model union: `editor → project_admin → data_admin`.
-A `viewer` tuple does NOT satisfy `data_admin` — only `describe`.
+The `editor` role is the `data_admin` relation; `project_admin` implies it.
+A `viewer` (`select`) does NOT satisfy `data_admin`.
 
 **Result:** Pipeline YAML stored in Postgres (`pipelines` table) in cluster
 mode, or written to `<dir>/pipelines/<name>.yaml` in local mode.
@@ -101,7 +123,7 @@ Alice                         pipeline-api                    Postgres / K8s / O
   |                               |<-- allowed                       |
   |                               |                                  |
   |   Step 1: INSERT run_tuples (committed=false) ------------------>|
-  |   Step 2: WriteTuples(oidc~<run-uuid>, editor, project:<lkP>) -->|
+  |   Step 2: WriteTuples(oidc~<run>, create+write, warehouse) ---->|
   |   Step 3: INSERT runs row + create K8s Secret + PipelineRun CR ->|
   |       + MintRunToken(sub=<run-uuid>, aud=datuplet-catalog, 24h)  |
   |   Step 4: UPDATE run_tuples (committed=true) ------------------->|
@@ -133,22 +155,21 @@ a Postgres participant. The ordering is:
 
 1. `INSERT run_tuples (committed=false)` — recovery breadcrumb before any
    side-effects. The reaper uses this row to sweep orphaned tuples.
-2. `authzr.WriteTuples(...)` — grants the synthetic run identity `editor` on
-   `project:<lkP>`. From this point the run user can call lakekeeper.
+2. `authzr.WriteTuples(...)` — grants the synthetic run identity `create` +
+   `write` on the run's warehouse (`select` only, if the pipeline declares no
+   outputs). From this point the run user can call lakekeeper.
 3. `INSERT runs row` + mint run JWT + create K8s Secret + PipelineRun CR. If
-   this fails, the reaper sweeps the committed=false row and the dangling FGA
-   tuple at age > 30 min.
+   this fails, the reaper revokes the grant (see Leg 5).
 4. `UPDATE run_tuples (committed=true)` — observability marker; best-effort.
-   The reaper self-heals if this step is missed.
 
 **Failure modes:**
 
 | Stage | Failure | Recovery |
 |-------|---------|----------|
 | Step 1 | Postgres down | Returns error to Alice; no side-effects |
-| Step 2 | OpenFGA down | Deletes the run_tuples row; returns error |
-| Step 3 | K8s API down | `MarkFailed` flips the run to FailedApplication; FGA tuple + run_tuples row stranded until reaper sweeps |
-| Step 4 | Postgres flake | Non-fatal log; reaper bumps committed=true on next sweep |
+| Step 2 | OpenFGA down or write times out | Returns error; the run_tuples row stays, because the write may have landed. The reaper revokes it at age > 30 min |
+| Step 3 | K8s API down | `MarkFailed` flips the run to FailedApplication; the reaper revokes the grant |
+| Step 4 | Postgres flake | Non-fatal log; cleanup does not depend on the flag |
 
 ---
 
@@ -163,7 +184,7 @@ DG sidecar (run identity)             lakekeeper REST          OpenFGA (lakekeep
        |                                    |  sig + iss + aud + exp  |
        |                                    |-- FGA Check ----------> |
        |                                    |   (oidc~<run>,          |
-       |                                    |    can_write_data,      |
+       |                                    |    write on the table,  |
        |                                    |    table:<uuid>)        |
        |                                    |<-- allowed ------------ |
        |<-- Table.Location() + /credentials |                         |
@@ -186,17 +207,18 @@ public key polled from pipeline-api's JWKS endpoint:
 Lakekeeper verifies: RS256 signature + `iss=datuplet-api` (allow-listed via
 `LAKEKEEPER__OPENID_ADDITIONAL_ISSUERS`) + `aud=datuplet-catalog` + `exp`.
 
-**FGA check (lakekeeper side):** The grant chain from Leg 2's
-`WriteTuples` call resolves at table level:
+**FGA check (lakekeeper side):** Lakekeeper's model passes the warehouse grant
+from Leg 2 down to the warehouse's namespaces and tables:
 ```
-(user:oidc~<run>, editor, project:<lkP>)
-  → data_admin on project
-  → modify on namespaces owned by lkP
-  → modify on tables in those namespaces
-  → can_write_data on table:<uuid>
+(user:oidc~<run>, create, warehouse:<id>)   → create namespaces and tables
+(user:oidc~<run>, write,  warehouse:<id>)   → load, read, write and commit
+(user:oidc~<run>, select, warehouse:<id>)   → load and read (read-only run)
 ```
-Readers (read-only pipeline stages) would have a `viewer` tuple, which chains
-to `can_read_data`.
+The run has no access to other warehouses, cannot create warehouses, and cannot
+drop or rename tables it did not create. Lakekeeper also records the run as
+owner of what it creates, which is why cleanup (Leg 5) removes every tuple the
+identity holds, not only the recorded grants. The run **can** commit to and
+overwrite files of every table in its own warehouse.
 
 **Vended credentials:** Lakekeeper's `/v1/credentials` returns STS credentials
 scoped to the table's storage prefix (`<warehouse>/<storage-uuid>/<table-uuid>/`).
@@ -209,7 +231,7 @@ MinIO/S3 credentials on the data path.
 | Cause | DG behaviour |
 |-------|-------------|
 | JWT expired (> 24h) | lakekeeper returns 401; DG fails the writer RPC |
-| FGA denies (cancel in progress) | lakekeeper returns 403; DG fails within ≤15 s of cancel |
+| FGA denies (cancel in progress) | lakekeeper refuses the call; DG fails within ≤15 s of cancel |
 | Vended-creds renewal failure | Cached creds keep working until expiry, then S3 writes fail with 403 |
 | lakekeeper unreachable | DG fails the writer RPC with retryable error |
 
@@ -226,7 +248,7 @@ Alice (browser)                pipeline-api storage proxy          lakekeeper
        |-- GET /storage/projects/{P}/tables                           |
        |   Cookie: session=<opaque>    |                               |
        |                               |                               |
-       |  resolveProject(): FGA Check(alice, datuplet_member, project:<lkP>)
+       |  resolveProject(): is alice a member of project:<lkP>?
        |                               |<-- allowed                    |
        |                               |                               |
        |   MintImpersonation(ctx)      |                               |
@@ -261,18 +283,17 @@ Alice (browser)                pipeline-api storage proxy          lakekeeper
 **Trust boundary (pipeline-api side):** `resolveProject()` in
 `pkg/pipelineapi/storage/handlers.go` calls:
 ```
-authzr.Check(user, "datuplet_member", authz.ProjectObject(lkP))
+authz.IsProjectMember(ctx, authorizer, user, lkP)
 ```
 This is a broad membership gate — it blocks users who have no relation at all
-on the project from reaching lakekeeper. `datuplet_member` is satisfied by
-any of `viewer`, `editor`, `project_admin`.
+on the project from reaching lakekeeper. Membership is `data_admin`, `select`
+or `security_admin` (see Background).
 
 **Trust boundary (lakekeeper side):** Lakekeeper validates the impersonation
 JWT the same way it validates run-token JWTs (JWKS + iss + aud + exp), then
-runs its own FGA check: `describe` on `project:<lkP>`. This means the check
-is done twice — first by pipeline-api (`datuplet_member`) and then by
-lakekeeper (`describe`). They agree because both chain from Alice's `viewer`
-or `editor` tuple.
+runs its own FGA checks from its model. This means authorization is checked
+twice — first pipeline-api's membership gate, then lakekeeper on the catalog
+object. Both start from Alice's project role tuple.
 
 **`x-project-id` header:** Every catalog request from the proxy carries
 `x-project-id: <lkP>`. Without this header lakekeeper applies grants on its
@@ -283,7 +304,7 @@ header is how per-project FGA isolation is achieved.
 
 | Cause | Response |
 |-------|----------|
-| Alice has no relation on `lkP` | 403 from `datuplet_member` check |
+| Alice has no relation on `lkP` | 403 from the membership check |
 | OpenFGA unreachable | 503 from `resolveProject` |
 | Impersonation JWT expired (60 sec) | lakekeeper returns 401; unlikely due to short hop |
 | lakekeeper 403 (FGA mismatch) | proxy surfaces 403 to Alice |
@@ -292,14 +313,28 @@ header is how per-project FGA isolation is achieved.
 
 ## Leg 5 — Run completion and cancel
 
+### One cleanup routine
+
+Cancel, the reaper and previews revoke an identity the same way
+(`authz.RevokeSubject`): delete the recorded grants, then read and delete every
+tuple the identity still holds (ownership tuples included) until a full read is
+empty. Writes and deletes are idempotent, so repeating it is safe.
+
+It runs in two phases, because Lakekeeper authorizes a create before it writes
+the ownership tuple, so one clean sweep is not final:
+
+1. **First sweep** — the `run_tuples` row is marked swept.
+2. **Final sweep** — by the reaper, at least 2 minutes later and once no pod of
+   the run is left. Only then is the row dropped.
+
 ### Normal completion
 
-On successful run completion the pipeline-api observer transitions the run to
-`Succeeded` and `K8sBackend.CompleteRun` cleans up:
-
-1. `authzr.DeleteTuples(ctx, tuples)` — revoke the synthetic run user's FGA grant.
-2. `store.DeleteRunTuples(ctx, db, runID)` — delete the recovery breadcrumb.
-3. Update `runs.phase = Succeeded` in Postgres.
+The observer mirrors the run's phase to Postgres and does not touch OpenFGA.
+The `pipeline-api-reaper` CronJob (every 5 minutes, enabled by default) does
+both sweeps for runs in a terminal phase. Component Jobs are kept for 1 hour
+after they finish, so the row usually outlives the access by about that long.
+While the reaper is suspended (`pipelineApi.reaper.suspend=true`), finished
+runs keep their grants.
 
 ### Cancel path
 
@@ -308,46 +343,35 @@ Alice                    pipeline-api                      K8s / OpenFGA
   |                           |                                |
   |-- POST .../runs/{id}/cancel                               |
   |   Cookie: session=<opaque>|                               |
-  |                           |-- terminal-phase guard -----> Postgres
-  |                           |   (idempotent — skip if already terminal)
-  |                           |                               |
-  |                           |-- authzr.DeleteTuples() ---> OpenFGA
+  |                           |-- revoke + sweep ----------> OpenFGA
   |                           |   (FIRST — before K8s delete) |
-  |                           |                               |
+  |                           |-- mark run_tuples swept ----->Postgres
   |                           |-- annotate pods cancel=true ->K8s
   |                           |-- delete PipelineRun CR ----->K8s
   |                           |-- UPDATE runs.phase=Cancelled >Postgres
-  |                           |-- DELETE run_tuples row ----->Postgres
   |                           |                               |
   |<-- 200 OK ----------------|                               |
 ```
 
-**Why FGA delete is first:** DG polls lakekeeper every ~5–15 s (STS renewal
-cadence + catalog REST polls). After `DeleteTuples`, lakekeeper's FGA check
-for the synthetic run user returns 403. The DG sidecar's next lakekeeper call
-fails, it exits on the cancel signal, and any in-progress parquet write is
-aborted. **Blast radius ≤ 15 s** from cancel to DG stopping new storage I/O.
+**Why revocation is first:** DG polls lakekeeper every ~5–15 s (STS renewal
+cadence + catalog REST polls). After the sweep, lakekeeper refuses the synthetic
+run user. The DG sidecar's next lakekeeper call fails, it exits on the cancel
+signal, and any in-progress parquet write is aborted. **Blast radius ≤ 15 s**
+from cancel to DG stopping new storage I/O. Storage credentials already handed
+out stay valid until they expire.
 
-**Race conditions (idempotent):**
-
-- `DeleteTuples` on a tuple that was already deleted: `authz.isMissingTupleErr`
-  swallows the "tuple not found" error — safe to re-run.
-- Reaper picks up a terminal run with leftover tuples: same `DeleteTuples`
-  call, same swallowed error. The metric
-  `pipelineapi_reaper_run_tuples_terminal_with_tuples_total` increments when
-  this happens — a non-zero value indicates a primary-path cancel didn't clean
-  up and the reaper saved the day.
-- Pipeline-api crash mid-cancel (after `DeleteTuples` but before phase update):
-  The reaper's 5-minute sweep sees the run in a terminal-but-uncommitted state
-  and completes the cleanup.
+The reaper does the final sweep, and retries the first one if cancel could not.
+`pipelineapi_reaper_run_tuples_terminal_with_tuples_total` counts runs whose
+first sweep the reaper did, which includes every normally completed run.
 
 **Failure modes:**
 
 | Stage | Failure | Recovery |
 |-------|---------|----------|
-| `DeleteTuples` fails | Log + continue; tuples remain active | Reaper sweeps within 5 min |
-| K8s delete fails | Run stuck in `Cancelling` | Reaper + observer reconcile |
+| Revocation fails | Log + continue; grants remain active | Reaper retries (every 5 min) |
+| K8s delete fails | Cancel returns an error | Retry the cancel |
 | Postgres update fails | `runs.phase` stale | Observer's next reconcile corrects it |
+| OpenFGA unavailable to the reaper | Rows are kept | Next tick |
 
 ---
 
@@ -356,23 +380,23 @@ aborted. **Blast radius ≤ 15 s** from cancel to DG stopping new storage I/O.
 | Boundary | Verifier | Identity carrier | Check | Failure mode |
 |----------|----------|-----------------|-------|--------------|
 | pipeline-api ingress (browser) | `auth.WithUser` — session cookie or local-mode hardcode | Cookie / local constant | `mustHaveRelation` → FGA Check via `authzr` | 401 no session / 403 FGA denied |
-| pipeline-api storage proxy | `resolveProject()` — same session | Cookie | `datuplet_member` on `project:<lkP>` | 403 FGA denied / 503 OpenFGA down |
-| lakekeeper REST (run identity) | JWKS-cached pubkey (`datuplet-api` allow-listed issuer) | Run JWT `sub=<run-uuid>` | `can_write_data` / `can_read_data` — chains from `editor`/`viewer` on `project:<lkP>` | 401 expired / 403 FGA denied (cancel) |
-| lakekeeper REST (storage proxy) | Same JWKS | Impersonation JWT `sub=<alice-uuid>` | `describe` on `project:<lkP>` | 401 expired / 403 FGA denied |
-| OpenFGA | No separate auth — lakekeeper gates all calls | Tuple inputs | Tuple-graph reachability | n/a — lakekeeper is the only caller |
+| pipeline-api storage proxy | `resolveProject()` — same session | Cookie | member of `project:<lkP>` | 403 FGA denied / 503 OpenFGA down |
+| lakekeeper REST (run identity) | JWKS-cached pubkey (`datuplet-api` allow-listed issuer) | Run JWT `sub=<run-uuid>` | Table read / write — from `create`+`write` or `select` on the warehouse | 401 expired / refused (cancel) |
+| lakekeeper REST (storage proxy) | Same JWKS | Impersonation JWT `sub=<alice-uuid>` | Lakekeeper's model, from Alice's project role | 401 expired / 403 FGA denied |
+| OpenFGA | Preshared API key (lakekeeper, pipeline-api, reaper) | Tuple inputs | Tuple-graph reachability | 503 from pipeline-api |
 | S3 / MinIO data path | STS policy attached to vended creds | STS credentials (scoped to `<table-uuid>/`) | S3 bucket policy on path prefix | 403 stale creds (renewed at 50% TTL) |
 
 ---
 
 ## Where to read more
 
-- **[`pkg/pipelineapi/authz/fga_model.fga`](../pkg/pipelineapi/authz/fga_model.fga)** —
-  the OpenFGA DSL model showing how `editor → data_admin → can_write_data` etc.
-  chain.
+- **`pkg/pipelineapi/authz/`** — relation names (`types.go`), membership
+  (`member.go`), cleanup (`sweep.go`) and model resolution (`resolve.go`,
+  `deferred.go`). The model itself is Lakekeeper's.
 - **`pkg/pipelineapi/runbackend/k8s.go::TriggerRun`** — the four-step
   compensating write implementation, including step comments and reaper
   invariants.
-- **`pkg/pipelineapi/storage/handlers.go::resolveProject`** — `datuplet_member`
+- **`pkg/pipelineapi/storage/handlers.go::resolveProject`** — membership
   check + `x-project-id` plumbing for the storage browse leg.
 - **`pkg/pipelineapi/tokens/mint.go`** — `MintRunToken` + `MintImpersonation`
   source, including the redacting `ImpersonationToken` wrapper.

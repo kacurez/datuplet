@@ -20,6 +20,7 @@ import (
 
 	"github.com/datuplet/datuplet/pkg/pipeline/validate"
 	"github.com/datuplet/datuplet/pkg/pipelineapi/auth"
+	"github.com/datuplet/datuplet/pkg/pipelineapi/lakekeeper"
 	"github.com/datuplet/datuplet/pkg/pipelineapi/projectgate"
 	"github.com/datuplet/datuplet/pkg/pipelineapi/queryproxy"
 	"github.com/datuplet/datuplet/pkg/pipelineapi/runbackend"
@@ -121,7 +122,7 @@ func writeGateErrResp(w http.ResponseWriter, gerr *projectgate.Error) {
 }
 
 // resolveProject pulls pid from the URL, validates it, enforces
-// FGA datuplet_member authorization via the shared projectgate.Gate, and
+// project membership authorization via the shared projectgate.Gate, and
 // returns the parsed project UUID plus the lakekeeper project UUID (so
 // callers don't have to re-resolve it). On any failure it writes the
 // appropriate HTTP error and returns ok=false; callers must return
@@ -209,10 +210,10 @@ func (h *HTTPHandlers) guardTablePath(w http.ResponseWriter, tableURI string) bo
 	return true
 }
 
-// resolveWarehouse resolves the bare warehouse name for an authorized
+// resolveWarehouse resolves the warehouse for an authorized
 // lakekeeper project. Returns a *projectgate.Error (nil on success) so the
 // caller can map status/kind directly.
-func (h *HTTPHandlers) resolveWarehouse(ctx context.Context, lkPID string) (string, *projectgate.Error) {
+func (h *HTTPHandlers) resolveWarehouse(ctx context.Context, lkPID string) (lakekeeper.Warehouse, *projectgate.Error) {
 	return h.Gate.Warehouse(ctx, lkPID)
 }
 
@@ -236,18 +237,23 @@ func (h *HTTPHandlers) loadRequestedTable(w http.ResponseWriter, r *http.Request
 	if !validateTableIdentifiers(w, ns, name) {
 		return nil, "", false
 	}
-	return h.loadTable(w, r, pid, lkPID, ns, name)
-}
-
-// loadTable is loadRequestedTable after the project + identifier prologue.
-func (h *HTTPHandlers) loadTable(w http.ResponseWriter, r *http.Request, pid uuid.UUID, lkPID, ns, name string) (tbl *table.Table, metaURI string, ok bool) {
+	var warehouse lakekeeper.Warehouse
 	if h.Svc.LakekeeperURL != "" {
-		warehouse, gerr := h.resolveWarehouse(r.Context(), lkPID)
+		wh, gerr := h.resolveWarehouse(r.Context(), lkPID)
 		if gerr != nil {
 			writeGateErrResp(w, gerr)
 			return nil, "", false
 		}
-		proxy, err := newCatalogProxy(r.Context(), h.Svc, lkPID, warehouse)
+		warehouse = wh
+	}
+	return h.loadTable(w, r, pid, lkPID, warehouse, ns, name)
+}
+
+// loadTable is loadRequestedTable after the project + identifier prologue.
+// warehouse is unused by the walker fallback.
+func (h *HTTPHandlers) loadTable(w http.ResponseWriter, r *http.Request, pid uuid.UUID, lkPID string, warehouse lakekeeper.Warehouse, ns, name string) (tbl *table.Table, metaURI string, ok bool) {
+	if h.Svc.LakekeeperURL != "" {
+		proxy, err := newCatalogProxy(r.Context(), h.Svc, lkPID, warehouse.Name)
 		if err != nil {
 			writeErrResp(w, http.StatusInternalServerError, "open catalog")
 			return nil, "", false
@@ -345,9 +351,9 @@ func (h *HTTPHandlers) ListTables(w http.ResponseWriter, r *http.Request) {
 			writeGateErrResp(w, gerr)
 			return
 		}
-		proxy, err := newCatalogProxy(r.Context(), h.Svc, lkPID, warehouse)
+		proxy, err := newCatalogProxy(r.Context(), h.Svc, lkPID, warehouse.Name)
 		if err != nil {
-			log.Printf("storage: open catalog (lakekeeper=%s warehouse=%s): %v", h.Svc.LakekeeperURL, warehouse, err)
+			log.Printf("storage: open catalog (lakekeeper=%s warehouse=%s): %v", h.Svc.LakekeeperURL, warehouse.Name, err)
 			writeErrResp(w, http.StatusInternalServerError, "open catalog: "+err.Error())
 			return
 		}
@@ -529,7 +535,7 @@ func (h *HTTPHandlers) Preview(w http.ResponseWriter, r *http.Request) {
 		writeGateErrResp(w, gerr)
 		return
 	}
-	tbl, _, ok := h.loadTable(w, r, pid, lkPID, ns, name)
+	tbl, _, ok := h.loadTable(w, r, pid, lkPID, warehouse, ns, name)
 	if !ok {
 		return
 	}
@@ -539,7 +545,7 @@ func (h *HTTPHandlers) Preview(w http.ResponseWriter, r *http.Request) {
 			variantCols = append(variantCols, f.Name)
 		}
 	}
-	res, qerr := h.Query.Preview(r.Context(), u.ID.String(), lkPID+"/"+warehouse, ns, name, variantCols,
+	res, qerr := h.Query.Preview(r.Context(), u.ID.String(), lkPID+"/"+warehouse.Name, ns, name, variantCols,
 		queryproxy.PreviewLimits{TimeoutS: 30, MaxRows: previewRowCap, MaxBytes: previewByteCap})
 	if qerr != nil {
 		msg := qerr.Msg

@@ -353,12 +353,31 @@ curl -sS -b /tmp/cookies -X POST http://127.0.0.1:8081/api/v1/auth/logout
 | `PIPELINE_API_COOKIE_SECURE` | `false` | Require HTTPS for session cookie (set `true` in prod) |
 | `SIGNING_KEY_FILE` | — | Path to RS256 private key PEM. Required for run-token minting and OIDC discovery. |
 | `PIPELINE_API_PUBLIC_URL` | — | Public base URL advertised in OIDC discovery doc (`/.well-known/openid-configuration`). Lakekeeper polls this. |
-| `DATUPLET_OPENFGA_URL` | — | OpenFGA gRPC address (e.g. `openfga:8081`). Required for FGA checks. |
-| `DATUPLET_OPENFGA_STORE_ID` | — | OpenFGA store ID. |
+| `OPENFGA_URL` | `http://openfga.openfga.svc.cluster.local:8080` | OpenFGA HTTP address. |
+| `OPENFGA_API_KEY` | — | OpenFGA preshared key. |
+| `OPENFGA_STORE_NAME` | `datuplet` | OpenFGA store to resolve by name. |
+| `OPENFGA_MODEL_VERSION` | — | Lakekeeper model version to pin (chart: `fgaModel.version`). Unset disables authorization and the routes that need it. |
 | `DATUPLET_LAKEKEEPER_URL` | — | Lakekeeper REST catalog base URL. Required for storage browse proxy. |
 | `PIPELINE_API_UI_DIR` | — | Filesystem path to the `ui/product/` directory. Set to `/app/ui/product` in the Docker image. |
 
-When `DATABASE_URL` is unset the server runs in reduced mode exposing only `/healthz` and (when `SIGNING_KEY_FILE` is set) `/api/v1/auth/jwks.json` and `/.well-known/openid-configuration`.
+When `DATABASE_URL` is unset the server runs in reduced mode exposing only `/healthz` and (when `SIGNING_KEY_FILE` is set) `/api/v1/auth/jwks.json` and `/.well-known/openid-configuration` (plus `/healthz/authz`, `/api/v1/version` and `/metrics`).
+
+### Authorization readiness
+
+pipeline-api starts without the authorization model, which Lakekeeper installs later, and
+resolves it in the background. Pod readiness (`/healthz`) does not wait for it.
+
+`GET /healthz/authz` (no auth) answers `200 {"authz":"ready"}`, `503 {"authz":"not_ready"}`,
+or `200 {"authz":"disabled"}`. It reports that the model has been resolved; it does not probe
+OpenFGA afterwards.
+
+Until ready, every route that needs authorization (projects, pipelines, runs, previews,
+secrets, storage, component admin, apps, both query surfaces, `/internal/v1/*`,
+`/api/v1/auth/me` and `/api/v1/query/token`) answers 503:
+
+```json
+{"error": "authorization is not ready yet, retry later", "kind": "authz_not_ready"}
+```
 
 ## Auth
 
@@ -370,7 +389,7 @@ Three token types are in play. See [`docs/auth-flow.md`](auth-flow.md) for the f
 | Run JWT (RS256) | `tokens.MintRunToken` at trigger | 24 h | DG sidecar + TableCommit; lakekeeper verifies |
 | Impersonation JWT (RS256) | `tokens.MintImpersonation` per storage request | 5 min | Storage browse proxy → lakekeeper |
 
-**No `revoked_tokens` denylist.** Cancellation revokes the FGA tuple for the synthetic run identity (blast radius ≤ 15 s from cancel to DG stopping storage I/O).
+**No `revoked_tokens` denylist.** Cancellation revokes the FGA tuples of the synthetic run identity (blast radius ≤ 15 s from cancel to DG stopping storage I/O).
 
 ## JWT + JWKS
 
@@ -468,12 +487,12 @@ What happens behind the scenes (see `K8sBackend.TriggerRun`):
 
 1. FGA check: `mustHaveRelation("data_admin")` on the project.
 2. `INSERT run_tuples (committed=false)` — crash-recovery breadcrumb.
-3. `authzr.WriteTuples(...)` — grants the synthetic run identity `editor` on `project:<lkP>`.
+3. `authzr.WriteTuples(...)` — grants the synthetic run identity `create` + `write` on the run's warehouse (`select` if the pipeline has no outputs).
 4. Mint RS256 run JWT (`sub=<run-uuid>`, `aud=datuplet-catalog`, 24 h). Create K8s Secret + PipelineRun CR.
 5. `UPDATE run_tuples (committed=true)` — best-effort observability marker.
 6. The pipeline-operator picks up the PipelineRun, launches one Job per component. DG sidecar mounts the run JWT at `/var/run/secrets/datuplet-runtoken/token` and uses it for every lakekeeper call.
 7. The pipeline-api observer mirrors PipelineRun status into the `runs` Postgres table.
-8. On completion or cancel, the FGA tuple for the synthetic run identity is deleted.
+8. On cancel, or on the reaper tick after completion, every FGA tuple of the synthetic run identity is deleted (see `docs/auth-flow.md` Leg 5).
 
 ### List + inspect runs
 
@@ -539,7 +558,7 @@ curl -sS -b /tmp/cookies -X POST \
   http://127.0.0.1:8081/api/v1/projects/$PID/runs/<id>/cancel
 ```
 
-Cancel order: FGA tuple deleted first → pod annotated `datuplet.io/cancel=true` → PipelineRun CR deleted → Postgres phase set to Cancelled. DG's next lakekeeper call returns 403 within ≤15 s.
+Cancel order: the run's FGA tuples deleted first → pod annotated `datuplet.io/cancel=true` → PipelineRun CR deleted → Postgres phase set to Cancelled. DG's next lakekeeper call is refused within ≤15 s.
 
 ## Config additions (K8s cluster mode)
 
@@ -730,7 +749,7 @@ schema-generated builder form:
 
 Browse Iceberg tables produced by pipeline runs. When `DATUPLET_LAKEKEEPER_URL` is set, storage browse routes through the lakekeeper proxy (`pkg/pipelineapi/storage/catalog_proxy.go`) using a 5-minute impersonation JWT minted per request (see `docs/auth-flow.md` Leg 4). Without it, the endpoints fall back to a directory walker (`pkg/lib/datalake`) — filesystem and MinIO warehouses both supported.
 
-The read routes sit behind `auth.WithUser` (session-cookie auth, cluster mode) + `resolveProject()` (FGA `datuplet_member` check) before forwarding. The one **destructive** route (`DELETE .../tables/{ns}/{t}`) requires FGA **`data_admin`** instead — see [Delete table](#delete-table).
+The read routes sit behind `auth.WithUser` (session-cookie auth, cluster mode) + `resolveProject()` (project membership check, see `docs/auth-flow.md`) before forwarding. The one **destructive** route (`DELETE .../tables/{ns}/{t}`) requires FGA **`data_admin`** instead — see [Delete table](#delete-table).
 
 Identifier rules: `{ns}` and `{t}` must match `^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`; `{pid}` must be a UUID. The resolved table path must not escape the warehouse root (symlink rejection, canonical containment check).
 
@@ -828,9 +847,9 @@ billed and no longer reachable through any catalog.
 
 Three ways this route differs from its read-only siblings:
 
-- **Authorization requires FGA `data_admin`**, not `datuplet_member`. That is
-  the same relation gating pipeline `PUT` and run triggers, and it resolves
-  upward through `editor`, so a project **viewer who can browse a table cannot
+- **Authorization requires FGA `data_admin`**, not just membership. That is
+  the same relation gating pipeline `PUT` and run triggers, held by the
+  `editor` and `admin` roles, so a project **viewer who can browse a table cannot
   delete it** (403).
 - **Lakekeeper only.** The directory-walker fallback has no delete path, so an
   instance without `DATUPLET_LAKEKEEPER_URL` returns **501** rather than
@@ -933,7 +952,9 @@ The pipeline-observer process runs as a separate Deployment (single replica). It
 
 `runServe` blocks on `obs.WaitForCacheSync(ctx)` (2-minute timeout) before opening the HTTP listener.
 
-**Reaper CronJob.** `pipeline-api reap-once` is a subcommand that opens the DB pool + in-cluster client, runs `k8s.ReapOnce`, and exits. It exits with code 2 on schema-version mismatch. The CronJob (`charts/datuplet-app/templates/reaper/cronjob.yaml`) runs every 30 minutes with `concurrencyPolicy: Forbid`. `ReapOnce` deletes stale PipelineRuns (listed cluster-wide via the ClusterRole) and sweeps orphaned run Secrets by iterating project namespaces (`namespaces: list`). Secret deletion needs per-project-namespace Secret access, which the Helm chart provides by running the reaper under the `pipeline-api` ServiceAccount — project provisioning binds that SA to the per-namespace `datuplet-secrets` Role (RFC 026 §4.9; no cluster-wide Secret verbs).
+**Reaper CronJob.** `pipeline-api reap-once` is a subcommand that opens the DB pool + in-cluster client, runs `k8s.ReapOnce`, and exits. It exits with code 2 on schema-version mismatch. The CronJob (`charts/datuplet-app/templates/reaper/cronjob.yaml`) runs every 5 minutes with `concurrencyPolicy: Forbid`. `ReapOnce` deletes stale PipelineRuns (listed cluster-wide via the ClusterRole) and sweeps orphaned run Secrets by iterating project namespaces (`namespaces: list`). Secret deletion needs per-project-namespace Secret access, which the Helm chart provides by running the reaper under the `pipeline-api` ServiceAccount — project provisioning binds that SA to the per-namespace `datuplet-secrets` Role (RFC 026 §4.9; no cluster-wide Secret verbs).
+
+The same tick revokes the FGA tuples of finished runs (`docs/auth-flow.md` Leg 5), even if the Kubernetes cleanup failed. It is the only thing that does so for a run that completes normally; while the CronJob is suspended, finished runs keep their grants. If OpenFGA is unavailable it keeps the `run_tuples` rows for the next tick.
 
 **Deploy order.** Always roll pipeline-api first (it owns migrations), then apply the CronJob. On rollback, suspend the CronJob first:
 

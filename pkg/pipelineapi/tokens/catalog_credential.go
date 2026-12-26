@@ -12,7 +12,7 @@ import "context"
 // warehouse resolver therefore cannot mint (MintImpersonation → subjectFromCtx
 // fails) and every render fails with "no warehouse registered for project".
 // The app-token is itself a catalog credential (aud=datuplet-catalog) whose FGA
-// identity (viewer on the project) transitively grants can_list_warehouses, so
+// identity (select on the project) transitively grants can_list_warehouses, so
 // the app-query path stashes it here and warehouse resolution uses it directly.
 type catalogCredentialCtxKey struct{}
 

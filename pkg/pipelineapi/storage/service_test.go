@@ -4,6 +4,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/datuplet/datuplet/pkg/pipelineapi/lakekeeper"
 	"github.com/datuplet/datuplet/pkg/pipelineapi/tokens"
 )
 
@@ -54,9 +55,9 @@ func TestWithLakekeeper(t *testing.T) {
 		return "tok", nil
 	}
 	warehouseResolverCalled := false
-	warehouseResolver := func(_ context.Context, _ string) (string, error) {
+	warehouseResolver := func(_ context.Context, _ string) (lakekeeper.Warehouse, error) {
 		warehouseResolverCalled = true
-		return "datuplet", nil
+		return lakekeeper.Warehouse{Name: "datuplet", ID: "datuplet-id"}, nil
 	}
 
 	svc.WithLakekeeper("http://lakekeeper:8181/catalog", minter, nil, warehouseResolver)

@@ -19,16 +19,7 @@ helm repo add openfga https://openfga.github.io/helm-charts >/dev/null 2>&1 || t
 helm repo add minio https://charts.min.io/ >/dev/null 2>&1 || true
 helm repo add lakekeeper https://lakekeeper.github.io/lakekeeper-charts >/dev/null 2>&1 || true
 
-# 1. FGA model version must match across app + lakekeeper charts. Guard against
-# a missing key: yq prints "null" for an absent path, and null==null would
-# falsely pass — so require both non-empty and non-"null" first.
-a=$(yq '.fgaModel.version' charts/datuplet-app/values.yaml)
-b=$(yq '.platform.fgaModelVersion' charts/datuplet-lakekeeper/values.yaml)
-{ [ -n "$a" ] && [ "$a" != "null" ]; } || err "datuplet-app values.yaml: fgaModel.version missing/null"
-{ [ -n "$b" ] && [ "$b" != "null" ]; } || err "datuplet-lakekeeper values.yaml: platform.fgaModelVersion missing/null"
-[ "$a" = "$b" ] || err "FGA model drift: datuplet-app fgaModel.version=$a != datuplet-lakekeeper platform.fgaModelVersion=$b (docs/fga-model-upgrades.md)"
-
-# 2. The legacy raw-manifest tree stays dead. git grep = tracked source only
+# 1. The legacy raw-manifest tree stays dead. git grep = tracked source only
 # (so gitignored SDD scratch + untracked local settings are excluded for free);
 # the RFC design/plan docs under docs/superpowers and this script's own grep
 # pattern are not references TO the tree, so exclude them.
@@ -37,7 +28,7 @@ if git grep -In 'utils/deploy' -- ':!docs/superpowers' ':!scripts/verify-version
   err "reference to deleted utils/deploy/ tree (single deploy source = charts/)"
 fi
 
-# 3. Rendered charts (default values) must not contain floating or dev refs for
+# 2. Rendered charts (default values) must not contain floating or dev refs for
 # OUR images: a ghcr.io/kacurez/* image on :latest (should be the pinned
 # appVersion/components.tag), or any datuplet/<name>:<tag> dev-repo ref (local
 # override leaking into defaults). Scoped to our images on purpose — third-party
@@ -56,8 +47,8 @@ for c in $CHARTS; do
   [ -z "$bad" ] || { printf '%s\n' "$bad" >&2; err "$c renders a ghcr.io/kacurez/*:latest or datuplet/ dev image ref with default values"; }
 done
 
-# 4. Chart.lock COMMITTED for every dependency-bearing chart. Use git (not
-# `-f`): check 3's `helm dependency build` above regenerates a missing lock on
+# 3. Chart.lock COMMITTED for every dependency-bearing chart. Use git (not
+# `-f`): check 2's `helm dependency build` above regenerates a missing lock on
 # disk, so an on-disk presence check would pass even for a PR that deleted the
 # committed lock. `git ls-files --error-unmatch` asserts it is tracked.
 for c in $CHARTS; do
@@ -67,7 +58,7 @@ for c in $CHARTS; do
   fi
 done
 
-# 5. Built-in component tag: stable v-shaped + local build tag in lockstep. The
+# 4. Built-in component tag: stable v-shaped + local build tag in lockstep. The
 # built-in ComponentDefinitions use components.tag as a STABLE version, which the
 # reconciler requires to match ^v\d+\.\d+\.\d+$; and the Makefile COMPONENT_TAG
 # (what build-components-local tags local images) must equal it, or deploy-local
@@ -79,7 +70,7 @@ ct=$(yq '.components.tag' charts/datuplet-app/values.yaml)
 mct=$(sed -n 's/^COMPONENT_TAG *?*= *//p' Makefile | tail -1)
 [ "$ct" = "$mct" ] || err "components.tag=$ct != Makefile COMPONENT_TAG=$mct (local/e2e built-in images would not resolve)"
 
-# 6. duckdb-go pin parity. The image verify stage runs the extension baker
+# 5. duckdb-go pin parity. The image verify stage runs the extension baker
 # (utils/docker/install-duckdb-ext, its own go.mod), and the baked extension dir
 # is per exact DuckDB version — so all three modules must pin the same version
 # or the verify stage proves a different engine than the one shipped.

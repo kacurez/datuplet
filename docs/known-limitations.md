@@ -78,22 +78,9 @@ to a human/automation account) to retrieve audit entries.
 
 ## Upgrade
 
-**FGA model changes are fresh-install only.** Any DSL change is made at the same version
-and takes effect only on a fresh install (`install.sh`); there is no upgrade or
-tuple-rewrite path. Nothing fully enforces this on an existing install: authz-bootstrap
-refuses to re-pin only while its sentinel ConfigMap holds the old DSL hash, and re-pins
-to the edited model when the sentinel is missing. See
-[docs/fga-model-upgrades.md](fga-model-upgrades.md).
-
-**`platform.fgaModelVersion` cross-chart drift.** `charts/datuplet-app/values.yaml`
-(`fgaModel.version`) and `charts/datuplet-lakekeeper/values.yaml`
-(`platform.fgaModelVersion`) must stay equal (both = Lakekeeper's active model version). CI
-enforces DSL→version coupling within `datuplet-app` (the `fga-version-check` workflow)
-**and** cross-chart sync (the `verify-versions` PR check, RFC 024 W4).
-
 **Upgrade support statement (0.x).** There is no in-place upgrade path to
-this release: it moves to Lakekeeper v0.14.2, OpenFGA v1.22.1 and FGA model
-4.13, so it needs a fresh install. Upgrades are forward-only: `upgrade.sh`
+this release: it moves to Lakekeeper v0.15.3, OpenFGA v1.22.1 and
+Lakekeeper's own model 4.15, so it needs a fresh install. Upgrades are forward-only: `upgrade.sh`
 uses no `--atomic` and there is no rollback path for hook Jobs, CRD
 applies, or DB migrations — recovery is fix-and-re-run. See
 [docs/dependency-upgrades.md](dependency-upgrades.md) for the per-dependency
@@ -110,13 +97,6 @@ manual step.
 
 **No umbrella chart.** The four-chart install is documented and tested; a single
 umbrella chart wrapping all four phases is not provided for v0.1.
-
-**One remaining mutable `bitnami/kubectl:latest` tag.** The four values-driven
-wait-for-platform init containers now use a pinned `alpine/k8s:1.31.12`
-image. One initContainer — `wait-for-fga-pin-job` in
-`charts/datuplet-lakekeeper/templates/bootstrap/wait-for-fga-pin-job.yaml` —
-still hardcodes `bitnami/kubectl:latest` in the template rather than reading
-from values. Pinning it is follow-up work.
 
 **Reaper ServiceAccount is shared with pipeline-api.** The reaper CronJob uses
 pipeline-api's ServiceAccount, which has broader verbs than the reaper needs. A
@@ -144,12 +124,22 @@ follow-up work.
 
 ---
 
-## FGA model
+## Authorization
 
-**The FGA model version is tied to the Lakekeeper image.** Lakekeeper uses the pin of its
-hard-coded active model version (4.13 for v0.14.2), so `fgaModel.version` must equal it. A
-Lakekeeper bump that moves the active version needs a re-fork and a fresh install. See
-[docs/fga-model-upgrades.md](fga-model-upgrades.md).
+**A run can write to every table in its own warehouse.** Run grants are per
+warehouse, so a run can commit to and overwrite files of any table there,
+declared in its pipeline or not.
+
+**Revocation does not recall storage credentials.** Credentials Lakekeeper
+already vended stay valid until they expire. Cancel stops the pods.
+
+**A finished run's cleanup record lives until its pods are gone.** The reaper
+revokes its access on its next tick (5 minutes), but the final sweep waits for
+the pods, which component Jobs keep for 1 hour.
+
+**Lakekeeper v0.15.3 is not verified end to end.** The e2e suite has not been
+run on a cluster for this change, and neither GCS (either credential type) nor
+AWS S3 has been tried with v0.15.3.
 
 ---
 
@@ -401,7 +391,7 @@ upgrading.
 - **Cancel active runs before upgrading.** The migration does not touch the
   Kubernetes side: any in-flight `PipelineRun` CRs/Jobs survive the DB reset
   as inert cluster objects (Postgres no longer has a matching row). The
-  30-minute reaper CronJob eventually sweeps them, but cancelling first
+  reaper CronJob eventually sweeps them, but cancelling first
   avoids a window of orphaned, unobservable runs.
 - **API field rename: `yaml` → `doc`.** `GET .../pipelines/{name}` returns
   `{"id","name","doc","created_at","updated_at"}` instead of the old

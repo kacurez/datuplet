@@ -162,7 +162,7 @@ func TestListSecrets_NeverReturnsValues(t *testing.T) {
 	ts, pool, fakeAuthz, _, clock, cleanup := freshServerWithSecrets(t)
 	defer cleanup()
 
-	cookie, _, proj := seedProject(t, ts, pool, fakeAuthz, "lk-list", "data_admin", "datuplet_member")
+	cookie, _, proj := seedProject(t, ts, pool, fakeAuthz, "lk-list", "data_admin")
 
 	putSecretReq(t, ts.URL+"/api/v1/projects/"+proj.ID.String()+"/secrets/api_token", "s3cr3t-value-xyz", cookie).Body.Close()
 
@@ -198,7 +198,7 @@ func TestListSecrets_NeverReturnsValues(t *testing.T) {
 }
 
 // TestSecrets_ViewerAuthzMatrix pins the read/write split for a user holding
-// only datuplet_member (no data_admin): they may list secret keys but must not
+// only select (no data_admin): they may list secret keys but must not
 // write or delete one.
 func TestSecrets_ViewerAuthzMatrix(t *testing.T) {
 	tests := []struct {
@@ -216,7 +216,7 @@ func TestSecrets_ViewerAuthzMatrix(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ts, pool, fakeAuthz, _, _, cleanup := freshServerWithSecrets(t)
 			defer cleanup()
-			cookie, _, proj := seedProject(t, ts, pool, fakeAuthz, "lk-viewer", "datuplet_member")
+			cookie, _, proj := seedProject(t, ts, pool, fakeAuthz, "lk-viewer", "select")
 
 			var body io.Reader
 			if tc.body != "" {

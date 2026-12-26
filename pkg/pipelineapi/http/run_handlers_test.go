@@ -27,6 +27,7 @@ import (
 	pipelineapidb "github.com/datuplet/datuplet/pkg/pipelineapi/db"
 	apihttp "github.com/datuplet/datuplet/pkg/pipelineapi/http"
 	pkg8s "github.com/datuplet/datuplet/pkg/pipelineapi/k8s"
+	"github.com/datuplet/datuplet/pkg/pipelineapi/lakekeeper"
 	"github.com/datuplet/datuplet/pkg/pipelineapi/runbackend"
 	"github.com/datuplet/datuplet/pkg/pipelineapi/store"
 	"github.com/datuplet/datuplet/pkg/pipelineapi/tokens"
@@ -34,7 +35,7 @@ import (
 
 // freshServerWithK8s spins up a Postgres-backed handler stack with a fake
 // k8s client + a fake FGA authorizer. The returned *authztest.Fake is the
-// caller's seam to grant per-user `viewer` / `editor` tuples on the
+// caller's seam to grant per-user tuples on the
 // lakekeeper project so mustHaveRelation lets the request through.
 func freshServerWithK8s(t *testing.T) (*httptest.Server, *pgxpool.Pool, *authztest.Fake, func()) {
 	t.Helper()
@@ -95,6 +96,9 @@ func freshServerWithK8sClient(t *testing.T, c client.Client, wire ...func(*apiht
 		Minter:      runbackend.NewTokenMinter(signer),
 		DB:          pool,
 		Authorizer:  authzr,
+		WarehouseResolver: func(context.Context, string) (lakekeeper.Warehouse, error) {
+			return lakekeeper.Warehouse{Name: "wh", ID: "wh-id"}, nil
+		},
 	})
 	srv := apihttp.NewServer(pool).
 		WithSigner(signer).

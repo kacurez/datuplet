@@ -3,10 +3,8 @@ package authz
 import (
 	"context"
 	"errors"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"testing"
 	"time"
 )
@@ -30,12 +28,15 @@ func TestOpenFGAAuthorizer_Check_NetworkUnreachable(t *testing.T) {
 		t.Fatalf("NewOpenFGAAuthorizer: %v", err)
 	}
 
-	_, err = az.Check(context.Background(), UserObject("alice").String(), "viewer", ProjectObject("proj-1"))
+	_, err = az.Check(context.Background(), UserObject("alice").String(), RelationSelect, ProjectObject("proj-1"))
 	if err == nil {
 		t.Fatal("expected error from unreachable host, got nil")
 	}
 	if !errors.Is(err, ErrAuthzUnavailable) {
 		t.Errorf("expected errors.Is(err, ErrAuthzUnavailable) == true, got err = %v", err)
+	}
+	if ok, err := IsProjectMember(context.Background(), az, UserObject("alice").String(), "proj-1"); ok || !errors.Is(err, ErrAuthzUnavailable) {
+		t.Errorf("IsProjectMember = %v, %v; want false, ErrAuthzUnavailable", ok, err)
 	}
 }
 
@@ -59,71 +60,5 @@ func TestOpenFGABearerHeader(t *testing.T) {
 	_, _ = a.Check(context.Background(), "user:test", "view", ProjectObject("proj-1"))
 	if seenAuth != "Bearer secret-key-123" {
 		t.Fatalf("expected Authorization=%q, got %q", "Bearer secret-key-123", seenAuth)
-	}
-}
-
-// TestResolveModelFromEnv verifies that ResolveStoreAndModel fetches the store_id
-// by name and model_id via the version-pin tuple.
-func TestResolveModelFromEnv(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case r.URL.Path == "/stores":
-			fmt.Fprintln(w, `{"stores":[{"id":"store-uuid","name":"datuplet"}]}`)
-		case strings.HasSuffix(r.URL.Path, "/read"):
-			fmt.Fprintln(w, `{"tuples":[{"key":{"user":"auth_model_id:model-uuid"}}]}`)
-		}
-	}))
-	defer srv.Close()
-
-	storeID, modelID, err := ResolveStoreAndModel(context.Background(), srv.URL, "secret", "datuplet", "4.4")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if storeID != "store-uuid" {
-		t.Fatalf("storeID = %q", storeID)
-	}
-	if modelID != "model-uuid" {
-		t.Fatalf("modelID = %q", modelID)
-	}
-}
-
-// TestIsTupleAlreadyExistsErr pins the error-detection contract that
-// makes WriteTuples idempotent for single-tuple writes. Match strings
-// are taken verbatim from observed OpenFGA error output
-// (write_failed_due_to_invalid_input).
-func TestIsTupleAlreadyExistsErr(t *testing.T) {
-	cases := []struct {
-		name string
-		err  error
-		want bool
-	}{
-		{"nil", nil, false},
-		{
-			name: "canonical 'tuple to be written already existed'",
-			err:  errors.New("POST validation error: tuple to be written already existed or the tuple to be deleted did not exist"),
-			want: true,
-		},
-		{
-			name: "alternate 'cannot write a tuple which already exists'",
-			err:  errors.New("write_failed_due_to_invalid_input: cannot write a tuple which already exists: user: 'user:oidc~abc'"),
-			want: true,
-		},
-		{
-			name: "unrelated error",
-			err:  errors.New("connection refused"),
-			want: false,
-		},
-		{
-			name: "model not found",
-			err:  errors.New("authorization model not found"),
-			want: false,
-		},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := isTupleAlreadyExistsErr(tc.err); got != tc.want {
-				t.Errorf("isTupleAlreadyExistsErr(%v) = %v, want %v", tc.err, got, tc.want)
-			}
-		})
 	}
 }

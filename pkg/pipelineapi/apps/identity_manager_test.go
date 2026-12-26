@@ -1,7 +1,7 @@
 package apps_test
 
 // identity_manager_test.go covers the CONCRETE IdentityManager (RFC 028 P4):
-// the FGA `viewer` tuple write/delete and the per-render app-token mint.
+// the FGA `select` tuple write/delete and the per-render app-token mint.
 // The two-subject rule is the thing under test — every assertion here exists
 // so that a refactor cannot silently swap the JWT `sub` for the FGA user
 // string (or vice versa), which would leave authorization quietly broken
@@ -45,9 +45,7 @@ import (
 // of every write/delete/check, which is what lets the tests assert the exact
 // tuple shape rather than "some tuple was written".
 //
-// writeErr/deleteErr inject backend failures — in particular the OpenFGA
-// "already exists" / "cannot delete a tuple which does not exist" wordings the
-// idempotency swallows key off.
+// writeErr/deleteErr inject backend failures.
 type recorderAuthz struct {
 	mu        sync.Mutex
 	tuples    map[string]struct{}
@@ -110,6 +108,8 @@ func (r *recorderAuthz) DeleteTuples(_ context.Context, ts []authz.Tuple) error 
 	}
 	return nil
 }
+
+func (r *recorderAuthz) SweepSubject(context.Context, string) (bool, error) { panic("unused") }
 
 func (r *recorderAuthz) opsSnapshot() []string {
 	r.mu.Lock()
@@ -220,7 +220,7 @@ func newIdentityHarness(t *testing.T) *identityHarness {
 // ---------------------------------------------------------------------------
 
 // TestIdentityManager_RegisterWritesViewerTuple pins the whole tuple, not just
-// its user: `viewer` on project:<LAKEKEEPER project id> (not the Datuplet one)
+// its user: `select` on project:<LAKEKEEPER project id> (not the Datuplet one)
 // for AppFGASubject(appID).
 func TestIdentityManager_RegisterWritesViewerTuple(t *testing.T) {
 	h := newIdentityHarness(t)
@@ -232,7 +232,7 @@ func TestIdentityManager_RegisterWritesViewerTuple(t *testing.T) {
 		t.Fatalf("Register: %v", err)
 	}
 
-	want := "Write:" + apps.AppFGASubject(appID) + "|" + authz.RelationViewer +
+	want := "Write:" + apps.AppFGASubject(appID) + "|" + authz.RelationSelect +
 		"|" + authz.ProjectObject(testLakekeeperPID).String()
 	ops := h.authz.opsSnapshot()
 	if len(ops) != 1 || ops[0] != want {
@@ -258,7 +258,7 @@ func TestIdentityManager_RegisterWritesViewerTuple(t *testing.T) {
 		"project_id":            projectID,
 		"lakekeeper_project_id": testLakekeeperPID,
 		"fga_subject":           apps.AppFGASubject(appID),
-		"relation":              authz.RelationViewer,
+		"relation":              authz.RelationSelect,
 	} {
 		if got, _ := rec[k].(string); got != want {
 			t.Errorf("audit %s = %q, want %q", k, got, want)
@@ -266,12 +266,8 @@ func TestIdentityManager_RegisterWritesViewerTuple(t *testing.T) {
 	}
 }
 
-// TestIdentityManager_RegisterUnregisterBackendErrors: OpenFGA errors on a
-// strict duplicate tuple (a retried create, or a second upload after a
-// half-failed registration) and on deleting a tuple that is already gone (a
-// retried delete, which would otherwise leave the app rows undeletable) —
-// both must be swallowed. Any other FGA failure must propagate (the caller
-// answers 503, and the delete route MUST keep the rows).
+// TestIdentityManager_RegisterUnregisterBackendErrors: an FGA failure must
+// propagate (the caller answers 503, and the delete route MUST keep the rows).
 func TestIdentityManager_RegisterUnregisterBackendErrors(t *testing.T) {
 	tests := []struct {
 		name        string
@@ -281,19 +277,10 @@ func TestIdentityManager_RegisterUnregisterBackendErrors(t *testing.T) {
 		wantContain string // the error must wrap this backend cause
 	}{
 		{
-			name:       "register tolerates already-existing tuple",
-			backendErr: "rpc error: cannot write a tuple which already exists: user: 'user:oidc~app-x'",
-		},
-		{
 			name:        "register propagates backend error",
 			backendErr:  "openfga: connection refused",
 			wantErr:     true,
 			wantContain: "connection refused",
-		},
-		{
-			name:       "unregister tolerates missing tuple",
-			unregister: true,
-			backendErr: "rpc error: cannot delete a tuple which does not exist: user: 'user:oidc~app-x'",
 		},
 		{
 			name:       "unregister propagates backend error",
@@ -342,19 +329,19 @@ func TestIdentityManager_UnregisterDeletesViewerTuple(t *testing.T) {
 	}
 
 	ops := h.authz.opsSnapshot()
-	wantDelete := "Delete:" + apps.AppFGASubject(appID) + "|" + authz.RelationViewer +
+	wantDelete := "Delete:" + apps.AppFGASubject(appID) + "|" + authz.RelationSelect +
 		"|" + authz.ProjectObject(testLakekeeperPID).String()
 	if len(ops) != 2 || ops[1] != wantDelete {
 		t.Fatalf("FGA ops = %v, want the write then exactly [%s]", ops, wantDelete)
 	}
 	// The tuple really is gone: a Check for the app's FGA subject now denies.
-	allowed, err := h.authz.Check(ctx, apps.AppFGASubject(appID), authz.RelationViewer,
+	allowed, err := h.authz.Check(ctx, apps.AppFGASubject(appID), authz.RelationSelect,
 		authz.ProjectObject(testLakekeeperPID))
 	if err != nil {
 		t.Fatalf("Check: %v", err)
 	}
 	if allowed {
-		t.Error("the app identity still has `viewer` after Unregister")
+		t.Error("the app identity still has `select` after Unregister")
 	}
 
 	rec := cap.findAction(t, "app_identity_deleted")
@@ -397,7 +384,7 @@ func TestIdentityManager_MintSubjectIsAppJWTSubject(t *testing.T) {
 // TestIdentityManager_MintSubjectNormalisesToTupleUser is the load-bearing
 // both-halves assertion: run the minted JWT `sub` through the same
 // normalisation lakekeeper applies (`user:oidc~<sub>`) and it must land
-// EXACTLY on the FGA user string Register wrote the `viewer` tuple for.
+// EXACTLY on the FGA user string Register wrote the `select` tuple for.
 // If either helper is misused, this fails.
 func TestIdentityManager_MintSubjectNormalisesToTupleUser(t *testing.T) {
 	h := newIdentityHarness(t)
@@ -424,7 +411,7 @@ func TestIdentityManager_MintSubjectNormalisesToTupleUser(t *testing.T) {
 	}
 	// The authorization check that results must be allowed by the tuple
 	// Register wrote — i.e. the mint and the tuple agree end to end.
-	allowed, err := h.authz.Check(ctx, normalised, authz.RelationViewer,
+	allowed, err := h.authz.Check(ctx, normalised, authz.RelationSelect,
 		authz.ProjectObject(testLakekeeperPID))
 	if err != nil {
 		t.Fatalf("Check: %v", err)

@@ -24,10 +24,10 @@ Each line is a bug class that has shipped or nearly shipped here.
   added to the ingress/egress rules. This crashlooped pipeline-observer
   and left runs stuck Pending; e2e on OrbStack is the only thing that
   catches it.
-- **FGA model** (`charts/datuplet-app/files/fga/`): `fgaModel.version`
-  bumped in one chart but not `platform.fgaModelVersion` in
-  `datuplet-lakekeeper` (`scripts/verify-versions.sh` catches it in CI),
-  or a version that differs from the pinned Lakekeeper's active one.
+- **Authorization** (`pkg/pipelineapi/authz/`, `charts/datuplet-lakekeeper/`):
+  a new relation missing from `authz.RequiredRelations`; a grant path without
+  `RevokeSubject` cleanup; a grant wider than the warehouse; a Lakekeeper image
+  bump without checking `fgaModel.version`.
 - **e2e** (`tests/e2e/`): a scenario that SKIPs instead of failing. The
   suite once went fake-green for weeks because the `duckdb` CLI was
   missing on the runner. A green e2e with zero assertions is red.
@@ -83,7 +83,7 @@ The tier follows the paths touched, not the author.
 |------|-------|--------------|
 | **Low** | `docs/`, `examples/`, `README.md`, `CHANGELOG.md`, UI copy, an additive chart value that defaults off | Green PR CI. |
 | **Medium** | Everything else | Green PR CI, one local `/code-review` pass, Codex review, maintainer reads the diff. |
-| **High** | Any path in [`.github/CODEOWNERS`](.github/CODEOWNERS), plus `pkg/k8s/api/v1/`, `charts/*/crds/`, `charts/datuplet-app/files/fga/`, NetworkPolicy templates | Medium, plus `/code-review max`, `/security-review` for auth and token paths, `make lint`, and `make e2e-k8s` on OrbStack. |
+| **High** | Any path in [`.github/CODEOWNERS`](.github/CODEOWNERS), plus `pkg/k8s/api/v1/`, `charts/*/crds/`, `pkg/pipelineapi/authz/`, `charts/datuplet-lakekeeper/`, NetworkPolicy templates | Medium, plus `/code-review max`, `/security-review` for auth and token paths, `make lint`, and `make e2e-k8s` on OrbStack. |
 
 A PR that mixes tiers is reviewed at the highest one. Split it if that
 is disproportionate.

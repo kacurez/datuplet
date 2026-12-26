@@ -77,7 +77,12 @@ jobs:
           # Pulled from Google's Docker Hub mirror: public.ecr.aws anonymous pulls
           # hit "toomanyrequests: Data limit exceeded" on shared GitHub runner IPs
           # (2026-10-28, two of three runs), and docker.io is rate-limited the same way.
-          docker pull mirror.gcr.io/library/nginx:1.27-alpine
+          # Rebuilt as a local single-platform image: with Docker's containerd
+          # image store a pulled multi-platform image keeps its full index, and
+          # `kind load` then fails on the platforms that were never fetched
+          # ("ctr: content digest ... not found").
+          echo "FROM mirror.gcr.io/library/nginx:1.27-alpine" \
+            | docker build --provenance=false -t mirror.gcr.io/library/nginx:1.27-alpine -
           for img in \
             datuplet/pipeline-api:latest \
             datuplet/pipeline-observer:latest \

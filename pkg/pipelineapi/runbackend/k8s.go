@@ -17,6 +17,7 @@ import (
 	"github.com/datuplet/datuplet/pkg/pipeline/config"
 	"github.com/datuplet/datuplet/pkg/pipelineapi/authz"
 	pkg8s "github.com/datuplet/datuplet/pkg/pipelineapi/k8s"
+	"github.com/datuplet/datuplet/pkg/pipelineapi/lakekeeper"
 	"github.com/datuplet/datuplet/pkg/pipelineapi/store"
 	"github.com/datuplet/datuplet/pkg/pipelineapi/tokens"
 )
@@ -147,7 +148,7 @@ type K8sOpts struct {
 	//
 	// nil soft-degrades: TriggerRun mints with an empty warehouse claim.
 	// DG and TableCommit fail closed on an empty claim.
-	WarehouseResolver func(ctx context.Context, lakekeeperProjectID string) (string, error)
+	WarehouseResolver func(ctx context.Context, lakekeeperProjectID string) (lakekeeper.Warehouse, error)
 }
 
 // K8sBackend owns the cluster-mode lifecycle: Namespace + Pipeline CRD
@@ -162,7 +163,7 @@ type K8sBackend struct {
 	audience          string
 	db                *pgxpool.Pool
 	authzr            authz.Authorizer
-	warehouseResolver func(ctx context.Context, lakekeeperProjectID string) (string, error)
+	warehouseResolver func(ctx context.Context, lakekeeperProjectID string) (lakekeeper.Warehouse, error)
 }
 
 // NewK8sBackend constructs a K8sBackend from opts. A zero Audience falls
@@ -200,7 +201,7 @@ func NewK8sBackend(opts K8sOpts) *K8sBackend {
 //   - 2 then crash: FGA tuples exist + row committed=false → reaper deletes both at age >30 min.
 //   - 3 then crash: everything live, just committed=false → reaper LEAVES IT ALONE (Case 2 — non-terminal run).
 //     The committed flag is never flipped by the reaper; the run completes through the
-//     normal informer path and CompleteRun deletes the breadcrumb. The committed=true
+//     normal informer path and the reaper deletes the breadcrumb. The committed=true
 //     UPDATE in step 4 is best-effort observability, not a correctness gate.
 //
 // Plus the existing flow:
@@ -233,12 +234,12 @@ func (b *K8sBackend) TriggerRun(ctx context.Context, req TriggerRequest) (Trigge
 		lakekeeperProjectID = proj.LakekeeperProjectID
 	}
 
-	// Resolve the warehouse for this project. The lakekeeperProjectID
+	// Resolve the warehouse for this project unless the caller did. The lakekeeperProjectID
 	// comes from the same project row read above — single read scope
 	// avoids a TOCTOU window on concurrent warehouse reassignment.
 	// Nil resolver soft-degrades to an empty warehouse claim.
-	var warehouse string
-	if b.warehouseResolver != nil {
+	warehouse := req.Warehouse
+	if warehouse.Name == "" && b.warehouseResolver != nil {
 		wh, werr := b.warehouseResolver(ctx, lakekeeperProjectID)
 		if werr != nil {
 			return TriggerResponse{}, fmt.Errorf("resolve warehouse: %w", werr)
@@ -246,9 +247,10 @@ func (b *K8sBackend) TriggerRun(ctx context.Context, req TriggerRequest) (Trigge
 		warehouse = wh
 	}
 
-	// Derive FGA tuples for the synthetic run user. One project-level
-	// grant; the lakekeeper FGA model chains it to namespaces + tables.
-	tuplesToWrite := buildRunTuples(syntheticSub, lakekeeperProjectID, req.Doc)
+	tuplesToWrite, err := RunTuples(syntheticSub, lakekeeperProjectID, warehouse, req.Doc)
+	if err != nil {
+		return TriggerResponse{}, err
+	}
 
 	// --- Step 1: run_tuples row (intent recorded). ---
 	if b.db != nil && len(tuplesToWrite) > 0 {
@@ -260,12 +262,8 @@ func (b *K8sBackend) TriggerRun(ctx context.Context, req TriggerRequest) (Trigge
 	// --- Step 2: WriteTuples to FGA. ---
 	if b.authzr != nil && len(tuplesToWrite) > 0 {
 		if err := b.authzr.WriteTuples(ctx, tuplesToWrite); err != nil {
-			// Best-effort cleanup of the recovery row so a retry isn't
-			// blocked by a primary-key conflict. Detached ctx so a client
-			// disconnect doesn't strand the row.
-			cleanupCtx, cancelCleanup := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-			_ = store.DeleteRunTuples(cleanupCtx, b.db, runID)
-			cancelCleanup()
+			// The run_tuples row stays: a timed-out write may still have
+			// landed, and the reaper needs the row to delete it.
 			return TriggerResponse{}, fmt.Errorf("write FGA tuples: %w", err)
 		}
 	}
@@ -277,8 +275,8 @@ func (b *K8sBackend) TriggerRun(ctx context.Context, req TriggerRequest) (Trigge
 		PipelineID:  req.PipelineID,
 		TriggeredBy: req.UserID,
 	}); err != nil {
-		// FGA tuples + run_tuples row remain; the reaper will sweep
-		// them on the committed=false predicate.
+		// FGA tuples + run_tuples row remain; the reaper sweeps them as an
+		// orphan (no runs row, older than 30 min).
 		return TriggerResponse{}, fmt.Errorf("insert run: %w", err)
 	}
 
@@ -292,7 +290,7 @@ func (b *K8sBackend) TriggerRun(ctx context.Context, req TriggerRequest) (Trigge
 		RunID:        runID.String(),
 		ProjectID:    lakekeeperProjectID,
 		PipelineName: req.PipelineName,
-		Warehouse:    warehouse,
+		Warehouse:    warehouse.Name,
 		Audience:     b.audience,
 		Lifetime:     RunTokenLifetime,
 	})
@@ -316,9 +314,9 @@ func (b *K8sBackend) TriggerRun(ctx context.Context, req TriggerRequest) (Trigge
 	// --- Step 4: mark run_tuples committed. ---
 	if b.db != nil && len(tuplesToWrite) > 0 {
 		if err := store.MarkRunTuplesCommitted(ctx, b.db, runID); err != nil {
-			// Non-fatal — the reaper's self-heal observes the live runs row
-			// and bumps committed=true on its sweep. Log and proceed.
-			log.Printf("pipeline-api: mark run_tuples committed (run=%s): %v (non-fatal — reaper self-heals)", runID, err)
+			// Non-fatal: nothing reads the flag for cleanup, and the reaper
+			// sweeps the row once the run is terminal. It never sets committed.
+			log.Printf("pipeline-api: mark run_tuples committed (run=%s): %v (non-fatal)", runID, err)
 		}
 	}
 
@@ -330,7 +328,7 @@ func (b *K8sBackend) TriggerRun(ctx context.Context, req TriggerRequest) (Trigge
 // renewal window. Operation ordering on cancel:
 //
 //  1. Pre-checks (run exists, project match).
-//  2. authzr.DeleteTuples for the run's FGA tuples + DELETE run_tuples row.
+//  2. authz.RevokeSubject: every FGA tuple the run holds; marks run_tuples swept.
 //     This is the AUTHORITATIVE step: DG/TC's next lakekeeper RPC fails
 //     with PermissionDenied within ~5s (the STS-credential renewal cycle).
 //     Errors here log and continue — the reaper picks up stragglers.
@@ -356,11 +354,8 @@ func (b *K8sBackend) CancelRun(ctx context.Context, req CancelRequest) error {
 	alreadyTerminal := terminalPhases[run.Phase]
 
 	// --- Step 2: FGA tuple delete FIRST. ---
-	// We do this even when the runs row is "already terminal" — the
-	// reaper-saves-us metric counts terminal-phase rows whose FGA
-	// tuples didn't get cleaned up by the primary path. Repeating the
-	// cleanup here is idempotent (no-op via isMissingTupleErr inside
-	// authz.DeleteProjectTuples / cleanupRunTuples).
+	// We do this even when the runs row is "already terminal": the
+	// cleanup is idempotent.
 	{
 		bgCtx, bgCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		b.cleanupRunTuples(bgCtx, req.RunID)
@@ -406,21 +401,11 @@ func (b *K8sBackend) CancelRun(ctx context.Context, req CancelRequest) error {
 	return nil
 }
 
-// CompleteRun is invoked when a run reaches a terminal phase via the
-// normal informer path (Succeeded / Failed / Expired). Drops the run's
-// FGA tuples + the run_tuples row; failure logs and continues.
-// CompleteRun is idempotent.
-func (b *K8sBackend) CompleteRun(ctx context.Context, runID uuid.UUID) {
-	bgCtx, bgCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	defer bgCancel()
-	b.cleanupRunTuples(bgCtx, runID)
-}
-
-// cleanupRunTuples reads the run_tuples recovery row, asks FGA to delete
-// the recorded tuples, and drops the row. Best-effort: any failure logs
-// and continues (the reaper sweeps stragglers on its own schedule).
+// cleanupRunTuples revokes every FGA tuple the run holds and marks its
+// run_tuples row swept. Best-effort: on failure the row stays unswept and the
+// reaper retries; the reaper also does the final sweep and drops the row.
 func (b *K8sBackend) cleanupRunTuples(ctx context.Context, runID uuid.UUID) {
-	if b.db == nil {
+	if b.db == nil || b.authzr == nil {
 		return
 	}
 	rec, err := store.GetRunTuples(ctx, b.db, runID)
@@ -431,16 +416,12 @@ func (b *K8sBackend) cleanupRunTuples(ctx context.Context, runID uuid.UUID) {
 	if rec == nil {
 		return
 	}
-	if b.authzr != nil && len(rec.Tuples) > 0 {
-		if err := b.authzr.DeleteTuples(ctx, rec.Tuples); err != nil {
-			log.Printf("pipeline-api: cleanup FGA delete (run=%s): %v (non-fatal — reaper retries)", runID, err)
-			// Don't drop the row when the delete failed — the reaper's
-			// next sweep will retry.
-			return
-		}
+	if err := authz.RevokeSubject(ctx, b.authzr, authz.UserObject(runID.String()).String(), rec.Tuples); err != nil {
+		log.Printf("pipeline-api: cleanup FGA tuples (run=%s): %v (non-fatal — reaper retries)", runID, err)
+		return
 	}
-	if err := store.DeleteRunTuples(ctx, b.db, runID); err != nil {
-		log.Printf("pipeline-api: cleanup DELETE run_tuples (run=%s): %v", runID, err)
+	if err := store.MarkRunTuplesSwept(ctx, b.db, runID); err != nil {
+		log.Printf("pipeline-api: cleanup (run=%s): %v (non-fatal — reaper retries)", runID, err)
 	}
 }
 
@@ -470,46 +451,30 @@ func (b *K8sBackend) annotateRunPodsCancelled(ctx context.Context, namespace, ru
 	}
 }
 
-// buildRunTuples derives the FGA tuples for the synthetic run user. One
-// project-level grant; lakekeeper's FGA model chains it through
-// warehouse → namespace → table.
+// RunTuples derives the FGA grants of a run identity (a pipeline run or a
+// preview) on its warehouse; Lakekeeper's model passes them down to namespaces
+// and tables. A doc with outputs gets create and write (write implies reads),
+// a read-only one gets select.
 //
-// `editor` for any pipeline that writes; `viewer` for read-only. Both
-// relations are Datuplet extensions on lakekeeper's `project` type; see
-// pkg/pipelineapi/authz/fga_model.fga.
+// It returns no tuples when the project has no lakekeeper project yet or the
+// doc declares neither inputs nor outputs, and an error when a grant is needed
+// but the warehouse id is unknown.
 //
-// Asymmetry — leaf write, canonical check: we WRITE the leaf relation
-// (`editor` / `viewer`), but pipeline-api handlers and lakekeeper CHECK
-// canonical relations (`data_admin` / `describe_effective`) that resolve UPWARD
-// through the FGA model union (`data_admin: ... or editor`). The leaf
-// shape keeps tuples auditable as Datuplet roles; the upward resolution
-// is what lets a Datuplet `editor` grant satisfy lakekeeper's
-// `can_list_warehouses → can_get_metadata → describe_effective → data_admin`
-// chain on tables. Inverting either side breaks Bug C all over again.
-//
-// Returns nil when the lakekeeper project ID is empty (project not yet
-// provisioned in lakekeeper — soft-degrade) or when the pipeline has no
-// declared inputs/outputs.
-//
-// The synthetic user identity is `user:oidc~<run-uuid>` — produced by
-// authz.UserObject from the run UUID. The same identity is what
-// lakekeeper sees in the JWT's `sub` claim (MintRunToken sets
-// `sub: user:oidc~<run-uuid>`).
-func buildRunTuples(runUUID, lakekeeperProjectID string, parsed *config.Pipeline) []authz.Tuple {
+// The identity is `user:oidc~<run-uuid>`, which is what lakekeeper derives from
+// the run token's `sub` claim.
+func RunTuples(runUUID, lakekeeperProjectID string, warehouse lakekeeper.Warehouse, parsed *config.Pipeline) ([]authz.Tuple, error) {
 	if lakekeeperProjectID == "" {
-		return nil
+		return nil, nil
 	}
 	intent := tokens.PipelineIntentFromPipeline(parsed)
 	if !intent.HasReads && !intent.HasWrites {
-		return nil
+		return nil, nil
 	}
-	relation := authz.RelationViewer
+	if warehouse.ID == "" {
+		return nil, fmt.Errorf("no warehouse id for lakekeeper project %s: cannot grant run access", lakekeeperProjectID)
+	}
 	if intent.HasWrites {
-		relation = authz.RelationEditor
+		return authz.WarehouseTuples(runUUID, warehouse.ID, authz.RelationCreate, authz.RelationWrite), nil
 	}
-	return []authz.Tuple{{
-		User:     authz.UserObject(runUUID).String(),
-		Relation: relation,
-		Object:   authz.ProjectObject(lakekeeperProjectID),
-	}}
+	return authz.WarehouseTuples(runUUID, warehouse.ID, authz.RelationSelect), nil
 }

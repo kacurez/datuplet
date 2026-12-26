@@ -5,11 +5,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -24,6 +26,7 @@ import (
 	"github.com/datuplet/datuplet/pkg/pipelineapi/auth"
 	"github.com/datuplet/datuplet/pkg/pipelineapi/authz/authztest"
 	pipelineapidb "github.com/datuplet/datuplet/pkg/pipelineapi/db"
+	"github.com/datuplet/datuplet/pkg/pipelineapi/lakekeeper"
 	"github.com/datuplet/datuplet/pkg/pipelineapi/projectgate"
 	"github.com/datuplet/datuplet/pkg/pipelineapi/runbackend"
 	"github.com/datuplet/datuplet/pkg/pipelineapi/store"
@@ -54,8 +57,9 @@ type fakeRunBackend struct {
 	entered chan struct{}
 	release chan struct{}
 
-	mu  sync.Mutex
-	err error
+	mu   sync.Mutex
+	err  error
+	last runbackend.TriggerRequest
 }
 
 func (f *fakeRunBackend) setErr(err error) { f.mu.Lock(); f.err = err; f.mu.Unlock() }
@@ -71,6 +75,7 @@ func (f *fakeRunBackend) TriggerRun(ctx context.Context, req runbackend.TriggerR
 		<-f.release
 	}
 	f.mu.Lock()
+	f.last = req
 	err := f.err
 	f.mu.Unlock()
 	if err != nil {
@@ -105,10 +110,11 @@ func compactorRegistry(t *testing.T) validate.StaticRegistry {
 
 // newFakeLakekeeper serves just enough of the REST catalog for a LoadTable
 // of raw.events; every other table is a NoSuchTable 404.
-func newFakeLakekeeper(t *testing.T) string {
+func newFakeLakekeeper(t *testing.T, warehouse *atomic.Value) string {
 	t.Helper()
 	mux := http.NewServeMux()
-	mux.HandleFunc("/v1/config", func(w http.ResponseWriter, _ *http.Request) {
+	mux.HandleFunc("/v1/config", func(w http.ResponseWriter, r *http.Request) {
+		warehouse.Store(r.URL.Query().Get("warehouse"))
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"defaults":{},"overrides":{}}`))
 	})
@@ -131,6 +137,9 @@ type compactEnv struct {
 	pool      *pgxpool.Pool
 	backend   *fakeRunBackend
 	projectID uuid.UUID
+	resolves  atomic.Int32
+	// catalogWarehouse is the warehouse the table was validated against.
+	catalogWarehouse atomic.Value
 }
 
 type compactEnvOpts struct {
@@ -189,13 +198,16 @@ func newCompactEnv(t *testing.T, o compactEnvOpts) *compactEnv {
 	}
 	h := &HTTPHandlers{
 		Svc: &Service{
-			LakekeeperURL: newFakeLakekeeper(t),
+			LakekeeperURL: newFakeLakekeeper(t, &env.catalogWarehouse),
 			Minter:        func(context.Context) (tokens.ImpersonationToken, error) { return "tok", nil },
 		},
 		Gate: &projectgate.Gate{
 			LakekeeperProjectIDFor: func(context.Context, uuid.UUID) (string, error) { return fixtureLakekeeperProjectID, nil },
 			Authorizer:             o.authzr,
-			WarehouseFor:           func(context.Context, string) (string, error) { return "datuplet", nil },
+			WarehouseFor: func(context.Context, string) (lakekeeper.Warehouse, error) {
+				n := env.resolves.Add(1)
+				return lakekeeper.Warehouse{Name: fmt.Sprintf("wh-%d", n), ID: fmt.Sprintf("wh-%d-id", n)}, nil
+			},
 		},
 		Registry: reg,
 		Runs:     env.backend,
@@ -324,6 +336,22 @@ func TestCompactTable_Handler(t *testing.T) {
 			t.Errorf("stored target_file_size_mb = %v, want 64", got)
 		}
 	})
+}
+
+func TestCompactTable_ResolvesWarehouseOnce(t *testing.T) {
+	env := newCompactEnv(t, compactEnvOpts{db: true})
+	if r := env.compact(t, "raw", "events", ""); r.status != http.StatusAccepted {
+		t.Fatalf("status = %d %v, want 202", r.status, r.body)
+	}
+	if n := env.resolves.Load(); n != 1 {
+		t.Errorf("warehouse resolved %d times, want 1", n)
+	}
+	if got, want := env.catalogWarehouse.Load(), "wh-1"; got != want {
+		t.Errorf("table validated against %v, want %s", got, want)
+	}
+	if got, want := env.backend.last.Warehouse, (lakekeeper.Warehouse{Name: "wh-1", ID: "wh-1-id"}); got != want {
+		t.Errorf("triggered with %+v, want %+v", got, want)
+	}
 }
 
 func TestCompactTable_ReusesPipeline(t *testing.T) {

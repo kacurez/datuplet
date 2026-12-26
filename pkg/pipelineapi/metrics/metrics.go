@@ -67,13 +67,11 @@ var (
 	})
 
 	// ReaperRunTuplesTerminalWithTuplesTotal counts terminal-phase runs
-	// the reaper found still carrying live FGA tuples — a state that
-	// should never persist, since the primary cancel/complete path
-	// always DeleteTuples first. Non-zero means "reaper saved us":
-	// alert and investigate the cancel/complete path.
+	// whose tuples the reaper was the first to sweep: every normal
+	// completion, plus cancels whose own sweep failed.
 	ReaperRunTuplesTerminalWithTuplesTotal = promauto.NewCounter(prometheus.CounterOpts{
 		Name: "pipelineapi_reaper_run_tuples_terminal_with_tuples_total",
-		Help: "Terminal-phase runs the reaper found still carrying FGA tuples (should always be 0).",
+		Help: "Terminal-phase runs whose FGA tuples were first swept by the reaper.",
 	})
 
 	// ObserverLagSeconds reports the elapsed time since the

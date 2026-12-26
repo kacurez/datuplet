@@ -47,9 +47,8 @@ Test gates — `go test ./...` must stay green on a bare machine:
   unless `TEST_DATABASE_URL` points at a Postgres, e.g.
   `postgres://postgres:test@localhost:55432/test?sslmode=disable`.
 - `//go:build integration` tests need Docker (testcontainers). CI runs
-  `go test -tags=integration ./pkg/datagateway/goplane/... ./pkg/datupleticeio/...`
-  (Postgres + Lakekeeper + silo fixtures, fake-gcs-server). `pkg/pipelineapi/authz` has an OpenFGA test under the
-  same tag that CI does not run.
+  `go test -tags=integration ./pkg/datagateway/goplane/... ./pkg/datupleticeio/... ./pkg/pipelineapi/authz/... ./pkg/pipelineapi/preview/...`
+  (Postgres + Lakekeeper + silo fixtures, fake-gcs-server, OpenFGA).
 - The e2e suite (`tests/e2e/`, its own module) gates on `E2E_K8S=1`; without
   it every scenario SKIPs. `E2E_REQUIRE=1` turns a bootstrap failure into a
   hard fail. Assertions shell out to the `duckdb` CLI — a missing binary once
@@ -83,7 +82,7 @@ OrbStack dev loop (namespace `datuplet`; `K8S_NS=datuplet-e2e` retargets):
 `.github/workflows/pr.yml` runs on every PR and push to `main`:
 
 1. `go vet ./...`, `go test -count=1 ./...`, then the `integration`-tagged
-   goplane/datupleticeio tests.
+   goplane/datupleticeio/authz/preview tests.
 2. `helm dependency build` + `helm lint` + `helm template`, once per chart.
 3. `scripts/verify-versions.sh` — chart versions and component tag in sync.
 4. `make sync-component-schemas` + `git diff --exit-code` on the chart copies.
@@ -92,10 +91,8 @@ OrbStack dev loop (namespace `datuplet`; `K8S_NS=datuplet-e2e` retargets):
    and `components/sql-transform` (warmed lockdown probes skip in CI).
 
 Not in PR CI, so run them yourself before a PR: `deadcode` and the chart
-golden-render diff (both only in `make lint`), and the OpenFGA integration
-test. The e2e suite runs in `e2e.yml` on the same triggers;
-`fga-version-check.yml` fires only on FGA model/values changes;
-`release*.yml` is maintainer territory.
+golden-render diff (both only in `make lint`). The e2e suite runs in `e2e.yml`
+on the same triggers; `release*.yml` is maintainer territory.
 
 ## Working style
 
@@ -151,9 +148,8 @@ test. The e2e suite runs in `e2e.yml` on the same triggers;
   [docs/pipeline-api.md](docs/pipeline-api.md),
   [docs/auth-flow.md](docs/auth-flow.md),
   [docs/warehouse-setup.md](docs/warehouse-setup.md).
-- Upgrade discipline: [docs/postgres-migrations.md](docs/postgres-migrations.md),
-  [docs/fga-model-upgrades.md](docs/fga-model-upgrades.md).
-- Dependency bumps: [docs/dependency-upgrades.md](docs/dependency-upgrades.md).
+- Upgrade discipline: [docs/postgres-migrations.md](docs/postgres-migrations.md).
+- Dependency bumps, Lakekeeper upgrades included: [docs/dependency-upgrades.md](docs/dependency-upgrades.md).
 - Honesty list: [docs/known-limitations.md](docs/known-limitations.md).
 - Operating + debugging: [docs/agent-quickstart.md](docs/agent-quickstart.md)
   (the CLI agent loop, written for scripts and agents),
@@ -236,12 +232,14 @@ These are conventions a new contributor wouldn't infer from the code:
 - **Per-run JWT**: pipeline-api mints **one RS256 JWT per run** via
   `tokens.MintRunToken`. Audience is `datuplet-catalog` (lakekeeper). The
   K8s run-token Secret carries a single `token` key.
-- **Cancellation is OpenFGA tuple deletion** (not a denylist). Reaper
-  sweeps stragglers. Cancel deletes FGA tuples first so the blast radius
-  is ≤15 s (the STS-credential renewal cadence). The pipeline-api cancel
-  path also patches `datuplet.io/cancel=true` on every component pod;
-  the Data Gateway watches the downward-API annotation file and exits
-  cleanly.
+- **Cancellation is OpenFGA tuple deletion** (not a denylist). Cancel revokes
+  the run's recorded grants and sweeps every tuple it holds first
+  (`authz.RevokeSubject`) so the blast radius is ≤15 s (the STS-credential
+  renewal cadence). The reaper is the completion path and does the final sweep
+  once pods are gone plus a 2 min grace; only then is the `run_tuples` row
+  dropped. The pipeline-api cancel path also patches `datuplet.io/cancel=true`
+  on every component pod; the Data Gateway watches the downward-API annotation
+  file and exits cleanly.
 - **Browser UI** lives at `ui/product/` (vanilla ES modules, no build step).
   Pipeline-api serves it at `/ui/*` when `PIPELINE_API_UI_DIR` is set; the
   K8s Deployment sets this to `/app/ui/product`. On 401 the fetch wrapper
@@ -279,11 +277,13 @@ These are conventions a new contributor wouldn't infer from the code:
 - **Storage UI security**: strict identifier validation,
   canonical-containment check, symlink rejection, no SQL surface, ≤100
   rows / 1 MiB preview cap. Exact regex in `pkg/pipelineapi/storage/`.
-- **Fine-grained authz via OpenFGA**: synthetic run identities are
-  `user:oidc~<run-uuid>`; trigger writes
-  `(user:oidc~<run-uuid>, editor, project:<lakekeeper-project-id>)`. Each
-  run gets one RS256 JWT (`aud=datuplet-catalog`, 24h). Interactive
-  storage browse uses 60-second impersonation JWTs
+- **Fine-grained authz via OpenFGA**: people roles admin/editor/viewer are
+  `project_admin`/`data_admin`/`select` on the project; a member holds
+  `data_admin`, `select` or `security_admin`. Synthetic run identities are
+  `user:oidc~<run-uuid>`; trigger grants `create` + `write` (read-only:
+  `select`) on the run's warehouse, previews the same, apps get `select` on the
+  project. Each run gets one RS256 JWT (`aud=datuplet-catalog`, 24h).
+  Interactive storage browse uses 60-second impersonation JWTs
   (`tokens.MintImpersonation`).
 - **JWT-driven warehouse routing**: Data Gateway sidecars validate the
   mounted run-token JWT against pipeline-api's JWKS at boot. The validator checks signature (RS256 only), `iss=datuplet-api`,
@@ -317,16 +317,13 @@ These are conventions a new contributor wouldn't infer from the code:
   user SQL as `read_parquet` views (bounded RAM; a one-shot stream cannot be
   scanned twice). Outputs run `COPY <name> TO '<staged>.parquet'` and stream
   the file back via the SDK.
-- **FGA model versioning**: `fgaModel.version` in
-  `datuplet-app/values.yaml` and `platform.fgaModelVersion` in
-  `datuplet-lakekeeper/values.yaml` must both equal the pinned Lakekeeper's
-  active model version (4.13 for v0.14.2) — Lakekeeper has no setting that
-  selects a model, it looks up the pin of its hard-coded version. A
-  Lakekeeper bump means a model re-fork (`docs/fga-model-upgrades.md`) and a
-  fresh install; any other DSL change stays at the same version and is
-  fresh-install only (no upgrade or tuple-rewrite path). CI checks
-  cross-chart equality (`scripts/verify-versions.sh`); `fga-version-check.yml`
-  still demands a version bump on DSL changes, which conflicts with that rule.
+- **Authorization model is Lakekeeper's**: Datuplet ships and uploads none;
+  `lakekeeper migrate` installs it (4.15 for v0.15.3). `fgaModel.version` in
+  `datuplet-app/values.yaml` names the version the release is tested with.
+  Relation names live in `pkg/pipelineapi/authz/types.go`, and any new one
+  must be added to `authz.RequiredRelations`. pipeline-api starts without the
+  model, answers 503 on authorized routes until it resolves it
+  (`GET /healthz/authz`), and never crashes on a wrong version.
 - **`pg-lakekeeper` + `pg-lakekeeper-pw` Secrets** are created in the
   `infra` chart's keygen Job and consumed cross-phase by the `lakekeeper`
   chart's lakekeeper Deployment.

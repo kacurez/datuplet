@@ -243,8 +243,8 @@ func provision(ctx context.Context, t *testing.T) *fixture {
 		fmt.Sprintf("LAKEKEEPER__LISTEN_PORT=%d", f.lkPort),
 		fmt.Sprintf("LAKEKEEPER__METRICS_PORT=%d", freePort(t)),
 	}
-	runOneShot(ctx, t, "dq-it-lk-migrate", lkEnv, "quay.io/lakekeeper/catalog:v0.14.2", "migrate")
-	runDetachedEnv(t, "dq-it-lk", lkEnv, "quay.io/lakekeeper/catalog:v0.14.2", "serve")
+	runOneShot(ctx, t, "dq-it-lk-migrate", lkEnv, "quay.io/lakekeeper/catalog:v0.15.3", "migrate")
+	runDetachedEnv(t, "dq-it-lk", lkEnv, "quay.io/lakekeeper/catalog:v0.15.3", "serve")
 	waitHTTP(ctx, t, f.lakekeeperBase()+"/health")
 
 	bootstrapLakekeeper(ctx, t, f)

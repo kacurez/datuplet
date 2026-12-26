@@ -16,7 +16,7 @@ func TestAppJWTSubject(t *testing.T) {
 	}
 }
 
-// TestAppFGASubject pins the exact FGA user string the `viewer` tuple
+// TestAppFGASubject pins the exact FGA user string the `select` tuple
 // targets: "user:" + "oidc~" + the JWT subject — composed via
 // authz.UserObject, one prefix only (no double-prefixing).
 func TestAppFGASubject(t *testing.T) {

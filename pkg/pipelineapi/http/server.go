@@ -31,10 +31,13 @@ type Server struct {
 	backend      runbackend.Backend
 	resolver     auth.UserResolver
 	authzr       authz.Authorizer
-	projects     ProjectReader
-	pipelines    PipelineStore
-	runs         RunReader
-	storage      *storage.Service
+	// authzReady is closed once authzr works; nil means there is nothing to
+	// wait for. See requireAuthz.
+	authzReady <-chan struct{}
+	projects   ProjectReader
+	pipelines  PipelineStore
+	runs       RunReader
+	storage    *storage.Service
 	// projectGate is the shared project-authz + warehouse prologue (RFC 025
 	// §4.6 amendment) consumed by the storage handlers' resolveProject /
 	// resolveWarehouse — the same instance the query proxy uses. Wired via
@@ -188,6 +191,13 @@ func (s *Server) WithUserResolver(r auth.UserResolver) *Server {
 // the resolver/store wiring above.
 func (s *Server) WithAuthorizer(a authz.Authorizer) *Server {
 	s.authzr = a
+	return s
+}
+
+// WithAuthzReady makes every authorization-dependent route answer 503 until
+// ready is closed. A nil ready (authorization disabled) does not guard.
+func (s *Server) WithAuthzReady(ready <-chan struct{}) *Server {
+	s.authzReady = ready
 	return s
 }
 
@@ -375,6 +385,7 @@ func (s *Server) WithPreviews(svc *preview.Service) *Server {
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.handleHealthz)
+	mux.HandleFunc("GET /healthz/authz", s.handleHealthzAuthz)
 	mux.HandleFunc("GET /api/v1/version", s.handleVersion)
 	// /metrics is registered unconditionally — useful even in reduced
 	// (DB-less) mode. The pipeline-observer serves its own metrics on
@@ -410,15 +421,15 @@ func (s *Server) Handler() http.Handler {
 
 	if s.resolver != nil {
 		// /me is behind WithUser middleware — needs a resolver but not a DB.
-		mux.Handle("GET /api/v1/auth/me", auth.WithUser(s.resolver, http.HandlerFunc(s.handleMe)))
+		mux.Handle("GET /api/v1/auth/me", s.withUserAuthz(http.HandlerFunc(s.handleMe)))
 	}
 
 	// Project/pipeline/run handlers gate on s.authzr.
 	// Each handler does its own per-relation Check via authzr inline.
 	// The middleware just resolves the user.
 	if s.resolver != nil && s.authzr != nil && s.projects != nil {
-		mux.Handle("GET /api/v1/projects", auth.WithUser(s.resolver, http.HandlerFunc(s.handleListProjects)))
-		mux.Handle("GET /api/v1/projects/{id}", auth.WithUser(s.resolver, http.HandlerFunc(s.handleGetProject)))
+		mux.Handle("GET /api/v1/projects", s.withUserAuthz(http.HandlerFunc(s.handleListProjects)))
+		mux.Handle("GET /api/v1/projects/{id}", s.withUserAuthz(http.HandlerFunc(s.handleGetProject)))
 	}
 
 	if s.resolver != nil && s.authzr != nil && s.pipelines != nil {
@@ -427,11 +438,11 @@ func (s *Server) Handler() http.Handler {
 		// segment here can never collide with a create/update by that name.
 		// Different HTTP method (POST vs PUT) means there's no mux ambiguity
 		// either way, but the ordering documents the intent.
-		mux.Handle("POST /api/v1/projects/{pid}/pipelines/validate", auth.WithUser(s.resolver, http.HandlerFunc(s.handleValidatePipeline)))
-		mux.Handle("PUT /api/v1/projects/{pid}/pipelines/{name}", auth.WithUser(s.resolver, http.HandlerFunc(s.handlePutPipeline)))
-		mux.Handle("GET /api/v1/projects/{pid}/pipelines", auth.WithUser(s.resolver, http.HandlerFunc(s.handleListPipelines)))
-		mux.Handle("GET /api/v1/projects/{pid}/pipelines/{name}", auth.WithUser(s.resolver, http.HandlerFunc(s.handleGetPipeline)))
-		mux.Handle("DELETE /api/v1/projects/{pid}/pipelines/{name}", auth.WithUser(s.resolver, http.HandlerFunc(s.handleDeletePipeline)))
+		mux.Handle("POST /api/v1/projects/{pid}/pipelines/validate", s.withUserAuthz(http.HandlerFunc(s.handleValidatePipeline)))
+		mux.Handle("PUT /api/v1/projects/{pid}/pipelines/{name}", s.withUserAuthz(http.HandlerFunc(s.handlePutPipeline)))
+		mux.Handle("GET /api/v1/projects/{pid}/pipelines", s.withUserAuthz(http.HandlerFunc(s.handleListPipelines)))
+		mux.Handle("GET /api/v1/projects/{pid}/pipelines/{name}", s.withUserAuthz(http.HandlerFunc(s.handleGetPipeline)))
+		mux.Handle("DELETE /api/v1/projects/{pid}/pipelines/{name}", s.withUserAuthz(http.HandlerFunc(s.handleDeletePipeline)))
 	}
 
 	// User-apps author routes (RFC 028 §5.1). Same gate shape as the
@@ -445,9 +456,7 @@ func (s *Server) Handler() http.Handler {
 			Authz:    s.authzr,
 			Projects: appsProjectLookup{projects: s.projects},
 		}
-		appHandlers.Register(mux, func(next http.Handler) http.Handler {
-			return auth.WithUser(s.resolver, next)
-		})
+		appHandlers.Register(mux, s.withUserAuthz)
 	}
 
 	// User-apps internal API (RFC 028 §5.2) — the six worker-facing routes
@@ -468,42 +477,42 @@ func (s *Server) Handler() http.Handler {
 			Resolver: s.resolver,
 			Token:    s.appsInternalToken,
 		}
-		internalHandlers.RegisterInternal(mux)
+		internalHandlers.RegisterInternal(mux, s.requireAuthz)
 	}
 
 	// Project-secrets handlers gate on s.secretsK8s in addition to the
 	// standard resolver/authzr/projects trio — mirrors the pipeline routes'
 	// gate shape above.
 	if s.resolver != nil && s.authzr != nil && s.projects != nil && s.secretsK8s != nil {
-		mux.Handle("GET /api/v1/projects/{pid}/secrets", auth.WithUser(s.resolver, http.HandlerFunc(s.handleListSecrets)))
-		mux.Handle("PUT /api/v1/projects/{pid}/secrets/{key}", auth.WithUser(s.resolver, http.HandlerFunc(s.handlePutSecret)))
-		mux.Handle("DELETE /api/v1/projects/{pid}/secrets/{key}", auth.WithUser(s.resolver, http.HandlerFunc(s.handleDeleteSecret)))
+		mux.Handle("GET /api/v1/projects/{pid}/secrets", s.withUserAuthz(http.HandlerFunc(s.handleListSecrets)))
+		mux.Handle("PUT /api/v1/projects/{pid}/secrets/{key}", s.withUserAuthz(http.HandlerFunc(s.handlePutSecret)))
+		mux.Handle("DELETE /api/v1/projects/{pid}/secrets/{key}", s.withUserAuthz(http.HandlerFunc(s.handleDeleteSecret)))
 	}
 
 	if s.resolver != nil && s.authzr != nil && s.runs != nil {
 		mux.Handle("GET /api/v1/projects/{pid}/runs",
-			auth.WithUser(s.resolver, http.HandlerFunc(s.handleListRuns)))
+			s.withUserAuthz(http.HandlerFunc(s.handleListRuns)))
 		mux.Handle("GET /api/v1/projects/{pid}/runs/{id}",
-			auth.WithUser(s.resolver, http.HandlerFunc(s.handleGetRun)))
+			s.withUserAuthz(http.HandlerFunc(s.handleGetRun)))
 	}
 
 	if s.resolver != nil && s.authzr != nil && s.backend != nil {
 		mux.Handle("POST /api/v1/projects/{pid}/runs/{id}/cancel",
-			auth.WithUser(s.resolver, http.HandlerFunc(s.handleCancelRun)))
+			s.withUserAuthz(http.HandlerFunc(s.handleCancelRun)))
 	}
 	if s.resolver != nil && s.authzr != nil && s.backend != nil && s.pipelines != nil {
 		mux.Handle("POST /api/v1/projects/{pid}/pipelines/{name}/runs",
-			auth.WithUser(s.resolver, http.HandlerFunc(s.handleTriggerRun)))
+			s.withUserAuthz(http.HandlerFunc(s.handleTriggerRun)))
 	}
 
 	// Preview routes. s.projects backs mustHaveRelation's project lookup.
 	if s.previews != nil && s.resolver != nil && s.authzr != nil && s.projects != nil {
-		mux.Handle("POST /api/v1/projects/{pid}/previews", auth.WithUser(s.resolver, http.HandlerFunc(s.handleCreatePreview)))
-		mux.Handle("GET /api/v1/projects/{pid}/previews", auth.WithUser(s.resolver, http.HandlerFunc(s.handleListPreviews)))
-		mux.Handle("DELETE /api/v1/projects/{pid}/previews", auth.WithUser(s.resolver, http.HandlerFunc(s.handleDeletePreviewWorkspace)))
-		mux.Handle("GET /api/v1/projects/{pid}/previews/{id}", auth.WithUser(s.resolver, http.HandlerFunc(s.handleGetPreview)))
-		mux.Handle("DELETE /api/v1/projects/{pid}/previews/{id}", auth.WithUser(s.resolver, http.HandlerFunc(s.handleDeletePreview)))
-		mux.Handle("POST /api/v1/projects/{pid}/previews/{id}/cancel", auth.WithUser(s.resolver, http.HandlerFunc(s.handleCancelPreview)))
+		mux.Handle("POST /api/v1/projects/{pid}/previews", s.withUserAuthz(http.HandlerFunc(s.handleCreatePreview)))
+		mux.Handle("GET /api/v1/projects/{pid}/previews", s.withUserAuthz(http.HandlerFunc(s.handleListPreviews)))
+		mux.Handle("DELETE /api/v1/projects/{pid}/previews", s.withUserAuthz(http.HandlerFunc(s.handleDeletePreviewWorkspace)))
+		mux.Handle("GET /api/v1/projects/{pid}/previews/{id}", s.withUserAuthz(http.HandlerFunc(s.handleGetPreview)))
+		mux.Handle("DELETE /api/v1/projects/{pid}/previews/{id}", s.withUserAuthz(http.HandlerFunc(s.handleDeletePreview)))
+		mux.Handle("POST /api/v1/projects/{pid}/previews/{id}/cancel", s.withUserAuthz(http.HandlerFunc(s.handleCancelPreview)))
 	}
 
 	// Component catalog routes: any authenticated user (WithUser only — no
@@ -519,8 +528,8 @@ func (s *Server) Handler() http.Handler {
 	// a request that reaches them is still gated on the FGA server.admin
 	// relation.
 	if s.resolver != nil && s.serverAdmin != nil && s.componentAdmin != nil {
-		mux.Handle("PUT /api/v1/admin/components/{name}", auth.WithUser(s.resolver, http.HandlerFunc(s.handlePutComponentDefinition)))
-		mux.Handle("DELETE /api/v1/admin/components/{name}", auth.WithUser(s.resolver, http.HandlerFunc(s.handleDeleteComponentDefinition)))
+		mux.Handle("PUT /api/v1/admin/components/{name}", s.withUserAuthz(http.HandlerFunc(s.handlePutComponentDefinition)))
+		mux.Handle("DELETE /api/v1/admin/components/{name}", s.withUserAuthz(http.HandlerFunc(s.handleDeleteComponentDefinition)))
 	}
 
 	// Query service route. When a pre-built queryHandler + resolver are wired,
@@ -532,7 +541,7 @@ func (s *Server) Handler() http.Handler {
 	// storage.NewForLakekeeper), so no construction can fail here.
 	// Absent env → queryHandler is nil → route stays unregistered (404).
 	if s.queryHandler != nil && s.resolver != nil {
-		mux.Handle("POST /api/v1/projects/{pid}/query", auth.WithUser(s.resolver, s.queryHandler))
+		mux.Handle("POST /api/v1/projects/{pid}/query", s.withUserAuthz(s.queryHandler))
 	}
 
 	// App-principal query route (RFC 028 P5): app-worker presents an app's
@@ -546,7 +555,7 @@ func (s *Server) Handler() http.Handler {
 	// exp/nbf) and re-runs the SAME projectgate.Gate FGA check the browser
 	// route runs, so an app can reach nothing beyond its viewer grant.
 	if s.queryCore != nil {
-		mux.Handle("POST /internal/v1/projects/{pid}/query", s.queryCore.AppHTTPHandler())
+		mux.Handle("POST /internal/v1/projects/{pid}/query", s.requireAuthz(s.queryCore.AppHTTPHandler()))
 	}
 
 	// Local query-JWT mint route (RFC 022 §5.3). Registered whenever the
@@ -555,13 +564,13 @@ func (s *Server) Handler() http.Handler {
 	// `datuplet-query` CLI gets a clear refusal. Behind auth.WithUser: the
 	// caller authenticates with the api-token bearer (aud=datuplet-api).
 	if s.localQueryMintHandler != nil && s.resolver != nil {
-		mux.Handle("POST /api/v1/query/token", auth.WithUser(s.resolver, s.localQueryMintHandler))
+		mux.Handle("POST /api/v1/query/token", s.withUserAuthz(s.localQueryMintHandler))
 	}
 
 	// Storage routes. When a storage.Service + resolver + authzr
 	// are wired, we register the four read-only /api/v1/storage endpoints
 	// behind the standard auth.WithUser middleware; the handler's own
-	// FGA datuplet_member check enforces per-project access. When unwired
+	// project membership check enforces per-project access. When unwired
 	// (envs absent), register a catch-all 503 under /api/v1/storage/ so
 	// clients get a predictable response instead of a 404.
 	switch {
@@ -578,21 +587,21 @@ func (s *Server) Handler() http.Handler {
 			h.Query = s.queryCore
 		}
 		mux.Handle("GET /api/v1/storage/projects/{pid}/tables",
-			auth.WithUser(s.resolver, http.HandlerFunc(h.ListTables)))
+			s.withUserAuthz(http.HandlerFunc(h.ListTables)))
 		mux.Handle("GET /api/v1/storage/projects/{pid}/tables/{ns}/{t}/info",
-			auth.WithUser(s.resolver, http.HandlerFunc(h.TableInfo)))
+			s.withUserAuthz(http.HandlerFunc(h.TableInfo)))
 		mux.Handle("GET /api/v1/storage/projects/{pid}/tables/{ns}/{t}/schema",
-			auth.WithUser(s.resolver, http.HandlerFunc(h.TableSchema)))
+			s.withUserAuthz(http.HandlerFunc(h.TableSchema)))
 		mux.Handle("GET /api/v1/storage/projects/{pid}/tables/{ns}/{t}/preview",
-			auth.WithUser(s.resolver, http.HandlerFunc(h.Preview)))
+			s.withUserAuthz(http.HandlerFunc(h.Preview)))
 		mux.Handle("GET /api/v1/storage/projects/{pid}/tables/{ns}/{t}/snapshots",
-			auth.WithUser(s.resolver, http.HandlerFunc(h.Snapshots)))
+			s.withUserAuthz(http.HandlerFunc(h.Snapshots)))
 		// The one destructive storage route. Its handler requires FGA
-		// data_admin rather than the datuplet_member the reads use.
+		// data_admin rather than the membership the reads use.
 		mux.Handle("DELETE /api/v1/storage/projects/{pid}/tables/{ns}/{t}",
-			auth.WithUser(s.resolver, http.HandlerFunc(h.DeleteTable)))
+			s.withUserAuthz(http.HandlerFunc(h.DeleteTable)))
 		mux.Handle("POST /api/v1/storage/projects/{pid}/tables/{ns}/{t}/compact",
-			auth.WithUser(s.resolver, http.HandlerFunc(h.CompactTable)))
+			s.withUserAuthz(http.HandlerFunc(h.CompactTable)))
 	default:
 		mux.HandleFunc("GET /api/v1/storage/", func(w http.ResponseWriter, _ *http.Request) {
 			http.Error(w, "storage endpoints are not configured on this pipeline-api instance", http.StatusServiceUnavailable)
@@ -608,6 +617,51 @@ func (s *Server) Handler() http.Handler {
 	}
 
 	return mux
+}
+
+// withUserAuthz is the middleware of every platform-user route that depends on
+// authorization.
+func (s *Server) withUserAuthz(next http.Handler) http.Handler {
+	return s.requireAuthz(auth.WithUser(s.resolver, next))
+}
+
+// requireAuthz answers 503 until authorization is ready.
+func (s *Server) requireAuthz(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !s.isAuthzReady() {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{
+				"error": "authorization is not ready yet, retry later",
+				"kind":  "authz_not_ready",
+			})
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) isAuthzReady() bool {
+	if s.authzReady == nil {
+		return true
+	}
+	select {
+	case <-s.authzReady:
+		return true
+	default:
+		return false
+	}
+}
+
+// handleHealthzAuthz reports whether authorization works. It is separate from
+// /healthz because pod readiness must not wait for it.
+func (s *Server) handleHealthzAuthz(w http.ResponseWriter, _ *http.Request) {
+	switch {
+	case s.authzr == nil:
+		writeJSON(w, http.StatusOK, map[string]string{"authz": "disabled"})
+	case !s.isAuthzReady():
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"authz": "not_ready"})
+	default:
+		writeJSON(w, http.StatusOK, map[string]string{"authz": "ready"})
+	}
 }
 
 func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {

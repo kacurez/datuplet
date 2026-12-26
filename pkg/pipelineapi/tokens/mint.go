@@ -265,7 +265,7 @@ func MintImpersonation(ctx context.Context, signer *Signer) (ImpersonationToken,
 // MintAppToken produces a short-lived catalog JWT for a user app's synthetic
 // identity (RFC 028 §5.4). app-worker obtains one per render via
 // POST /internal/v1/impersonate and presents it on the query path; lakekeeper
-// authorizes it via FGA against the `viewer` tuple pipeline-api wrote for the
+// authorizes it via FGA against the `select` tuple pipeline-api wrote for the
 // app at create time.
 //
 // Claims:

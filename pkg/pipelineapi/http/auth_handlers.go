@@ -121,9 +121,9 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// is_superadmin drives the Phase-4 builder affordance (the resources
-	// block is hidden unless true). The whoami call must never 5xx over
-	// authz availability, so an unwired checker or any Check error degrades
-	// to false rather than propagating.
+	// block is hidden unless true). Once authorization is ready (requireAuthz),
+	// the whoami call must never 5xx over authz availability, so an unwired
+	// checker or any Check error degrades to false rather than propagating.
 	isSuperadmin := false
 	if s.serverAdmin != nil {
 		if ok, err := s.serverAdmin.IsServerAdmin(r.Context(), user.ID.String()); err != nil {

@@ -26,13 +26,11 @@ import (
 
 	"github.com/testcontainers/testcontainers-go"
 	"github.com/testcontainers/testcontainers-go/wait"
-	"google.golang.org/protobuf/encoding/protojson"
+
+	"github.com/datuplet/datuplet/pkg/pipelineapi/authz/lakekeepertest"
 )
 
-const (
-	openfgaImage = "openfga/openfga:v1.22.1"
-	openfgaPort  = "8080/tcp"
-)
+const openfgaPort = "8080/tcp"
 
 // startOpenFGA starts an openfga container and returns its base HTTP URL.
 // The container is registered for cleanup via t.Cleanup.
@@ -42,7 +40,7 @@ func startOpenFGA(t *testing.T) string {
 
 	c, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
 		ContainerRequest: testcontainers.ContainerRequest{
-			Image:        openfgaImage,
+			Image:        lakekeepertest.OpenFGAImage,
 			ExposedPorts: []string{openfgaPort},
 			Cmd:          []string{"run"},
 			WaitingFor:   wait.ForHTTP("/healthz").WithPort(openfgaPort),
@@ -92,10 +90,10 @@ func createStore(t *testing.T, baseURL string) string {
 
 // uploadMinimalModel uploads a minimal OpenFGA authorization model and returns
 // its model ID. Uses a simplified model (user + document:reader) sufficient
-// for round-trip tests without importing the full collaboration-4.3 DSL parser.
+// for round-trip tests without the full Lakekeeper model.
 func uploadMinimalModel(t *testing.T, baseURL, storeID string) string {
 	t.Helper()
-	// Minimal model: user type + project type with viewer and editor relations.
+	// Minimal model: user type + project type with select and data_admin relations.
 	modelJSON := `{
 		"schema_version": "1.1",
 		"type_definitions": [
@@ -103,24 +101,19 @@ func uploadMinimalModel(t *testing.T, baseURL, storeID string) string {
 			{
 				"type": "project",
 				"relations": {
-					"viewer": {
+					"select": {
 						"this": {}
 					},
-					"editor": {
-						"union": {
-							"child": [
-								{"this": {}},
-								{"computedUserset": {"relation": "viewer"}}
-							]
-						}
+					"data_admin": {
+						"this": {}
 					}
 				},
 				"metadata": {
 					"relations": {
-						"viewer": {
+						"select": {
 							"directly_related_user_types": [{"type": "user"}]
 						},
-						"editor": {
+						"data_admin": {
 							"directly_related_user_types": [{"type": "user"}]
 						}
 					}
@@ -149,36 +142,6 @@ func uploadMinimalModel(t *testing.T, baseURL, storeID string) string {
 	return id
 }
 
-// uploadChartModel uploads the model the datuplet-app chart ships (fga.mod +
-// components, compiled as the authz-bootstrap Job does) and returns its ID.
-func uploadChartModel(t *testing.T, baseURL, storeID string) string {
-	t.Helper()
-	model, _ := loadChartFGAModel(t)
-	body, err := protojson.MarshalOptions{UseProtoNames: true}.Marshal(model)
-	if err != nil {
-		t.Fatalf("marshal model: %v", err)
-	}
-	resp, err := http.Post(
-		fmt.Sprintf("%s/stores/%s/authorization-models", baseURL, storeID),
-		"application/json",
-		strings.NewReader(string(body)),
-	)
-	if err != nil {
-		t.Fatalf("upload model: %v", err)
-	}
-	defer resp.Body.Close()
-	b, _ := io.ReadAll(resp.Body)
-	var result map[string]interface{}
-	if err := json.Unmarshal(b, &result); err != nil {
-		t.Fatalf("parse upload model response: %v", err)
-	}
-	id, ok := result["authorization_model_id"].(string)
-	if !ok {
-		t.Fatalf("upload model response (HTTP %d) missing authorization_model_id: %s", resp.StatusCode, b)
-	}
-	return id
-}
-
 // newTestAuthorizer creates an OpenFGAAuthorizer pointed at the test server.
 func newTestAuthorizer(t *testing.T, baseURL, storeID, modelID string) *OpenFGAAuthorizer {
 	t.Helper()
@@ -203,32 +166,35 @@ func TestOpenFGA_RoundTrip(t *testing.T) {
 	// Write the tuple.
 	if err := authzr.WriteTuples(ctx, []Tuple{{
 		User:     user.String(),
-		Relation: "viewer",
+		Relation: "select",
 		Object:   proj,
 	}}); err != nil {
 		t.Fatalf("WriteTuples: %v", err)
 	}
 
 	// Check should be allowed.
-	allowed, err := authzr.Check(ctx, user.String(), "viewer", proj)
+	allowed, err := authzr.Check(ctx, user.String(), "select", proj)
 	if err != nil {
 		t.Fatalf("Check after Write: %v", err)
 	}
 	if !allowed {
 		t.Error("Check after Write: expected allowed=true, got false")
 	}
+	if allowed, err := authzr.Check(ctx, user.String(), RelationDataAdmin, proj); err != nil || allowed {
+		t.Errorf("Check data_admin with select only = %v, %v; want denied", allowed, err)
+	}
 
 	// Delete the tuple.
 	if err := authzr.DeleteTuples(ctx, []Tuple{{
 		User:     user.String(),
-		Relation: "viewer",
+		Relation: "select",
 		Object:   proj,
 	}}); err != nil {
 		t.Fatalf("DeleteTuples: %v", err)
 	}
 
 	// Check should now be denied.
-	allowed, err = authzr.Check(ctx, user.String(), "viewer", proj)
+	allowed, err = authzr.Check(ctx, user.String(), "select", proj)
 	if err != nil {
 		t.Fatalf("Check after Delete: %v", err)
 	}
@@ -250,7 +216,7 @@ func TestOpenFGA_Timeout(t *testing.T) {
 		t.Fatalf("NewOpenFGAAuthorizer: %v", err)
 	}
 
-	_, err = a.Check(context.Background(), "user:oidc~alice", "viewer", ProjectObject("proj-timeout"))
+	_, err = a.Check(context.Background(), "user:oidc~alice", "select", ProjectObject("proj-timeout"))
 	if err == nil {
 		t.Fatal("expected error from Check with 1ns deadline, got nil")
 	}
@@ -273,16 +239,16 @@ func TestOpenFGA_ListObjects(t *testing.T) {
 	projB := ProjectObject("proj-list-b")
 	projC := ProjectObject("proj-list-c")
 
-	// Grant bob viewer on A and B (not C).
+	// Grant bob select on A and B (not C).
 	if err := authzr.WriteTuples(ctx, []Tuple{
-		{User: user.String(), Relation: "viewer", Object: projA},
-		{User: user.String(), Relation: "viewer", Object: projB},
+		{User: user.String(), Relation: "select", Object: projA},
+		{User: user.String(), Relation: "select", Object: projB},
 	}); err != nil {
 		t.Fatalf("WriteTuples: %v", err)
 	}
 	_ = projC // intentionally not granted
 
-	objs, err := authzr.ListObjects(ctx, user.String(), "viewer", TypeProject)
+	objs, err := authzr.ListObjects(ctx, user.String(), "select", TypeProject)
 	if err != nil {
 		t.Fatalf("ListObjects: %v", err)
 	}
@@ -317,15 +283,15 @@ func TestOpenFGA_BatchCheck(t *testing.T) {
 
 	if err := authzr.WriteTuples(ctx, []Tuple{{
 		User:     user.String(),
-		Relation: "viewer",
+		Relation: "select",
 		Object:   projAllowed,
 	}}); err != nil {
 		t.Fatalf("WriteTuples: %v", err)
 	}
 
 	queries := []CheckQuery{
-		{User: user.String(), Relation: "viewer", Object: projAllowed},
-		{User: user.String(), Relation: "viewer", Object: projDenied},
+		{User: user.String(), Relation: "select", Object: projAllowed},
+		{User: user.String(), Relation: "select", Object: projDenied},
 	}
 	results, errs := authzr.BatchCheck(ctx, queries)
 
@@ -340,95 +306,5 @@ func TestOpenFGA_BatchCheck(t *testing.T) {
 	}
 	if results[1] {
 		t.Error("BatchCheck[1]: expected allowed=false for non-granted tuple")
-	}
-}
-
-// TestOpenFGARealModelAccessMatrix runs the chart's FGA model on a real
-// OpenFGA server and checks the relations pipeline-api and lakekeeper rely on.
-func TestOpenFGARealModelAccessMatrix(t *testing.T) {
-	baseURL := startOpenFGA(t)
-	storeID := createStore(t, baseURL)
-	modelID := uploadChartModel(t, baseURL, storeID)
-	authzr := newTestAuthorizer(t, baseURL, storeID, modelID)
-	ctx := context.Background()
-
-	obj := func(s string) Object {
-		o, err := ParseObject(s)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return o
-	}
-	const (
-		p   = "project:p"
-		w   = "warehouse:w"
-		n   = "namespace:n"
-		tbl = "lakekeeper_table:t"
-		sib = "lakekeeper_table:sibling"
-	)
-	viewer := UserObject("viewer").String()
-	editor := UserObject("editor").String()
-	reader := UserObject("reader").String()
-	admin := UserObject("admin").String()
-	nobody := UserObject("nobody").String()
-
-	// Hierarchy tuples in the shape lakekeeper writes them.
-	if err := authzr.WriteTuples(ctx, []Tuple{
-		{User: p, Relation: "project", Object: obj(w)},
-		{User: w, Relation: "warehouse", Object: obj(p)},
-		{User: w, Relation: "parent", Object: obj(n)},
-		{User: n, Relation: "namespace", Object: obj(w)},
-		{User: n, Relation: "parent", Object: obj(tbl)},
-		{User: tbl, Relation: "child", Object: obj(n)},
-		{User: n, Relation: "parent", Object: obj(sib)},
-		{User: sib, Relation: "child", Object: obj(n)},
-		{User: viewer, Relation: RelationViewer, Object: obj(p)},
-		{User: editor, Relation: RelationEditor, Object: obj(p)},
-		{User: reader, Relation: "explicit_reader", Object: obj(tbl)},
-		{User: admin, Relation: "project_admin", Object: obj(p)},
-	}); err != nil {
-		t.Fatalf("WriteTuples: %v", err)
-	}
-
-	type row struct {
-		user, rel, obj string
-		want           bool
-	}
-	var rows []row
-	projectAndTable := func(user string, describe, dataAdmin, member, read, write bool) {
-		rows = append(rows,
-			row{user, "describe_effective", p, describe},
-			row{user, "data_admin", p, dataAdmin},
-			row{user, "datuplet_member", p, member},
-			row{user, "can_read_data", tbl, read},
-			row{user, "can_write_data", tbl, write},
-		)
-	}
-	projectAndTable(viewer, true, false, true, true, false)
-	projectAndTable(editor, true, true, true, true, true)
-	projectAndTable(reader, false, false, false, true, false)
-	projectAndTable(admin, true, true, true, true, true)
-	projectAndTable(nobody, false, false, false, false, false)
-	rows = append(rows,
-		row{reader, "can_get_metadata", n, true},
-		row{reader, "can_use", w, true},
-		row{reader, "can_get_config", w, true},
-		row{reader, "can_read_data", sib, false},
-		row{nobody, "can_get_metadata", n, false},
-		row{nobody, "can_use", w, false},
-		// Upstream 4.13: granting data_admin needs security_admin, not data_admin.
-		row{editor, "can_grant_data_admin", p, false},
-		row{admin, "can_grant_data_admin", p, true},
-		row{nobody, "can_grant_data_admin", p, false},
-	)
-
-	for _, r := range rows {
-		got, err := authzr.Check(ctx, r.user, r.rel, obj(r.obj))
-		if err != nil {
-			t.Fatalf("Check %s %s %s: %v", r.user, r.rel, r.obj, err)
-		}
-		if got != r.want {
-			t.Errorf("%s %s %s = %v, want %v", r.user, r.rel, r.obj, got, r.want)
-		}
 	}
 }

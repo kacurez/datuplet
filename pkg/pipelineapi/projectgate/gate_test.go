@@ -9,6 +9,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/datuplet/datuplet/pkg/pipelineapi/authz"
+	"github.com/datuplet/datuplet/pkg/pipelineapi/lakekeeper"
 	"github.com/datuplet/datuplet/pkg/pipelineapi/projectgate"
 	"github.com/datuplet/datuplet/pkg/pipelineapi/projectgate/projectgatetest"
 )
@@ -19,11 +20,11 @@ func testGate(allow bool, checkErr error) *projectgate.Gate {
 			return "lk-proj-1", nil
 		},
 		Authorizer: projectgatetest.FakeAuthorizer{Allow: allow, Err: checkErr},
-		WarehouseFor: func(_ context.Context, lkPID string) (string, error) {
+		WarehouseFor: func(_ context.Context, lkPID string) (lakekeeper.Warehouse, error) {
 			if lkPID != "lk-proj-1" {
-				return "", errors.New("wrong project")
+				return lakekeeper.Warehouse{}, errors.New("wrong project")
 			}
-			return "wh1", nil
+			return lakekeeper.Warehouse{Name: "wh1", ID: "wh1-id"}, nil
 		},
 	}
 }
@@ -81,7 +82,9 @@ func TestAuthorize_NoLakekeeperProject(t *testing.T) {
 
 func TestWarehouse_NoneRegistered(t *testing.T) {
 	g := testGate(true, nil)
-	g.WarehouseFor = func(_ context.Context, _ string) (string, error) { return "", errors.New("none registered") }
+	g.WarehouseFor = func(_ context.Context, _ string) (lakekeeper.Warehouse, error) {
+		return lakekeeper.Warehouse{}, errors.New("none registered")
+	}
 	_, gerr := g.Warehouse(context.Background(), "lk-proj-1")
 	if gerr == nil || gerr.Status != http.StatusServiceUnavailable || gerr.Kind != "unavailable" {
 		t.Fatalf("gerr = %+v, want 503 unavailable", gerr)

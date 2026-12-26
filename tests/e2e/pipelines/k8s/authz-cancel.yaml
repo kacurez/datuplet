@@ -1,0 +1,35 @@
+# TestAuthz_CancelledRunLosesAccess: the first stage creates and commits a
+# table, the second keeps the run alive long enough to be cancelled.
+name: "{{.RunPrefix}}-authz-cancel"
+stages:
+  - name: create
+    components:
+      - name: creator
+        component: data-generator
+        version: dev
+        config:
+          tables:
+            - name: seed
+              random:
+                schema: {id: int}
+                limit: {rowsCount: 10}
+        outputs:
+          defaultBucket: "{{.RunPrefix}}-cancel"
+          defaultWriteMode: APPEND
+  - name: hold
+    components:
+      - name: holder
+        component: data-generator
+        version: dev
+        config:
+          tables:
+            - name: tick
+              rowInsertSpeed: 500
+              random:
+                schema: {id: int}
+                limit:
+                  rowsCount: 100000000
+                  timeoutInSeconds: 180
+        outputs:
+          defaultBucket: "{{.RunPrefix}}-cancel"
+          defaultWriteMode: APPEND

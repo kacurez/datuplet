@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/datuplet/datuplet/pkg/pipelineapi/lakekeeper"
 	"github.com/datuplet/datuplet/pkg/pipelineapi/tokens"
 )
 
@@ -38,18 +39,18 @@ type WarehouseResolverConfig struct {
 // NewLakekeeperWarehouseResolver returns a closure suitable for wiring
 // onto storage.Service.WarehouseResolver. The closure calls lakekeeper's
 // `GET /management/v1/warehouse` with the user's impersonation JWT + the
-// `x-project-id` header, then returns the first warehouse name from the
-// response.
+// `x-project-id` header, then returns the first warehouse (name and id) from
+// the response.
 //
 // Picks the first warehouse the user can see for the given project.
 // An explicit per-project warehouse selector is not yet implemented.
 //
-// Returns ("", error) when:
+// Returns an error when:
 //   - The lakekeeper REST call fails or returns non-200.
 //   - The response contains zero warehouses (operator hasn't registered
 //     one yet for this project via `pipeline-api admin lakekeeper-bootstrap`).
 //   - The minter returns an error.
-func NewLakekeeperWarehouseResolver(cfg WarehouseResolverConfig) func(ctx context.Context, lakekeeperProjectID string) (string, error) {
+func NewLakekeeperWarehouseResolver(cfg WarehouseResolverConfig) func(ctx context.Context, lakekeeperProjectID string) (lakekeeper.Warehouse, error) {
 	httpc := cfg.HTTPClient
 	if httpc == nil {
 		httpc = http.DefaultClient
@@ -61,17 +62,18 @@ func NewLakekeeperWarehouseResolver(cfg WarehouseResolverConfig) func(ctx contex
 	base := strings.TrimSuffix(strings.TrimRight(cfg.LakekeeperURL, "/"), "/catalog")
 	url := base + "/management/v1/warehouse"
 
-	return func(ctx context.Context, lakekeeperProjectID string) (string, error) {
+	return func(ctx context.Context, lakekeeperProjectID string) (lakekeeper.Warehouse, error) {
+		var none lakekeeper.Warehouse
 		if cfg.Minter == nil {
-			return "", fmt.Errorf("warehouse resolver: Minter is required")
+			return none, fmt.Errorf("warehouse resolver: Minter is required")
 		}
 		tok, err := cfg.Minter(ctx)
 		if err != nil {
-			return "", fmt.Errorf("mint impersonation token: %w", err)
+			return none, fmt.Errorf("mint impersonation token: %w", err)
 		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 		if err != nil {
-			return "", err
+			return none, err
 		}
 		req.Header.Set("authorization", "Bearer "+tok.Reveal())
 		if lakekeeperProjectID != "" {
@@ -79,25 +81,27 @@ func NewLakekeeperWarehouseResolver(cfg WarehouseResolverConfig) func(ctx contex
 		}
 		resp, err := httpc.Do(req)
 		if err != nil {
-			return "", fmt.Errorf("list warehouses: %w", err)
+			return none, fmt.Errorf("list warehouses: %w", err)
 		}
 		defer resp.Body.Close()
 		if resp.StatusCode != http.StatusOK {
 			b, _ := io.ReadAll(resp.Body)
-			return "", fmt.Errorf("list warehouses: HTTP %d: %s", resp.StatusCode, string(b))
+			return none, fmt.Errorf("list warehouses: HTTP %d: %s", resp.StatusCode, string(b))
 		}
 		var out struct {
-			Warehouses []struct {
-				Name string `json:"name"`
-			} `json:"warehouses"`
+			Warehouses []lakekeeper.Warehouse `json:"warehouses"`
 		}
 		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-			return "", fmt.Errorf("decode warehouses response: %w", err)
+			return none, fmt.Errorf("decode warehouses response: %w", err)
 		}
 		if len(out.Warehouses) == 0 {
-			return "", fmt.Errorf("no warehouses registered for project %q (run `pipeline-api admin lakekeeper-bootstrap` first)", lakekeeperProjectID)
+			return none, fmt.Errorf("no warehouses registered for project %q (run `pipeline-api admin lakekeeper-bootstrap` first)", lakekeeperProjectID)
 		}
 		// Pick first (single-warehouse posture; multi-warehouse support not yet implemented).
-		return out.Warehouses[0].Name, nil
+		wh := out.Warehouses[0]
+		if wh.ID == "" {
+			return none, fmt.Errorf("warehouse %q of project %q has no id in the lakekeeper response", wh.Name, lakekeeperProjectID)
+		}
+		return wh, nil
 	}
 }

@@ -238,7 +238,7 @@ func (h *Handlers) handlePutApp(w http.ResponseWriter, r *http.Request) {
 }
 
 // upsertApp returns the existing app row or creates it, and makes sure the
-// app identity's FGA `viewer` tuple exists (spec §5.4). The row is written
+// app identity's FGA `select` tuple exists (spec §5.4). The row is written
 // before the tuple — the reverse of delete — and fga_registered is only
 // flipped once Register has returned, so a half-failed registration is
 // retried by the next upload instead of silently leaving an app that can
@@ -329,7 +329,7 @@ func (h *Handlers) handleGetApp(w http.ResponseWriter, r *http.Request) {
 // handleDeleteApp removes the app. **Ordering is a security invariant**
 // (spec §5.4): the FGA tuple is deleted FIRST via IdentityManager.Unregister,
 // and only then the rows. Doing it the other way round would leave a live
-// `viewer` tuple for an app id nobody can see or clean up any more; doing it
+// `select` tuple for an app id nobody can see or clean up any more; doing it
 // this way, a failure between the two steps leaves an app that can read
 // nothing (fail-closed) and whose delete is safely retryable — the same
 // discipline as runbackend.K8sBackend.CancelRun's "tuple delete FIRST".

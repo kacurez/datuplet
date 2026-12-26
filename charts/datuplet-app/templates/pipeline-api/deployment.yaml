@@ -17,11 +17,9 @@ path reads parquet via lakekeeper-vended STS creds scoped per-request to each
 table's S3 prefix. Lakekeeper is the credential authority; pipeline-api is a
 vended-creds consumer.
 
-OPENFGA_STORE_NAME + OPENFGA_MODEL_VERSION: pipeline-api calls
-authz.ResolveStoreAndModel at startup and fails fast if the FGA store +
-version-pin are absent. The authz-bootstrap pre-install hook (weight 20)
-ensures the store + pin are written before pipeline-api starts -- no
-initContainer needed.
+OPENFGA_STORE_NAME + OPENFGA_MODEL_VERSION: pipeline-api resolves the store
+and the model pin in the background (Lakekeeper writes both, in a later chart).
+Until then authorized routes answer 503; /healthz/authz reports the state.
 */ -}}
 ---
 apiVersion: apps/v1
@@ -61,9 +59,6 @@ spec:
       tolerations:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      # FGA model pin is written by the authz-bootstrap pre-install hook Job
-      # (weight 20) before pipeline-api starts. No initContainer needed;
-      # pipeline-api fails fast on missing pin via authz.ResolveStoreAndModel.
       containers:
         - name: pipeline-api
           image: "{{ include "datuplet-app.image" (dict "img" .Values.image.pipelineApi "root" $) }}"
@@ -201,14 +196,10 @@ spec:
                 secretKeyRef:
                   name: {{ include "datuplet-app.platformOpenfgaApiKeySecret" . }}
                   key: keys
-            # pipeline-api self-discovers store_id + model_id at startup via
-            # authz.ResolveStoreAndModel (pin-tuple lookup). The authz-bootstrap
-            # pre-install hook (weight 20) guarantees both the store and pin
-            # tuple exist before pipeline-api starts.
             - name: OPENFGA_STORE_NAME
-              value: {{ .Values.platform.openfgaStoreName | default "datuplet" | quote }}
+              value: {{ .Values.platform.openfgaStoreName | quote }}
             - name: OPENFGA_MODEL_VERSION
-              value: {{ .Values.fgaModel.version | quote }}
+              value: {{ required "fgaModel.version is required: the Lakekeeper OpenFGA model version" .Values.fgaModel.version | quote }}
           volumeMounts:
             - name: signing-key
               mountPath: /var/run/secrets/datuplet-signing-key

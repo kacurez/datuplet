@@ -22,10 +22,10 @@ metadata:
   name: lakekeeper-config-envs
   namespace: default
   labels:
-    helm.sh/chart: lakekeeper-0.13.0
+    helm.sh/chart: lakekeeper-0.16.0
     app.kubernetes.io/name: lakekeeper
     app.kubernetes.io/instance: release-name
-    app.kubernetes.io/version: "0.14.2"
+    app.kubernetes.io/version: "0.15.1"
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/part-of: lakekeeper
     app.kubernetes.io/component: config
@@ -82,11 +82,6 @@ stringData:
   LAKEKEEPER__OPENID_PROVIDER_URI: "http://pipeline-api.default.svc.cluster.local:8081"
   LAKEKEEPER__OPENID_ADDITIONAL_ISSUERS: "datuplet-api"
   LAKEKEEPER__OPENID_AUDIENCE: "datuplet-catalog"
-  # Read only by the wait-for-fga-store initContainer (values.yaml); Lakekeeper
-  # ignores non-LAKEKEEPER__ keys. Lakekeeper itself finds our pin because
-  # fgaModelVersion equals its hard-coded active model version
-  # (docs/fga-model-upgrades.md).
-  DATUPLET_FGA_MODEL_VERSION: "4.13"
   # Enables the gcp-system-identity credential-type in Lakekeeper warehouse
   # registrations. Required when using --gcs-credential-type=system-identity
   # with Workload Identity Federation or Anthos service accounts.
@@ -99,10 +94,10 @@ metadata:
   name: lakekeeper
   namespace: default
   labels:
-    helm.sh/chart: lakekeeper-0.13.0
+    helm.sh/chart: lakekeeper-0.16.0
     app.kubernetes.io/name: lakekeeper
     app.kubernetes.io/instance: release-name
-    app.kubernetes.io/version: "0.14.2"
+    app.kubernetes.io/version: "0.15.1"
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/part-of: lakekeeper
     app.kubernetes.io/component: catalog
@@ -126,10 +121,10 @@ metadata:
   name: lakekeeper
   namespace: default
   labels:
-    helm.sh/chart: lakekeeper-0.13.0
+    helm.sh/chart: lakekeeper-0.16.0
     app.kubernetes.io/name: lakekeeper
     app.kubernetes.io/instance: release-name
-    app.kubernetes.io/version: "0.14.2"
+    app.kubernetes.io/version: "0.15.1"
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/part-of: lakekeeper
     app.kubernetes.io/component: catalog
@@ -148,13 +143,13 @@ spec:
   template:
     metadata:
       annotations:
-        checksum/secret-config-envs: 9bde8b30127b9a4de26995bedfa770374af52d453b97c6ae609e732ce41000cd
+        checksum/secret-config-envs: ed00c4d6f3d6cea80b6030580650d3c2f00cc76737fd77bb4ffa077dc5556fb5
         cluster-autoscaler.kubernetes.io/safe-to-evict: "true"
       labels:
-        helm.sh/chart: lakekeeper-0.13.0
+        helm.sh/chart: lakekeeper-0.16.0
         app.kubernetes.io/name: lakekeeper
         app.kubernetes.io/instance: release-name
-        app.kubernetes.io/version: "0.14.2"
+        app.kubernetes.io/version: "0.15.1"
         app.kubernetes.io/managed-by: Helm
         app.kubernetes.io/part-of: lakekeeper
         app.kubernetes.io/component: catalog
@@ -162,71 +157,9 @@ spec:
         app.kubernetes.io/part-of: datuplet
     spec:
       restartPolicy: Always
+      terminationGracePeriodSeconds: 60
       serviceAccountName: lakekeeper
       initContainers:
-        - args:
-          - |
-            set -eu
-            FGA_HTTP="http://openfga.$POD_NAMESPACE.svc.cluster.local:8080"
-            # VERSION sourced from the parent-rendered lakekeeper-config Secret
-            # (DATUPLET_FGA_MODEL_VERSION) via secretKeyRef
-            # on the env block below. Single source of truth =
-            # .Values.platform.fgaModelVersion — no hardcoded version drift.
-            VERSION="$FGA_MODEL_VERSION"
-            for i in $(seq 1 60); do
-              # openfga returns stores as {"stores":[{"id":"...","name":"datuplet",...}]}.
-              # Field order in the response varies — match either id-first or name-first.
-              STORES=$(curl -fsS -H "Authorization: Bearer $OPENFGA_API_KEY" \
-                "$FGA_HTTP/stores" 2>/dev/null || echo "")
-              STORE_ID=""
-              if echo "$STORES" | grep -q '"name":"datuplet"'; then
-                STORE_ID=$(echo "$STORES" \
-                  | sed -nE 's/.*"id":"([^"]+)"[^}]*"name":"datuplet".*/\1/p; s/.*"name":"datuplet"[^}]*"id":"([^"]+)".*/\1/p' \
-                  | head -n1)
-              fi
-              if [ -n "$STORE_ID" ]; then
-                PIN=$(curl -fsS -H "Authorization: Bearer $OPENFGA_API_KEY" \
-                  -X POST "$FGA_HTTP/stores/$STORE_ID/read" \
-                  -H "Content-Type: application/json" \
-                  -d "{\"tuple_key\":{\"relation\":\"openfga_id\",\"object\":\"model_version:collaboration-$VERSION\"}}" 2>/dev/null)
-                if echo "$PIN" | grep -q 'auth_model_id:'; then
-                  echo "FGA store + pin ready for version $VERSION (store=$STORE_ID)"
-                  exit 0
-                fi
-              fi
-              echo "Waiting for FGA store + pin... ($i/60)"
-              sleep 5
-            done
-            echo "Timed out waiting for FGA store + pin" >&2
-            exit 1
-          command:
-          - sh
-          - -c
-          env:
-          - name: POD_NAMESPACE
-            valueFrom:
-              fieldRef:
-                fieldPath: metadata.namespace
-          - name: OPENFGA_API_KEY
-            valueFrom:
-              secretKeyRef:
-                key: keys
-                name: openfga-api-key
-          - name: FGA_MODEL_VERSION
-            valueFrom:
-              secretKeyRef:
-                key: DATUPLET_FGA_MODEL_VERSION
-                name: lakekeeper-config
-          image: alpine/k8s:1.31.12
-          imagePullPolicy: IfNotPresent
-          name: wait-for-fga-store
-          securityContext:
-            allowPrivilegeEscalation: false
-            capabilities:
-              drop:
-              - ALL
-            seccompProfile:
-              type: RuntimeDefault
         - args:
           - |
             set -eu
@@ -262,24 +195,23 @@ spec:
               drop:
               - ALL
             seccompProfile:
-              type: RuntimeDefault        
-        
-        - name: check-db  
-          image: quay.io/lakekeeper/catalog:v0.14.2
+              type: RuntimeDefault
+        - name: check-db
+          image: quay.io/lakekeeper/catalog:v0.15.3
           imagePullPolicy: IfNotPresent
           securityContext:
             runAsUser: 65532
             runAsGroup: 65534
           resources:
             {}
-          envFrom:    
+          envFrom:
             - secretRef:
                 name: lakekeeper-config-envs
             - secretRef:
                 name: pg-lakekeeper
             - secretRef:
                 name: lakekeeper-config
-          env:    
+          env:
             - name: LAKEKEEPER__PG_ENCRYPTION_KEY
               valueFrom:
                 secretKeyRef:
@@ -299,7 +231,6 @@ spec:
                 secretKeyRef:
                   key: keys
                   name: openfga-api-key
-            
             - name: LAKEKEEPER__PLACEHOLDER
               value: "placeholder"
           args:
@@ -310,13 +241,13 @@ spec:
             - -b
             - "2"
       containers:
-        - name: lakekeeper          
-          image: quay.io/lakekeeper/catalog:v0.14.2
+        - name: lakekeeper
+          image: quay.io/lakekeeper/catalog:v0.15.3
           imagePullPolicy: IfNotPresent
           securityContext:
             runAsUser: 65532
             runAsGroup: 65534
-          env:            
+          env:
             - name: LAKEKEEPER__PG_ENCRYPTION_KEY
               valueFrom:
                 secretKeyRef:
@@ -336,10 +267,9 @@ spec:
                 secretKeyRef:
                   key: keys
                   name: openfga-api-key
-            
             - name: LAKEKEEPER__PLACEHOLDER
               value: "placeholder"
-          envFrom:            
+          envFrom:
             - secretRef:
                 name: lakekeeper-config-envs
             - secretRef:
@@ -381,10 +311,10 @@ metadata:
   name: lakekeeper-db-migration-1
   namespace: default
   labels:
-    helm.sh/chart: lakekeeper-0.13.0
+    helm.sh/chart: lakekeeper-0.16.0
     app.kubernetes.io/name: lakekeeper
     app.kubernetes.io/instance: release-name
-    app.kubernetes.io/version: "0.14.2"
+    app.kubernetes.io/version: "0.15.1"
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/part-of: lakekeeper
     app.kubernetes.io/component: db-migration
@@ -397,36 +327,35 @@ spec:
     metadata:
       name: "lakekeeper-migration"
       annotations:
-        checksum/secret-config-envs: 9bde8b30127b9a4de26995bedfa770374af52d453b97c6ae609e732ce41000cd
+        checksum/secret-config-envs: ed00c4d6f3d6cea80b6030580650d3c2f00cc76737fd77bb4ffa077dc5556fb5
       labels:
-        helm.sh/chart: lakekeeper-0.13.0
+        helm.sh/chart: lakekeeper-0.16.0
         app.kubernetes.io/name: lakekeeper
         app.kubernetes.io/instance: release-name
-        app.kubernetes.io/version: "0.14.2"
+        app.kubernetes.io/version: "0.15.1"
         app.kubernetes.io/managed-by: Helm
         app.kubernetes.io/part-of: lakekeeper
         app.kubernetes.io/component: db-migration
     spec:
       restartPolicy: OnFailure
       serviceAccountName: lakekeeper
-      initContainers:        
-        
-        - name: check-db  
-          image: quay.io/lakekeeper/catalog:v0.14.2
+      initContainers:
+        - name: check-db
+          image: quay.io/lakekeeper/catalog:v0.15.3
           imagePullPolicy: IfNotPresent
           securityContext:
             runAsUser: 65532
             runAsGroup: 65534
           resources:
             {}
-          envFrom:    
+          envFrom:
             - secretRef:
                 name: lakekeeper-config-envs
             - secretRef:
                 name: pg-lakekeeper
             - secretRef:
                 name: lakekeeper-config
-          env:    
+          env:
             - name: LAKEKEEPER__PG_ENCRYPTION_KEY
               valueFrom:
                 secretKeyRef:
@@ -446,7 +375,6 @@ spec:
                 secretKeyRef:
                   key: keys
                   name: openfga-api-key
-            
             - name: LAKEKEEPER__PLACEHOLDER
               value: "placeholder"
           args:
@@ -457,13 +385,13 @@ spec:
             - -b
             - "2"
       containers:
-        - name: migration          
-          image: quay.io/lakekeeper/catalog:v0.14.2
+        - name: migration
+          image: quay.io/lakekeeper/catalog:v0.15.3
           imagePullPolicy: IfNotPresent
           securityContext:
             runAsUser: 65532
             runAsGroup: 65534
-          env:            
+          env:
             - name: LAKEKEEPER__PG_ENCRYPTION_KEY
               valueFrom:
                 secretKeyRef:
@@ -483,10 +411,9 @@ spec:
                 secretKeyRef:
                   key: keys
                   name: openfga-api-key
-            
             - name: LAKEKEEPER__PLACEHOLDER
               value: "placeholder"
-          envFrom:            
+          envFrom:
             - secretRef:
                 name: lakekeeper-config-envs
             - secretRef:
@@ -498,67 +425,6 @@ spec:
           resources:
             {}
 ---
-# Source: datuplet-lakekeeper/templates/bootstrap/rbac.yaml
-apiVersion: v1
-kind: ServiceAccount
-metadata:
-  name: datuplet-lakekeeper-bootstrap
-  namespace: default
-  labels:
-    helm.sh/chart: datuplet-lakekeeper-0.21.0
-    app.kubernetes.io/managed-by: Helm
-    app.kubernetes.io/instance: release-name
-    app.kubernetes.io/part-of: datuplet
-  annotations:
-    "helm.sh/hook": pre-install,pre-upgrade
-    "helm.sh/hook-weight": "-5"
-    "helm.sh/hook-delete-policy": before-hook-creation
----
-# Source: datuplet-lakekeeper/templates/bootstrap/rbac.yaml
-apiVersion: rbac.authorization.k8s.io/v1
-kind: Role
-metadata:
-  name: datuplet-lakekeeper-bootstrap
-  namespace: default
-  labels:
-    helm.sh/chart: datuplet-lakekeeper-0.21.0
-    app.kubernetes.io/managed-by: Helm
-    app.kubernetes.io/instance: release-name
-    app.kubernetes.io/part-of: datuplet
-  annotations:
-    "helm.sh/hook": pre-install,pre-upgrade
-    "helm.sh/hook-weight": "-5"
-    "helm.sh/hook-delete-policy": before-hook-creation
-rules:
-  - apiGroups: [""]
-    resources: ["secrets"]
-    resourceNames: ["openfga-api-key"]
-    verbs: ["get"]
----
-# Source: datuplet-lakekeeper/templates/bootstrap/rbac.yaml
-apiVersion: rbac.authorization.k8s.io/v1
-kind: RoleBinding
-metadata:
-  name: datuplet-lakekeeper-bootstrap
-  namespace: default
-  labels:
-    helm.sh/chart: datuplet-lakekeeper-0.21.0
-    app.kubernetes.io/managed-by: Helm
-    app.kubernetes.io/instance: release-name
-    app.kubernetes.io/part-of: datuplet
-  annotations:
-    "helm.sh/hook": pre-install,pre-upgrade
-    "helm.sh/hook-weight": "-5"
-    "helm.sh/hook-delete-policy": before-hook-creation
-subjects:
-  - kind: ServiceAccount
-    name: datuplet-lakekeeper-bootstrap
-    namespace: default
-roleRef:
-  apiGroup: rbac.authorization.k8s.io
-  kind: Role
-  name: datuplet-lakekeeper-bootstrap
----
 # Source: datuplet-lakekeeper/charts/lakekeeper/templates/tests/bootstrap.yaml
 apiVersion: v1
 kind: Pod
@@ -566,10 +432,10 @@ metadata:
   name: "lakekeeper-test-bootstrap"
   namespace: default
   labels:
-    helm.sh/chart: lakekeeper-0.13.0
+    helm.sh/chart: lakekeeper-0.16.0
     app.kubernetes.io/name: lakekeeper
     app.kubernetes.io/instance: release-name
-    app.kubernetes.io/version: "0.14.2"
+    app.kubernetes.io/version: "0.15.1"
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/part-of: lakekeeper
     component: catalog
@@ -610,98 +476,3 @@ spec:
           echo "Failed to bootstrap within the given time"
           exit 1
   restartPolicy: Never
----
-# Source: datuplet-lakekeeper/templates/bootstrap/wait-for-fga-pin-job.yaml
-apiVersion: batch/v1
-kind: Job
-metadata:
-  name: wait-for-fga-pin
-  namespace: default
-  labels:
-    helm.sh/chart: datuplet-lakekeeper-0.21.0
-    app.kubernetes.io/managed-by: Helm
-    app.kubernetes.io/instance: release-name
-    app.kubernetes.io/part-of: datuplet
-    app.kubernetes.io/component: bootstrap
-  annotations:
-    "helm.sh/hook": pre-install,pre-upgrade
-    "helm.sh/hook-weight": "0"
-    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
-spec:
-  backoffLimit: 3
-  template:
-    metadata:
-      labels:
-        app.kubernetes.io/name: wait-for-fga-pin
-        app.kubernetes.io/instance: release-name
-        app.kubernetes.io/part-of: datuplet
-        app.kubernetes.io/component: bootstrap
-    spec:
-      serviceAccountName: datuplet-lakekeeper-bootstrap
-      restartPolicy: OnFailure
-      containers:
-        - name: check
-          image: bitnami/kubectl:latest
-          imagePullPolicy: IfNotPresent
-          command: ["sh", "-c"]
-          args:
-            - |
-              set -eu
-              FGA_HTTP="http://openfga.$POD_NAMESPACE.svc.cluster.local:8080"
-              VERSION="$FGA_MODEL_VERSION"
-
-              for i in $(seq 1 60); do
-                # Poll for the datuplet store
-                STORES=$(curl -fsS -H "Authorization: Bearer $OPENFGA_API_KEY" \
-                  "$FGA_HTTP/stores" 2>/dev/null || echo "")
-                STORE_ID=""
-                if echo "$STORES" | grep -q '"name":"datuplet"'; then
-                  STORE_ID=$(echo "$STORES" \
-                    | sed -nE 's/.*"id":"([^"]+)"[^}]*"name":"datuplet".*/\1/p; s/.*"name":"datuplet"[^}]*"id":"([^"]+)".*/\1/p' \
-                    | head -n1)
-                fi
-                if [ -n "$STORE_ID" ]; then
-                  # Poll for the pin tuple (relation=openfga_id, object=model_version:collaboration-<VERSION>)
-                  PIN=$(curl -fsS -H "Authorization: Bearer $OPENFGA_API_KEY" \
-                    -X POST "$FGA_HTTP/stores/$STORE_ID/read" \
-                    -H "Content-Type: application/json" \
-                    -d "{\"tuple_key\":{\"relation\":\"openfga_id\",\"object\":\"model_version:collaboration-$VERSION\"}}" 2>/dev/null || echo "")
-                  if echo "$PIN" | grep -q 'auth_model_id:'; then
-                    echo "FGA model pin ready for version $VERSION (store=$STORE_ID)"
-                    exit 0
-                  fi
-                fi
-                echo "Waiting for FGA model pin (version $VERSION)... ($i/60)"
-                sleep 5
-              done
-
-              echo "" >&2
-              echo "Timed out waiting for FGA model pin (version $VERSION)." >&2
-              echo "Did datuplet-app finish installing? authz-bootstrap writes the pin tuple" >&2
-              echo "on Phase 3 (datuplet-app) install. Run:" >&2
-              echo "  helm upgrade --install datuplet-app charts/datuplet-app -n $POD_NAMESPACE --wait --wait-for-jobs" >&2
-              echo "before installing datuplet-lakekeeper." >&2
-              exit 1
-          env:
-            - name: POD_NAMESPACE
-              valueFrom:
-                fieldRef:
-                  fieldPath: metadata.namespace
-            - name: OPENFGA_API_KEY
-              valueFrom:
-                secretKeyRef:
-                  name: openfga-api-key
-                  key: keys
-            # Inlined from .Values.platform.fgaModelVersion — non-secret version
-            # number. Cannot use a secretKeyRef on lakekeeper-config because that
-            # Secret is a main-chart resource that doesn't exist when pre-install
-            # hooks run.
-            - name: FGA_MODEL_VERSION
-              value: "4.13"
-          securityContext:
-            allowPrivilegeEscalation: false
-            capabilities: { drop: ["ALL"] }
-            seccompProfile: { type: RuntimeDefault }
-          resources:
-            requests: { cpu: 50m, memory: 64Mi }
-            limits:   { cpu: 200m, memory: 256Mi }

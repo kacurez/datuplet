@@ -21,13 +21,13 @@ import (
 // .superpowers/sdd/2026-07-23-rfc-028-user-apps-implementation/
 // task-P0-report.md §B/§C for the full evidence trail.
 //
-// Create -> Register writes the app's `viewer` tuple on the project.
+// Create -> Register writes the app's `select` tuple on the project.
 // Delete -> Unregister deletes that tuple FIRST, then the caller deletes
 // the app's rows (mirrors runbackend.K8sBackend.CancelRun's tuple-before-
 // rows ordering). recorderIdentity below is a test fake that records call
 // order so callers can assert this sequencing without a real FGA backend.
 type IdentityManager interface {
-	// Register grants the app identity a read-only ("viewer") FGA relation
+	// Register grants the app identity a read-only ("select") FGA relation
 	// on the project. Called once at app creation.
 	Register(ctx context.Context, appID, projectID string) error
 	// Unregister revokes the app identity's FGA relation on the project.
@@ -56,7 +56,7 @@ func AppJWTSubject(appUUID string) string {
 	return tokens.AppSubjectPrefix + appUUID
 }
 
-// AppFGASubject returns the OpenFGA user string the app's `viewer` tuple is
+// AppFGASubject returns the OpenFGA user string the app's `select` tuple is
 // written for, and that a downstream authorization check must target:
 // "user:oidc~app-<uuid>". Always compose it via authz.UserObject (never
 // hand-roll the "oidc~"/"user:" prefix) so this stays correct if that
@@ -91,7 +91,7 @@ func NewIdentityManager(a authz.Authorizer, signer *tokens.Signer, projects Proj
 	return &identityManager{authz: a, signer: signer, projects: projects}
 }
 
-// Register writes the app identity's `viewer` tuple on the project. Idempotent
+// Register writes the app identity's `select` tuple on the project. Idempotent
 // (a duplicate tuple is not an error), so a retried create or a second upload
 // after a half-failed registration converges instead of wedging the app.
 func (m *identityManager) Register(ctx context.Context, appID, projectID string) error {
@@ -102,11 +102,11 @@ func (m *identityManager) Register(ctx context.Context, appID, projectID string)
 	// Bare subject in, composed subject out: authz.WriteProjectTuple runs it
 	// through UserObject, so the tuple's user is exactly AppFGASubject(appID).
 	if err := authz.WriteProjectTuple(ctx, m.authz,
-		AppJWTSubject(appID), authz.RelationViewer, lakekeeperPID); err != nil {
+		AppJWTSubject(appID), authz.RelationSelect, lakekeeperPID); err != nil {
 		return fmt.Errorf("apps: register identity for app %s: %w", appID, err)
 	}
 	identityAudit("app_identity_created", appID, projectID, lakekeeperPID,
-		"fga_subject", AppFGASubject(appID), "relation", authz.RelationViewer)
+		"fga_subject", AppFGASubject(appID), "relation", authz.RelationSelect)
 	return nil
 }
 
@@ -120,11 +120,11 @@ func (m *identityManager) Unregister(ctx context.Context, appID, projectID strin
 		return err
 	}
 	if err := authz.DeleteProjectTuple(ctx, m.authz,
-		AppJWTSubject(appID), authz.RelationViewer, lakekeeperPID); err != nil {
+		AppJWTSubject(appID), authz.RelationSelect, lakekeeperPID); err != nil {
 		return fmt.Errorf("apps: unregister identity for app %s: %w", appID, err)
 	}
 	identityAudit("app_identity_deleted", appID, projectID, lakekeeperPID,
-		"fga_subject", AppFGASubject(appID), "relation", authz.RelationViewer)
+		"fga_subject", AppFGASubject(appID), "relation", authz.RelationSelect)
 	return nil
 }
 

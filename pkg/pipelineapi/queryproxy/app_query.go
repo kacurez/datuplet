@@ -55,7 +55,7 @@ type appPrincipal struct {
 	// projectgate.Gate/serveWithAudit exactly like a *store.User's UUID
 	// string: the gate composes the FGA prefix itself (authz.UserObject), so
 	// passing an already-prefixed value here would double-prefix and never
-	// match the viewer tuple apps.identityManager.Register wrote.
+	// match the select tuple apps.identityManager.Register wrote.
 	sub string
 	// jti is the app token's own jti claim, carried into query_audit
 	// verbatim so a query_audit row can be joined back to the

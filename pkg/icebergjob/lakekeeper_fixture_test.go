@@ -36,7 +36,7 @@ const (
 	siloBucket       = "ij-it-bucket"
 	pgPassword       = "ij-it-pg-pw"
 	lkEncryptionKey  = "ij-it-throwaway-encryption-key"
-	lakekeeperImage  = "quay.io/lakekeeper/catalog:v0.14.2"
+	lakekeeperImage  = "quay.io/lakekeeper/catalog:v0.15.3"
 	// dummyCatalogJWT is never validated (Lakekeeper authn is off).
 	dummyCatalogJWT = "eyJhbGciOiJub25lIn0.eyJzdWIiOiJndyJ9.c2ln"
 	// siloImage: the pinned drop-in from charts/datuplet-infra/values.yaml.

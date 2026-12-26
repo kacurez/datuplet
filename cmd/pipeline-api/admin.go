@@ -175,9 +175,10 @@ func dialProjectProvisioning(ctx context.Context, pool *pgxpool.Pool, fs *flag.F
 	}
 
 	// Self-discovery fallback: if explicit IDs are missing but name+version
-	// are set, resolve them via FGA REST (mirrors runServe in main.go).
+	// are set, resolve them via FGA REST.
 	// Lets register.sh + ad-hoc admin invocations work with just
 	// OPENFGA_STORE_NAME + OPENFGA_MODEL_VERSION envs from the Pod.
+	validated := false
 	if (*storeID == "" || *modelID == "") && *storeName != "" && *modelVersion != "" {
 		sID, mID, err := authz.ResolveStoreAndModel(ctx, *openfgaURL, *apiKey, *storeName, *modelVersion)
 		if err != nil {
@@ -189,10 +190,16 @@ func dialProjectProvisioning(ctx context.Context, pool *pgxpool.Pool, fs *flag.F
 		if *modelID == "" {
 			*modelID = mID
 		}
+		validated = *storeID == sID && *modelID == mID
 	}
 
 	if *storeID == "" || *modelID == "" {
 		return nil, fmt.Errorf("--openfga-store-id and --openfga-model-id are required (or set OPENFGA_STORE_ID / OPENFGA_MODEL_ID, or OPENFGA_STORE_NAME + OPENFGA_MODEL_VERSION for self-discovery)")
+	}
+	if !validated {
+		if err := authz.ValidateModel(ctx, *openfgaURL, *apiKey, *storeID, *modelID); err != nil {
+			return nil, err
+		}
 	}
 	if *keyID == "" {
 		*keyID = "key-1"
@@ -546,9 +553,9 @@ func adminEnsureProjectAuthz(ctx context.Context, pool *pgxpool.Pool, args []str
 // Datuplet project. The `--role` flag maps as follows:
 //
 //	admin  → project_admin  (lock-out-protected lakekeeper builtin)
-//	editor → editor         (data_admin + describe via union)
-//	user   → editor         (alias for editor — backward compat)
-//	viewer → viewer         (describe only)
+//	editor → data_admin
+//	user   → data_admin     (alias for editor — backward compat)
+//	viewer → select
 //
 // NOTE: revoke is not yet a separate subcommand. To remove a grant, use the
 // OpenFGA management API directly or re-run delete-project + create-project.
@@ -594,17 +601,9 @@ func adminGrant(ctx context.Context, pool *pgxpool.Pool, args []string) error {
 		return fmt.Errorf("project %q has no lakekeeper Project ID — wait for ensure-project-authz to complete", *projectName)
 	}
 
-	// Map --role to the FGA relation.
-	var relation string
-	switch *role {
-	case "admin":
-		relation = "project_admin"
-	case "editor", "user":
-		relation = "editor"
-	case "viewer":
-		relation = "viewer"
-	default:
-		return fmt.Errorf("unknown role %q (valid: admin | editor | user | viewer)", *role)
+	relation, err := roleRelation(*role)
+	if err != nil {
+		return err
 	}
 
 	tuple := authz.Tuple{
@@ -615,9 +614,22 @@ func adminGrant(ctx context.Context, pool *pgxpool.Pool, args []string) error {
 	if err := env.authorizer.WriteTuples(ctx, []authz.Tuple{tuple}); err != nil {
 		return fmt.Errorf("write FGA tuple: %w", err)
 	}
-	fmt.Printf("Granted role %q on %q to %s\n", relation, *projectName, u.Email)
+	fmt.Printf("Granted role %q on %q to %s\n", *role, *projectName, u.Email)
 	fmt.Printf("  FGA tuple: %s %s %s\n", tuple.User, tuple.Relation, tuple.Object.String())
 	return nil
+}
+
+// roleRelation maps a --role value to the project relation it grants.
+func roleRelation(role string) (string, error) {
+	switch role {
+	case "admin":
+		return authz.RelationProjectAdmin, nil
+	case "editor", "user":
+		return authz.RelationDataAdmin, nil
+	case "viewer":
+		return authz.RelationSelect, nil
+	}
+	return "", fmt.Errorf("unknown role %q (valid: admin | editor | user | viewer)", role)
 }
 
 // validateGrantFlags checks the --user / --project / --role / --superadmin

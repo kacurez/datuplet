@@ -24,6 +24,7 @@ import (
 	"github.com/datuplet/datuplet/pkg/pipeline/validate"
 	"github.com/datuplet/datuplet/pkg/pipelineapi/authz"
 	pkg8s "github.com/datuplet/datuplet/pkg/pipelineapi/k8s"
+	"github.com/datuplet/datuplet/pkg/pipelineapi/lakekeeper"
 	"github.com/datuplet/datuplet/pkg/pipelineapi/runbackend"
 	"github.com/datuplet/datuplet/pkg/pipelineapi/store"
 	"github.com/datuplet/datuplet/pkg/pipelineapi/tokens"
@@ -61,7 +62,7 @@ type Deps struct {
 	Authz             authz.Authorizer
 	Signer            *tokens.Signer
 	ProjectNS         runbackend.ProjectNS
-	WarehouseResolver func(ctx context.Context, lkProjectID string) (string, error)
+	WarehouseResolver func(ctx context.Context, lkProjectID string) (lakekeeper.Warehouse, error)
 	Catalogs          CatalogFactory
 	UserCatalogToken  catalogwriter.TokenProvider // impersonation for the ctx user
 	Sampler           Sampler
@@ -144,7 +145,7 @@ func withDefaults(r CreateRequest) (CreateRequest, error) {
 }
 
 // Create rewrites the doc onto scratch namespaces, records the preview,
-// grants its run identity editor on the lakekeeper project and starts the
+// grants its run identity access to the warehouse and starts the
 // PipelineRun. ctx must carry the authenticated user (the run token's actor).
 func (s *Service) Create(ctx context.Context, r CreateRequest) (*CreateResponse, error) {
 	if r.Doc == nil {
@@ -180,33 +181,38 @@ func (s *Service) Create(ctx context.Context, r CreateRequest) (*CreateResponse,
 		return nil, fmt.Errorf("get project: %w", err)
 	}
 	lk := proj.LakekeeperProjectID
-	var warehouse string
+	var warehouse lakekeeper.Warehouse
 	if s.d.WarehouseResolver != nil {
 		if warehouse, err = s.d.WarehouseResolver(ctx, lk); err != nil {
 			return nil, fmt.Errorf("resolve warehouse: %w", err)
 		}
 	}
 
+	grants, err := runbackend.RunTuples(id.String(), lk, warehouse, rw.Doc)
+	if err != nil {
+		return nil, err
+	}
+
 	p := &store.Preview{
 		ID: id, ProjectID: r.ProjectID, TriggeredBy: r.UserID, Workspace: r.Workspace,
 		Doc: original, RowLimit: r.RowLimit, TimeoutSeconds: r.TimeoutSeconds, TTLSeconds: r.TTLSeconds,
 		UntilStage: r.UntilStage, ScratchNamespaces: rw.Namespaces,
-		LakekeeperProjectID: lk, Warehouse: warehouse, K8sNamespace: ns,
+		LakekeeperProjectID: lk, Warehouse: warehouse.Name, WarehouseID: warehouse.ID, K8sNamespace: ns,
 	}
 	if err := store.InsertPreview(ctx, s.d.DB, p, s.d.Caps); err != nil {
 		return nil, err
 	}
 
 	if s.tuplesEnabled(lk) {
-		if err := authz.WriteProjectTuple(ctx, s.d.Authz, id.String(), authz.RelationEditor, lk); err != nil {
-			return nil, s.failCreate(ctx, p, fmt.Errorf("write FGA tuple: %w", err))
+		if err := s.d.Authz.WriteTuples(ctx, grants); err != nil {
+			return nil, s.failCreate(ctx, p, fmt.Errorf("write FGA tuples: %w", err))
 		}
 	}
 	tok, err := tokens.MintRunToken(ctx, s.d.Signer, tokens.RunSpec{
 		RunID:        id.String(),
 		ProjectID:    lk,
 		PipelineName: rw.Doc.Name,
-		Warehouse:    warehouse,
+		Warehouse:    warehouse.Name,
 		Audience:     s.d.Audience,
 		Lifetime:     runTokenLifetime,
 	})
@@ -234,7 +240,7 @@ func (s *Service) Create(ctx context.Context, r CreateRequest) (*CreateResponse,
 }
 
 // failCreate removes whatever K8s objects a failed create left, marks the
-// preview FailedApplication and drops its tuple, on a context detached from
+// preview FailedApplication and revokes its tuples, on a context detached from
 // the request. It returns cause.
 func (s *Service) failCreate(ctx context.Context, p *store.Preview, cause error) error {
 	bg, cancel := context.WithTimeout(context.WithoutCancel(ctx), detachedTimeout)
@@ -251,7 +257,7 @@ func (s *Service) failCreate(ctx context.Context, p *store.Preview, cause error)
 	}); err != nil {
 		log.Printf("pipeline-api: preview %s: mark failed: %v", p.ID, err)
 	}
-	if err := s.deleteOwnTuple(bg, p); err != nil {
+	if err := s.revokeOwn(bg, p, false); err != nil {
 		log.Printf("pipeline-api: preview %s: %v (sweeper retries)", p.ID, err)
 	}
 	return cause
@@ -294,7 +300,7 @@ func (s *Service) cancel(ctx context.Context, p *store.Preview) error {
 // left to the sweeper), then signals its pods and deletes its PipelineRun.
 func (s *Service) stop(ctx context.Context, p *store.Preview) error {
 	bg, cancel := context.WithTimeout(context.WithoutCancel(ctx), tupleDeleteTimeout)
-	err := s.deleteOwnTuple(bg, p)
+	err := s.revokeOwn(bg, p, false)
 	cancel()
 	if err != nil {
 		log.Printf("pipeline-api: preview %s: %v (sweeper retries)", p.ID, err)
@@ -351,22 +357,42 @@ func (s *Service) DeleteWorkspace(ctx context.Context, projectID uuid.UUID, ws s
 
 func (s *Service) tuplesEnabled(lk string) bool { return lk != "" && s.d.Authz != nil }
 
-// deleteOwnTuple removes the preview's run-identity editor tuple and records
-// that it is gone. A preview without a tuple is recorded as gone too.
-func (s *Service) deleteOwnTuple(ctx context.Context, p *store.Preview) error {
+// revokeOwn revokes every tuple the preview's run identity holds. The first
+// clean sweep sets swept_at; one started with the pods gone and
+// authz.FinalSweepGrace after that is final and sets fga_tuple_deleted_at.
+// Without an authorizer it fails for every preview with a lakekeeper project,
+// even an already revoked one: the purge that follows needs a sweeper grant.
+func (s *Service) revokeOwn(ctx context.Context, p *store.Preview, podsGone bool) error {
+	if p.LakekeeperProjectID != "" && s.d.Authz == nil {
+		return errors.New("revoke preview tuples: authorization is disabled")
+	}
 	if p.FGATupleDeletedAt != nil {
 		return nil
 	}
-	if s.tuplesEnabled(p.LakekeeperProjectID) {
-		if err := authz.DeleteProjectTuple(ctx, s.d.Authz, p.ID.String(), authz.RelationEditor, p.LakekeeperProjectID); err != nil {
-			return fmt.Errorf("delete FGA tuple: %w", err)
+	final := podsGone && p.SweptAt != nil && s.d.Now().Sub(*p.SweptAt) >= authz.FinalSweepGrace
+	if p.LakekeeperProjectID != "" {
+		var grants []authz.Tuple
+		if p.WarehouseID != "" {
+			grants = authz.WarehouseTuples(p.ID.String(), p.WarehouseID,
+				authz.RelationCreate, authz.RelationWrite, authz.RelationSelect)
+		}
+		if err := authz.RevokeSubject(ctx, s.d.Authz, authz.UserObject(p.ID.String()).String(), grants); err != nil {
+			return err
 		}
 	}
 	now := s.d.Now().UTC()
-	if err := store.MarkPreviewTupleDeleted(ctx, s.d.DB, p.ID, now); err != nil {
-		return err
+	switch {
+	case p.SweptAt == nil:
+		if err := store.MarkPreviewSwept(ctx, s.d.DB, p.ID, now); err != nil {
+			return err
+		}
+		p.SweptAt = &now
+	case final:
+		if err := store.MarkPreviewTupleDeleted(ctx, s.d.DB, p.ID, now); err != nil {
+			return err
+		}
+		p.FGATupleDeletedAt = &now
 	}
-	p.FGATupleDeletedAt = &now
 	return nil
 }
 

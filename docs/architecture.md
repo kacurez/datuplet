@@ -234,11 +234,12 @@ shared CNPG cluster.
 
 ### OpenFGA
 
-Fine-grained authorization store. Every pipeline-api write and every Lakekeeper
-catalog call checks FGA. The primary grant is `(user:oidc~<uuid>, data_admin,
-project:<lakekeeper-project-id>)`. Synthetic run identities (`user:oidc~<run-uuid>`)
-receive an `editor` grant at trigger time and lose it when the run is cancelled
-(tuple deletion).
+Fine-grained authorization store, holding Lakekeeper's own model (installed by
+`lakekeeper migrate`). Every pipeline-api write and every Lakekeeper catalog
+call checks FGA. People hold project roles (`project_admin`, `data_admin`,
+`select`). Synthetic run identities (`user:oidc~<run-uuid>`) are granted
+`create` + `write` (read-only: `select`) on their warehouse at trigger time and
+lose every tuple when the run is cancelled or, via the reaper, completes.
 
 ### CNPG (Postgres)
 
@@ -254,7 +255,7 @@ A complete pipeline run from trigger to committed Iceberg table:
 
 1. **Trigger.** User POSTs to `/api/v1/projects/{P}/runs`. pipeline-api checks FGA
    (`data_admin` on project), mints a run-token JWT (RS256, 24 h), writes FGA tuple
-   `(user:oidc~<run-uuid>, editor, project:<lkP>)`, creates the PipelineRun CRD
+   `(user:oidc~<run-uuid>, create + write, warehouse:<id>)`, creates the PipelineRun CRD
    and a run-token K8s Secret.
 
 2. **Schedule.** pipeline-operator reconciles the PipelineRun; creates component
@@ -278,7 +279,7 @@ A complete pipeline run from trigger to committed Iceberg table:
    component's session `Commit` call blocks until every dispatched commit
    finishes, then reconciles the results.
 
-7. **Cancel.** If the run is cancelled, pipeline-api deletes the FGA tuple (blast
+7. **Cancel.** If the run is cancelled, pipeline-api deletes the FGA tuples (blast
    radius: next STS renewal after ≤15 s will fail). Operator sets
    `datuplet.io/cancel=true` on all component Pods; DG polls the annotation and
    calls `GracefulStop`.

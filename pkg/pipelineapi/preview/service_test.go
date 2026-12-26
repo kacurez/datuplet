@@ -5,6 +5,8 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"sort"
@@ -25,10 +27,13 @@ import (
 
 	"github.com/datuplet/datuplet/pkg/catalogwriter"
 	datupletv1 "github.com/datuplet/datuplet/pkg/k8s/api/v1"
+	"github.com/datuplet/datuplet/pkg/pipeline/config"
 	"github.com/datuplet/datuplet/pkg/pipelineapi/auth"
 	"github.com/datuplet/datuplet/pkg/pipelineapi/authz"
 	pipelineapidb "github.com/datuplet/datuplet/pkg/pipelineapi/db"
 	pkg8s "github.com/datuplet/datuplet/pkg/pipelineapi/k8s"
+	"github.com/datuplet/datuplet/pkg/pipelineapi/lakekeeper"
+	"github.com/datuplet/datuplet/pkg/pipelineapi/storage"
 	"github.com/datuplet/datuplet/pkg/pipelineapi/store"
 	"github.com/datuplet/datuplet/pkg/pipelineapi/tokens"
 )
@@ -81,6 +86,8 @@ type fakeAuthz struct {
 	mu        sync.Mutex
 	tuples    map[authz.Tuple]bool
 	deleteErr func(user string) error
+	unclean   bool
+	onWrite   func()
 }
 
 func (f *fakeAuthz) Check(context.Context, string, string, authz.Object) (bool, error) {
@@ -96,6 +103,9 @@ func (f *fakeAuthz) ListObjects(context.Context, string, string, authz.ObjectTyp
 }
 
 func (f *fakeAuthz) WriteTuples(_ context.Context, ts []authz.Tuple) error {
+	if f.onWrite != nil {
+		f.onWrite()
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	for _, t := range ts {
@@ -115,7 +125,7 @@ func (f *fakeAuthz) DeleteTuples(_ context.Context, ts []authz.Tuple) error {
 			}
 		}
 		if !f.tuples[t] {
-			return errors.New("cannot delete a tuple which does not exist")
+			continue
 		}
 		f.rec.add("delete " + t.User)
 		delete(f.tuples, t)
@@ -123,13 +133,45 @@ func (f *fakeAuthz) DeleteTuples(_ context.Context, ts []authz.Tuple) error {
 	return nil
 }
 
-func (f *fakeAuthz) has(subject string) bool {
+func (f *fakeAuthz) SweepSubject(_ context.Context, user string) (bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.tuples[authz.Tuple{
-		User: authz.UserObject(subject).String(), Relation: authz.RelationEditor, Object: authz.ProjectObject(testLK),
-	}]
+	if f.unclean {
+		return false, nil
+	}
+	for t := range f.tuples {
+		if t.User == user {
+			f.rec.add("sweep " + user)
+			delete(f.tuples, t)
+		}
+	}
+	return true, nil
 }
+
+// own gives subject the ownership tuple lakekeeper writes for a creator.
+func (f *fakeAuthz) own(subject, namespace string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.tuples[authz.Tuple{
+		User: authz.UserObject(subject).String(), Relation: "ownership", Object: authz.NamespaceObject(namespace),
+	}] = true
+}
+
+// grants returns the relations subject holds on the test warehouse.
+func (f *fakeAuthz) grants(subject string) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []string
+	for t := range f.tuples {
+		if t.User == authz.UserObject(subject).String() && t.Object == authz.WarehouseObject(testWarehouse+"-id") {
+			out = append(out, t.Relation)
+		}
+	}
+	sort.Strings(out)
+	return strings.Join(out, ",")
+}
+
+func (f *fakeAuthz) has(subject string) bool { return f.grants(subject) != "" }
 
 func (f *fakeAuthz) count() int {
 	f.mu.Lock()
@@ -283,11 +325,11 @@ func newEnv(t *testing.T, caps store.PreviewCaps) *env {
 	}
 	e.svc = New(Deps{
 		DB: pool, K8s: e.k8s, Authz: e.az, Signer: testSigner(t), ProjectNS: fixedNS(testK8sNS),
-		WarehouseResolver: func(_ context.Context, lk string) (string, error) {
+		WarehouseResolver: func(_ context.Context, lk string) (lakekeeper.Warehouse, error) {
 			if lk != testLK {
-				return "", errors.New("unexpected lakekeeper project " + lk)
+				return lakekeeper.Warehouse{}, errors.New("unexpected lakekeeper project " + lk)
 			}
-			return testWarehouse, nil
+			return lakekeeper.Warehouse{Name: testWarehouse, ID: testWarehouse + "-id"}, nil
 		},
 		Catalogs: func(ctx context.Context, tp catalogwriter.TokenProvider, lk, wh string) (Catalog, error) {
 			tok, err := tp(ctx)
@@ -383,9 +425,20 @@ func TestCreate_RejectsOutOfRange(t *testing.T) {
 
 func TestCreate_HappyPath(t *testing.T) {
 	e := newEnv(t, roomyCaps)
+	var storedAtWrite []store.Preview
+	e.az.onWrite = func() {
+		rows, _, err := e.svc.List(e.ctx, e.pid, "*", 10, "")
+		if err != nil {
+			t.Errorf("List at tuple write: %v", err)
+		}
+		storedAtWrite = rows
+	}
 	resp, err := e.svc.Create(e.ctx, CreateRequest{ProjectID: e.pid, UserID: e.uid, Doc: twoStageDoc(), Workspace: "etl", RowLimit: 50})
 	if err != nil {
 		t.Fatalf("Create: %v", err)
+	}
+	if len(storedAtWrite) != 1 || storedAtWrite[0].ID != resp.ID || storedAtWrite[0].WarehouseID != testWarehouse+"-id" {
+		t.Errorf("rows at tuple write = %+v, want the preview with its warehouse id", storedAtWrite)
 	}
 	id8 := resp.ID.String()[:8]
 	wantNS := []string{"pv-" + id8 + "-curated", "pv-" + id8 + "-raw"}
@@ -395,7 +448,7 @@ func TestCreate_HappyPath(t *testing.T) {
 
 	p := e.get(resp.ID)
 	if p.Workspace != "etl" || strings.Join(p.ScratchNamespaces, ",") != strings.Join(wantNS, ",") ||
-		p.Warehouse != testWarehouse || p.LakekeeperProjectID != testLK || p.K8sNamespace != testK8sNS ||
+		p.Warehouse != testWarehouse || p.WarehouseID != testWarehouse+"-id" || p.LakekeeperProjectID != testLK || p.K8sNamespace != testK8sNS ||
 		p.RowLimit != 50 || p.Phase != "Pending" || p.TriggeredBy != e.uid {
 		t.Errorf("row = %+v", p)
 	}
@@ -406,8 +459,8 @@ func TestCreate_HappyPath(t *testing.T) {
 		t.Errorf("expires_at row=%v resp=%v", p.ExpiresAt, resp.ExpiresAt)
 	}
 
-	if e.az.count() != 1 || !e.az.has(resp.ID.String()) {
-		t.Errorf("want exactly the preview's editor tuple, got %v", e.az.tuples)
+	if e.az.count() != 2 || e.az.grants(resp.ID.String()) != "create,write" {
+		t.Errorf("want exactly create and write on the warehouse, got %v", e.az.tuples)
 	}
 
 	pr := &datupletv1.PipelineRun{}
@@ -467,8 +520,8 @@ func TestCreate_RunningCapPerWorkspace(t *testing.T) {
 	if !errors.Is(err, store.ErrPreviewCap) {
 		t.Fatalf("want ErrPreviewCap, got %v", err)
 	}
-	if e.az.count() != 2 {
-		t.Errorf("tuples = %d, want 2", e.az.count())
+	if e.az.count() != 4 {
+		t.Errorf("tuples = %d, want 4 (two per preview)", e.az.count())
 	}
 	prs := &datupletv1.PipelineRunList{}
 	if err := e.k8s.List(e.ctx, prs, client.InNamespace(testK8sNS)); err != nil {
@@ -483,19 +536,20 @@ func TestCancel_RevokesAndStops(t *testing.T) {
 	e := newEnv(t, roomyCaps)
 	resp := e.create("a")
 	e.addPod(resp.ID)
+	e.az.own(resp.ID.String(), "ns1")
 
 	if err := e.svc.Cancel(e.ctx, e.pid, resp.ID); err != nil {
 		t.Fatalf("Cancel: %v", err)
 	}
 	p := e.get(resp.ID)
-	if p.Phase != "Cancelled" || p.Message != "cancelled by user" || p.CompletedAt == nil || p.FGATupleDeletedAt == nil {
+	if p.Phase != "Cancelled" || p.Message != "cancelled by user" || p.CompletedAt == nil || p.SweptAt == nil || p.FGATupleDeletedAt != nil {
 		t.Errorf("row = %+v", p)
 	}
 	if want := p.CompletedAt.Add(time.Hour); p.ExpiresAt.Sub(want).Abs() > time.Second {
 		t.Errorf("expires_at = %v, want ~%v", p.ExpiresAt, want)
 	}
-	if e.az.has(resp.ID.String()) {
-		t.Error("preview tuple still present")
+	if e.az.count() != 0 {
+		t.Error("preview tuples still present")
 	}
 	if e.pipelineRunExists(resp.ID) {
 		t.Error("PipelineRun still present")
@@ -525,7 +579,7 @@ func TestDeleteWorkspace_OnlyThatWorkspace(t *testing.T) {
 	}
 	for _, r := range []*CreateResponse{a1, a2} {
 		p := e.get(r.ID)
-		if p.CleanedAt == nil || p.Phase != "Cancelled" || p.FGATupleDeletedAt == nil {
+		if p.CleanedAt == nil || p.Phase != "Cancelled" || p.SweptAt == nil {
 			t.Errorf("workspace a preview not torn down: %+v", p)
 		}
 	}
@@ -609,8 +663,8 @@ func TestCreate_FailureAfterInsertMarksFailed(t *testing.T) {
 	}
 	p := rows[0]
 	if p.Phase != "FailedApplication" || !strings.Contains(p.Message, "apiserver down") ||
-		p.CompletedAt == nil || p.FGATupleDeletedAt == nil {
-		t.Errorf("row = phase %q message %q completed %v tuple_deleted %v", p.Phase, p.Message, p.CompletedAt, p.FGATupleDeletedAt)
+		p.CompletedAt == nil || p.SweptAt == nil {
+		t.Errorf("row = phase %q message %q completed %v swept %v", p.Phase, p.Message, p.CompletedAt, p.SweptAt)
 	}
 	if e.az.count() != 0 {
 		t.Errorf("tuple left behind: %v", e.az.tuples)
@@ -619,5 +673,97 @@ func TestCreate_FailureAfterInsertMarksFailed(t *testing.T) {
 	err = e.svc.d.K8s.Get(e.ctx, types.NamespacedName{Name: "runtoken-" + p.ID.String(), Namespace: testK8sNS}, sec)
 	if !apierrors.IsNotFound(err) {
 		t.Errorf("run-token Secret left behind after a failed create: %v", err)
+	}
+}
+
+func TestCreate_ReadOnlyDocGetsSelect(t *testing.T) {
+	e := newEnv(t, roomyCaps)
+	doc := twoStageDoc()
+	doc.Stages = doc.Stages[:1]
+	doc.Stages[0].Components[0].Outputs = nil
+	doc.Stages[0].Components[0].Inputs = &config.InputSpec{Buckets: []string{"raw"}}
+	resp, err := e.svc.Create(e.ctx, CreateRequest{ProjectID: e.pid, UserID: e.uid, Doc: doc})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if got := e.az.grants(resp.ID.String()); got != "select" || e.az.count() != 1 {
+		t.Errorf("grants = %q, all tuples %v; want only select", got, e.az.tuples)
+	}
+}
+
+func TestCreate_WarehouseWithoutIDWritesNoTuple(t *testing.T) {
+	e := newEnv(t, roomyCaps)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"warehouses":[{"name":"wh"}]}`))
+	}))
+	defer srv.Close()
+	e.svc.d.WarehouseResolver = storage.NewLakekeeperWarehouseResolver(storage.WarehouseResolverConfig{
+		LakekeeperURL: srv.URL + "/catalog",
+		Minter:        func(context.Context) (tokens.ImpersonationToken, error) { return "tok", nil },
+	})
+
+	_, err := e.svc.Create(e.ctx, CreateRequest{ProjectID: e.pid, UserID: e.uid, Doc: twoStageDoc()})
+	if err == nil || !strings.Contains(err.Error(), "has no id") {
+		t.Fatalf("Create err = %v, want a missing-id error", err)
+	}
+	if events := e.rec.list(); len(events) != 0 {
+		t.Errorf("authorizer called: %v", events)
+	}
+}
+
+func TestSweep_WithoutAuthorizerKeepsCleanupPending(t *testing.T) {
+	e := newEnv(t, roomyCaps)
+	resp := e.create("a")
+	e.finish(resp.ID, time.Now())
+	e.svc.d.Authz = nil
+
+	if err := e.svc.SweepOnce(e.ctx); err == nil {
+		t.Error("SweepOnce succeeded without an authorizer")
+	}
+	if err := e.svc.Purge(e.ctx, e.get(resp.ID)); err == nil {
+		t.Error("Purge succeeded without an authorizer")
+	}
+	if p := e.get(resp.ID); p.SweptAt != nil || p.FGATupleDeletedAt != nil || p.CleanedAt != nil {
+		t.Errorf("cleanup advanced: swept %v, tuple deleted %v, cleaned %v", p.SweptAt, p.FGATupleDeletedAt, p.CleanedAt)
+	}
+
+	// A retry after a purge that failed past the final sweep.
+	if err := store.MarkPreviewTupleDeleted(e.ctx, e.pool, resp.ID, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.svc.Purge(e.ctx, e.get(resp.ID)); err == nil {
+		t.Error("Purge of a revoked preview succeeded without an authorizer")
+	}
+	if p := e.get(resp.ID); p.CleanedAt != nil {
+		t.Error("revoked preview marked cleaned without an authorizer")
+	}
+}
+
+func TestSweep_WithoutAuthorizerCleansPreviewWithoutLakekeeperProject(t *testing.T) {
+	e := newEnv(t, roomyCaps)
+	proj, err := store.CreateProject(e.ctx, e.pool, "no-lakekeeper")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.pid = proj.ID
+	e.svc.d.Authz, e.svc.d.WarehouseResolver = nil, nil
+	e.svc.d.Catalogs = func(context.Context, catalogwriter.TokenProvider, string, string) (Catalog, error) {
+		return e.cat, nil
+	}
+	resp := e.create("a")
+	e.finish(resp.ID, time.Now())
+
+	if err := e.svc.SweepOnce(e.ctx); err != nil {
+		t.Fatalf("SweepOnce: %v", err)
+	}
+	if p := e.get(resp.ID); p.SweptAt == nil {
+		t.Error("not marked swept")
+	}
+	e.svc.d.Now = func() time.Time { return time.Now().Add(2 * authz.FinalSweepGrace) }
+	if err := e.svc.Purge(e.ctx, e.get(resp.ID)); err != nil {
+		t.Fatalf("Purge: %v", err)
+	}
+	if p := e.get(resp.ID); p.CleanedAt == nil || p.FGATupleDeletedAt == nil {
+		t.Errorf("row = %+v", p)
 	}
 }

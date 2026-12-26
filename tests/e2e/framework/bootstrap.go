@@ -41,8 +41,8 @@ type FGAHarness struct {
 	// this with NewOpenFGAAuthorizer.
 	OpenFGAStoreID string
 
-	// OpenFGAModelID is the ULID of the collaboration-4.13 model
-	// (Datuplet's extended version). Required by NewOpenFGAAuthorizer.
+	// OpenFGAModelID is the ULID of the collaboration-4.15 model Lakekeeper's
+	// migrate installs. Required by NewOpenFGAAuthorizer.
 	OpenFGAModelID string
 
 	// LakekeeperProjectID is the UUID of the per-e2e-suite lakekeeper
@@ -75,6 +75,14 @@ type FGAHarness struct {
 	// `/catalog`. Use CatalogURI() — never this field directly — when
 	// constructing a catalogwriter client for LoadTable lookups.
 	LakekeeperBaseURL string
+
+	openFGAURL, openFGAToken string
+}
+
+// String keeps the OpenFGA API key out of %v / %+v output.
+func (h FGAHarness) String() string {
+	return fmt.Sprintf("FGAHarness{store=%s model=%s project=%s warehouse=%s openFGAToken=[redacted]}",
+		h.OpenFGAStoreID, h.OpenFGAModelID, h.LakekeeperProjectID, h.WarehouseName)
 }
 
 // CatalogURI returns LakekeeperBaseURL normalized to carry exactly one
@@ -97,11 +105,11 @@ type FGABootstrapConfig struct {
 	OpenFGAURL string
 
 	// OpenFGAStoreName is the named store to look up (created by
-	// `pipeline-api admin authz-bootstrap` at install time).
+	// Lakekeeper's migrate at install time).
 	OpenFGAStoreName string
 
 	// OpenFGAModelVersion is the collaboration model version label
-	// (e.g. "4.13"). The bootstrap reads the version-pin tuple to
+	// (e.g. "4.15"). The bootstrap reads the version-pin tuple to
 	// resolve this to a model ID. Default kept in lockstep with the
 	// datuplet-app chart's fgaModel.version.
 	OpenFGAModelVersion string
@@ -160,7 +168,7 @@ func (c FGABootstrapConfig) Defaults() FGABootstrapConfig {
 	if out.OpenFGAModelVersion == "" {
 		// Default matches the datuplet-app chart's fgaModel.version.
 		// Override via the test config if a future bump lands.
-		out.OpenFGAModelVersion = "4.13"
+		out.OpenFGAModelVersion = "4.15"
 	}
 	if out.LakekeeperURL == "" {
 		if env := os.Getenv("DATUPLET_LAKEKEEPER_URL"); env != "" {
@@ -274,6 +282,8 @@ func SetupFGABootstrap(ctx context.Context, cfg FGABootstrapConfig) (*FGAHarness
 		LakekeeperManager:     mgr,
 		Signer:                signer,
 		LakekeeperBaseURL:     cfg.LakekeeperURL,
+		openFGAURL:            cfg.OpenFGAURL,
+		openFGAToken:          fgaToken,
 	}
 
 	if err := SeedFGAGrants(ctx, h); err != nil {
@@ -283,10 +293,8 @@ func SetupFGABootstrap(ctx context.Context, cfg FGABootstrapConfig) (*FGAHarness
 }
 
 // seedProjectGrant writes one project-relation tuple for a DB user UUID on the
-// e2e lakekeeper project. Idempotent: an already-exists error is treated as
-// success. The relation is the Datuplet project relation (project_admin |
-// editor | viewer per pkg/pipelineapi/authz/reconciler.go) that chains into
-// lakekeeper's canonical read/write relations.
+// e2e lakekeeper project. Idempotent. The relation is one of Lakekeeper's project roles
+// (project_admin | data_admin | select).
 func seedProjectGrant(ctx context.Context, h *FGAHarness, userUUID, relation string) error {
 	if h == nil || h.Authorizer == nil {
 		return errors.New("seedProjectGrant: harness not initialised")
@@ -297,9 +305,6 @@ func seedProjectGrant(ctx context.Context, h *FGAHarness, userUUID, relation str
 		Object:   authz.ProjectObject(h.LakekeeperProjectID),
 	}
 	if err := h.Authorizer.WriteTuples(ctx, []authz.Tuple{tuple}); err != nil {
-		if isAlreadyExistsErr(err) {
-			return nil // already present — idempotent
-		}
 		return fmt.Errorf("write %s tuple for user %s: %w", relation, userUUID, err)
 	}
 	return nil
@@ -315,29 +320,26 @@ func seedProjectGrant(ctx context.Context, h *FGAHarness, userUUID, relation str
 // grant the query-worker's catalog JWT (sub=<admin-uuid>) gets 403 from
 // lakekeeper on ATTACH.
 //
-// Idempotent: already-exists errors are silently ignored.
+// Idempotent.
 func SeedAdminFGAGrant(ctx context.Context, h *FGAHarness, adminUserUUID string) error {
 	return seedProjectGrant(ctx, h, adminUserUUID, "project_admin")
 }
 
-// SeedViewerFGAGrant writes a viewer (read-only) tuple for the given DB user
-// UUID on the e2e lakekeeper project. `viewer` is the read-only Datuplet
-// relation: it chains into lakekeeper's describe/select read relations but NOT
-// data_admin (writes), so lakekeeper vends the principal read-only STS creds —
+// SeedViewerFGAGrant writes the viewer role's tuple (`select`, read-only) for
+// the given DB user UUID on the e2e lakekeeper project. `select` implies
+// describe but not data_admin (writes), so lakekeeper vends the principal read-only STS creds —
 // catalog reads succeed, catalog-qualified writes are denied catalog-side.
 // Used by TestQuery_WriteProbe to prove the read-only enforcement locus is the
 // caller's FGA grant (the DuckDB posture deliberately does not block iceberg
 // writes — see components/queryengine/lockdown_deny_integration_test.go).
 //
-// Idempotent: already-exists errors are silently ignored.
+// Idempotent.
 func SeedViewerFGAGrant(ctx context.Context, h *FGAHarness, userUUID string) error {
-	return seedProjectGrant(ctx, h, userUUID, "viewer")
+	return seedProjectGrant(ctx, h, userUUID, authz.RelationSelect)
 }
 
 // SeedFGAGrants writes one project-relation tuple per TestUser whose
-// Relation is non-empty. Idempotent: tuples that already exist
-// (re-running the suite) are silently skipped via the
-// already-exists-error pattern from cmd/pipeline-api/admin_authz.go.
+// Relation is non-empty. Idempotent.
 func SeedFGAGrants(ctx context.Context, h *FGAHarness) error {
 	if h == nil || h.Authorizer == nil {
 		return errors.New("SeedFGAGrants: harness not initialised")
@@ -359,22 +361,8 @@ func SeedFGAGrants(ctx context.Context, h *FGAHarness) error {
 		return nil
 	}
 
-	// OpenFGA's Write rejects the whole batch on any duplicate. Try the
-	// batch first; on any error, fall through to single-tuple writes
-	// that swallow already-exists. This matches the bootstrap pattern
-	// in cmd/pipeline-api/admin_authz.go::fgaWriteModelVersionTuples.
-	if err := h.Authorizer.WriteTuples(ctx, tuples); err == nil {
-		return nil
-	}
-	for _, t := range tuples {
-		one := []authz.Tuple{t}
-		if err := h.Authorizer.WriteTuples(ctx, one); err != nil {
-			if isAlreadyExistsErr(err) {
-				continue
-			}
-			return fmt.Errorf("write tuple %s %s %s: %w",
-				t.User, t.Relation, t.Object, err)
-		}
+	if err := h.Authorizer.WriteTuples(ctx, tuples); err != nil {
+		return fmt.Errorf("write seed tuples: %w", err)
 	}
 	return nil
 }
@@ -383,9 +371,8 @@ func SeedFGAGrants(ctx context.Context, h *FGAHarness) error {
 // tokens for every lakekeeper management call. 5-minute lifetime
 // matches the production bootstrap pattern.
 //
-// Subject "admin" matches the --admin-user default of `pipeline-api
-// admin authz-bootstrap` (cmd/pipeline-api/admin_authz.go). That
-// command writes an FGA tuple `user:oidc~admin admin server:<id>`,
+// Subject "admin" matches the server-admin tuple `pipeline-api admin
+// lakekeeper-bootstrap` writes (cmd/pipeline-api/admin_lakekeeper.go): `user:oidc~admin admin server:<id>`,
 // granting the JWT subject lakekeeper-server admin rights — including
 // can_create_project, which SetupFGABootstrap needs when the named
 // project doesn't yet exist. Using a distinct subject like
@@ -437,7 +424,7 @@ func LoadSigner(ctx context.Context, path, keyID string) (*tokens.Signer, error)
 
 // lookupFGAStore returns the ULID of the named store, or an error if
 // it doesn't exist. The store must already exist (created by the
-// install-time `pipeline-api admin authz-bootstrap` job).
+// install-time Lakekeeper migrate).
 func lookupFGAStore(ctx context.Context, baseURL, name, token string) (string, error) {
 	c := &http.Client{Timeout: 10 * time.Second}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet,
@@ -474,12 +461,12 @@ func lookupFGAStore(ctx context.Context, baseURL, name, token string) (string, e
 	// TODO: pagination — /stores response includes a continuation_token
 	// when the deployment has more stores than the default page size
 	// (~25); revisit if the test environment grows past a single store.
-	return "", fmt.Errorf("store %q not found in OpenFGA — run `pipeline-api admin authz-bootstrap` first", name)
+	return "", fmt.Errorf("store %q not found in OpenFGA — has the Lakekeeper migrate run?", name)
 }
 
 // lookupFGAModel reads the model_version:collaboration-<version> /
-// openfga_id tuple to resolve the active model ID. Mirrors
-// fgaFindVersionPinnedModelID in cmd/pipeline-api/admin_authz.go.
+// openfga_id tuple Lakekeeper writes to resolve the active model ID. Mirrors
+// pkg/pipelineapi/authz/resolve.go.
 func lookupFGAModel(ctx context.Context, baseURL, storeID, version, token string) (string, error) {
 	c := &http.Client{Timeout: 10 * time.Second}
 	url := strings.TrimRight(baseURL, "/") + "/stores/" + storeID + "/read"
@@ -521,19 +508,5 @@ func lookupFGAModel(ctx context.Context, baseURL, storeID, version, token string
 			return id, nil
 		}
 	}
-	return "", fmt.Errorf("no model pinned for version %q — run `pipeline-api admin authz-bootstrap` first", version)
-}
-
-// isAlreadyExistsErr returns true when the OpenFGA write came back
-// with the canonical "tuple already exists" shape. Mirrors
-// cmd/pipeline-api/admin_authz.go::isTupleAlreadyExistsError.
-func isAlreadyExistsErr(err error) bool {
-	if err == nil {
-		return false
-	}
-	s := err.Error()
-	return strings.Contains(s, "cannot write a tuple") ||
-		strings.Contains(s, "already exists") ||
-		strings.Contains(s, "write_failed_due_to_invalid_input") ||
-		strings.Contains(s, "invalid_argument")
+	return "", fmt.Errorf("no model pinned for version %q — has the Lakekeeper migrate run?", version)
 }

@@ -29,10 +29,13 @@ package framework
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"time"
 
@@ -334,6 +337,85 @@ func (k *K8sBackend) ensureRunAsUserGrant(ctx context.Context, cookie string) er
 	// the exact object mustHaveRelation checks (proj.LakekeeperProjectID) — for
 	// the real UUID. Idempotent.
 	return seedProjectGrant(ctx, k.Harness, realUUID, relation)
+}
+
+// CancelRun cancels a run this backend triggered, as RunAsUser. Call it only
+// after RunPipeline has reported the run id (RunOpts.OnRunID).
+func (k *K8sBackend) CancelRun(ctx context.Context, runID uuid.UUID) error {
+	u := fmt.Sprintf("%s/api/v1/projects/%s/runs/%s/cancel",
+		strings.TrimRight(PipelineAPIBaseURL(), "/"), k.DatupletProjectID, runID)
+	status, body, err := apiDo(ctx, http.MethodPost, u, k.apiSession, "application/json", []byte("{}"))
+	if err != nil {
+		return err
+	}
+	if status != http.StatusAccepted {
+		return fmt.Errorf("cancel run %s: status=%d body=%s", runID, status, truncate(body, 512))
+	}
+	return nil
+}
+
+// RunToken reads the run's JWT from the Secret its PipelineRun references. The
+// Secret is deleted with the PipelineRun, so read it while the run is live.
+func (k *K8sBackend) RunToken(ctx context.Context, runID uuid.UUID) (string, error) {
+	out, err := exec.CommandContext(ctx, "kubectl", "get", "pipelinerun", "-n", k.Namespace,
+		"-l", "datuplet.io/run-id="+runID.String(),
+		"-o", "jsonpath={.items[0].spec.runTokenRef.name}").Output()
+	if err != nil {
+		return "", fmt.Errorf("get PipelineRun of run %s: %w", runID, err)
+	}
+	out, err = exec.CommandContext(ctx, "kubectl", "get", "secret", "-n", k.Namespace,
+		strings.TrimSpace(string(out)), "-o", "jsonpath={.data.token}").Output()
+	if err != nil {
+		return "", fmt.Errorf("get run-token Secret of run %s: %w", runID, err)
+	}
+	tok, err := base64.StdEncoding.DecodeString(string(out))
+	if err != nil || len(tok) == 0 {
+		return "", fmt.Errorf("run-token Secret of run %s holds no token", runID)
+	}
+	return string(tok), nil
+}
+
+// TriggerReaper starts a Job from the reaper CronJob, so a test need not wait
+// for the next scheduled tick. It returns a function that deletes the Job.
+func TriggerReaper(ctx context.Context, jobName string) (func(), error) {
+	ns := e2eControlNamespace()
+	out, err := exec.CommandContext(ctx, "kubectl", "get", "cronjob", "-n", ns,
+		"-l", "app.kubernetes.io/component=pipeline-api-reaper",
+		"-o", "jsonpath={.items[0].metadata.name}").Output()
+	if err != nil {
+		return nil, fmt.Errorf("find reaper CronJob in %s: %w", ns, err)
+	}
+	if msg, err := exec.CommandContext(ctx, "kubectl", "create", "job", "-n", ns, jobName,
+		"--from=cronjob/"+strings.TrimSpace(string(out))).CombinedOutput(); err != nil {
+		return nil, fmt.Errorf("create reaper Job: %w\n%s", err, msg)
+	}
+	return func() {
+		_ = exec.Command("kubectl", "delete", "job", "-n", ns, jobName, "--ignore-not-found").Run()
+	}, nil
+}
+
+// WaitReaper waits for a TriggerReaper Job to complete and fails if the Job
+// does.
+func WaitReaper(ctx context.Context, jobName string) error {
+	for {
+		out, err := exec.CommandContext(ctx, "kubectl", "get", "job", "-n", e2eControlNamespace(), jobName,
+			"-o", `jsonpath={.status.conditions[?(@.status=="True")].type}`).Output()
+		if err != nil {
+			return fmt.Errorf("get reaper Job %s: %w", jobName, err)
+		}
+		conditions := strings.Fields(string(out))
+		if slices.Contains(conditions, "Failed") {
+			return fmt.Errorf("reaper Job %s failed", jobName)
+		}
+		if slices.Contains(conditions, "Complete") {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("reaper Job %s did not finish: %w", jobName, ctx.Err())
+		case <-time.After(2 * time.Second):
+		}
+	}
 }
 
 // trackPipeline records a PUT pipeline name once for Cleanup.

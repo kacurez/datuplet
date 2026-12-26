@@ -2,13 +2,19 @@ package k8s_test
 
 import (
 	"context"
+	"errors"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	"github.com/datuplet/datuplet/pkg/pipelineapi/authz"
 	"github.com/datuplet/datuplet/pkg/pipelineapi/authz/authztest"
@@ -58,11 +64,10 @@ func seedProjectPipeline(t *testing.T, pool *pgxpool.Pool) (projectID, pipelineI
 	return p.ID, pp.ID
 }
 
-func TestReapRunTuples_TerminalRunDeletesTuplesAndRow(t *testing.T) {
-	pool, done := testReapDB(t)
-	defer done()
+// terminalRun seeds a Succeeded run that holds its recorded grant.
+func terminalRun(t *testing.T, pool *pgxpool.Pool, az *authztest.Fake) (uuid.UUID, authz.Tuple) {
+	t.Helper()
 	ctx := context.Background()
-
 	projectID, pipelineID := seedProjectPipeline(t, pool)
 	runID := uuid.New()
 	if _, err := store.CreateRun(ctx, pool, store.CreateRunOpts{
@@ -75,42 +80,196 @@ func TestReapRunTuples_TerminalRunDeletesTuplesAndRow(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("update run phase: %v", err)
 	}
-
 	tup := authz.Tuple{
 		User:     authz.UserObject(runID.String()).String(),
-		Relation: "editor",
+		Relation: "create",
 		Object:   authz.ProjectObject("lk-proj-1"),
 	}
 	if err := store.RecordRunTuples(ctx, pool, runID, []authz.Tuple{tup}); err != nil {
 		t.Fatalf("record run tuples: %v", err)
 	}
-	if err := store.MarkRunTuplesCommitted(ctx, pool, runID); err != nil {
-		t.Fatalf("mark committed: %v", err)
-	}
-
-	az := authztest.New()
 	az.Allow(tup.User, tup.Relation, tup.Object)
+	return runID, tup
+}
 
-	c := fake.NewClientBuilder().WithScheme(pkg8s.Scheme()).Build()
-	if err := pkg8s.ReapRunTuples(ctx, pool, c, az); err != nil {
-		t.Fatalf("ReapRunTuples: %v", err)
+// tupleRow reports whether the run_tuples row exists and is marked swept.
+func tupleRow(t *testing.T, pool *pgxpool.Pool, runID uuid.UUID) (exists, swept bool) {
+	t.Helper()
+	if err := pool.QueryRow(context.Background(),
+		`SELECT count(*) > 0, count(swept_at) > 0 FROM run_tuples WHERE run_id = $1`, runID).Scan(&exists, &swept); err != nil {
+		t.Fatal(err)
+	}
+	return exists, swept
+}
+
+func elapseGrace(t *testing.T, pool *pgxpool.Pool) {
+	t.Helper()
+	if _, err := pool.Exec(context.Background(),
+		`UPDATE run_tuples SET swept_at = swept_at - $1::interval`, authz.FinalSweepGrace); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestMarkRunTuplesSwept_KeepsFirstTime(t *testing.T) {
+	pool, done := testReapDB(t)
+	defer done()
+	ctx := context.Background()
+	runID, _ := terminalRun(t, pool, authztest.New())
+	sweptAt := func() (at time.Time) {
+		t.Helper()
+		if err := store.MarkRunTuplesSwept(ctx, pool, runID); err != nil {
+			t.Fatal(err)
+		}
+		if err := pool.QueryRow(ctx, `SELECT swept_at FROM run_tuples WHERE run_id = $1`, runID).Scan(&at); err != nil {
+			t.Fatal(err)
+		}
+		return at
+	}
+	if first, second := sweptAt(), sweptAt(); !second.Equal(first) {
+		t.Errorf("swept_at moved from %v to %v", first, second)
+	}
+}
+
+func holds(t *testing.T, az *authztest.Fake, tup authz.Tuple) bool {
+	t.Helper()
+	ok, err := az.Check(context.Background(), tup.User, tup.Relation, tup.Object)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ok
+}
+
+func TestReapRunTuples_TerminalRunIsSweptTwice(t *testing.T) {
+	pool, done := testReapDB(t)
+	defer done()
+	ctx := context.Background()
+	az := authztest.New()
+	runID, grant := terminalRun(t, pool, az)
+	owned := authz.Tuple{User: grant.User, Relation: "ownership", Object: authz.NamespaceObject("ns1")}
+	az.Allow(owned.User, owned.Relation, owned.Object)
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+		Name: "p", Namespace: "ns", Labels: map[string]string{"datuplet.io/run-id": runID.String()},
+	}}
+	c := fake.NewClientBuilder().WithScheme(pkg8s.Scheme()).WithObjects(pod).Build()
+	reap := func() (exists, swept bool) {
+		t.Helper()
+		if err := pkg8s.ReapRunTuples(ctx, pool, c, az); err != nil {
+			t.Fatalf("ReapRunTuples: %v", err)
+		}
+		return tupleRow(t, pool, runID)
 	}
 
-	// Tuple should be gone from FGA.
-	allowed, err := az.Check(ctx, tup.User, tup.Relation, tup.Object)
-	if err != nil {
-		t.Fatalf("check: %v", err)
+	if exists, swept := reap(); !exists || !swept || holds(t, az, grant) || holds(t, az, owned) {
+		t.Fatalf("first sweep: exists=%v swept=%v grant=%v owned=%v", exists, swept, holds(t, az, grant), holds(t, az, owned))
 	}
-	if allowed {
-		t.Errorf("FGA tuple still present after reap")
+
+	late := authz.Tuple{User: grant.User, Relation: "ownership", Object: authz.NamespaceObject("late")}
+	az.Allow(late.User, late.Relation, late.Object)
+	elapseGrace(t, pool)
+	if exists, _ := reap(); !exists {
+		t.Fatal("row dropped while a pod of the run exists")
 	}
-	// Row should be gone from run_tuples.
-	rec, err := store.GetRunTuples(ctx, pool, runID)
-	if err != nil {
-		t.Fatalf("get run tuples: %v", err)
+
+	if err := c.Delete(ctx, pod); err != nil {
+		t.Fatal(err)
 	}
-	if rec != nil {
-		t.Errorf("run_tuples row still present: %+v", rec)
+	if _, err := pool.Exec(ctx, `UPDATE run_tuples SET swept_at = now()`); err != nil {
+		t.Fatal(err)
+	}
+	if exists, _ := reap(); !exists {
+		t.Fatal("row dropped within the grace period")
+	}
+
+	elapseGrace(t, pool)
+	if exists, _ := reap(); exists || holds(t, az, late) {
+		t.Errorf("final sweep: row exists=%v late tuple=%v, want both gone", exists, holds(t, az, late))
+	}
+}
+
+// uncleanAuthz never reaches an empty read.
+type uncleanAuthz struct{ *authztest.Fake }
+
+func (uncleanAuthz) SweepSubject(context.Context, string) (bool, error) { return false, nil }
+
+type downAuthz struct{ *authztest.Fake }
+
+func (downAuthz) DeleteTuples(context.Context, []authz.Tuple) error { return authz.ErrAuthzUnavailable }
+
+func TestReapRunTuples_KeepsRowUntilClean(t *testing.T) {
+	az := authztest.New()
+	for name, a := range map[string]authz.Authorizer{
+		"no authorizer": nil, "openfga down": downAuthz{az}, "not clean": uncleanAuthz{az},
+	} {
+		t.Run(name, func(t *testing.T) {
+			pool, done := testReapDB(t)
+			defer done()
+			ctx := context.Background()
+			runID, _ := terminalRun(t, pool, az)
+			c := fake.NewClientBuilder().WithScheme(pkg8s.Scheme()).Build()
+
+			if err := pkg8s.ReapRunTuples(ctx, pool, c, a); err != nil {
+				t.Fatal(err)
+			}
+			if exists, swept := tupleRow(t, pool, runID); !exists || swept {
+				t.Errorf("before a clean sweep: exists=%v swept=%v", exists, swept)
+			}
+			if _, err := pool.Exec(ctx, `UPDATE run_tuples SET swept_at = now() - interval '1 hour'`); err != nil {
+				t.Fatal(err)
+			}
+			if err := pkg8s.ReapRunTuples(ctx, pool, c, a); err != nil {
+				t.Fatal(err)
+			}
+			if exists, _ := tupleRow(t, pool, runID); !exists {
+				t.Error("row dropped without a clean final sweep")
+			}
+		})
+	}
+}
+
+func TestReapOnceWith_SweepsTuplesWhenGCFails(t *testing.T) {
+	for name, list := range map[string]func(context.Context) error{
+		"error": func(context.Context) error { return errors.New("apiserver down") },
+		"stall": func(ctx context.Context) error { <-ctx.Done(); return ctx.Err() },
+	} {
+		t.Run(name, func(t *testing.T) {
+			pool, done := testReapDB(t)
+			defer done()
+			az := authztest.New()
+			// A stale orphan: probing it needs the API too.
+			orphanID := uuid.New()
+			if _, err := pool.Exec(context.Background(),
+				`INSERT INTO run_tuples (run_id, tuples, created_at) VALUES ($1, '[]', now() - interval '1 hour')`, orphanID); err != nil {
+				t.Fatal(err)
+			}
+			runID, _ := terminalRun(t, pool, az)
+			var probeDeadline time.Time
+			c := fake.NewClientBuilder().WithScheme(pkg8s.Scheme()).WithInterceptorFuncs(interceptor.Funcs{
+				List: func(ctx context.Context, _ client.WithWatch, _ client.ObjectList, opts ...client.ListOption) error {
+					sel := (&client.ListOptions{}).ApplyOptions(opts).LabelSelector
+					if sel != nil && strings.Contains(sel.String(), orphanID.String()) {
+						probeDeadline, _ = ctx.Deadline()
+					}
+					return list(ctx)
+				},
+			}).Build()
+
+			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+			defer cancel()
+			err := pkg8s.ReapOnceWith(ctx, c, time.Hour, nil, pkg8s.ReapOnceOpts{Pool: pool, Authorizer: az})
+			if err == nil {
+				t.Error("GC error not returned")
+			}
+			parentDeadline, _ := ctx.Deadline()
+			if probeDeadline.IsZero() || !probeDeadline.Before(parentDeadline) {
+				t.Errorf("orphan probe deadline = %v, want one before %v", probeDeadline, parentDeadline)
+			}
+			if ctx.Err() != nil {
+				t.Errorf("parent context done on return: %v", ctx.Err())
+			}
+			if _, swept := tupleRow(t, pool, runID); !swept {
+				t.Error("tuples not swept")
+			}
+		})
 	}
 }
 
@@ -130,7 +289,7 @@ func TestReapRunTuples_NonTerminalRunIsLeftAlone(t *testing.T) {
 
 	tup := authz.Tuple{
 		User:     authz.UserObject(runID.String()).String(),
-		Relation: "editor",
+		Relation: "create",
 		Object:   authz.ProjectObject("lk-proj-2"),
 	}
 	if err := store.RecordRunTuples(ctx, pool, runID, []authz.Tuple{tup}); err != nil {
@@ -181,7 +340,7 @@ func TestReapRunTuples_OrphanRows(t *testing.T) {
 			orphanID := uuid.New()
 			tup := authz.Tuple{
 				User:     authz.UserObject(orphanID.String()).String(),
-				Relation: "editor",
+				Relation: "create",
 				Object:   authz.ProjectObject("lk-proj-orphan"),
 			}
 			tuplesJSON := []byte(`[{"user":"` + tup.User + `","relation":"` + tup.Relation + `","object":"` + tup.Object.String() + `"}]`)
@@ -196,8 +355,11 @@ func TestReapRunTuples_OrphanRows(t *testing.T) {
 			az.Allow(tup.User, tup.Relation, tup.Object)
 
 			c := fake.NewClientBuilder().WithScheme(pkg8s.Scheme()).Build()
-			if err := pkg8s.ReapRunTuples(ctx, pool, c, az); err != nil {
-				t.Fatalf("ReapRunTuples: %v", err)
+			for range 2 {
+				if err := pkg8s.ReapRunTuples(ctx, pool, c, az); err != nil {
+					t.Fatalf("ReapRunTuples: %v", err)
+				}
+				elapseGrace(t, pool)
 			}
 
 			allowed, _ := az.Check(ctx, tup.User, tup.Relation, tup.Object)

@@ -8,6 +8,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/datuplet/datuplet/pkg/pipelineapi/lakekeeper"
 	"github.com/datuplet/datuplet/pkg/pipelineapi/tokens"
 )
 
@@ -49,7 +50,7 @@ type Service struct {
 	//
 	// nil → warehouse resolution fails per-request (projectgate.Gate.Warehouse
 	// returns 503 unavailable); production wiring always supplies it.
-	WarehouseResolver func(ctx context.Context, lakekeeperProjectID string) (string, error)
+	WarehouseResolver func(ctx context.Context, lakekeeperProjectID string) (lakekeeper.Warehouse, error)
 
 	// Minter mints an impersonation JWT for the authenticated user in ctx.
 	// Called on every catalog operation so the token always carries the
@@ -138,7 +139,7 @@ func (s *Service) WithLakekeeper(
 	url string,
 	minter func(ctx context.Context) (tokens.ImpersonationToken, error),
 	projectIDFor func(ctx context.Context, datupletProjectID uuid.UUID) (string, error),
-	warehouseResolver func(ctx context.Context, lakekeeperProjectID string) (string, error),
+	warehouseResolver func(ctx context.Context, lakekeeperProjectID string) (lakekeeper.Warehouse, error),
 ) *Service {
 	s.LakekeeperURL = url
 	s.Minter = minter

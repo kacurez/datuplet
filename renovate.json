@@ -16,10 +16,10 @@
   "customManagers": [
     {
       "customType": "regex",
-      "description": "Helper images pinned in chart values (kubectl, openfga CLI)",
+      "description": "Helper images pinned in chart values (kubectl, alpine/k8s)",
       "fileMatch": ["charts/.+/values\\.yaml$"],
       "matchStrings": [
-        "(?:kubectl|openfgaCli):\\s*\"(?<depName>[A-Za-z0-9./-]+):(?<currentValue>[A-Za-z0-9._-]+)\"",
+        "kubectl:\\s*\"(?<depName>[A-Za-z0-9./-]+):(?<currentValue>[A-Za-z0-9._-]+)\"",
         "image:\\s*(?<depName>alpine/k8s):(?<currentValue>[A-Za-z0-9._-]+)"
       ],
       "datasourceTemplate": "docker"

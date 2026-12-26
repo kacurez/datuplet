@@ -25,7 +25,7 @@
 // # Architectural rule
 //
 // Typed object constructors only — never raw strings like "project:" + pid.
-// ProjectObject, WarehouseObject, NamespaceObject, TableObject, UserObject
+// ProjectObject, WarehouseObject, NamespaceObject, UserObject
 // are the canonical constructors; the type system rejects accidental drift.
 //
 // # The shape of an inline check
@@ -38,9 +38,7 @@
 //	if err != nil { writeError(w, http.StatusBadRequest, ...); return }
 //	allowed, err := authzr.Check(r.Context(),
 //	    authz.UserObject(user.ID.String()).String(),
-//	    "describe_effective", // or "data_admin" for writes — canonical lakekeeper
-//	    // relations the editor/viewer leaf tuples chain into via the FGA
-//	    // model, so a Datuplet `editor` grant satisfies `data_admin` checks.
+//	    "describe_effective", // or "data_admin" for writes
 //	    authz.ProjectObject(<lakekeeper-project-id-for-pid>))
 //	if errors.Is(err, authz.ErrAuthzUnavailable) {
 //	    writeError(w, http.StatusServiceUnavailable, ...); return

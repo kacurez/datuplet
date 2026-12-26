@@ -39,6 +39,19 @@ func TestValidateGrantFlags(t *testing.T) {
 	}
 }
 
+func TestRoleRelation(t *testing.T) {
+	for role, want := range map[string]string{
+		"admin": "project_admin", "editor": "data_admin", "user": "data_admin", "viewer": "select",
+	} {
+		if got, err := roleRelation(role); err != nil || got != want {
+			t.Errorf("roleRelation(%q) = %q, %v; want %q", role, got, err, want)
+		}
+	}
+	if got, err := roleRelation("select"); err == nil {
+		t.Errorf("roleRelation(select) = %q, want an error", got)
+	}
+}
+
 // TestWriteSuperadminTuple asserts the written tuple is
 // (user:oidc~<uuid>, admin, server:<uuid>) and that the authorizer captured it.
 // discoverServerObjectFn is stubbed so no live FGA /changes call is made.

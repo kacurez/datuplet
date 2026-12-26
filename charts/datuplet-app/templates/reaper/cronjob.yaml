@@ -2,8 +2,8 @@
 pipeline-api reaper CronJob.
 
 Runs `pipeline-api reap-once` on a schedule to sweep terminal/orphaned
-PipelineRuns and their FGA tuples. suspend: true by default. Schedule
-defaults to every 5 minutes (cron schedule: minute=every-5, rest=star).
+PipelineRuns and their FGA tuples. Schedule defaults to
+every 5 minutes (cron schedule: minute=every-5, rest=star).
 
 reap-once uses DB + K8s + FGA only — no storage access.
 
@@ -19,9 +19,8 @@ it never reads those config fields.
 
 OPENFGA_STORE_NAME + OPENFGA_MODEL_VERSION: the reaper binary runs
 buildReaperAuthorizer which auto-discovers store+model via OPENFGA_STORE_NAME
-and falls back gracefully (FGA delete step skipped) if discovery fails.
-No initContainer needed — the reaper is a periodic Job starting after
-initial install when the store + pin tuple already exist.
+and falls back gracefully (FGA delete step skipped) if discovery fails, e.g.
+before Lakekeeper's first migrate. No initContainer needed.
 
 No ServiceAccount or RBAC in this file — bootstrap/rbac.yaml provides
 the ClusterRole + ClusterRoleBinding that the reaper pod uses. The
@@ -38,7 +37,7 @@ metadata:
     app.kubernetes.io/component: pipeline-api-reaper
 spec:
   schedule: {{ ((.Values.pipelineApi).reaper).schedule | default "*/5 * * * *" | quote }}
-  suspend: true
+  suspend: {{ ((.Values.pipelineApi).reaper).suspend | default false }}
   concurrencyPolicy: Forbid
   successfulJobsHistoryLimit: 3
   failedJobsHistoryLimit: 3
@@ -107,9 +106,9 @@ spec:
                       name: {{ include "datuplet-app.platformOpenfgaApiKeySecret" . }}
                       key: keys
                 - name: OPENFGA_STORE_NAME
-                  value: {{ .Values.platform.openfgaStoreName | default "datuplet" | quote }}
+                  value: {{ .Values.platform.openfgaStoreName | quote }}
                 - name: OPENFGA_MODEL_VERSION
-                  value: {{ .Values.fgaModel.version | quote }}
+                  value: {{ required "fgaModel.version is required: the Lakekeeper OpenFGA model version" .Values.fgaModel.version | quote }}
               resources:
                 requests:
                   memory: "64Mi"

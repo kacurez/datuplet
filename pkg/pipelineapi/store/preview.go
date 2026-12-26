@@ -24,12 +24,14 @@ type Preview struct {
 	ScratchNamespaces   []string
 	LakekeeperProjectID string
 	Warehouse           string
+	WarehouseID         string
 	K8sNamespace        string
 	Phase               string
 	CurrentStage        string
 	Message             string
 	StageStatuses       []byte
 	Result              []byte
+	SweptAt             *time.Time
 	FGATupleDeletedAt   *time.Time
 	StartedAt           *time.Time
 	CompletedAt         *time.Time
@@ -65,7 +67,8 @@ func (e *PreviewCapError) Is(target error) bool { return target == ErrPreviewCap
 const previewCols = `id, project_id, triggered_by, workspace, doc, row_limit, timeout_seconds,
 	ttl_seconds, until_stage, scratch_namespaces, lakekeeper_project_id, warehouse,
 	k8s_namespace, phase, current_stage, message, stage_statuses, result,
-	fga_tuple_deleted_at, started_at, completed_at, cleaned_at, created_at, expires_at`
+	fga_tuple_deleted_at, started_at, completed_at, cleaned_at, created_at, expires_at,
+	warehouse_id, swept_at`
 
 func scanPreview(row pgx.Row) (*Preview, error) {
 	p := &Preview{}
@@ -75,7 +78,7 @@ func scanPreview(row pgx.Row) (*Preview, error) {
 		&p.TimeoutSeconds, &p.TTLSeconds, &untilStage, &p.ScratchNamespaces,
 		&p.LakekeeperProjectID, &p.Warehouse, &p.K8sNamespace, &p.Phase, &p.CurrentStage,
 		&p.Message, &p.StageStatuses, &p.Result, &p.FGATupleDeletedAt, &p.StartedAt,
-		&p.CompletedAt, &p.CleanedAt, &p.CreatedAt, &p.ExpiresAt); err != nil {
+		&p.CompletedAt, &p.CleanedAt, &p.CreatedAt, &p.ExpiresAt, &p.WarehouseID, &p.SweptAt); err != nil {
 		return nil, err
 	}
 	if triggeredBy != nil {
@@ -149,13 +152,13 @@ func InsertPreview(ctx context.Context, pool *pgxpool.Pool, p *Preview, caps Pre
 	if err := tx.QueryRow(ctx, `
 		INSERT INTO previews(id, project_id, triggered_by, workspace, doc, row_limit,
 		       timeout_seconds, ttl_seconds, until_stage, scratch_namespaces,
-		       lakekeeper_project_id, warehouse, k8s_namespace, phase, expires_at)
+		       lakekeeper_project_id, warehouse, k8s_namespace, phase, expires_at, warehouse_id)
 		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,
-		        COALESCE($15, now() + make_interval(secs => $7::int + $8::int)))
+		        COALESCE($15, now() + make_interval(secs => $7::int + $8::int)), $16)
 		RETURNING created_at, expires_at`,
 		p.ID, p.ProjectID, triggeredBy, p.Workspace, p.Doc, p.RowLimit, p.TimeoutSeconds,
 		p.TTLSeconds, untilStage, ns, p.LakekeeperProjectID, p.Warehouse, p.K8sNamespace,
-		phase, expiresAt,
+		phase, expiresAt, p.WarehouseID,
 	).Scan(&p.CreatedAt, &p.ExpiresAt); err != nil {
 		return fmt.Errorf("insert preview: %w", err)
 	}
@@ -303,6 +306,16 @@ func OverwritePreviewResult(ctx context.Context, pool *pgxpool.Pool, id uuid.UUI
 	return nil
 }
 
+// MarkPreviewSwept records the first clean sweep of the run identity's tuples;
+// MarkPreviewTupleDeleted records the final one.
+func MarkPreviewSwept(ctx context.Context, pool *pgxpool.Pool, id uuid.UUID, at time.Time) error {
+	if _, err := pool.Exec(ctx,
+		`UPDATE previews SET swept_at = COALESCE(swept_at, $2) WHERE id = $1`, id, at); err != nil {
+		return fmt.Errorf("mark preview swept: %w", err)
+	}
+	return nil
+}
+
 func MarkPreviewTupleDeleted(ctx context.Context, pool *pgxpool.Pool, id uuid.UUID, at time.Time) error {
 	if _, err := pool.Exec(ctx,
 		`UPDATE previews SET fga_tuple_deleted_at = $2 WHERE id = $1`, id, at); err != nil {
@@ -344,13 +357,15 @@ func MarkPreviewCleaned(ctx context.Context, pool *pgxpool.Pool, id uuid.UUID, a
 	return nil
 }
 
-// ListPreviewsNeedingTupleDelete returns terminal previews whose run identity
-// tuples have not been deleted yet.
-func ListPreviewsNeedingTupleDelete(ctx context.Context, pool *pgxpool.Pool, limit int) ([]Preview, error) {
+// ListPreviewsNeedingSweep returns terminal previews due for a sweep of their
+// run identity's tuples: the first one, or the final one, which waits for the
+// purge (the pods are gone by then) and for swept_at to reach finalBefore.
+func ListPreviewsNeedingSweep(ctx context.Context, pool *pgxpool.Pool, finalBefore time.Time, limit int) ([]Preview, error) {
 	return queryPreviews(ctx, pool, `SELECT `+previewCols+` FROM previews
 		WHERE phase IN ('Succeeded','FailedUser','FailedApplication','Cancelled','Expired')
 		  AND fga_tuple_deleted_at IS NULL
-		ORDER BY created_at ASC LIMIT $1`, limit)
+		  AND (swept_at IS NULL OR (cleaned_at IS NOT NULL AND swept_at <= $1))
+		ORDER BY created_at ASC LIMIT $2`, finalBefore, limit)
 }
 
 // ListExpiredPreviews returns uncleaned previews past expires_at.
