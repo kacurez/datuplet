@@ -5,7 +5,7 @@
 // FGA tuples are seeded against these identities at fixture init so
 // tokens minted later for them resolve against real grants.
 //
-// The grant matrix (alice/project_admin, bob/editor) is exercised by the
+// The grant matrix (alice/project_admin, bob/data_admin) is exercised by the
 // FGA-matrix scenario. Viewer / no-grant negative paths are unit-covered in
 // pkg/pipelineapi/http.
 package framework
@@ -32,10 +32,7 @@ var (
 // Relation; users with Relation=="" get nothing.
 //
 // Note: Relation is the FGA relation NAME on the project type
-// ("project_admin", "editor", "viewer"). The values match the model
-// extensions in fga_model.fga §"project". The viewer/editor unions
-// resolve through lakekeeper's data_admin → modify chain so
-// scenario-level "can read" / "can write" reasoning stays correct.
+// ("project_admin", "data_admin", "select"), from Lakekeeper's own model.
 type TestUserGrant struct {
 	ID       TestUserID
 	Email    string // informational; appears in audit logs only
@@ -47,5 +44,5 @@ type TestUserGrant struct {
 // order keeps log output deterministic for debugging.
 var TestUsers = []TestUserGrant{
 	{ID: AliceID, Email: "e2e-alice@datuplet.test", Relation: "project_admin"},
-	{ID: BobID, Email: "e2e-bob@datuplet.test", Relation: "editor"},
+	{ID: BobID, Email: "e2e-bob@datuplet.test", Relation: "data_admin"},
 }

@@ -4,7 +4,7 @@
 //
 // The harness compiles and the scenarios are written for the current
 // production shape. A live run requires an OrbStack context with `make local-up`
-// or `make k8s-up` having run `pipeline-api admin authz-bootstrap`:
+// or `make k8s-up`:
 //
 //	# OrbStack only — AKS / other contexts are not supported.
 //	make deploy-local
@@ -17,7 +17,7 @@
 // Two test identities are seeded at fixture init (TestMain → SetupFGABootstrap):
 //
 //	alice   project_admin  trigger + browse (default identity of every scenario)
-//	bob     editor         trigger + browse (via data_admin chain)
+//	bob     data_admin     trigger + browse (via data_admin chain)
 //
 // bob's positive path is exercised by the fga-matrix-bob scenario below. The
 // viewer and no-grant negative-authz paths are covered at the unit level in
@@ -122,7 +122,7 @@ var scenarios = []framework.Scenario{
 	// FGA-grant-matrix scenario
 	//
 	// alice (project_admin) is the default identity of every other
-	// scenario, so only bob (editor, data_admin chain) gets a dedicated
+	// scenario, so only bob (data_admin, the editor role) gets a dedicated
 	// scenario: it triggers a pipeline run and then asserts the resulting
 	// table is browsable. The run authenticates as bob via
 	// K8sBackend.RunAsUser = User.
@@ -140,7 +140,7 @@ var scenarios = []framework.Scenario{
 	// ============================================================
 	{
 		Name:        "fga-matrix-bob-trigger-and-browse",
-		Description: "bob (editor, data_admin chain) triggers a pipeline and browses the result — both succeed",
+		Description: "bob (data_admin) triggers a pipeline and browses the result — both succeed",
 		K8sPipeline: "k8s/http-json-extract.yaml",
 		User:        framework.BobID,
 		Assertions: []framework.Assertion{

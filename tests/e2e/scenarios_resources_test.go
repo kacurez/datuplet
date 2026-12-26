@@ -181,7 +181,7 @@ var (
 //   - a Datuplet project row for the harness's lakekeeper project (reusing
 //     ensureSecretsLadderProject — idempotent `admin create-project`), so
 //     {pid} resolves and mustHaveRelation runs a real FGA check;
-//   - a NON-superadmin DB user granted `editor` on that project, so it reaches
+//   - a NON-superadmin DB user granted the `editor` role on that project, so it reaches
 //     the resources diff-gate with data_admin but WITHOUT superadmin;
 //   - that user's session cookie.
 //
@@ -221,8 +221,8 @@ func ensureResourcesAPIFixture(t *testing.T) (projectID, adminSession, nonadminS
 			resourcesAPISetupErr = fmt.Errorf("create-user: %w\n%s", err, out)
 			return
 		}
-		// Grant that user editor on the project so mustHaveRelation("data_admin")
-		// passes (editor unions into data_admin) — but it is NOT superadmin, so
+		// Grant that user the editor role (data_admin) so
+		// mustHaveRelation("data_admin") passes — but it is NOT superadmin, so
 		// the resources modification gate applies to it.
 		lkURL := fmt.Sprintf("http://lakekeeper.%s.svc.cluster.local:8181", queryE2ENamespace)
 		fgaURL := fmt.Sprintf("http://openfga.%s.svc.cluster.local:8080", queryE2ENamespace)

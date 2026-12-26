@@ -176,7 +176,7 @@ func resolveDatupletProjectID(ctx context.Context, h *FGAHarness) (string, error
 }
 
 // relationForTestUser returns the FGA project relation SetupFGABootstrap seeds
-// for a TestUser UUID ("project_admin" | "editor"), or "" if the user is
+// for a TestUser UUID ("project_admin" | "data_admin"), or "" if the user is
 // unknown. Used to thread the run's REAL
 // (create-user-minted / seeded-admin) UUID into the same grant.
 func relationForTestUser(id TestUserID) string {

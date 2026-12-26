@@ -654,7 +654,7 @@ func TestQuery_HappyPath(t *testing.T) {
 // then POST to the project-scoped query route.
 //
 // RFC 025 §4.6: the project gate (projectgate.Gate.Authorize) enforces FGA
-// datuplet_member at the pipeline-api layer, BEFORE the query reaches the
+// project membership at the pipeline-api layer, BEFORE the query reaches the
 // worker/lakekeeper. A zero-grant caller is denied fail-fast with HTTP 403
 // kind="forbidden" (Authorize → Check returns (false,nil) → 403 forbidden;
 // see pkg/pipelineapi/queryproxy/audit.go serveWithAudit → QualifiedWarehouse).
@@ -740,7 +740,7 @@ func TestQuery_AuthzDenied(t *testing.T) {
 		t.Errorf("error body has empty 'error' field — expected a denial message")
 	}
 	// The denial must carry the project gate's stable "forbidden" kind (the
-	// FGA datuplet_member check at the pipeline-api layer), NOT a downstream
+	// FGA membership check at the pipeline-api layer), NOT a downstream
 	// worker/lakekeeper kind — the gate rejects before the query is dispatched.
 	if errBody.Kind != "forbidden" {
 		t.Errorf("expected kind=forbidden for project-gate FGA denial, got kind=%q error=%q",
@@ -762,7 +762,7 @@ func TestQuery_AuthzDenied(t *testing.T) {
 // block iceberg writes — DuckDB 1.5.3's iceberg extension DOES support
 // INSERT/MERGE/DELETE, and Spike 0.2 confirmed a post-lock INSERT stages to
 // object storage under write-capable creds. Read-only is therefore enforced by
-// the CALLER's FGA grant via lakekeeper: a `viewer` principal is vended
+// the CALLER's FGA grant via lakekeeper: a `select` (viewer) principal is vended
 // read-only STS, so the catalog-qualified write is denied catalog-side (the
 // staging PUT or the metadata commit fails) and surfaces as a 400 sql_error.
 //

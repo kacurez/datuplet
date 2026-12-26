@@ -43,7 +43,7 @@ const (
 	// fga-matrix-bob scenario. K8sBackend.apiSessionFor create-users it (via
 	// `pipeline-api admin create-user`, idempotent) the first time Bob's
 	// identity drives a run, then logs in and seeds Bob's REAL minted UUID with
-	// the `editor` relation SetupFGABootstrap grants the fixed BobID. See the
+	// the `data_admin` relation SetupFGABootstrap grants the fixed BobID. See the
 	// FGA-identity note in K8sBackend.apiSessionFor.
 	e2eBobLoginEmail    = "e2e-bob-login@datuplet.local"
 	e2eBobLoginPassword = "changeme-bob"
