@@ -42,16 +42,18 @@ jobs:
       - name: go test (iceberg-maintenance)
         run: cd components/iceberg-maintenance && go test -count=1 ./...
 
-      - name: go test (integration — goplane + datupleticeio)
+      - name: go test (integration — goplane + datupleticeio + authz)
         # Validates pkg/datagateway/goplane (Lakekeeper + object-store
-        # fixtures) and pkg/datupleticeio (fsouza/fake-gcs-server) via
+        # fixtures), pkg/datupleticeio (fsouza/fake-gcs-server) and
+        # pkg/pipelineapi/authz (OpenFGA + Lakekeeper) via
         # Docker/testcontainers. Docker is available on ubuntu-latest
         # runners by default; no extra setup.
         # See RFC 019 §B.3-B.4 for what this covers.
         run: |
           go test -tags=integration -count=1 -timeout 10m \
             ./pkg/datagateway/goplane/... \
-            ./pkg/datupleticeio/...
+            ./pkg/datupleticeio/... \
+            ./pkg/pipelineapi/authz/...
 
   cli-cross-build:
     name: cli cross-build
