@@ -19,9 +19,8 @@ it never reads those config fields.
 
 OPENFGA_STORE_NAME + OPENFGA_MODEL_VERSION: the reaper binary runs
 buildReaperAuthorizer which auto-discovers store+model via OPENFGA_STORE_NAME
-and falls back gracefully (FGA delete step skipped) if discovery fails.
-No initContainer needed — the reaper is a periodic Job starting after
-initial install when the store + pin tuple already exist.
+and falls back gracefully (FGA delete step skipped) if discovery fails, e.g.
+before Lakekeeper's first migrate. No initContainer needed.
 
 No ServiceAccount or RBAC in this file — bootstrap/rbac.yaml provides
 the ClusterRole + ClusterRoleBinding that the reaper pod uses. The
@@ -107,7 +106,7 @@ spec:
                       name: {{ include "datuplet-app.platformOpenfgaApiKeySecret" . }}
                       key: keys
                 - name: OPENFGA_STORE_NAME
-                  value: {{ .Values.platform.openfgaStoreName | default "datuplet" | quote }}
+                  value: {{ .Values.platform.openfgaStoreName | quote }}
                 - name: OPENFGA_MODEL_VERSION
                   value: {{ .Values.fgaModel.version | quote }}
               resources:

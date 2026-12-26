@@ -10,12 +10,6 @@ Checks:
   2. signing-key Secret exists
   3. pg-pipeline-api Secret exists
   4. openfga-api-key Secret exists
-
-Note: The FGA pin tuple check lives in the datuplet-lakekeeper chart.
-authz-bootstrap (which writes the pin) is a datuplet-app post-install Job,
-so checking for the pin here would deadlock. The pin gate lives in
-charts/datuplet-lakekeeper/templates/bootstrap/wait-for-fga-pin-job.yaml,
-which runs as a pre-install hook on the lakekeeper chart (Phase 4).
 */}}
 apiVersion: batch/v1
 kind: Job

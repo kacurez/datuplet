@@ -115,27 +115,13 @@ upgrade_release() {  # $1 = chart name; $2.. = extra helm flags
     ${vflags[@]+"${vflags[@]}"} ${vals[@]+"${vals[@]}"} "$@"
 }
 
-fga_sync_warn() {
-  # Belt (the CI check in verify-versions.sh is the suspenders): after an
-  # app-only upgrade, warn when the deployed lakekeeper FGA pin differs.
-  command -v jq >/dev/null 2>&1 || { echo "note: jq not found — skipping FGA cross-chart check"; return 0; }
-  local a b
-  a=$(helm get values -n "$NAMESPACE" datuplet-app -a -o json 2>/dev/null | jq -r '.fgaModel.version // empty' || true)
-  b=$(helm get values -n "$NAMESPACE" datuplet-lakekeeper -a -o json 2>/dev/null | jq -r '.platform.fgaModelVersion // empty' || true)
-  if [ -n "$a" ] && [ -n "$b" ] && [ "$a" != "$b" ]; then
-    echo "WARNING: fgaModel.version=$a (datuplet-app) != platform.fgaModelVersion=$b (datuplet-lakekeeper)." >&2
-    echo "         Upgrade datuplet-lakekeeper too — see docs/fga-model-upgrades.md." >&2
-  fi
-}
-
 do_phase() {
   case "$1" in
     operators)  apply_crds datuplet-operators
                 upgrade_release datuplet-operators --wait --timeout 5m ;;
     infra)      upgrade_release datuplet-infra --wait --wait-for-jobs --timeout 10m ;;
     app)        apply_crds datuplet-app
-                upgrade_release datuplet-app --wait --wait-for-jobs --timeout 10m
-                fga_sync_warn ;;
+                upgrade_release datuplet-app --wait --wait-for-jobs --timeout 10m ;;
     lakekeeper) upgrade_release datuplet-lakekeeper --wait --wait-for-jobs --timeout 10m ;;
   esac
 }

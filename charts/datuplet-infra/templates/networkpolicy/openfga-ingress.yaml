@@ -4,8 +4,7 @@
 openfga-ingress NetworkPolicy.
 
 Allows ports 8080 (HTTP) + 8081 (gRPC) only from named-component Pods.
-authz-bootstrap (Job, part-of=datuplet) talks to openfga at install time;
-lakekeeper, pipeline-api, reaper talk to it at runtime.
+lakekeeper (and its db-migration Job), pipeline-api and reaper talk to openfga.
 */}}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -37,22 +36,6 @@ spec:
             matchLabels:
               app.kubernetes.io/part-of: datuplet
               app.kubernetes.io/name: pipeline-api-reaper
-        # authz-bootstrap Job (Layer 1, runs at install time)
-        - podSelector:
-            matchLabels:
-              app.kubernetes.io/part-of: datuplet
-              app.kubernetes.io/name: authz-bootstrap
-        # Lakekeeper wait-for-fga-pin pre-install hook (Layer 4 bootstrap): polls
-        # openfga:8080 for the model-version pin authz-bootstrap wrote. Without
-        # this rule the hook can't reach openfga, loops 60x (its curl errors are
-        # swallowed, so it prints a misleading "Waiting for FGA model pin"),
-        # helm's pre-install --wait then times out and the datuplet-lakekeeper
-        # install fails. Latent until a NetworkPolicy-enforcing CNI (Calico/
-        # Cilium, most managed clouds, OrbStack k8s >= 1.35) actually enforces it.
-        - podSelector:
-            matchLabels:
-              app.kubernetes.io/part-of: datuplet
-              app.kubernetes.io/name: wait-for-fga-pin
         # Lakekeeper db-migration Job also runs an OpenFGA authorizer migration
         # ("Migrating authorizer..." -> lists/creates stores in the datuplet FGA
         # store) right after the Postgres migration. Its pod carries

@@ -238,8 +238,8 @@ resolve_pipeline_api_pod() {
 # ─── exec-mode runner ─────────────────────────────────────────────────────────
 # Runs a pipeline-api admin subcommand by kubectl exec into the pipeline-api Pod.
 # The Pod already has SIGNING_KEY_FILE, DATABASE_URL, OPENFGA_URL, OPENFGA_API_KEY,
-# OPENFGA_STORE_NAME, OPENFGA_MODEL_VERSION set via the Deployment. pipeline-api
-# self-discovers store_id + model_id from these at startup (Slice 7a).
+# OPENFGA_STORE_NAME, OPENFGA_MODEL_VERSION set via the Deployment; the admin
+# subcommands resolve store_id + model_id from these.
 exec_admin() {
   local pod="$1"; shift
   local subcommand="$1"; shift
@@ -291,15 +291,11 @@ job_admin() {
     db_url="postgres://${pg_user}:${pg_pass}@${pg_host}:${pg_port}/${pg_db}?sslmode=disable"
   fi
 
-  # Resolve OpenFGA store-name + model-version from the Deployment env. Slice
-  # 7a replaced OPENFGA_STORE_ID / OPENFGA_MODEL_ID with name+version env vars
-  # — pipeline-api self-discovers the IDs at startup via
-  # authz.ResolveStoreAndModel. Pass the name+version through so spawned Jobs
-  # do the same resolution at startup.
+  # Resolve OpenFGA store-name + model-version from the Deployment env so the
+  # spawned Job resolves the same store and model.
   local store_name model_version openfga_api_key
   store_name=$($KUBECTL get deployment -n "$NAMESPACE" "pipeline-api" \
     -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="OPENFGA_STORE_NAME")].value}' 2>/dev/null || true)
-  if [[ -z "$store_name" ]]; then store_name="datuplet"; fi
   model_version=$($KUBECTL get deployment -n "$NAMESPACE" "pipeline-api" \
     -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="OPENFGA_MODEL_VERSION")].value}' 2>/dev/null || true)
   openfga_api_key=$($KUBECTL get secret -n "$NAMESPACE" "$OPENFGA_API_KEY_SECRET" \
@@ -341,6 +337,48 @@ job_admin() {
   $KUBECTL wait job -n "$NAMESPACE" "$job_name" \
     --for=condition=complete --timeout=120s
   echo "  Job ${job_name} succeeded."
+}
+
+# ─── Wait for pipeline-api authorization ─────────────────────────────────────
+# pipeline-api resolves the FGA model in the background once Lakekeeper's
+# migrate has installed it; /healthz/authz answers 503 until then.
+AUTHZ_WAIT_SECONDS=300
+
+wait_for_authz() {
+  local url="http://127.0.0.1:8081/healthz/authz"
+  if [[ "$MODE" == "job" ]]; then
+    url="http://pipeline-api.${NAMESPACE}.svc.cluster.local:8081/healthz/authz"
+  fi
+  local probe="end=\$((\$(date +%s)+${AUTHZ_WAIT_SECONDS}))
+until wget -q -T 5 -O /dev/null ${url}; do
+  [ \$(date +%s) -lt \$end ] || exit 1
+  sleep 5
+done"
+
+  echo ">> Waiting for pipeline-api authorization (up to ${AUTHZ_WAIT_SECONDS}s)..."
+  if [[ "$DRY_RUN" == "true" ]]; then
+    echo "[dry-run] would poll ${url}"
+    return 0
+  fi
+
+  local ok="true"
+  if [[ "$MODE" == "exec" ]]; then
+    $KUBECTL exec -n "$NAMESPACE" "$PIPELINE_API_POD" -- sh -c "$probe" || ok="false"
+  else
+    local image job_name
+    image=$($KUBECTL get deployment -n "$NAMESPACE" "pipeline-api" \
+      -o jsonpath='{.spec.template.spec.containers[0].image}')
+    job_name="register-wait-authz-$(date +%s)"
+    $KUBECTL create job -n "$NAMESPACE" "$job_name" --image="$image" -- sh -c "$probe"
+    $KUBECTL wait job -n "$NAMESPACE" "$job_name" \
+      --for=condition=complete --timeout="$((AUTHZ_WAIT_SECONDS + 60))s" || ok="false"
+  fi
+  if [[ "$ok" != "true" ]]; then
+    echo "ERROR: pipeline-api authorization not ready after ${AUTHZ_WAIT_SECONDS}s" >&2
+    echo "  Is datuplet-lakekeeper installed and its db-migration Job complete?" >&2
+    echo "  Check: kubectl logs -n ${NAMESPACE} deployment/pipeline-api" >&2
+    exit 1
+  fi
 }
 
 # ─── Dispatch an admin subcommand via the configured mode ─────────────────────
@@ -434,6 +472,9 @@ elif [[ "$WAREHOUSE_TYPE" == "gcs" ]]; then
     GCS_FLAGS+=("--sts-enabled")
   fi
 fi
+
+echo ""
+wait_for_authz
 
 # ═════════════════════════════════════════════════════════════════════════════
 # Step 1: lakekeeper-bootstrap

@@ -9,7 +9,6 @@
 /scripts/verify-versions.sh    @kacurez
 /charts/datuplet-app/crds/     @kacurez
 /charts/datuplet-operators/crds/ @kacurez
-/charts/datuplet-app/files/fga/ @kacurez
 /pkg/pipelineapi/auth/         @kacurez
 /pkg/pipelineapi/authz/        @kacurez
 /pkg/pipelineapi/tokens/       @kacurez
