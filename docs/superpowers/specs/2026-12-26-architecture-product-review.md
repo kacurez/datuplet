@@ -59,7 +59,9 @@ The decisions that are yours are listed in section 7.
 removal estimate drops to about 3.5k to 5k non-test Go lines, with no
 workload, image or table removed. Incremental processing becomes a
 cornerstone feature with its own design (section 5.6), and the Lakekeeper and
-OpenFGA question is reopened as a decoupling spike (section 5.5).
+OpenFGA question was reopened as a decoupling spike (section 5.5). The spike
+ran on 2026-12-26: the FGA model fork can be removed, and the choice of how
+is open.
 
 ## 2. Method and limits
 
@@ -134,6 +136,7 @@ These are independent of any product decision.
 | 10 | **`datuplet login` stores a 24 h catalog token nothing uses.** It served `datuplet run --remote`, which was removed. | `cmd/datuplet/login.go:145-158`; `pkg/pipelineapi/tokens/cli.go` | reported |
 | 11 | **Operator `replicas` is a value and there is no leader election.** | `cmd/pipeline-operator/main.go` | tool (grep) |
 | 12 | **Minimum Kubernetes version may be wrong.** The gateway is a native sidecar, on by default from 1.29; `scripts/install.sh:83` accepts 1.28. | `pkg/k8s/controllers/pipelinerun_jobs.go:219-243` | reported |
+| 13 | **A cancelled run keeps access to the tables it created.** Lakekeeper makes the creating identity the owner of each namespace and table; Datuplet's cleanup deletes only the run's project role. Until the 24 h token expires, the run can still load those tables with vended credentials and commit to them. | [Spike report](2026-12-26-lakekeeper-authz-spike.md) section 4; `pkg/pipelineapi/runbackend/k8s.go:506-514` | run on upstream Lakekeeper; inferred for Datuplet, not reproduced on an install |
 
 Smaller items: `bitnami/kubectl:latest` in one template; the gateway,
 pipeline-api and observer images set no non-root user (the operator forces
@@ -323,24 +326,30 @@ Lakekeeper through its API. For runs this happens on every trigger and
 completion; the `run_tuples` recovery table already exists for the
 equivalent crash case today.
 
-C needs a spike before it is chosen. Questions for the spike:
+**Spike result (2026-12-26).** The spike ran; the full report is
+[2026-12-26-lakekeeper-authz-spike.md](2026-12-26-lakekeeper-authz-spike.md).
+The questions it was given, with the answers:
 
 1. Can pipeline-api assign and revoke a project role for a synthetic run
    identity (`oidc~<run-uuid>`, which never logs in) through Lakekeeper's
-   permissions API in v0.14.2? Today Datuplet does not call that API at all;
-   it writes tuples straight into OpenFGA.
-2. Do upstream relations cover the four extensions? `editor` and `viewer`
-   look like upstream `data_admin` and `select` plus `describe`;
-   `explicit_reader` has no Go reference.
-3. How long from revoke to denied? Cancellation relies on this.
-4. Can Lakekeeper start while pipeline-api's OIDC discovery is unreachable,
-   or does that boot ordering remain for the user to handle?
-5. What does Datuplet need on a Lakekeeper it did not bootstrap?
+   permissions API in v0.14.2? **Yes.** The caller needs `project_admin` on
+   the project.
+2. Do upstream relations cover the four extensions? **Yes.** `editor` is
+   upstream `data_admin`, `viewer` is `select`, the `datuplet_member` check
+   is `describe_effective`, and `explicit_reader` is unused.
+3. How long from revoke to denied? **The next request**, for objects the
+   identity did not create (defect 13 covers the rest).
+4. Can Lakekeeper start while pipeline-api's OIDC discovery is unreachable?
+   **No.** That ordering stays, bundled or not.
+5. What does Datuplet need on a Lakekeeper it did not bootstrap? An issuer
+   entry for pipeline-api, a service identity with `project_admin`, and a
+   warehouse with vended credentials. Nothing has to be loaded into OpenFGA.
 
-The spike can run in a cloud session: Docker works there, and the
-`integration`-tagged tests already start Postgres, Lakekeeper and OpenFGA
-fixtures. Postgres and the object store become prerequisites under A and C
-alike, so that work is not blocked.
+The spike also showed a fourth way to drop the fork that the table above
+does not list: keep the one shared store and use Lakekeeper's own model in
+it. Datuplet's handlers already check upstream relation names, so only the
+two written relations and one check change. The report recommends that
+option; the choice is the maintainer's (D4).
 
 ### 5.6 Incremental processing (to be designed)
 
@@ -396,7 +405,7 @@ Each line is one PR. Tiers are from `REVIEW.md`.
 | 9 | `admin init` Job replaces `register.sh` | D4 | High |
 | 10 | Single-chart prototype | after 8 and 9 | High |
 | 11 | Docs sweep (the inventories found dozens of stale references) | no | Low |
-| 12 | Spike: decoupling from Lakekeeper's authorization model (section 5.5) | decides D4 | none (spike) |
+| 12 | ~~Spike: decoupling from Lakekeeper's authorization model (section 5.5)~~ Done, see the spike report. Follow-up once D4 is decided: remove the FGA fork | D4 | High (FGA model) |
 | 13 | Spec: incremental processing (section 5.6) | D3 | none (spec) |
 
 Items 1 to 4 can start immediately. Item 4 also makes `deadcode` without
@@ -409,7 +418,7 @@ Items 1 to 4 can start immediately. Item 4 also makes `deadcode` without
 | D1 | User apps: remove, default off, or keep | Remove. Tag the last commit that has it. | **Keep as is.** |
 | D2 | Laptop query binary: remove or repair | Remove. | **Remove.** |
 | D3 | Inert settings: delete and reject now, or implement incremental reads now | Delete and reject now; build incremental reads later as its own feature. | **Delete and reject, and redesign incremental fetching and loading as a cornerstone feature** (section 5.6). |
-| D4 | Prerequisites: Postgres and object store external, Lakekeeper and OpenFGA bundled | Yes. | **Open.** Drop Lakekeeper and OpenFGA too unless they are needed for rolling upgrades; decide after the rethink in section 5.5. |
+| D4 | Prerequisites: Postgres and object store external, Lakekeeper and OpenFGA bundled | Yes. | **Open.** Drop Lakekeeper and OpenFGA too unless they are needed for rolling upgrades; decide after the rethink in section 5.5. Spike done 2026-12-26: the fork can be removed and neither is needed for rolling upgrades afterwards; choice of option pending. |
 | D5 | `drop` processor and the format set | Remove the processor; settle formats with the Python component design. | Open. |
 | D6 | Tenancy and identity: build user and member management, or keep operator provisioning and move human login to an external OIDC provider | Decide together with the CLI login topic; an external provider would retire password storage, reset flows and login rate limiting in one step. | Open. |
 
