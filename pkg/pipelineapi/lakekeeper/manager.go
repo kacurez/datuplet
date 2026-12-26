@@ -282,7 +282,7 @@ func (m *Manager) EnsureS3WarehouseInProject(ctx context.Context, projectID, war
 		return fmt.Errorf("list warehouses in project %q: %w", projectID, err)
 	}
 	for _, w := range probe {
-		if w == warehouseName {
+		if w.Name == warehouseName {
 			return nil
 		}
 	}
@@ -344,7 +344,7 @@ func (m *Manager) EnsureGCSWarehouseInProject(ctx context.Context, projectID, wa
 		return fmt.Errorf("list warehouses in project %q: %w", projectID, err)
 	}
 	for _, w := range probe {
-		if w == warehouseName {
+		if w.Name == warehouseName {
 			return nil
 		}
 	}
@@ -425,7 +425,7 @@ func (m *Manager) createWarehouseInProject(ctx context.Context, projectID string
 	return nil
 }
 
-func (m *Manager) listWarehousesInProject(ctx context.Context, projectID string) ([]string, error) {
+func (m *Manager) listWarehousesInProject(ctx context.Context, projectID string) ([]Warehouse, error) {
 	jwt, err := m.minter()
 	if err != nil {
 		return nil, fmt.Errorf("mint token: %w", err)
@@ -446,18 +446,12 @@ func (m *Manager) listWarehousesInProject(ctx context.Context, projectID string)
 		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, string(b))
 	}
 	var out struct {
-		Warehouses []struct {
-			Name string `json:"name"`
-		} `json:"warehouses"`
+		Warehouses []Warehouse `json:"warehouses"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
 		return nil, fmt.Errorf("decode warehouses: %w", err)
 	}
-	names := make([]string, 0, len(out.Warehouses))
-	for _, w := range out.Warehouses {
-		names = append(names, w.Name)
-	}
-	return names, nil
+	return out.Warehouses, nil
 }
 
 // httpStatusError carries the HTTP status from a non-success response so

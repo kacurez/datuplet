@@ -20,6 +20,7 @@ import (
 
 	"github.com/datuplet/datuplet/pkg/pipeline/validate"
 	"github.com/datuplet/datuplet/pkg/pipelineapi/auth"
+	"github.com/datuplet/datuplet/pkg/pipelineapi/lakekeeper"
 	"github.com/datuplet/datuplet/pkg/pipelineapi/projectgate"
 	"github.com/datuplet/datuplet/pkg/pipelineapi/queryproxy"
 	"github.com/datuplet/datuplet/pkg/pipelineapi/runbackend"
@@ -209,10 +210,10 @@ func (h *HTTPHandlers) guardTablePath(w http.ResponseWriter, tableURI string) bo
 	return true
 }
 
-// resolveWarehouse resolves the bare warehouse name for an authorized
+// resolveWarehouse resolves the warehouse for an authorized
 // lakekeeper project. Returns a *projectgate.Error (nil on success) so the
 // caller can map status/kind directly.
-func (h *HTTPHandlers) resolveWarehouse(ctx context.Context, lkPID string) (string, *projectgate.Error) {
+func (h *HTTPHandlers) resolveWarehouse(ctx context.Context, lkPID string) (lakekeeper.Warehouse, *projectgate.Error) {
 	return h.Gate.Warehouse(ctx, lkPID)
 }
 
@@ -247,7 +248,7 @@ func (h *HTTPHandlers) loadTable(w http.ResponseWriter, r *http.Request, pid uui
 			writeGateErrResp(w, gerr)
 			return nil, "", false
 		}
-		proxy, err := newCatalogProxy(r.Context(), h.Svc, lkPID, warehouse)
+		proxy, err := newCatalogProxy(r.Context(), h.Svc, lkPID, warehouse.Name)
 		if err != nil {
 			writeErrResp(w, http.StatusInternalServerError, "open catalog")
 			return nil, "", false
@@ -345,9 +346,9 @@ func (h *HTTPHandlers) ListTables(w http.ResponseWriter, r *http.Request) {
 			writeGateErrResp(w, gerr)
 			return
 		}
-		proxy, err := newCatalogProxy(r.Context(), h.Svc, lkPID, warehouse)
+		proxy, err := newCatalogProxy(r.Context(), h.Svc, lkPID, warehouse.Name)
 		if err != nil {
-			log.Printf("storage: open catalog (lakekeeper=%s warehouse=%s): %v", h.Svc.LakekeeperURL, warehouse, err)
+			log.Printf("storage: open catalog (lakekeeper=%s warehouse=%s): %v", h.Svc.LakekeeperURL, warehouse.Name, err)
 			writeErrResp(w, http.StatusInternalServerError, "open catalog: "+err.Error())
 			return
 		}
@@ -539,7 +540,7 @@ func (h *HTTPHandlers) Preview(w http.ResponseWriter, r *http.Request) {
 			variantCols = append(variantCols, f.Name)
 		}
 	}
-	res, qerr := h.Query.Preview(r.Context(), u.ID.String(), lkPID+"/"+warehouse, ns, name, variantCols,
+	res, qerr := h.Query.Preview(r.Context(), u.ID.String(), lkPID+"/"+warehouse.Name, ns, name, variantCols,
 		queryproxy.PreviewLimits{TimeoutS: 30, MaxRows: previewRowCap, MaxBytes: previewByteCap})
 	if qerr != nil {
 		msg := qerr.Msg

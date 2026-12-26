@@ -6,6 +6,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/datuplet/datuplet/pkg/pipelineapi/authz"
+	"github.com/datuplet/datuplet/pkg/pipelineapi/lakekeeper"
 	"github.com/datuplet/datuplet/pkg/pipelineapi/projectgate"
 )
 
@@ -24,11 +25,14 @@ func (f FakeAuthorizer) Check(_ context.Context, _, _ string, _ authz.Object) (b
 }
 
 // AllowAll returns a Gate that authorizes any caller for any project and
-// resolves the given lakekeeper project + bare warehouse name.
+// resolves the given lakekeeper project + bare warehouse name (the warehouse
+// id is the name suffixed with "-id").
 func AllowAll(lkPID, warehouse string) *projectgate.Gate {
 	return &projectgate.Gate{
 		LakekeeperProjectIDFor: func(_ context.Context, _ uuid.UUID) (string, error) { return lkPID, nil },
 		Authorizer:             FakeAuthorizer{Allow: true},
-		WarehouseFor:           func(_ context.Context, _ string) (string, error) { return warehouse, nil },
+		WarehouseFor: func(_ context.Context, _ string) (lakekeeper.Warehouse, error) {
+			return lakekeeper.Warehouse{Name: warehouse, ID: warehouse + "-id"}, nil
+		},
 	}
 }

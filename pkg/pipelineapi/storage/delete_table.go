@@ -108,9 +108,9 @@ func (h *HTTPHandlers) DeleteTable(w http.ResponseWriter, r *http.Request) {
 		writeGateErrResp(w, gerr)
 		return
 	}
-	proxy, err := newCatalogProxy(r.Context(), h.Svc, lkPID, warehouse)
+	proxy, err := newCatalogProxy(r.Context(), h.Svc, lkPID, warehouse.Name)
 	if err != nil {
-		log.Printf("storage: delete %s.%s: open catalog (warehouse=%s): %v", ns, name, warehouse, err)
+		log.Printf("storage: delete %s.%s: open catalog (warehouse=%s): %v", ns, name, warehouse.Name, err)
 		writeErrResp(w, http.StatusInternalServerError, "open catalog")
 		return
 	}
@@ -139,18 +139,18 @@ func (h *HTTPHandlers) DeleteTable(w http.ResponseWriter, r *http.Request) {
 			// Logged even though it's reported as a benign 404: the pre-load
 			// succeeded moments earlier, so something removed the table in
 			// between and that is worth a trace.
-			log.Printf("storage: delete %s.%s (project=%s warehouse=%s): table already gone at purge time: %v", ns, name, lkPID, warehouse, err)
+			log.Printf("storage: delete %s.%s (project=%s warehouse=%s): table already gone at purge time: %v", ns, name, lkPID, warehouse.Name, err)
 			writeErrResp(w, http.StatusNotFound, "table not found")
 			return
 		}
-		log.Printf("storage: delete %s.%s (project=%s warehouse=%s): %v", ns, name, lkPID, warehouse, err)
+		log.Printf("storage: delete %s.%s (project=%s warehouse=%s): %v", ns, name, lkPID, warehouse.Name, err)
 		writeErrResp(w, http.StatusInternalServerError, "delete table: "+err.Error())
 		return
 	}
 
 	// Audit: a destructive, unrecoverable action needs a durable record of
 	// who deleted what, independent of any client-side log.
-	log.Printf("storage: DELETED table %s.%s (project=%s warehouse=%s actor=%s)", ns, name, lkPID, warehouse, u.ID)
+	log.Printf("storage: DELETED table %s.%s (project=%s warehouse=%s actor=%s)", ns, name, lkPID, warehouse.Name, u.ID)
 
 	writeJSONResp(w, http.StatusOK, map[string]any{
 		"deleted":   true,

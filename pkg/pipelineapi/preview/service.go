@@ -24,6 +24,7 @@ import (
 	"github.com/datuplet/datuplet/pkg/pipeline/validate"
 	"github.com/datuplet/datuplet/pkg/pipelineapi/authz"
 	pkg8s "github.com/datuplet/datuplet/pkg/pipelineapi/k8s"
+	"github.com/datuplet/datuplet/pkg/pipelineapi/lakekeeper"
 	"github.com/datuplet/datuplet/pkg/pipelineapi/runbackend"
 	"github.com/datuplet/datuplet/pkg/pipelineapi/store"
 	"github.com/datuplet/datuplet/pkg/pipelineapi/tokens"
@@ -61,7 +62,7 @@ type Deps struct {
 	Authz             authz.Authorizer
 	Signer            *tokens.Signer
 	ProjectNS         runbackend.ProjectNS
-	WarehouseResolver func(ctx context.Context, lkProjectID string) (string, error)
+	WarehouseResolver func(ctx context.Context, lkProjectID string) (lakekeeper.Warehouse, error)
 	Catalogs          CatalogFactory
 	UserCatalogToken  catalogwriter.TokenProvider // impersonation for the ctx user
 	Sampler           Sampler
@@ -180,7 +181,7 @@ func (s *Service) Create(ctx context.Context, r CreateRequest) (*CreateResponse,
 		return nil, fmt.Errorf("get project: %w", err)
 	}
 	lk := proj.LakekeeperProjectID
-	var warehouse string
+	var warehouse lakekeeper.Warehouse
 	if s.d.WarehouseResolver != nil {
 		if warehouse, err = s.d.WarehouseResolver(ctx, lk); err != nil {
 			return nil, fmt.Errorf("resolve warehouse: %w", err)
@@ -191,7 +192,7 @@ func (s *Service) Create(ctx context.Context, r CreateRequest) (*CreateResponse,
 		ID: id, ProjectID: r.ProjectID, TriggeredBy: r.UserID, Workspace: r.Workspace,
 		Doc: original, RowLimit: r.RowLimit, TimeoutSeconds: r.TimeoutSeconds, TTLSeconds: r.TTLSeconds,
 		UntilStage: r.UntilStage, ScratchNamespaces: rw.Namespaces,
-		LakekeeperProjectID: lk, Warehouse: warehouse, K8sNamespace: ns,
+		LakekeeperProjectID: lk, Warehouse: warehouse.Name, WarehouseID: warehouse.ID, K8sNamespace: ns,
 	}
 	if err := store.InsertPreview(ctx, s.d.DB, p, s.d.Caps); err != nil {
 		return nil, err
@@ -206,7 +207,7 @@ func (s *Service) Create(ctx context.Context, r CreateRequest) (*CreateResponse,
 		RunID:        id.String(),
 		ProjectID:    lk,
 		PipelineName: rw.Doc.Name,
-		Warehouse:    warehouse,
+		Warehouse:    warehouse.Name,
 		Audience:     s.d.Audience,
 		Lifetime:     runTokenLifetime,
 	})

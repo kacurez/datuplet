@@ -9,6 +9,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/datuplet/datuplet/pkg/pipeline/config"
+	"github.com/datuplet/datuplet/pkg/pipelineapi/lakekeeper"
 )
 
 // Backend is the lifecycle controller for pipeline runs. K8sBackend is
@@ -29,6 +30,9 @@ type TriggerRequest struct {
 	PipelineName string           // matches pipelines.name and Pipeline CRD name
 	PipelineID   uuid.UUID        // pipelines.id from GetPipelineByName
 	Doc          *config.Pipeline // parsed pipeline doc: K8sBackend renders the CR via config.DocToCR for CRD apply and derives run capabilities from it
+	// Warehouse is set by a caller that already resolved it, so the run uses
+	// the one the caller validated against. Zero means the backend resolves it.
+	Warehouse lakekeeper.Warehouse
 }
 
 // TriggerResponse is what the backend returns to the handler.

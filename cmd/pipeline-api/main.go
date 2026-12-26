@@ -26,6 +26,7 @@ import (
 	pipelineapidb "github.com/datuplet/datuplet/pkg/pipelineapi/db"
 	apihttp "github.com/datuplet/datuplet/pkg/pipelineapi/http"
 	pkg8s "github.com/datuplet/datuplet/pkg/pipelineapi/k8s"
+	"github.com/datuplet/datuplet/pkg/pipelineapi/lakekeeper"
 	"github.com/datuplet/datuplet/pkg/pipelineapi/preview"
 	"github.com/datuplet/datuplet/pkg/pipelineapi/projectgate"
 	"github.com/datuplet/datuplet/pkg/pipelineapi/queryproxy"
@@ -208,7 +209,7 @@ func runServeCluster(ctx context.Context, cfg pipelineapi.Config) error {
 	var backend runbackend.Backend
 	// triggerWarehouseResolver and projectNS are shared with the preview
 	// service (below), which starts PipelineRuns the same way.
-	var triggerWarehouseResolver func(ctx context.Context, lakekeeperProjectID string) (string, error)
+	var triggerWarehouseResolver func(ctx context.Context, lakekeeperProjectID string) (lakekeeper.Warehouse, error)
 	var projectNS runbackend.ProjectNS
 	if k8sClient != nil && signer != nil && pool != nil {
 		// Warehouse resolver for the trigger path. Uses the triggering user's
@@ -258,7 +259,7 @@ func runServeCluster(ctx context.Context, cfg pipelineapi.Config) error {
 	// warehouseResolver does per-request warehouse resolution and is shared by
 	// the storage handlers and the query proxy — both consume it via projGate
 	// (below), which wraps it as projGate.WarehouseFor.
-	var warehouseResolver func(ctx context.Context, lakekeeperProjectID string) (string, error)
+	var warehouseResolver func(ctx context.Context, lakekeeperProjectID string) (lakekeeper.Warehouse, error)
 	// pgxProjectIDFor maps a Datuplet project UUID to its lakekeeper project
 	// UUID. Hoisted to this outer scope (not just inside the `if storageSvc
 	// != nil` block below) because it also feeds projGate.

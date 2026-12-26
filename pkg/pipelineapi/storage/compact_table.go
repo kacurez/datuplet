@@ -97,9 +97,9 @@ func (h *HTTPHandlers) CompactTable(w http.ResponseWriter, r *http.Request) {
 		writeGateErrResp(w, gerr)
 		return
 	}
-	proxy, err := newCatalogProxy(r.Context(), h.Svc, lkPID, warehouse)
+	proxy, err := newCatalogProxy(r.Context(), h.Svc, lkPID, warehouse.Name)
 	if err != nil {
-		log.Printf("storage: compact %s.%s: open catalog (warehouse=%s): %v", ns, name, warehouse, err)
+		log.Printf("storage: compact %s.%s: open catalog (warehouse=%s): %v", ns, name, warehouse.Name, err)
 		writeErrResp(w, http.StatusInternalServerError, "open catalog")
 		return
 	}
@@ -209,6 +209,7 @@ func (h *HTTPHandlers) CompactTable(w http.ResponseWriter, r *http.Request) {
 		PipelineName: pipelineName,
 		PipelineID:   pipelineID,
 		Doc:          doc,
+		Warehouse:    warehouse,
 	})
 	if err != nil {
 		log.Printf("storage: compact %s.%s (project=%s): trigger: %v", ns, name, projectID, err)

@@ -24,6 +24,7 @@ type Preview struct {
 	ScratchNamespaces   []string
 	LakekeeperProjectID string
 	Warehouse           string
+	WarehouseID         string
 	K8sNamespace        string
 	Phase               string
 	CurrentStage        string
@@ -65,7 +66,8 @@ func (e *PreviewCapError) Is(target error) bool { return target == ErrPreviewCap
 const previewCols = `id, project_id, triggered_by, workspace, doc, row_limit, timeout_seconds,
 	ttl_seconds, until_stage, scratch_namespaces, lakekeeper_project_id, warehouse,
 	k8s_namespace, phase, current_stage, message, stage_statuses, result,
-	fga_tuple_deleted_at, started_at, completed_at, cleaned_at, created_at, expires_at`
+	fga_tuple_deleted_at, started_at, completed_at, cleaned_at, created_at, expires_at,
+	warehouse_id`
 
 func scanPreview(row pgx.Row) (*Preview, error) {
 	p := &Preview{}
@@ -75,7 +77,7 @@ func scanPreview(row pgx.Row) (*Preview, error) {
 		&p.TimeoutSeconds, &p.TTLSeconds, &untilStage, &p.ScratchNamespaces,
 		&p.LakekeeperProjectID, &p.Warehouse, &p.K8sNamespace, &p.Phase, &p.CurrentStage,
 		&p.Message, &p.StageStatuses, &p.Result, &p.FGATupleDeletedAt, &p.StartedAt,
-		&p.CompletedAt, &p.CleanedAt, &p.CreatedAt, &p.ExpiresAt); err != nil {
+		&p.CompletedAt, &p.CleanedAt, &p.CreatedAt, &p.ExpiresAt, &p.WarehouseID); err != nil {
 		return nil, err
 	}
 	if triggeredBy != nil {
@@ -149,13 +151,13 @@ func InsertPreview(ctx context.Context, pool *pgxpool.Pool, p *Preview, caps Pre
 	if err := tx.QueryRow(ctx, `
 		INSERT INTO previews(id, project_id, triggered_by, workspace, doc, row_limit,
 		       timeout_seconds, ttl_seconds, until_stage, scratch_namespaces,
-		       lakekeeper_project_id, warehouse, k8s_namespace, phase, expires_at)
+		       lakekeeper_project_id, warehouse, k8s_namespace, phase, expires_at, warehouse_id)
 		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,
-		        COALESCE($15, now() + make_interval(secs => $7::int + $8::int)))
+		        COALESCE($15, now() + make_interval(secs => $7::int + $8::int)), $16)
 		RETURNING created_at, expires_at`,
 		p.ID, p.ProjectID, triggeredBy, p.Workspace, p.Doc, p.RowLimit, p.TimeoutSeconds,
 		p.TTLSeconds, untilStage, ns, p.LakekeeperProjectID, p.Warehouse, p.K8sNamespace,
-		phase, expiresAt,
+		phase, expiresAt, p.WarehouseID,
 	).Scan(&p.CreatedAt, &p.ExpiresAt); err != nil {
 		return fmt.Errorf("insert preview: %w", err)
 	}

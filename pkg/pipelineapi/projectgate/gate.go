@@ -12,6 +12,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/datuplet/datuplet/pkg/pipelineapi/authz"
+	"github.com/datuplet/datuplet/pkg/pipelineapi/lakekeeper"
 )
 
 // Gate owns the project-scoped request prologue shared by the storage
@@ -20,8 +21,8 @@ import (
 type Gate struct {
 	LakekeeperProjectIDFor func(ctx context.Context, datupletProjectID uuid.UUID) (string, error)
 	Authorizer             authz.Authorizer
-	// WarehouseFor returns the BARE warehouse name for a lakekeeper project.
-	WarehouseFor func(ctx context.Context, lakekeeperProjectID string) (string, error)
+	// WarehouseFor returns the warehouse, with its BARE name, for a lakekeeper project.
+	WarehouseFor func(ctx context.Context, lakekeeperProjectID string) (lakekeeper.Warehouse, error)
 }
 
 // Error carries the HTTP mapping for a failed gate step. Kind doubles as
@@ -78,16 +79,17 @@ func (g *Gate) AuthorizeRelation(ctx context.Context, userID, pid, relation stri
 	return parsed, lkPID, nil
 }
 
-// Warehouse resolves the bare warehouse name for an authorized lkPID.
-func (g *Gate) Warehouse(ctx context.Context, lakekeeperProjectID string) (string, *Error) {
+// Warehouse resolves the warehouse for an authorized lkPID.
+func (g *Gate) Warehouse(ctx context.Context, lakekeeperProjectID string) (lakekeeper.Warehouse, *Error) {
+	var none lakekeeper.Warehouse
 	if g.WarehouseFor == nil {
-		return "", &Error{Status: http.StatusServiceUnavailable, Kind: "unavailable", Msg: "no warehouse resolver configured"}
+		return none, &Error{Status: http.StatusServiceUnavailable, Kind: "unavailable", Msg: "no warehouse resolver configured"}
 	}
-	name, err := g.WarehouseFor(ctx, lakekeeperProjectID)
-	if err != nil || name == "" {
-		return "", &Error{Status: http.StatusServiceUnavailable, Kind: "unavailable", Msg: "no warehouse registered for project"}
+	wh, err := g.WarehouseFor(ctx, lakekeeperProjectID)
+	if err != nil || wh.Name == "" {
+		return none, &Error{Status: http.StatusServiceUnavailable, Kind: "unavailable", Msg: "no warehouse registered for project"}
 	}
-	return name, nil
+	return wh, nil
 }
 
 // QualifiedWarehouse = Authorize + Warehouse + "lkPID/name" composition
@@ -97,9 +99,9 @@ func (g *Gate) QualifiedWarehouse(ctx context.Context, userID, pid string) (stri
 	if gerr != nil {
 		return "", gerr
 	}
-	name, gerr := g.Warehouse(ctx, lkPID)
+	wh, gerr := g.Warehouse(ctx, lkPID)
 	if gerr != nil {
 		return "", gerr
 	}
-	return lkPID + "/" + name, nil
+	return lkPID + "/" + wh.Name, nil
 }

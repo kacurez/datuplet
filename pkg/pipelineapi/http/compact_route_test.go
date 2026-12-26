@@ -18,6 +18,7 @@ import (
 	"github.com/datuplet/datuplet/pkg/pipelineapi/authz/authztest"
 	apihttp "github.com/datuplet/datuplet/pkg/pipelineapi/http"
 	pkg8s "github.com/datuplet/datuplet/pkg/pipelineapi/k8s"
+	"github.com/datuplet/datuplet/pkg/pipelineapi/lakekeeper"
 	"github.com/datuplet/datuplet/pkg/pipelineapi/projectgate"
 	"github.com/datuplet/datuplet/pkg/pipelineapi/storage"
 	"github.com/datuplet/datuplet/pkg/pipelineapi/store"
@@ -131,8 +132,10 @@ func TestCompactTable_RunCancellable(t *testing.T) {
 						}
 						return p.LakekeeperProjectID, nil
 					},
-					Authorizer:   authzr,
-					WarehouseFor: func(context.Context, string) (string, error) { return "datuplet", nil },
+					Authorizer: authzr,
+					WarehouseFor: func(context.Context, string) (lakekeeper.Warehouse, error) {
+						return lakekeeper.Warehouse{Name: "datuplet", ID: "datuplet-id"}, nil
+					},
 				})
 		})
 	defer cleanup()

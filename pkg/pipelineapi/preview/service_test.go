@@ -29,6 +29,7 @@ import (
 	"github.com/datuplet/datuplet/pkg/pipelineapi/authz"
 	pipelineapidb "github.com/datuplet/datuplet/pkg/pipelineapi/db"
 	pkg8s "github.com/datuplet/datuplet/pkg/pipelineapi/k8s"
+	"github.com/datuplet/datuplet/pkg/pipelineapi/lakekeeper"
 	"github.com/datuplet/datuplet/pkg/pipelineapi/store"
 	"github.com/datuplet/datuplet/pkg/pipelineapi/tokens"
 )
@@ -283,11 +284,11 @@ func newEnv(t *testing.T, caps store.PreviewCaps) *env {
 	}
 	e.svc = New(Deps{
 		DB: pool, K8s: e.k8s, Authz: e.az, Signer: testSigner(t), ProjectNS: fixedNS(testK8sNS),
-		WarehouseResolver: func(_ context.Context, lk string) (string, error) {
+		WarehouseResolver: func(_ context.Context, lk string) (lakekeeper.Warehouse, error) {
 			if lk != testLK {
-				return "", errors.New("unexpected lakekeeper project " + lk)
+				return lakekeeper.Warehouse{}, errors.New("unexpected lakekeeper project " + lk)
 			}
-			return testWarehouse, nil
+			return lakekeeper.Warehouse{Name: testWarehouse, ID: testWarehouse + "-id"}, nil
 		},
 		Catalogs: func(ctx context.Context, tp catalogwriter.TokenProvider, lk, wh string) (Catalog, error) {
 			tok, err := tp(ctx)
@@ -395,7 +396,7 @@ func TestCreate_HappyPath(t *testing.T) {
 
 	p := e.get(resp.ID)
 	if p.Workspace != "etl" || strings.Join(p.ScratchNamespaces, ",") != strings.Join(wantNS, ",") ||
-		p.Warehouse != testWarehouse || p.LakekeeperProjectID != testLK || p.K8sNamespace != testK8sNS ||
+		p.Warehouse != testWarehouse || p.WarehouseID != testWarehouse+"-id" || p.LakekeeperProjectID != testLK || p.K8sNamespace != testK8sNS ||
 		p.RowLimit != 50 || p.Phase != "Pending" || p.TriggeredBy != e.uid {
 		t.Errorf("row = %+v", p)
 	}

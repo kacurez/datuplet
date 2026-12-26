@@ -14,6 +14,7 @@ import (
 	datupletv1 "github.com/datuplet/datuplet/pkg/k8s/api/v1"
 	"github.com/datuplet/datuplet/pkg/pipeline/config"
 	pkg8s "github.com/datuplet/datuplet/pkg/pipelineapi/k8s"
+	"github.com/datuplet/datuplet/pkg/pipelineapi/lakekeeper"
 	"github.com/datuplet/datuplet/pkg/pipelineapi/runbackend"
 	"github.com/datuplet/datuplet/pkg/pipelineapi/store"
 	"github.com/datuplet/datuplet/pkg/pipelineapi/tokens"
@@ -121,8 +122,8 @@ func TestK8sBackend_WarehouseResolver_PopulatesSpec(t *testing.T) {
 		ProjectNS:   stubProjectNS{},
 		Minter:      captureMinter,
 		Audience:    "test-aud",
-		WarehouseResolver: func(_ context.Context, _ string) (string, error) {
-			return wantWarehouse, nil
+		WarehouseResolver: func(_ context.Context, _ string) (lakekeeper.Warehouse, error) {
+			return lakekeeper.Warehouse{Name: wantWarehouse, ID: "wh-id"}, nil
 		},
 	})
 
@@ -143,6 +144,39 @@ func TestK8sBackend_WarehouseResolver_PopulatesSpec(t *testing.T) {
 	}
 }
 
+// TestK8sBackend_WarehouseResolver_PreResolved asserts that a warehouse the
+// caller already resolved is used as is.
+func TestK8sBackend_WarehouseResolver_PreResolved(t *testing.T) {
+	captureMinter := &capturingMinter{}
+	be := runbackend.NewK8sBackend(runbackend.K8sOpts{
+		Client:      fake.NewClientBuilder().WithScheme(pkg8s.Scheme()).Build(),
+		RunInserter: stubInserter{},
+		ProjectNS:   stubProjectNS{},
+		Minter:      captureMinter,
+		Audience:    "test-aud",
+		WarehouseResolver: func(_ context.Context, _ string) (lakekeeper.Warehouse, error) {
+			t.Error("resolver called despite a pre-resolved warehouse")
+			return lakekeeper.Warehouse{Name: "other", ID: "other-id"}, nil
+		},
+	})
+
+	parsed, err := config.Parse(minimalPipelineDoc())
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if _, err := be.TriggerRun(context.Background(), runbackend.TriggerRequest{
+		ProjectID:    uuid.New(),
+		PipelineName: "p",
+		Doc:          parsed,
+		Warehouse:    lakekeeper.Warehouse{Name: "given", ID: "given-id"},
+	}); err != nil {
+		t.Fatalf("TriggerRun: %v", err)
+	}
+	if captureMinter.lastSpec.Warehouse != "given" {
+		t.Errorf("RunSpec.Warehouse = %q, want %q", captureMinter.lastSpec.Warehouse, "given")
+	}
+}
+
 // TestK8sBackend_WarehouseResolver_ErrorPropagates asserts that when
 // WarehouseResolver returns an error, TriggerRun surfaces it wrapped.
 func TestK8sBackend_WarehouseResolver_ErrorPropagates(t *testing.T) {
@@ -154,8 +188,8 @@ func TestK8sBackend_WarehouseResolver_ErrorPropagates(t *testing.T) {
 		ProjectNS:   stubProjectNS{},
 		Minter:      stubMinter{},
 		Audience:    "test-aud",
-		WarehouseResolver: func(_ context.Context, _ string) (string, error) {
-			return "", fmt.Errorf("lakekeeper unavailable")
+		WarehouseResolver: func(_ context.Context, _ string) (lakekeeper.Warehouse, error) {
+			return lakekeeper.Warehouse{}, fmt.Errorf("lakekeeper unavailable")
 		},
 	})
 

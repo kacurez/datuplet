@@ -17,6 +17,7 @@ import (
 	"github.com/datuplet/datuplet/pkg/pipeline/config"
 	"github.com/datuplet/datuplet/pkg/pipelineapi/authz"
 	pkg8s "github.com/datuplet/datuplet/pkg/pipelineapi/k8s"
+	"github.com/datuplet/datuplet/pkg/pipelineapi/lakekeeper"
 	"github.com/datuplet/datuplet/pkg/pipelineapi/store"
 	"github.com/datuplet/datuplet/pkg/pipelineapi/tokens"
 )
@@ -147,7 +148,7 @@ type K8sOpts struct {
 	//
 	// nil soft-degrades: TriggerRun mints with an empty warehouse claim.
 	// DG and TableCommit fail closed on an empty claim.
-	WarehouseResolver func(ctx context.Context, lakekeeperProjectID string) (string, error)
+	WarehouseResolver func(ctx context.Context, lakekeeperProjectID string) (lakekeeper.Warehouse, error)
 }
 
 // K8sBackend owns the cluster-mode lifecycle: Namespace + Pipeline CRD
@@ -162,7 +163,7 @@ type K8sBackend struct {
 	audience          string
 	db                *pgxpool.Pool
 	authzr            authz.Authorizer
-	warehouseResolver func(ctx context.Context, lakekeeperProjectID string) (string, error)
+	warehouseResolver func(ctx context.Context, lakekeeperProjectID string) (lakekeeper.Warehouse, error)
 }
 
 // NewK8sBackend constructs a K8sBackend from opts. A zero Audience falls
@@ -233,12 +234,12 @@ func (b *K8sBackend) TriggerRun(ctx context.Context, req TriggerRequest) (Trigge
 		lakekeeperProjectID = proj.LakekeeperProjectID
 	}
 
-	// Resolve the warehouse for this project. The lakekeeperProjectID
+	// Resolve the warehouse for this project unless the caller did. The lakekeeperProjectID
 	// comes from the same project row read above — single read scope
 	// avoids a TOCTOU window on concurrent warehouse reassignment.
 	// Nil resolver soft-degrades to an empty warehouse claim.
-	var warehouse string
-	if b.warehouseResolver != nil {
+	warehouse := req.Warehouse
+	if warehouse.Name == "" && b.warehouseResolver != nil {
 		wh, werr := b.warehouseResolver(ctx, lakekeeperProjectID)
 		if werr != nil {
 			return TriggerResponse{}, fmt.Errorf("resolve warehouse: %w", werr)
@@ -248,7 +249,7 @@ func (b *K8sBackend) TriggerRun(ctx context.Context, req TriggerRequest) (Trigge
 
 	// Derive FGA tuples for the synthetic run user. One project-level
 	// grant; the lakekeeper FGA model chains it to namespaces + tables.
-	tuplesToWrite := buildRunTuples(syntheticSub, lakekeeperProjectID, req.Doc)
+	tuplesToWrite := buildRunTuples(syntheticSub, lakekeeperProjectID, warehouse, req.Doc)
 
 	// --- Step 1: run_tuples row (intent recorded). ---
 	if b.db != nil && len(tuplesToWrite) > 0 {
@@ -288,7 +289,7 @@ func (b *K8sBackend) TriggerRun(ctx context.Context, req TriggerRequest) (Trigge
 		RunID:        runID.String(),
 		ProjectID:    lakekeeperProjectID,
 		PipelineName: req.PipelineName,
-		Warehouse:    warehouse,
+		Warehouse:    warehouse.Name,
 		Audience:     b.audience,
 		Lifetime:     RunTokenLifetime,
 	})
@@ -491,7 +492,7 @@ func (b *K8sBackend) annotateRunPodsCancelled(ctx context.Context, namespace, ru
 // authz.UserObject from the run UUID. The same identity is what
 // lakekeeper sees in the JWT's `sub` claim (MintRunToken sets
 // `sub: user:oidc~<run-uuid>`).
-func buildRunTuples(runUUID, lakekeeperProjectID string, parsed *config.Pipeline) []authz.Tuple {
+func buildRunTuples(runUUID, lakekeeperProjectID string, _ lakekeeper.Warehouse, parsed *config.Pipeline) []authz.Tuple {
 	if lakekeeperProjectID == "" {
 		return nil
 	}
