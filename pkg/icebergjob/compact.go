@@ -31,15 +31,25 @@ const (
 	defaultCompactMaxInputFiles  = 2000
 	compactArrowBatchSize        = 32768
 	compactReloadTimeout         = 30 * time.Second
+
+	// DefaultCompactDeletedKeyBytes has room for 16.8 million deletes of any key.
+	DefaultCompactDeletedKeyBytes int64 = 1536 << 20
+	// CompactDeletedKeyBytesEnv is the gateway's setting of
+	// CompactOpts.DeletedKeyBytes.
+	CompactDeletedKeyBytesEnv = "DATUPLET_GATEWAY_COMPACT_DELETED_KEY_BYTES"
 )
 
 // CompactOpts tunes CompactTable. Zero values take the defaults: 128 MiB
-// target, 5 input files per group, 2000 input files per run.
+// target, 5 input files per group, 2000 input files per run, 1536 MiB of deleted
+// keys.
 type CompactOpts struct {
 	TargetFileSizeBytes int64
 	MinInputFiles       uint
 	MaxInputFiles       int
 	DryRun              bool
+	// DeletedKeyBytes is the memory that the equality deletes needed at one time
+	// can take: those of one partition, and those of the whole table.
+	DeletedKeyBytes int64
 }
 
 // CompactStatus is the outcome of a CompactTable call that returned no error.
@@ -80,6 +90,9 @@ var (
 	// ErrUnsupportedFile: a data file selected for rewrite is in a format
 	// iceberg-go cannot read (e.g. ORC, Avro). Nothing was committed.
 	ErrUnsupportedFile = errors.New("icebergjob: unsupported data file format")
+	// ErrDeletedKeyBudget: the deleted keys that apply to one partition take more
+	// than CompactOpts.DeletedKeyBytes. Nothing was committed.
+	ErrDeletedKeyBudget = errors.New("a compaction holds those of one partition at a time: raise " + CompactDeletedKeyBytesEnv + " of the gateway, and its memory with it")
 
 	errSuperseded = errors.New("icebergjob: superseded")
 )
@@ -234,8 +247,20 @@ func compactTable(ctx context.Context, cat catalog.Catalog, ident icebergtable.I
 	if err != nil {
 		return nil, fmt.Errorf("CompactTable: %w", err)
 	}
-	deletes := NewDeletedKeys(in, 0) // without a limit: this is the way out for readers that have one
-	for _, g := range groups {
+	keyBytes := opts.DeletedKeyBytes
+	if keyBytes <= 0 {
+		keyBytes = DefaultCompactDeletedKeyBytes
+	}
+	deletes := NewDeletedKeys(in, keyBytes)
+	deletes.full = ErrDeletedKeyBudget
+	// Partition by partition, so that the keys of one can be released before those
+	// of the next are loaded.
+	slices.SortStableFunc(groups, func(a, b compaction.Group) int { return strings.Compare(a.PartitionKey, b.PartitionKey) })
+	unneeded, err := lastUses(deletes, groups)
+	if err != nil {
+		return nil, fmt.Errorf("CompactTable: %w", err)
+	}
+	for i, g := range groups {
 		gr, err := rewriteGroup(ctx, in, g, target, deletes)
 		// v1 removes no delete files: iceberg-go's safe sets include
 		// position-delete files that also cover files outside the rewrite.
@@ -245,6 +270,7 @@ func compactTable(ctx context.Context, cat catalog.Catalog, ident icebergtable.I
 			cleanup()
 			return nil, fmt.Errorf("CompactTable: %w", classifyUnsupported(err))
 		}
+		deletes.release(unneeded[i])
 	}
 	var removed, added int
 	var bytesRemoved, bytesAdded int64
@@ -418,45 +444,81 @@ func hasDeletes(t icebergtable.FileScanTask) bool {
 	return len(t.DeleteFiles)+len(t.EqualityDeleteFiles)+len(t.DeletionVectorFiles) > 0
 }
 
-// capGroups takes groups until maxInputs input files, those with deletes first.
-// It truncates the group that crosses the cap, to its files with deletes first,
-// when the rest still has minInputs files or one with deletes.
+// capGroups takes at most maxInputs input files: first those with deletes, of all
+// groups, then the others, those of groups with deletes first. A group without
+// deletes is truncated only to minInputs files or more.
 func capGroups(groups []compaction.Group, maxInputs, minInputs int) ([]compaction.Group, int) {
-	deletesFirst := func(a, b bool) int {
-		switch {
-		case a == b:
-			return 0
-		case a:
-			return -1
-		}
-		return 1
-	}
-	groups = slices.Clone(groups)
-	slices.SortStableFunc(groups, func(a, b compaction.Group) int {
-		return deletesFirst(slices.ContainsFunc(a.Tasks, hasDeletes), slices.ContainsFunc(b.Tasks, hasDeletes))
-	})
-	var out []compaction.Group
-	taken, deferred := 0, 0
-	for _, g := range groups {
-		room := maxInputs - taken
-		if room < len(g.Tasks) {
-			g.Tasks = slices.Clone(g.Tasks)
-			slices.SortStableFunc(g.Tasks, func(a, b icebergtable.FileScanTask) int { return deletesFirst(hasDeletes(a), hasDeletes(b)) })
-			if room <= 0 || room < minInputs && !hasDeletes(g.Tasks[0]) {
-				deferred += len(g.Tasks)
-				continue
+	room := maxInputs
+	var withDeletes, without []int // groups
+	take := make([]int, len(groups))
+	for i, g := range groups {
+		for _, t := range g.Tasks {
+			if hasDeletes(t) {
+				take[i]++
 			}
-			deferred += len(g.Tasks) - room
-			g.Tasks = g.Tasks[:room]
+		}
+		if take[i] == 0 {
+			without = append(without, i)
+			continue
+		}
+		withDeletes = append(withDeletes, i)
+		take[i] = min(take[i], room)
+		room -= take[i]
+	}
+	var out []compaction.Group
+	deferred := 0
+	for n, i := range append(withDeletes, without...) {
+		g := groups[i]
+		more := min(len(g.Tasks)-take[i], room)
+		if n >= len(withDeletes) && more < min(len(g.Tasks), minInputs) {
+			more = 0
+		}
+		room -= more
+		take[i] += more
+		deferred += len(g.Tasks) - take[i]
+		if take[i] == 0 {
+			continue
+		}
+		if take[i] < len(g.Tasks) {
+			var first, rest []icebergtable.FileScanTask
+			for _, t := range g.Tasks {
+				if hasDeletes(t) {
+					first = append(first, t)
+				} else {
+					rest = append(rest, t)
+				}
+			}
+			g.Tasks = append(first, rest...)[:take[i]]
 			g.TotalSizeBytes = 0
 			for _, t := range g.Tasks {
 				g.TotalSizeBytes += t.File.FileSizeBytes()
 			}
 		}
 		out = append(out, g)
-		taken += len(g.Tasks)
 	}
 	return out, deferred
+}
+
+// lastUses returns, for each group, the names of the key tables of deletes that
+// no later group needs.
+func lastUses(deletes *DeletedKeys, groups []compaction.Group) ([][]string, error) {
+	last := map[string]int{}
+	for i, g := range groups {
+		for _, t := range g.Tasks {
+			for _, df := range t.EqualityDeleteFiles {
+				name, err := deletes.tableName(df)
+				if err != nil {
+					return nil, err
+				}
+				last[name] = i
+			}
+		}
+	}
+	out := make([][]string, len(groups))
+	for name, i := range last {
+		out[i] = append(out[i], name)
+	}
+	return out, nil
 }
 
 // withOneIO returns tbl with one IO for all its files. A table opens another for

@@ -23,7 +23,8 @@ import (
 
 const (
 	// maxKeyBytes bounds the memory of the keys that a table's writers hold
-	// together: the encoded keys, and keyIndexBytes for each in the hash index.
+	// together: the chunks of encoded keys, and keyIndexBytes for each key in the
+	// hash index.
 	maxKeyBytes int64 = 512 << 20
 	// keyIndexBytes is at least what keySet.seen takes per key: a measured 57
 	// bytes where the map has just grown.
@@ -37,8 +38,12 @@ const (
 	deleteRowGroupBytes = 32 << 20 // uncompressed
 	deleteFileWriters   = 8        // delete files written at a time
 
+	// Powers of two. A key above ownKeyChunk has a chunk to itself, of whole
+	// pages: in a shared one it could leave most of the chunk before it unused.
 	minKeyChunk = 256
 	maxKeyChunk = 1 << 20
+	ownKeyChunk = maxKeyChunk / 4
+	keyPage     = 8 << 10
 )
 
 func invalidKey(format string, args ...any) error {
@@ -58,7 +63,7 @@ type keySet struct {
 	maxBytes int64
 
 	mu    sync.Mutex
-	bytes int64             // of the encoded keys
+	bytes int64             // allocated for the encoded keys
 	seen  map[uint64]keyRef // by hash, or the next free number after it
 	parts map[string]int    // index in order, by tuple key
 	order []*partitionKeys
@@ -72,22 +77,42 @@ type partitionKeys struct {
 	tuple  map[int]any
 	path   string   // partition directory; "" for an unpartitioned spec
 	chunks [][]byte // encoded keys, one after the other; no key spans two
+	open   int      // the chunk that takes more keys, counted from 1; 0 is none
+}
+
+// chunkFor returns the size of the chunk that add allocates for a key of n
+// bytes, 0 if the open one has room.
+func (p *partitionKeys) chunkFor(n int) int {
+	if n > ownKeyChunk {
+		return (n + keyPage - 1) / keyPage * keyPage
+	}
+	size := minKeyChunk
+	if p.open > 0 {
+		open := p.chunks[p.open-1]
+		if len(open)+n <= cap(open) {
+			return 0
+		}
+		size = min(2*cap(open), maxKeyChunk)
+	}
+	for size < n {
+		size *= 2
+	}
+	return size
 }
 
 // add stores key and returns its chunk and offset.
 func (p *partitionKeys) add(key []byte) (chunk, off uint32) {
-	last := len(p.chunks) - 1
-	if last < 0 || len(p.chunks[last])+len(key) > cap(p.chunks[last]) {
-		size := minKeyChunk
-		if last >= 0 {
-			size = min(2*cap(p.chunks[last]), maxKeyChunk)
+	at := p.open - 1
+	if size := p.chunkFor(len(key)); size > 0 {
+		at = len(p.chunks)
+		p.chunks = append(p.chunks, make([]byte, 0, size))
+		if len(key) <= ownKeyChunk {
+			p.open = at + 1
 		}
-		p.chunks = append(p.chunks, make([]byte, 0, max(size, len(key))))
-		last++
 	}
-	off = uint32(len(p.chunks[last]))
-	p.chunks[last] = append(p.chunks[last], key...)
-	return uint32(last), off
+	off = uint32(len(p.chunks[at]))
+	p.chunks[at] = append(p.chunks[at], key...)
+	return uint32(at), off
 }
 
 // OpenKeySet returns the empty key set of a table.
@@ -253,10 +278,11 @@ func (c *keyColumns) add(rec arrow.RecordBatch, g *rowGroup, part *partitioner) 
 		if int64(len(k.seen)) >= k.spec.MaxKeys {
 			return invalidKey("table %s: more than %d keys in one run (gateway.upsertMaxKeys), which are kept in memory; %s", k.spec.Table, k.spec.MaxKeys, smallerRuns)
 		}
-		if k.bytes+int64(len(key))+int64(len(k.seen)+1)*keyIndexBytes > k.maxBytes {
+		grown := k.bytes + int64(k.order[at].chunkFor(len(key)))
+		if grown+int64(len(k.seen)+1)*keyIndexBytes > k.maxBytes {
 			return invalidKey("table %s: the keys of one run take more than %g MiB with their index, the limit for what is kept in memory; %s, or use a shorter key", k.spec.Table, float64(k.maxBytes)/(1<<20), smallerRuns)
 		}
-		k.bytes += int64(len(key))
+		k.bytes = grown
 		chunk, off := k.order[at].add(key)
 		k.seen[h] = keyRef{uint32(at), chunk, off}
 	}

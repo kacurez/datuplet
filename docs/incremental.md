@@ -118,7 +118,7 @@ compacts the table.
 |---|---|
 | Keys one run writes to a table (`gateway.upsertMaxKeys`) | `maxPendingDeleteKeys` |
 | Pending equality deletes of a table after the commit (`gateway.maxPendingDeleteKeys`) | 2 000 000 |
-| Memory of the keys a table's writers hold: encoded keys plus 64 bytes each for the index | 512 MiB, fixed |
+| Memory of the keys a table's writers hold: what is allocated for the encoded keys plus 64 bytes each for the index | 512 MiB, fixed |
 
 The keys are kept in memory, so the operator sets the most, with the gateway
 environment variables `DATUPLET_GATEWAY_UPSERT_MAX_KEYS` and
@@ -154,7 +154,15 @@ length. `DATUPLET_GATEWAY_DELETED_KEY_BYTES` (default 384 MiB, 1 MiB - 64 GiB)
 limits their sum, by default to 4.19 million keys. An upsert that would leave more
 than a read can load is refused, so an operator who raises
 `maxPendingDeleteKeys` above that has to raise this too, to the same value for all
-gateways that share tables. Compaction has no such limit.
+gateways that share tables. The pages being decoded come on top.
+
+Compaction is the way out for a table over that limit, so it has a larger one of
+its own: `DATUPLET_GATEWAY_COMPACT_DELETED_KEY_BYTES` (default 1536 MiB, or four
+times the limit for reads if that is more; 1 MiB - 64 GiB). It works partition by
+partition and drops the keys of each before the next, so the limit is on the keys
+deleted in one partition, not in the table (deletes written while the table was
+unpartitioned count for all). Above it the compaction fails without a commit;
+raise the variable together with the memory of the gateway.
 
 **Compact upserted tables.** `iceberg-maintenance` compaction rewrites the files
 that have deleted rows and removes the delete files nothing needs any more. Run

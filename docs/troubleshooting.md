@@ -341,6 +341,8 @@ kubectl logs -n datuplet <component-pod-name> -c gateway
   - `more than N keys in one run (gateway.upsertMaxKeys)` or `the keys of one run
     take more than 512 MiB`: write in smaller runs, or use a shorter key. Raising
     `upsertMaxKeys` above `maxPendingDeleteKeys` does not help.
+    What counts is the memory allocated for the keys, a little more than they are
+    long.
   - `is more than this gateway allows`: lower the setting in the pipeline, or
     have the operator raise the environment variable the message names.
   - `has at least N pending equality deletes, and this run would add M: the limit

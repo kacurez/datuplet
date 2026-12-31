@@ -150,14 +150,19 @@ func TestPartitionedWriterDictionaryLimit(t *testing.T) {
 func TestPartitionedWriterHeapBounded(t *testing.T) {
 	spec := cardSpec(t)
 	const tuples, perTuple, batches = 16, 1000, 50 // 50 000 rows per partition file
-	peak := func(limit int64) uint64 {
+	// growth returns by how many bytes the live heap grew at most.
+	growth := func(limit int64) int64 {
+		var before runtime.MemStats
+		runtime.GC()
+		runtime.GC() // empties the sync.Pools, also of the other run
+		runtime.ReadMemStats(&before)
 		saved := partitionDictionaryPageBytes
 		partitionDictionaryPageBytes = limit
 		defer func() { partitionDictionaryPageBytes = saved }()
 		p := New(Config{})
 		defer p.Close()
 		var mu sync.Mutex
-		var max uint64
+		var peak uint64
 		events := 0
 		p.budgetHook = func(ev budgetEvent) {
 			if ev.site != "enforced" {
@@ -170,9 +175,7 @@ func TestPartitionedWriterHeapBounded(t *testing.T) {
 			var ms runtime.MemStats
 			runtime.ReadMemStats(&ms)
 			mu.Lock()
-			if ms.HeapInuse > max {
-				max = ms.HeapInuse
-			}
+			peak = max(peak, ms.HeapAlloc)
 			mu.Unlock()
 		}
 		w := openWriter(t, p, datagateway.WriterSpec{DataPrefix: localPrefix(t), Schema: cardSchema, PartitionSpec: &spec, TableSchema: cardIceberg})
@@ -189,18 +192,15 @@ func TestPartitionedWriterHeapBounded(t *testing.T) {
 		}
 		mu.Lock()
 		defer mu.Unlock()
-		return max
+		return int64(peak) - int64(before.HeapAlloc)
 	}
-	runtime.GC()
-	var before runtime.MemStats // what other tests left is not the writer's
-	runtime.ReadMemStats(&before)
-	def := peak(parquet.DefaultDictionaryPageSizeLimit)
-	capped := peak(64 << 10)
-	t.Logf("peak live heap: default dictionary limit %d MiB, 64 KiB limit %d MiB", def>>20, capped>>20)
-	if def == 0 || capped == 0 {
-		t.Fatal("no heap samples")
+	def := growth(parquet.DefaultDictionaryPageSizeLimit)
+	capped := growth(64 << 10)
+	t.Logf("live heap growth: default dictionary limit %d MiB, 64 KiB limit %d MiB", def>>20, capped>>20)
+	if def <= 0 || capped <= 0 {
+		t.Fatalf("the live heap grew by %d and %d bytes: nothing was measured", def, capped)
 	}
-	if base := float64(before.HeapInuse); float64(capped)-base > 0.6*(float64(def)-base) {
-		t.Fatalf("64 KiB limit peak heap %d bytes is over 60%% of the default limit's %d, both above %d", capped, def, before.HeapInuse)
+	if float64(capped) > 0.6*float64(def) {
+		t.Fatalf("the 64 KiB limit's heap growth of %d bytes is over 60%% of the default limit's %d", capped, def)
 	}
 }

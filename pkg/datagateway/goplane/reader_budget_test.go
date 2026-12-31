@@ -2,7 +2,11 @@ package goplane
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/binary"
+	"errors"
 	"fmt"
+	"math/rand/v2"
 	"runtime"
 	"runtime/debug"
 	"strings"
@@ -14,16 +18,28 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 
+	"github.com/datuplet/datuplet/pkg/datagateway/lakekeeper"
 	"github.com/datuplet/datuplet/pkg/icebergjob"
 )
 
+// wideKey returns the i-th key of width bytes, which does not compress.
+func wideKey(i, width int) string {
+	var seed [32]byte
+	binary.LittleEndian.PutUint64(seed[:], uint64(i))
+	raw := make([]byte, width)
+	_, _ = rand.NewChaCha8(seed).Read(raw)
+	return (fmt.Sprintf("%08d", i) + base64.RawStdEncoding.EncodeToString(raw))[:width]
+}
+
 // wideRows has n rows whose key k is a distinct string of width bytes.
-func wideRows(n, width, v int) arrow.RecordBatch {
+func wideRows(n, width, v int) arrow.RecordBatch { return wideRowsFrom(0, n, width, v) }
+
+func wideRowsFrom(from, n, width, v int) arrow.RecordBatch {
 	sc := arrow.NewSchema([]arrow.Field{{Name: "k", Type: arrow.BinaryTypes.String}, {Name: "v", Type: arrow.PrimitiveTypes.Int64}}, nil)
 	b := array.NewRecordBuilder(memory.DefaultAllocator, sc)
 	defer b.Release()
 	for i := range n {
-		b.Field(0).(*array.StringBuilder).Append(fmt.Sprintf("%08d", i) + strings.Repeat("x", width-8))
+		b.Field(0).(*array.StringBuilder).Append(wideKey(from+i, width))
 		b.Field(1).(*array.Int64Builder).Append(int64(v))
 	}
 	return b.NewRecordBatch()
@@ -35,6 +51,7 @@ func peakHeap(fn func()) uint64 {
 	defer debug.SetGCPercent(debug.SetGCPercent(10))
 	var m runtime.MemStats
 	runtime.GC()
+	runtime.GC() // empties the sync.Pools
 	runtime.ReadMemStats(&m)
 	base := m.HeapAlloc
 	var peak atomic.Uint64
@@ -105,4 +122,59 @@ func TestReadWideDeletedKeys(t *testing.T) {
 	if grew > most {
 		t.Errorf("the compaction took %d MiB", grew>>20)
 	}
+}
+
+// partitionRows has perPart rows in each of parts partitions p, with distinct keys k.
+func partitionRows(parts, perPart, width, v int) arrow.RecordBatch {
+	sc := arrow.NewSchema([]arrow.Field{{Name: "p", Type: arrow.BinaryTypes.String}, {Name: "k", Type: arrow.BinaryTypes.String}, {Name: "v", Type: arrow.PrimitiveTypes.Int64}}, nil)
+	b := array.NewRecordBuilder(memory.DefaultAllocator, sc)
+	defer b.Release()
+	for p := range parts {
+		for i := range perPart {
+			b.Field(0).(*array.StringBuilder).Append(fmt.Sprintf("p%02d", p))
+			b.Field(1).(*array.StringBuilder).Append(wideKey(p*1_000_000+i, width))
+			b.Field(2).(*array.Int64Builder).Append(int64(v))
+		}
+	}
+	return b.NewRecordBatch()
+}
+
+// A compaction holds the deleted keys of one partition at a time, not those of
+// the table: it is how a table gets readable again.
+func TestCompactReleasesPartitionKeys(t *testing.T) {
+	const parts, perPart, width = 12, 50_000, 40
+	const each = perPart * icebergjob.DeletedKeyBytes
+	table := func(t *testing.T) *ptab {
+		first := partitionRows(parts, 1, width, 0)
+		pt := newPartTable(t, first.Schema(), lakekeeper.PartitionField{SourceColumn: "p", Transform: "identity"})
+		pt.commit(pt.write(pt.spec(), first), icebergjob.WriteModeAppend)
+		pt.deleteKeys(partitionRows(parts, perPart, width, 1), partitionRows(1, 1, width, 1), "p", "k")
+		return pt
+	}
+	t.Run("heap", func(t *testing.T) {
+		pt := table(t)
+		var res *icebergjob.CompactResult
+		grew := peakHeap(func() { res = pt.compact(icebergjob.CompactOpts{}) })
+		if res.Status != icebergjob.CompactCompacted || res.DeletesRemoved != parts || res.Groups != parts {
+			t.Errorf("CompactTable = %+v", res)
+		}
+		t.Logf("%d partitions with %.1f MiB of keys each: %.1f MiB", parts, float64(each)/(1<<20), float64(grew)/(1<<20))
+		if grew > 5*each {
+			t.Errorf("the compaction took %d MiB", grew>>20)
+		}
+	})
+	t.Run("budget", func(t *testing.T) {
+		pt := table(t)
+		before := pt.reload().CurrentSnapshot().SnapshotID
+		_, err := icebergjob.CompactTable(context.Background(), pt.cat, pt.ident, icebergjob.CompactOpts{DeletedKeyBytes: each / 2}, nil, "small")
+		if !errors.Is(err, icebergjob.ErrDeletedKeyBudget) || !strings.Contains(err.Error(), icebergjob.CompactDeletedKeyBytesEnv) {
+			t.Errorf("half the memory for one partition: %v", err)
+		}
+		if after := pt.reload().CurrentSnapshot().SnapshotID; after != before {
+			t.Errorf("snapshot %d, want %d still", after, before)
+		}
+		if res := pt.compact(icebergjob.CompactOpts{DeletedKeyBytes: each * 3 / 2}); res.Status != icebergjob.CompactCompacted || res.DeletesRemoved != parts {
+			t.Errorf("CompactTable = %+v", res)
+		}
+	})
 }

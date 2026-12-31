@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"sync"
 
@@ -29,6 +30,9 @@ const (
 	DeletedKeyBytes     = sha256.Size + deletedKeyMapBytes
 	deletedKeyMapBytes  = 64
 	deletedKeyBatchRows = 1024
+	// deletedKeyReadBytes is how much of a column chunk is read ahead: each read
+	// is a request to the storage.
+	deletedKeyReadBytes = 1 << 20
 )
 
 // DeletedKeys applies the equality deletes of one snapshot to its data files.
@@ -41,6 +45,7 @@ type DeletedKeys struct {
 	mapping  iceberg.NameMapping
 	open     func(ctx context.Context) (iceio.IO, error)
 	budget   int64
+	full     error // over budget: what to do about it
 
 	mu     sync.RWMutex // read-locked while rows are looked up
 	seqs   map[string]int64
@@ -53,9 +58,11 @@ type DeletedKeys struct {
 // once they take more than budget bytes; 0 is no limit. The files are read through
 // tbl's IO.
 func NewDeletedKeys(tbl *icebergtable.Table, budget int64) *DeletedKeys {
-	return &DeletedKeys{metadata: tbl.Metadata(), schema: tbl.Schema(), mapping: tbl.NameMapping(), open: tbl.FS, budget: budget,
+	return &DeletedKeys{metadata: tbl.Metadata(), schema: tbl.Schema(), mapping: tbl.NameMapping(), open: tbl.FS, budget: budget, full: errReadBudget,
 		loaded: map[string]*keyTable{}, tables: map[string]*keyTable{}}
 }
+
+var errReadBudget = errors.New("compact the table with the iceberg-maintenance component and read it again")
 
 // Bytes returns the memory that the loaded keys take.
 func (d *DeletedKeys) Bytes() int64 {
@@ -70,6 +77,8 @@ type keyTable struct {
 	ids  []int
 	cols []int            // positions of ids in the table's schema
 	last map[string]int64 // by stored key, the sequence number of its last delete
+
+	bytes int64 // its part of DeletedKeys.bytes
 }
 
 // RowFilter drops the deleted rows of one data file: a delete applies to files
@@ -162,11 +171,10 @@ func (d *DeletedKeys) load(ctx context.Context, fsys iceio.IO, df iceberg.DataFi
 	if !ok {
 		return nil, fmt.Errorf("%s is not in the snapshot", df.FilePath())
 	}
-	scope, err := d.scope(df)
+	name, err := d.tableName(df)
 	if err != nil {
 		return nil, err
 	}
-	name := fmt.Sprint(df.EqualityFieldIDs(), scope)
 	t := d.tables[name]
 	if t == nil {
 		t = &keyTable{ids: df.EqualityFieldIDs(), cols: cols, last: map[string]int64{}}
@@ -186,12 +194,36 @@ func (d *DeletedKeys) add(t *keyTable, key []byte, seq int64) error {
 		}
 		return nil
 	}
-	d.bytes += int64(len(key)) + deletedKeyMapBytes
+	size := int64(len(key)) + deletedKeyMapBytes
+	d.bytes += size
+	t.bytes += size
 	if d.budget > 0 && d.bytes > d.budget {
-		return fmt.Errorf("the deleted keys of the table take more than %d MiB of memory: compact the table with the iceberg-maintenance component and read it again", d.budget>>20)
+		return fmt.Errorf("the deleted keys take more than %d MiB of memory: %w", d.budget>>20, d.full)
 	}
 	t.last[string(key)] = seq
 	return nil
+}
+
+// tableName names the keyTable that the keys of df go to.
+func (d *DeletedKeys) tableName(df iceberg.DataFile) (string, error) {
+	scope, err := d.scope(df)
+	return fmt.Sprint(df.EqualityFieldIDs(), scope), err
+}
+
+// release frees the keyTables with these names. No filter of theirs may be used
+// any more; a later Take loads their files again.
+func (d *DeletedKeys) release(names []string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for _, name := range names {
+		t := d.tables[name]
+		if t == nil {
+			continue
+		}
+		d.bytes -= t.bytes
+		delete(d.tables, name)
+		maps.DeleteFunc(d.loaded, func(_ string, of *keyTable) bool { return of == t })
+	}
 }
 
 // storedKey turns an encoded key into what a keyTable has for it. The lengths
@@ -419,7 +451,13 @@ func (d *DeletedKeys) readKeys(ctx context.Context, fsys iceio.IO, path string, 
 	if err != nil {
 		return err
 	}
-	pr, err := file.NewParquetReader(f)
+	// Without a stream arrow-go reads the whole column chunk before the first key.
+	props := parquet.NewReaderProperties(nil)
+	props.BufferedStreamEnabled, props.BufferSize = true, deletedKeyReadBytes
+	if st, err := f.Stat(); err == nil {
+		props.BufferSize = min(props.BufferSize, max(st.Size(), 4<<10))
+	}
+	pr, err := file.NewParquetReader(f, file.WithReadProps(props))
 	if err != nil {
 		_ = f.Close()
 		return err

@@ -8,6 +8,7 @@ import (
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/table"
 
+	"github.com/datuplet/datuplet/pkg/datagateway/lakekeeper"
 	"github.com/datuplet/datuplet/pkg/icebergjob"
 )
 
@@ -76,4 +77,22 @@ func TestCompactCapKeepsDeletesFirst(t *testing.T) {
 	if res := pt.compact(icebergjob.CompactOpts{MaxInputFiles: 1}); res.Status != icebergjob.CompactNothingToDo {
 		t.Errorf("without deletes = %+v", res)
 	}
+}
+
+// Files with deletes come first within the cap across all groups: files without
+// any only get what the ones with deletes leave.
+func TestCompactCapReservesForDeletesOfAllGroups(t *testing.T) {
+	pt := newPartTable(t, eventSchema, lakekeeper.PartitionField{SourceColumn: "name", Transform: "identity"})
+	for _, name := range []string{"a", "b"} {
+		pt.appendRows(evRow{1, name, 0})
+		pt.appendRows(evRow{2, name, 0}, evRow{3, name, 0})
+	}
+	pt.upsert(nameKey, events(evRow{2, "a", 1}, evRow{2, "b", 1})) // of one of the files of each
+	want := []evRow{{1, "a", 0}, {2, "a", 1}, {3, "a", 0}, {1, "b", 0}, {2, "b", 1}, {3, "b", 0}}
+	res := pt.compact(icebergjob.CompactOpts{MaxInputFiles: 2})
+	if res.Status != icebergjob.CompactCompacted || res.Groups != 2 || res.FilesRemoved != 2 || res.FilesDeferred != 4 {
+		t.Errorf("CompactTable = %+v", res)
+	}
+	pt.checkRows("compacted", want...)
+	pt.files(0)
 }

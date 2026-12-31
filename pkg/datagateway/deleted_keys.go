@@ -27,14 +27,26 @@ const (
 // DeletedKeyBudget reads DATUPLET_GATEWAY_DELETED_KEY_BYTES, a byte count in
 // 1 MiB-64 GiB: unset means the default, anything else the default and a warning.
 func DeletedKeyBudget() int64 {
-	v := os.Getenv(deletedKeyBytesEnv)
+	return deletedKeyBytesFromEnv(deletedKeyBytesEnv, DefaultDeletedKeyBytes)
+}
+
+// CompactDeletedKeyBudget reads DATUPLET_GATEWAY_COMPACT_DELETED_KEY_BYTES like
+// DeletedKeyBudget. The default is the larger of
+// icebergjob.DefaultCompactDeletedKeyBytes and four times DeletedKeyBudget: a
+// compaction is the way out for tables that no gateway can read.
+func CompactDeletedKeyBudget() int64 {
+	return deletedKeyBytesFromEnv(icebergjob.CompactDeletedKeyBytesEnv, max(icebergjob.DefaultCompactDeletedKeyBytes, 4*DeletedKeyBudget()))
+}
+
+func deletedKeyBytesFromEnv(name string, def int64) int64 {
+	v := os.Getenv(name)
 	if v == "" {
-		return DefaultDeletedKeyBytes
+		return def
 	}
 	n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
 	if err != nil || n < minDeletedKeyBytes || n > maxDeletedKeyBytes {
-		log.Printf("data gateway: warning: %s=%q is not a byte count in %d-%d; using %d", deletedKeyBytesEnv, v, minDeletedKeyBytes, maxDeletedKeyBytes, DefaultDeletedKeyBytes)
-		return DefaultDeletedKeyBytes
+		log.Printf("data gateway: warning: %s=%q is not a byte count in %d-%d; using %d", name, v, minDeletedKeyBytes, maxDeletedKeyBytes, def)
+		return def
 	}
 	return n
 }

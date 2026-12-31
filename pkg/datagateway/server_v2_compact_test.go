@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -87,7 +88,7 @@ func TestCompactTable_ExactTargetCallsSeam(t *testing.T) {
 	if len(c.ident) != 2 || c.ident[0] != "raw" || c.ident[1] != "events" {
 		t.Errorf("ident = %v, want [raw events]", c.ident)
 	}
-	want := icebergjob.CompactOpts{TargetFileSizeBytes: 64 << 20, MinInputFiles: 3, MaxInputFiles: 50, DryRun: true}
+	want := icebergjob.CompactOpts{TargetFileSizeBytes: 64 << 20, MinInputFiles: 3, MaxInputFiles: 50, DryRun: true, DeletedKeyBytes: 1536 << 20}
 	if c.opts != want {
 		t.Errorf("opts = %+v, want %+v", c.opts, want)
 	}
@@ -209,5 +210,29 @@ func TestCompactTable_Cancelled(t *testing.T) {
 	}
 	if called {
 		t.Fatal("seam called after cancel")
+	}
+}
+
+func TestCompactDeletedKeyBudget(t *testing.T) {
+	for _, tc := range []struct {
+		read, compact string
+		want          int64
+	}{
+		{"", "", 1536 << 20},
+		{"1048576", "", 1536 << 20},
+		{"1073741824", "", 4 << 30}, // four times what a reader takes
+		{"1073741824", "2097152", 2 << 20},
+		{"", "1", 1536 << 20},
+		{"", "2GiB", 1536 << 20},
+	} {
+		t.Setenv(deletedKeyBytesEnv, tc.read)
+		t.Setenv(icebergjob.CompactDeletedKeyBytesEnv, tc.compact)
+		if got := CompactDeletedKeyBudget(); got != tc.want {
+			t.Errorf("read %q, compact %q: %d, want %d", tc.read, tc.compact, got, tc.want)
+		}
+	}
+	err := fmt.Errorf("CompactTable: %w", icebergjob.ErrDeletedKeyBudget)
+	if got := compactStatusError("raw", "events", err); status.Code(got) != codes.FailedPrecondition || !strings.Contains(got.Error(), icebergjob.CompactDeletedKeyBytesEnv) {
+		t.Errorf("status error = %v", got)
 	}
 }

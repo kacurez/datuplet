@@ -51,6 +51,7 @@ func (s *ServerV2) CompactTable(ctx context.Context, req *pb.CompactTableRequest
 		MinInputFiles:       uint(req.GetMinInputFiles()),
 		MaxInputFiles:       int(req.GetMaxInputFiles()),
 		DryRun:              req.GetDryRun(),
+		DeletedKeyBytes:     CompactDeletedKeyBudget(),
 	}
 	if opts.TargetFileSizeBytes == 0 {
 		opts.TargetFileSizeBytes = s.config.TargetFileSize
@@ -117,7 +118,7 @@ func compactStatusError(bucket, table string, err error) error {
 	case errors.Is(err, icebergjob.ErrHistoryUnverifiable), errors.Is(err, icebergjob.ErrCommitOutcomeUnknown):
 	case errors.Is(err, catalog.ErrNoSuchTable), errors.Is(err, catalog.ErrNoSuchNamespace):
 		code = codes.NotFound
-	case errors.Is(err, icebergjob.ErrUnsupportedFile), icebergjob.IsNotApplicable(err):
+	case errors.Is(err, icebergjob.ErrUnsupportedFile), errors.Is(err, icebergjob.ErrDeletedKeyBudget), icebergjob.IsNotApplicable(err):
 		code = codes.FailedPrecondition
 	case catalogwriter.IsCommitConflict(err):
 		code = codes.Aborted
