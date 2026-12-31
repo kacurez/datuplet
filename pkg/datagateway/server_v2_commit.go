@@ -70,10 +70,12 @@ func (s *ServerV2) Commit(ctx context.Context, _ *pb.CommitRequest) (*pb.CommitR
 }
 
 // failSession ends the session as failed. The caller holds s.mu. No plane
-// writer is published after it (see ensureTableWriter); the caller aborts the
+// writer is published after it (see ensureTableWriter) and the chunks in
+// progress are aborted; the caller aborts the
 // unfinishedWriters, which nothing else would end before shutdown.
 func (s *ServerV2) failSession(reason string) {
 	s.session, s.commitFailure = sessionFailed, reason
+	s.stopWrites(s.refusal())
 	log.Printf("ERROR: the session Commit failed: %s", reason)
 }
 

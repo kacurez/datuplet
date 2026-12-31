@@ -75,6 +75,12 @@ type ServerV2 struct {
 	commitFailure string
 	commitResult  *pb.CommitResponse
 
+	// writes ends, with the reason as its cause, when no chunk can be written
+	// any more: the Commit failed, the run was cancelled or the server closes.
+	// It aborts the chunks in progress, also one that waits for its body.
+	writes     context.Context
+	stopWrites context.CancelCauseFunc
+
 	// gRPC and HTTP servers (published under mu by BootGate.Ready; used by
 	// Close for graceful stop).
 	grpcServer *grpc.Server
@@ -212,10 +218,11 @@ type writerState struct {
 	// the same writerID cannot open two plane writers.
 	initMu sync.Mutex
 
-	// inferMu is held while a chunk is processed whose schema is inferred:
-	// the later chunks are parsed with the schema it publishes. Taken before
-	// initMu.
-	inferMu sync.Mutex
+	// inferring holds an element while a chunk is processed whose schema is
+	// inferred: the later chunks are parsed with the schema it publishes. A
+	// channel, so that waiting for it ends with the request; never held while
+	// a body is read. Taken before initMu.
+	inferring chan struct{}
 
 	// tw is the plane writer, opened on the first chunk. Set under initMu
 	// and s.mu.
@@ -301,6 +308,7 @@ func NewServerV2(cfg *Config, newPlane DataPlaneFactory) (*ServerV2, error) {
 		runToken:        runToken,
 		validatedClaims: validatedClaims,
 	}
+	s.writes, s.stopWrites = context.WithCancelCause(context.Background())
 	if cfg.Preview != nil && cfg.Preview.RowLimit > 0 {
 		s.rowCap = newRowCap(cfg.Preview.RowLimit)
 	}
@@ -416,6 +424,9 @@ func NewServerV2(cfg *Config, newPlane DataPlaneFactory) (*ServerV2, error) {
 // annotation was observed.
 var errRunCancelled = errors.New("data gateway: run cancelled")
 
+// errClosing fails the chunks in progress when the server closes.
+var errClosing = errors.New("data gateway: shutting down")
+
 func (s *ServerV2) isCancelled() bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -436,6 +447,7 @@ func (s *ServerV2) watchCancel(ctx context.Context, stop context.CancelFunc) {
 	}
 	s.mu.Lock()
 	s.cancelled = true
+	s.stopWrites(errRunCancelled)
 	open := s.unfinishedWriters()
 	readers := s.openReadersLocked()
 	s.mu.Unlock()
@@ -694,6 +706,10 @@ func (s *ServerV2) Close() error {
 	// Stop the in-band cancel watcher goroutine.
 	if s.cancelStop != nil {
 		s.cancelStop()
+	}
+	// Nothing is committed any more, so no chunk is worth waiting for.
+	if s.stopWrites != nil {
+		s.stopWrites(errClosing)
 	}
 
 	// Gracefully stop gRPC server if running; force-stop if drain exceeds the timeout.

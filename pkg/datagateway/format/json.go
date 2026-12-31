@@ -82,8 +82,8 @@ func decodeJSON(data []byte, v any) error {
 
 // parseObjects converts a slice of JSON objects to an Arrow RecordBatch.
 func (a *JSONAdapter) parseObjects(objects []map[string]any, s *schema.Schema) (arrow.Record, *schema.Schema, error) {
-	if len(objects) == 0 {
-		return nil, nil, fmt.Errorf("JSON array is empty")
+	if len(objects) == 0 && s == nil {
+		return noRecord(), nil, nil
 	}
 
 	// Infer schema if not provided
@@ -294,7 +294,7 @@ func (a *JSONLAdapter) Parse(data []byte, s *schema.Schema) (arrow.Record, *sche
 	}
 
 	if len(objects) == 0 {
-		return nil, nil, fmt.Errorf("JSON Lines data is empty")
+		return noRecord(), nil, nil
 	}
 
 	// Infer schema from the buffered objects.

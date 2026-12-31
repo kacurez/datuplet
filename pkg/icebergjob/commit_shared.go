@@ -107,10 +107,9 @@ type CommitResult struct {
 
 // errIdempotencyHit is an internal sentinel that short-circuits the
 // RetryOnConflict envelope when a prior attempt's snapshot is found via
-// commit-key. It is NOT a commit conflict, so RetryOnConflict returns it
-// immediately without retrying (pkg/catalogwriter/retry.go: `if
-// !IsCommitConflict(err) { return err }`). Do not change this coupling
-// without updating the retry predicate.
+// commit-key. It is neither a commit conflict nor an unknown outcome, so
+// RetryOnConflict returns it immediately without retrying. Do not change this
+// coupling without updating the retry predicate.
 var errIdempotencyHit = errors.New("icebergjob: idempotency hit")
 
 // filesManifest is the on-the-wire shape of the per-table `files.json`
@@ -242,6 +241,14 @@ var assignFirstRowIDs = func(builders []*iceberg.DataFileBuilder, files []iceber
 // committed-server-side-but-client-missed-the-response), and (b) written
 // into the new snapshot summary. Callers must NOT also place
 // "datuplet.commit-key" in snapshotProps.
+//
+// With a key, an attempt the catalog answers with a 5xx
+// (rest.ErrCommitStateUnknown) is retried like a conflict: the next attempt
+// finds the snapshot if the first one landed, and otherwise commits again on
+// the snapshot it saw, so that one of the two fails if the first lands late.
+// An error that wraps rest.ErrCommitStateUnknown means that the table has no
+// snapshot with the key, or could not be read, after the last attempt, and an
+// attempt may still land.
 func CommitTableFiles(
 	ctx context.Context,
 	cat catalog.Catalog,
@@ -305,9 +312,16 @@ func CommitTableFiles(
 	var builtSpec *iceberg.PartitionSpec
 	var builtOrder int
 
-	runErr := catalogwriter.RetryOnConflict(ctx, catalogwriter.RetryOpts{}, func(ctx context.Context) error {
+	var unknown error // the last attempt the catalog answered with a 5xx
+	retry := catalogwriter.RetryOpts{Retryable: func(err error) bool {
+		return catalogwriter.IsCommitConflict(err) || idempotencyKey != "" && catalogwriter.IsCommitStateUnknown(err)
+	}}
+	runErr := catalogwriter.RetryOnConflict(ctx, retry, func(ctx context.Context) error {
 		fresh, err := cat.LoadTable(ctx, ident)
 		if err != nil {
+			if unknown != nil {
+				return fmt.Errorf("%w; reload table: %w", unknown, err)
+			}
 			return err
 		}
 		if idempotencyKey != "" {
@@ -364,7 +378,7 @@ func CommitTableFiles(
 			if fresh.Metadata().Version() >= 3 {
 				assignFirstRowIDs(builders, dataFiles, fresh.Metadata().NextRowID())
 			}
-			result.LayoutChanged = spec.ID() != fresh.Metadata().DefaultPartitionSpec() || orderID != fresh.Metadata().DefaultSortOrder()
+			result.LayoutChanged = unknown != nil && result.LayoutChanged || spec.ID() != fresh.Metadata().DefaultPartitionSpec() || orderID != fresh.Metadata().DefaultSortOrder()
 		} else if part != nil {
 			if cur := fresh.Metadata().DefaultPartitionSpec(); cur != part.SpecID {
 				return fmt.Errorf("partition spec changed during the run (spec id %d → %d)", part.SpecID, cur)
@@ -395,6 +409,11 @@ func CommitTableFiles(
 			fresh = noReplay(fresh, cat)
 		}
 		if txn == nil {
+			if unknown != nil {
+				// If the earlier attempt lands now, iceberg-go must not replay
+				// this one on top of it.
+				fresh = noReplay(fresh, cat)
+			}
 			txn = fresh.NewTransaction()
 		}
 		switch mode {
@@ -427,6 +446,9 @@ func CommitTableFiles(
 		}
 		committed, err := txn.Commit(ctx)
 		if err != nil {
+			if catalogwriter.IsCommitStateUnknown(err) {
+				unknown = err
+			}
 			return err
 		}
 		result.SnapshotIDAfter = snapshotIDOrEmpty(committed)
@@ -436,6 +458,17 @@ func CommitTableFiles(
 		if errors.Is(runErr, errIdempotencyHit) {
 			result.IdempotencyHit = true
 			return &result, nil // success-zero, SnapshotIDAfter populated
+		}
+		if unknown != nil && idempotencyKey != "" {
+			if tbl, err := cat.LoadTable(ctx, ident); err == nil {
+				if sid := findSnapshotByCommitKey(tbl, idempotencyKey); sid != "" {
+					result.SnapshotIDAfter, result.IdempotencyHit = sid, true
+					return &result, nil
+				}
+			}
+			if !catalogwriter.IsCommitStateUnknown(runErr) {
+				runErr = fmt.Errorf("%w; then: %w", unknown, runErr)
+			}
 		}
 		return nil, runErr
 	}

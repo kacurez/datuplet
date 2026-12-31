@@ -185,7 +185,8 @@ Responsibilities per commit (RFC 021 — inline, no separate Job):
   of all the table's writers, in a worker pool
   (`pkg/datagateway/commit_pool.go`) and waits for every result. Cancelling the
   call or the run keeps waiting commits from starting. A commit whose outcome
-  is unknown is a failure. A repeated `Commit` returns the first result, or is
+  is unknown is a failure.
+  `DATUPLET_GATEWAY_COMMIT_TIMEOUT` (default 5m, 10s-1h) bounds each commit. A repeated `Commit` returns the first result, or is
   refused when the first failed.
 - Each commit opens an Iceberg transaction at Lakekeeper via the
   `pkg/icebergjob` library: `txn.AddFiles` (`append`) or

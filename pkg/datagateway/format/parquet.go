@@ -43,8 +43,9 @@ func (a *ParquetAdapter) Format() DataFormat {
 }
 
 // Parse reads Parquet bytes and returns an Arrow RecordBatch.
-// The schema parameter is ignored - Parquet files contain their own schema.
-func (a *ParquetAdapter) Parse(data []byte, _ *schema.Schema) (arrow.Record, *schema.Schema, error) {
+// The types are the file's own; with a schema, the file must have its columns,
+// by name, and the record gets them in the schema's order.
+func (a *ParquetAdapter) Parse(data []byte, want *schema.Schema) (arrow.Record, *schema.Schema, error) {
 	reader := bytes.NewReader(data)
 
 	// Open Parquet file reader
@@ -74,6 +75,15 @@ func (a *ParquetAdapter) Parse(data []byte, _ *schema.Schema) (arrow.Record, *sc
 		return nil, nil, fmt.Errorf("failed to convert table to record: %w", err)
 	}
 
+	if want != nil {
+		order, err := columnOrder(fieldNames(record.Schema()), want.ArrowSchema())
+		if err != nil {
+			record.Release()
+			return nil, nil, err
+		}
+		record = orderColumns(record, order)
+	}
+
 	// Convert Arrow schema to our schema
 	s, err := schema.NewSchemaFromArrow(record.Schema())
 	if err != nil {
@@ -92,8 +102,7 @@ func (a *ParquetAdapter) Serialize(record arrow.Record) ([]byte, error) {
 // tableToRecord converts an Arrow Table to a single RecordBatch.
 func tableToRecord(table arrow.Table, allocator memory.Allocator) (arrow.Record, error) {
 	if table.NumRows() == 0 {
-		// Create empty record with schema
-		return array.NewRecord(table.Schema(), nil, 0), nil
+		return emptyRecord(table.Schema(), allocator), nil
 	}
 
 	// Get table reader to iterate through chunks
@@ -106,10 +115,6 @@ func tableToRecord(table arrow.Table, allocator memory.Allocator) (arrow.Record,
 		rec := reader.Record()
 		rec.Retain()
 		records = append(records, rec)
-	}
-
-	if len(records) == 0 {
-		return array.NewRecord(table.Schema(), nil, 0), nil
 	}
 
 	// If single record, return it directly

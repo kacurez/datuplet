@@ -68,10 +68,10 @@ func logWriterSchema(ws *writerState, source string) {
 		ws.writerID, ws.bucket, ws.table, source, len(cols), strings.Join(parts, ", "), truncated)
 }
 
-// isInvalidArgument reports whether err is a layout or column type
+// isInvalidArgument reports whether err is a layout, column name or type
 // failure the caller must fix (gRPC InvalidArgument, HTTP 400).
 func isInvalidArgument(err error) bool {
-	return errors.Is(err, ErrInvalidPartition) || errors.Is(err, ErrInvalidClustering) || errors.Is(err, ErrInvalidVariant) || errors.Is(err, ErrInvalidTemporal)
+	return errors.Is(err, ErrInvalidPartition) || errors.Is(err, ErrInvalidClustering) || errors.Is(err, ErrInvalidVariant) || errors.Is(err, ErrInvalidTemporal) || errors.Is(err, format.ErrColumns)
 }
 
 // partitionStatus returns a partitioning or variant failure as gRPC
@@ -273,6 +273,7 @@ func (s *ServerV2) openWriter(ctx context.Context, req *pb.OpenWriterRequest) (*
 		temporalCols:   temporalCols,
 		parseCols:      parseCols,
 		parseSchema:    parseSchema,
+		inferring:      make(chan struct{}, 1),
 	}
 	if target != nil {
 		adoptTarget(ws, target)
@@ -347,7 +348,7 @@ func (s *ServerV2) registerWriter(ws *writerState) error {
 var errUnknownWriter = errors.New("unknown writer")
 
 func (s *ServerV2) WriteChunk(ctx context.Context, req *pb.WriteChunkRequest) (*pb.WriteChunkResponse, error) {
-	resp, err := s.writeChunk(req.WriterId, func(ws *writerState) (*pb.WriteChunkResponse, error) {
+	resp, err := s.writeChunk(ctx, req.WriterId, func(ctx context.Context, ws *writerState) (*pb.WriteChunkResponse, error) {
 		return s.processWriteChunk(ctx, ws, req.Data)
 	})
 	return resp, partitionStatus(err)
@@ -355,13 +356,20 @@ func (s *ServerV2) WriteChunk(ctx context.Context, req *pb.WriteChunkRequest) (*
 
 // writeChunk admits one chunk (gRPC or HTTP) of a writer, runs process on it
 // and records its failure. The writer cannot be closed while the chunk is
-// processed, nor after it failed or was refused, so Commit never misses it.
-func (s *ServerV2) writeChunk(writerID string, process func(*writerState) (*pb.WriteChunkResponse, error)) (*pb.WriteChunkResponse, error) {
+// processed, nor after it failed or was refused, so Commit never misses it. The
+// ctx of process ends with ctx and with s.writes.
+func (s *ServerV2) writeChunk(ctx context.Context, writerID string, process func(context.Context, *writerState) (*pb.WriteChunkResponse, error)) (*pb.WriteChunkResponse, error) {
 	ws, err := s.admitChunk(writerID)
 	if err != nil {
 		return nil, err
 	}
-	resp, err := process(ws)
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	defer context.AfterFunc(s.writes, func() { cancel(context.Cause(s.writes)) })()
+	resp, err := process(ctx, ws)
+	if errors.Is(err, context.Canceled) && s.writes.Err() != nil {
+		err = context.Cause(s.writes)
+	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()

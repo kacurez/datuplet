@@ -5,11 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/apache/iceberg-go/catalog"
+	"github.com/apache/iceberg-go/catalog/rest"
 	icebergtable "github.com/apache/iceberg-go/table"
 
 	"github.com/datuplet/datuplet/pkg/icebergjob"
@@ -168,6 +170,62 @@ func TestCommitPool_Timeout(t *testing.T) {
 		if !errors.Is(r.Err, context.DeadlineExceeded) || errors.Is(r.Err, errCommitUnknown) {
 			t.Errorf("result = %+v, want a deadline error with a known outcome", r)
 		}
+	}
+}
+
+// stalledCatalog answers LoadTable only when its ctx ends.
+type stalledCatalog struct {
+	catalog.Catalog
+	loads atomic.Int32
+}
+
+func (c *stalledCatalog) LoadTable(ctx context.Context, _ icebergtable.Identifier) (*icebergtable.Table, error) {
+	c.loads.Add(1)
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+// The schema lookup after a rejected commit is within the job's timeout, ends
+// with a cancelled Run, and does not change the known outcome.
+func TestCommitPool_StalledLookupKeepsRejection(t *testing.T) {
+	for _, cancelled := range []bool{false, true} {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		rejection := errors.New("incompatible schema: field id")
+		pool := testPool(t, 1, func(context.Context, string) error {
+			if cancelled {
+				time.AfterFunc(20*time.Millisecond, cancel)
+			}
+			return rejection
+		})
+		cat := &stalledCatalog{}
+		pool.cfg.CatalogFn = func(context.Context) (catalog.Catalog, error) { return cat, nil }
+		if pool.cfg.Timeout = 100 * time.Millisecond; cancelled {
+			pool.cfg.Timeout = time.Minute
+		}
+		start := time.Now()
+		res := pool.Run(ctx, poolJobs("a"))
+		if d := time.Since(start); d > 5*time.Second {
+			t.Errorf("Run took %s", d)
+		}
+		if cat.loads.Load() != 1 || !errors.Is(res[0].Err, rejection) || errors.Is(res[0].Err, errCommitUnknown) {
+			t.Errorf("cancelled=%v: %d lookups, result %v; want 1 and the rejection", cancelled, cat.loads.Load(), res[0].Err)
+		}
+	}
+}
+
+// A 5xx that the commit could not resolve is an unknown outcome.
+func TestCommitPool_CatalogUnknown(t *testing.T) {
+	pool := testPool(t, 1, func(context.Context, string) error {
+		return fmt.Errorf("commit: %w", rest.ErrCommitStateUnknown)
+	})
+	res := pool.Run(context.Background(), poolJobs("a"))
+	if !errors.Is(res[0].Err, errCommitUnknown) {
+		t.Fatalf("result = %v, want errCommitUnknown", res[0].Err)
+	}
+	resp, _ := commitResponse([]*outputTable{{bucket: "ns", table: "a"}}, res)
+	if resp.Success || !strings.Contains(resp.Error, "ns.a (outcome unknown)") {
+		t.Errorf("response = %+v", resp)
 	}
 }
 

@@ -22,6 +22,7 @@ import (
 	"github.com/apache/iceberg-go/catalog"
 	icebergtable "github.com/apache/iceberg-go/table"
 
+	"github.com/datuplet/datuplet/pkg/catalogwriter"
 	"github.com/datuplet/datuplet/pkg/icebergjob"
 )
 
@@ -53,8 +54,9 @@ func commitTimeoutFromEnv() time.Duration {
 	return d
 }
 
-// errCommitUnknown is the result of a commit that was cancelled in flight, or
-// outlived the grace or its timeout: the catalog may have made it.
+// errCommitUnknown is the result of a commit that was cancelled in flight,
+// outlived the grace or its timeout, or that the catalog answered with a 5xx
+// without the table showing it afterwards: the catalog may have made it.
 var errCommitUnknown = errors.New("the outcome of the commit is unknown")
 
 // CommitJob is the one commit of a physical table.
@@ -204,13 +206,20 @@ func (p *CommitPool) commit(ctx context.Context, j CommitJob) CommitResult {
 	if err == nil {
 		res, err = p.cfg.CommitFn(jobCtx, cat, icebergtable.Identifier{j.Namespace, j.Table}, j.DataPaths, j.Partition, j.Mode, key)
 		if err != nil {
-			logCatalogSchemaOnMismatch(p.ctx, cat, j.Namespace, j.Table, err)
 			// Its last request may have reached the catalog.
 			switch {
 			case errors.Is(jobCtx.Err(), context.DeadlineExceeded):
 				err = fmt.Errorf("%w: it did not end within %s (%s): %w", errCommitUnknown, p.cfg.Timeout, commitTimeoutEnv, err)
 			case jobCtx.Err() != nil:
 				err = fmt.Errorf("%w: it was cancelled: %w", errCommitUnknown, err)
+			case catalogwriter.IsCommitStateUnknown(err):
+				err = fmt.Errorf("%w: %w", errCommitUnknown, err)
+			default:
+				// The outcome is known, whatever becomes of this lookup. It
+				// must not hold up a cancelled Commit.
+				stop := context.AfterFunc(ctx, cancel)
+				logCatalogSchemaOnMismatch(jobCtx, cat, j.Namespace, j.Table, err)
+				stop()
 			}
 		}
 	}

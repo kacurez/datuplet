@@ -7,7 +7,6 @@ import (
 	"io"
 
 	"github.com/apache/arrow-go/v18/arrow"
-	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/extensions"
 	"github.com/apache/arrow-go/v18/arrow/ipc"
 	"github.com/apache/arrow-go/v18/arrow/memory"
@@ -51,7 +50,8 @@ func (a *ArrowIPCAdapter) Format() DataFormat {
 
 // Parse converts Arrow IPC bytes to an Arrow RecordBatch.
 // The schema parameter is optional - if nil, the schema is read from the IPC stream.
-// If schema is provided, it validates that the IPC schema matches.
+// If schema is provided, the stream must have its columns, by name and type,
+// and the record gets them in the schema's order.
 func (a *ArrowIPCAdapter) Parse(data []byte, s *schema.Schema) (arrow.Record, *schema.Schema, error) {
 	if len(data) == 0 {
 		return nil, nil, fmt.Errorf("empty Arrow IPC data")
@@ -84,8 +84,9 @@ func (a *ArrowIPCAdapter) parseFromReader(r io.Reader, s *schema.Schema) (arrow.
 	ipcSchema := reader.Schema()
 
 	// If schema provided, validate it matches
+	var order []int
 	if s != nil {
-		if err := validateSchemaMatch(s.ArrowSchema(), ipcSchema); err != nil {
+		if order, err = matchSchema(s.ArrowSchema(), ipcSchema); err != nil {
 			return nil, nil, fmt.Errorf("schema mismatch: %w", err)
 		}
 	} else {
@@ -141,11 +142,11 @@ func (a *ArrowIPCAdapter) parseFromReader(r io.Reader, s *schema.Schema) (arrow.
 
 	if len(records) == 0 {
 		// Return an empty record with the schema
-		return a.emptyRecord(s), s, nil
+		return emptyRecord(s.ArrowSchema(), a.allocator), s, nil
 	}
 
 	if len(records) == 1 {
-		return records[0], s, nil
+		return orderColumns(records[0], order), s, nil
 	}
 
 	// Concatenate multiple records into one (reuse function from parquet.go)
@@ -158,7 +159,7 @@ func (a *ArrowIPCAdapter) parseFromReader(r io.Reader, s *schema.Schema) (arrow.
 		return nil, nil, fmt.Errorf("failed to concatenate records: %w", err)
 	}
 
-	return concatenated, s, nil
+	return orderColumns(concatenated, order), s, nil
 }
 
 // Serialize converts an Arrow RecordBatch to Arrow IPC bytes.
@@ -178,29 +179,23 @@ func (a *ArrowIPCAdapter) Serialize(record arrow.Record) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
-// validateSchemaMatch checks if two Arrow schemas are compatible.
-func validateSchemaMatch(expected, actual *arrow.Schema) error {
-	if expected.NumFields() != actual.NumFields() {
-		return fmt.Errorf("field count mismatch: expected %d, got %d",
-			expected.NumFields(), actual.NumFields())
+// matchSchema matches the columns of actual to those of expected by name (see
+// columnOrder) and checks that their types are the same.
+func matchSchema(expected, actual *arrow.Schema) ([]int, error) {
+	order, err := columnOrder(fieldNames(actual), expected)
+	if err != nil {
+		return nil, err
 	}
-
-	for i := 0; i < expected.NumFields(); i++ {
-		expField := expected.Field(i)
-		actField := actual.Field(i)
-
-		if expField.Name != actField.Name {
-			return fmt.Errorf("field %d name mismatch: expected %q, got %q",
-				i, expField.Name, actField.Name)
+	for i, want := range expected.Fields() {
+		from := i
+		if order != nil {
+			from = order[i]
 		}
-
-		if !arrow.TypeEqual(expField.Type, actField.Type) && !bothVariant(expField.Type, actField.Type) {
-			return fmt.Errorf("field %q type mismatch: expected %v, got %v",
-				expField.Name, expField.Type, actField.Type)
+		if got := actual.Field(from).Type; !arrow.TypeEqual(want.Type, got) && !bothVariant(want.Type, got) {
+			return nil, fmt.Errorf("field %q type mismatch: expected %v, got %v", want.Name, want.Type, got)
 		}
 	}
-
-	return nil
+	return order, nil
 }
 
 // bothVariant reports whether a and b are both variant types, whatever their
@@ -209,12 +204,4 @@ func bothVariant(a, b arrow.DataType) bool {
 	_, aok := a.(*extensions.VariantType)
 	_, bok := b.(*extensions.VariantType)
 	return aok && bok
-}
-
-// emptyRecord creates an empty record with the given schema.
-func (a *ArrowIPCAdapter) emptyRecord(s *schema.Schema) arrow.Record {
-	arrowSchema := s.ArrowSchema()
-	builder := array.NewRecordBuilder(a.allocator, arrowSchema)
-	defer builder.Release()
-	return builder.NewRecord()
 }
