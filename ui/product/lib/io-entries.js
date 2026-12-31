@@ -1,0 +1,189 @@
+// io-entries.js — pure read/mutate helpers for a component's `inputs` and
+// `outputs` entries (the shape of pkg/pipeline/iospec). No DOM, no imports.
+//
+// The pipeline builder edits the stored entry objects IN PLACE, one field at a
+// time, so keys the form has no control for (`read`, anything unknown) ride
+// along untouched. The patterns and lists below only drive client-side hints
+// and select options; the server's validate endpoint stays the authority.
+
+export const TABLE_PATTERN = /^[a-z_][a-z0-9_]{0,127}$/;
+export const BUCKET_PATTERN = /^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/;
+export const WRITE_MODES = ['replace', 'append'];
+export const TRANSFORMS = ['identity', 'year', 'month', 'day', 'hour', 'void'];
+export const COLUMN_TYPES = ['int', 'long', 'float', 'double', 'boolean', 'string', 'variant'];
+export const PARAM_TRANSFORM_PATTERN = /^(bucket|truncate)\[([1-9]\d*)\]$/;
+
+const TABLE_ONLY = {
+  inputs: ['alias', 'read'],
+  outputs: ['alias', 'partitionBy', 'columns'],
+};
+
+export const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+const has = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
+const text = (v) => (v == null ? '' : String(v));
+
+export function entryKind(e) {
+  return !has(e, 'table') && has(e, 'bucket') ? 'bucket' : 'table';
+}
+
+// splitRef splits `<bucket>.<table>` at the first dot. A ref without a dot is
+// shown as a table name with no bucket.
+export function splitRef(ref) {
+  const s = text(ref);
+  const i = s.indexOf('.');
+  return i < 0 ? { bucket: '', table: s } : { bucket: s.slice(0, i), table: s.slice(i + 1) };
+}
+
+export function joinRef(bucket, table) {
+  return bucket || table ? `${bucket}.${table}` : '';
+}
+
+// entryView is what the form shows for one entry.
+export function entryView(e) {
+  const kind = entryKind(e);
+  const ref = kind === 'bucket' ? { bucket: text(e.bucket), table: '' } : splitRef(e.table);
+  return {
+    kind,
+    bucket: ref.bucket,
+    table: ref.table,
+    alias: text(e.alias),
+    mode: text(isObject(e.write) ? e.write.mode : ''),
+  };
+}
+
+// invalidFields lists the keys an entry carries that its kind does not allow.
+export function invalidFields(e, list) {
+  const bad = entryKind(e) === 'bucket' ? TABLE_ONLY[list] : ['bucket'];
+  return bad.filter((k) => has(e, k));
+}
+
+export function dropInvalidFields(e, list) {
+  for (const k of invalidFields(e, list)) delete e[k];
+}
+
+// setRef writes the bucket and table name fields of an entry.
+export function setRef(e, bucket, table) {
+  if (entryKind(e) === 'bucket') e.bucket = bucket;
+  else e.table = joinRef(bucket, table);
+}
+
+export function setAlias(e, alias) {
+  if (alias) e.alias = alias;
+  else delete e.alias;
+}
+
+// setKind switches an entry between table and bucket, keeping the key's place
+// and dropping the fields the new kind does not allow. The caller tells the
+// user which those are (see fieldsLostBy) before calling.
+export function setKind(e, list, kind) {
+  if (entryKind(e) === kind) return;
+  const { bucket } = entryView(e);
+  if (kind === 'bucket') renameKey(e, 'table', 'bucket', bucket);
+  else renameKey(e, 'bucket', 'table', joinRef(bucket, ''));
+  dropInvalidFields(e, list);
+}
+
+export function fieldsLostBy(e, list, kind) {
+  return kind === 'bucket' ? TABLE_ONLY[list].filter((k) => has(e, k)) : [];
+}
+
+// renameKey keeps the object identity and key order. defineProperty keeps a
+// stored key named "__proto__" an own property.
+function renameKey(obj, from, to, value) {
+  const entries = Object.entries(obj);
+  if (!has(obj, from)) entries.push([from, undefined]);
+  for (const k of Object.keys(obj)) delete obj[k];
+  for (const [k, v] of entries) {
+    if (k === to) continue;
+    Object.defineProperty(obj, k === from ? to : k, {
+      value: k === from ? value : v, enumerable: true, writable: true, configurable: true,
+    });
+  }
+}
+
+// setWriteMode stores no `write.mode` for the unset state: the backend treats
+// an explicit mode differently from the default.
+export function setWriteMode(e, mode) {
+  if (mode) {
+    e.write = { ...(isObject(e.write) ? e.write : {}), mode };
+  } else if (isObject(e.write) && has(e.write, 'mode')) {
+    delete e.write.mode;
+    if (Object.keys(e.write).length === 0) delete e.write;
+  }
+}
+
+// ---- partitionBy / columns rows ----
+
+export function addRow(e, key, row) {
+  if (!Array.isArray(e[key])) e[key] = [];
+  e[key].push(row);
+}
+
+export function removeRow(e, key, j) {
+  e[key].splice(j, 1);
+  if (e[key].length === 0) delete e[key];
+}
+
+export function setRowField(row, key, value) {
+  if (value) row[key] = value;
+  else if (key === 'transform') delete row[key];
+  else row[key] = '';
+}
+
+// ---- Client-side hints ----
+
+export function entryHints(e) {
+  const v = entryView(e);
+  const hints = [];
+  if (v.bucket && !BUCKET_PATTERN.test(v.bucket)) {
+    hints.push('Bucket: 3-63 lowercase letters, digits or hyphens, starting and ending with a letter or digit.');
+  }
+  for (const [label, value] of [['Table name', v.table], ['Alias', v.alias]]) {
+    if (value && !TABLE_PATTERN.test(value)) {
+      hints.push(`${label}: lowercase letters, digits or _, not starting with a digit, at most 128.`);
+    }
+  }
+  return hints;
+}
+
+export function transformHint(t) {
+  const s = text(t);
+  if (!s || TRANSFORMS.includes(s)) return '';
+  const m = PARAM_TRANSFORM_PATTERN.exec(s);
+  return m && Number(m[2]) <= 2147483647 ? '' : 'Use bucket[N] or truncate[W], N and W positive integers.';
+}
+
+// ---- Findings → rows ----
+
+const IO_PATH = /^stages\[(\d+)\]\.components\[(\d+)\]\.(inputs|outputs)(?:\[(\d+)\](?:\.(.*))?)?$/;
+const SUB_PATH = /^(partitionBy|columns)\[(\d+)\]/;
+
+// placeFindings ties each inputs/outputs finding to the object it is about (a
+// partitionBy/columns row, an entry, or the component for a list-level one),
+// so it stays with its row when earlier rows are removed.
+export function placeFindings(doc, findings) {
+  const rows = new WeakMap();
+  const lists = new WeakMap();
+  for (const f of findings || []) {
+    const m = IO_PATH.exec(f.path || '');
+    if (!m) continue;
+    const [, s, c, list, k, rest] = m;
+    const comp = doc?.stages?.[s]?.components?.[c];
+    if (!isObject(comp)) continue;
+    if (k === undefined) {
+      const at = lists.get(comp) || { inputs: [], outputs: [] };
+      at[list].push(f);
+      lists.set(comp, at);
+      continue;
+    }
+    let target = comp[list]?.[k];
+    if (!isObject(target)) continue;
+    const sub = SUB_PATH.exec(rest || '');
+    if (sub && isObject(target[sub[1]]?.[sub[2]])) target = target[sub[1]][sub[2]];
+    rows.set(target, [...(rows.get(target) || []), f]);
+  }
+  return {
+    row: (obj) => (isObject(obj) && rows.get(obj)) || [],
+    list: (comp, list) => lists.get(comp)?.[list] || [],
+  };
+}
