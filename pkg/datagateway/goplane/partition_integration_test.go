@@ -60,23 +60,28 @@ func partitionBatch(rows []partitionEvent) arrow.RecordBatch {
 // table ns.tbl is configured with partition fields.
 func startPartitionServer(t *testing.T, fx *fixture, runID, ns, tbl string, fields []iospec.PartitionField, cols ...iospec.Column) *datagateway.ServerV2 {
 	t.Helper()
+	return startConfiguredServer(t, fx, datagateway.Config{
+		RunID:   runID,
+		Inputs:  []iospec.Input{{Bucket: ns}},
+		Outputs: []iospec.Output{{Bucket: ns, Write: &iospec.Write{Mode: "append"}}, {Table: ns + "." + tbl, Write: &iospec.Write{Mode: "append"}, PartitionBy: fields, Columns: cols}},
+	})
+}
+
+// startConfiguredServer boots a real ServerV2 on the Go plane with cfg, which
+// has the run id and what the test is about.
+func startConfiguredServer(t *testing.T, fx *fixture, cfg datagateway.Config) *datagateway.ServerV2 {
+	t.Helper()
 	iss := newRunTokenIssuer(t)
 	tokenPath := filepath.Join(t.TempDir(), "token")
-	if err := os.WriteFile(tokenPath, []byte(iss.mint(t, runID, fx.projectID, fx.warehouseName)), 0o600); err != nil {
+	if err := os.WriteFile(tokenPath, []byte(iss.mint(t, cfg.RunID, fx.projectID, fx.warehouseName)), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("RUN_ID", runID)
+	t.Setenv("RUN_ID", cfg.RunID)
 	httpAddr := fmt.Sprintf("127.0.0.1:%d", freePort(t))
-	srv, err := datagateway.NewServerV2(&datagateway.Config{
-		RunID:              runID,
-		ComponentName:      "gw-it",
-		Inputs:             []iospec.Input{{Bucket: ns}},
-		Outputs:            []iospec.Output{{Bucket: ns, Write: &iospec.Write{Mode: "append"}}, {Table: ns + "." + tbl, Write: &iospec.Write{Mode: "append"}, PartitionBy: fields, Columns: cols}},
-		LakekeeperURL:      fx.catalogURL(),
-		PipelineAPIJWKSURL: iss.jwksURL,
-		RunTokenPath:       tokenPath,
-		HTTPAddr:           httpAddr,
-	}, Factory)
+	cfg.ComponentName = "gw-it"
+	cfg.LakekeeperURL, cfg.PipelineAPIJWKSURL = fx.catalogURL(), iss.jwksURL
+	cfg.RunTokenPath, cfg.HTTPAddr = tokenPath, httpAddr
+	srv, err := datagateway.NewServerV2(&cfg, Factory)
 	if err != nil {
 		t.Fatalf("NewServerV2: %v", err)
 	}

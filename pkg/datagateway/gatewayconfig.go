@@ -52,6 +52,9 @@ type GatewaySettings struct {
 	TargetFileSize int64 `yaml:"target_file_size"` // Parquet file rotation size (default: 128MB)
 	BufferSize     int64 `yaml:"buffer_size"`      // see WriterSpec.BufferBytes
 	RowGroupSize   int64 `yaml:"row_group_size"`   // rows, see WriterSpec.RowGroupRows
+
+	UpsertMaxKeys        int64 `yaml:"upsert_max_keys,omitempty"`         // see Config.UpsertMaxKeys
+	MaxPendingDeleteKeys int64 `yaml:"max_pending_delete_keys,omitempty"` // see Config.MaxPendingDeleteKeys
 }
 
 // LoadGatewayConfigFile strictly parses and validates the gateway YAML at
@@ -108,24 +111,26 @@ func (cfg *GatewayConfig) ToConfig(runTokenPath, podAnnotationsPath string) *Con
 	}
 
 	out := &Config{
-		RunID:              cfg.RunID,
-		ProjectID:          cfg.ProjectID,
-		PipelineName:       cfg.Pipeline,
-		ComponentName:      cfg.Component,
-		TableMaintenance:   cfg.TableMaintenance,
-		Inputs:             cfg.Inputs,
-		Outputs:            cfg.Outputs,
-		ComponentCfg:       componentCfgJSON,
-		ChunkSize:          cfg.Gateway.ChunkSize,
-		TargetFileSize:     cfg.Gateway.TargetFileSize,
-		BufferSize:         cfg.Gateway.BufferSize,
-		RowGroupSize:       cfg.Gateway.RowGroupSize,
-		LakekeeperURL:      cfg.LakekeeperURL,
-		PipelineAPIJWKSURL: cfg.PipelineAPIJWKSURL,
-		RunTokenPath:       runTokenPath,
-		PodAnnotationsPath: podAnnotationsPath,
-		SecretsDir:         cfg.SecretsDir,
-		Preview:            cfg.Preview,
+		RunID:                cfg.RunID,
+		ProjectID:            cfg.ProjectID,
+		PipelineName:         cfg.Pipeline,
+		ComponentName:        cfg.Component,
+		TableMaintenance:     cfg.TableMaintenance,
+		Inputs:               cfg.Inputs,
+		Outputs:              cfg.Outputs,
+		ComponentCfg:         componentCfgJSON,
+		ChunkSize:            cfg.Gateway.ChunkSize,
+		TargetFileSize:       cfg.Gateway.TargetFileSize,
+		BufferSize:           cfg.Gateway.BufferSize,
+		RowGroupSize:         cfg.Gateway.RowGroupSize,
+		UpsertMaxKeys:        cfg.Gateway.UpsertMaxKeys,
+		MaxPendingDeleteKeys: cfg.Gateway.MaxPendingDeleteKeys,
+		LakekeeperURL:        cfg.LakekeeperURL,
+		PipelineAPIJWKSURL:   cfg.PipelineAPIJWKSURL,
+		RunTokenPath:         runTokenPath,
+		PodAnnotationsPath:   podAnnotationsPath,
+		SecretsDir:           cfg.SecretsDir,
+		Preview:              cfg.Preview,
 	}
 	if cfg.RunTimeMs != 0 {
 		out.RunTime = time.UnixMilli(cfg.RunTimeMs).UTC()

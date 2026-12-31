@@ -28,6 +28,7 @@ var intentModes = map[icebergjob.WriteMode]string{
 	icebergjob.WriteModeAppend:            iospec.WriteModeAppend,
 	icebergjob.WriteModeFullLoad:          iospec.WriteModeReplace,
 	icebergjob.WriteModeReplacePartitions: iospec.WriteModeReplacePartitions,
+	icebergjob.WriteModeUpsert:            iospec.WriteModeUpsert,
 }
 
 // intentTable starts the intent of a commit to ws's table, with the layout its
@@ -35,6 +36,9 @@ var intentModes = map[icebergjob.WriteMode]string{
 func intentTable(t *outputTable, ws *writerState, layout *icebergjob.Layout) (commitproto.TableIntent, error) {
 	in := commitproto.TableIntent{Namespace: t.bucket, Table: t.table, TableUUID: ws.tableUUID, Mode: intentModes[t.mode], Files: []commitproto.File{}}
 	in.SchemaID = ws.schemaID()
+	if t.mode == icebergjob.WriteModeUpsert {
+		in.Key, in.Strategy = t.key, iospec.StrategyEqualityDelete
+	}
 	if layout == nil {
 		return in, nil
 	}
@@ -53,6 +57,9 @@ func intentTable(t *outputTable, ws *writerState, layout *icebergjob.Layout) (co
 // Both are nil without a catalog.
 func intentFile(f WrittenFile, sc *iceberg.Schema, spec *iceberg.PartitionSpec) (commitproto.File, error) {
 	out := commitproto.File{Path: f.Path, Content: commitproto.ContentData, SpecID: f.SpecID, SortOrderID: f.SortOrderID, Rows: f.Rows, Bytes: f.Bytes}
+	if f.EqualityIDs != nil {
+		out.Content, out.EqualityIDs = commitproto.ContentEqualityDelete, f.EqualityIDs
+	}
 	types := map[int]iceberg.Type{}
 	if sc != nil && spec != nil {
 		for _, field := range spec.Fields() {
@@ -148,17 +155,26 @@ func commitJob(t *commitproto.TableIntent) (CommitJob, error) {
 	if len(t.Files) == 0 {
 		return job, nil
 	}
+	upsert := job.Mode == icebergjob.WriteModeUpsert
+	if upsert && t.Strategy != iospec.StrategyEqualityDelete {
+		return job, fmt.Errorf("write strategy %q is not supported", t.Strategy)
+	}
 	sorted := slices.ContainsFunc(t.Files, func(f commitproto.File) bool { return f.SortOrderID != 0 })
-	perFile := job.Partition != nil || len(t.Files[0].Partition) > 0 || sorted
+	perFile := job.Partition != nil || len(t.Files[0].Partition) > 0 || sorted || upsert
 	if job.Partition == nil {
 		job.Partition = &icebergjob.PartitionedFiles{SpecID: t.Files[0].SpecID}
 	}
 	for _, f := range t.Files {
-		if f.Content != commitproto.ContentData {
+		switch {
+		case f.Content == commitproto.ContentData:
+			job.Rows += f.Rows
+		case !upsert || f.Content != commitproto.ContentEqualityDelete:
 			return job, fmt.Errorf("data file %s: content %q is not supported", f.Path, f.Content)
 		}
 		job.DataPaths = append(job.DataPaths, f.Path)
-		job.Rows += f.Rows
+		if upsert {
+			job.Partition.EqualityIDs = append(job.Partition.EqualityIDs, f.EqualityIDs)
+		}
 		if !perFile {
 			continue
 		}

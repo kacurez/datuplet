@@ -65,10 +65,11 @@ type CommitJob struct {
 	TableUUID        uuid.UUID
 	SchemaID         int // the table's schema the files were written for
 	Mode             icebergjob.WriteMode
-	DataPaths        []string
-	Rows             int64
+	DataPaths        []string // with the equality delete files of an upsert
+	Rows             int64    // of the data files
 	// Partition carries the files' spec id, per-file tuples (parallel to
-	// DataPaths) for a partitioned table, the files' sort order ids and the
+	// DataPaths) for a partitioned table, the files' sort order ids, the
+	// equality ids of delete files and the
 	// layout an output declares; nil without files and a declared layout.
 	Partition *icebergjob.PartitionedFiles
 	// Key is the commit key: a snapshot of the table that carries it is this

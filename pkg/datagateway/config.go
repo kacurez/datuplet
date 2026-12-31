@@ -32,7 +32,13 @@ type Config struct {
 	TargetFileSize int64  `yaml:"target_file_size,omitempty"`
 	BufferSize     int64  `yaml:"buffer_size,omitempty"`
 	RowGroupSize   int64  `yaml:"row_group_size,omitempty"`
-	HTTPAddr       string `yaml:"http_addr,omitempty"`
+	// UpsertMaxKeys is how many keys a run may write to an upserted table, which
+	// the gateway keeps in memory; <=0 → 5 million. MaxPendingDeleteKeys is how
+	// many records the equality delete files of such a table may have after the
+	// commit; <=0 → 2 million.
+	UpsertMaxKeys        int64  `yaml:"upsert_max_keys,omitempty"`
+	MaxPendingDeleteKeys int64  `yaml:"max_pending_delete_keys,omitempty"`
+	HTTPAddr             string `yaml:"http_addr,omitempty"`
 
 	// LocalDataDir (tests only; not serialized): with no LakekeeperURL,
 	// writer data prefixes are <LocalDataDir>/<bucket>/<table>/data/ and no

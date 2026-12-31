@@ -417,6 +417,9 @@ func (s *ServerV2) ensureTableWriter(ctx context.Context, ws *writerState, infer
 		if s.lakekeeperResolver == nil {
 			return nil, nil, nil, fmt.Errorf("no write target for %s.%s", ws.bucket, ws.table)
 		}
+		if err := checkUpsert(ws.output, ws.bucket, ws.table, dest); err != nil {
+			return nil, nil, nil, err
+		}
 		createSchema := dest
 		sp := func(context.Context) (*schema.Schema, error) { return createSchema, nil }
 		target, lkErr := s.lakekeeperResolver.LoadOrCreateForWrite(ctx, ws.bucket, ws.table, sp, declaredLayout(ws.output))
@@ -449,6 +452,10 @@ func (s *ServerV2) ensureTableWriter(ctx context.Context, ws *writerState, infer
 		sc, spec := ws.tableSchema, ws.partSpec
 		onFile = func(f WrittenFile) error { return s.recordSize.add(f, sc, spec) }
 	}
+	keys, err := s.keySet(ws)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("open table writer %s.%s: %w", ws.bucket, ws.table, err)
+	}
 	tw, err := s.plane.OpenTableWriter(ctx, WriterSpec{
 		DataPrefix:      ws.basePath,
 		FilePrefix:      filePrefix(s.config.GetRunID(), s.attempt, ws.writerID),
@@ -462,6 +469,7 @@ func (s *ServerV2) ensureTableWriter(ctx context.Context, ws *writerState, infer
 		TableSchema:     ws.tableSchema,
 		ClusterBy:       ws.clusterBy,
 		SortOrderID:     ws.sortOrderID,
+		Keys:            keys,
 		OnFile:          onFile,
 	})
 	if err != nil {

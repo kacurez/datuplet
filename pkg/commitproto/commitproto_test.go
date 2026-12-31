@@ -122,6 +122,36 @@ func TestIntentValidate(t *testing.T) {
 	}
 }
 
+func TestValidateUpsert(t *testing.T) {
+	data := File{Path: "s3://b/a.parquet", Content: ContentData, Rows: 2}
+	deletes := File{Path: "s3://b/d.parquet", Content: ContentEqualityDelete, Rows: 2, EqualityIDs: []int{1, 3}}
+	for name, c := range map[string]struct {
+		change func(*TableIntent)
+		want   string // "" for a valid one
+	}{
+		"rows and deletes": {func(*TableIntent) {}, ""},
+		"no files":         {func(t *TableIntent) { t.Files = []File{} }, ""},
+		"copy_on_write":    {func(t *TableIntent) { t.Strategy, t.Files = StrategyCopyOnWrite, []File{data} }, ""},
+		"no strategy":      {func(t *TableIntent) { t.Strategy = "" }, "unknown strategy"},
+		"unknown strategy": {func(t *TableIntent) { t.Strategy = "merge" }, "unknown strategy"},
+		"column twice":     {func(t *TableIntent) { t.Key = []string{"id", "id"} }, "listed twice"},
+		"other mode":       {func(t *TableIntent) { t.Mode = "append" }, "strategy belongs to an upsert"},
+		"no deletes":       {func(t *TableIntent) { t.Files = []File{data} }, "needs data files and equality deletes"},
+		"only deletes":     {func(t *TableIntent) { t.Files = []File{deletes} }, "needs data files and equality deletes"},
+		"part of the key":  {func(t *TableIntent) { t.Files[1].EqualityIDs = []int{1} }, "equality_ids must be those of the key"},
+		"deletes of copy_on_write": {func(t *TableIntent) { t.Strategy = StrategyCopyOnWrite },
+			"equality_ids must be those of the key"},
+	} {
+		in := validIntent()
+		in.Tables[0].Mode, in.Tables[0].Key, in.Tables[0].Strategy = "upsert", []string{"id", "day"}, StrategyEqualityDelete
+		in.Tables[0].Files = []File{data, deletes}
+		c.change(&in.Tables[0])
+		if err := in.Validate(); c.want == "" && err != nil || c.want != "" && (err == nil || !strings.Contains(err.Error(), c.want)) {
+			t.Errorf("%s: err = %v, want %q", name, err, c.want)
+		}
+	}
+}
+
 // Files that are not told are not no files: a replace would empty the table.
 func TestFilesAreRequired(t *testing.T) {
 	in := validIntent()

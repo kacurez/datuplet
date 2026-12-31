@@ -166,6 +166,12 @@ type TableIntent struct {
 	Files []File `json:"files" required:"true"`
 }
 
+// Strategies of an upsert.
+const (
+	StrategyEqualityDelete = "equality_delete"
+	StrategyCopyOnWrite    = "copy_on_write"
+)
+
 // Name returns <bucket>.<table>.
 func (t *TableIntent) Name() string { return t.Namespace + "." + t.Table }
 
@@ -367,6 +373,9 @@ func (t *TableIntent) validate() error {
 	if t.Mode == "upsert" && len(t.Key) == 0 {
 		return errors.New("an upsert needs a key")
 	}
+	if err := t.checkUpsert(); err != nil {
+		return err
+	}
 	if t.SchemaID < 0 {
 		return fmt.Errorf("schema_id: %d is negative", t.SchemaID)
 	}
@@ -393,6 +402,8 @@ func (t *TableIntent) validate() error {
 			return fmt.Errorf("files[%d]: unknown content %q", i, f.Content)
 		case (f.Content == ContentEqualityDelete) != (len(f.EqualityIDs) > 0):
 			return fmt.Errorf("files[%d]: equality_ids belong to equality deletes, which need them", i)
+		case f.Content == ContentEqualityDelete && (t.Strategy != StrategyEqualityDelete || len(f.EqualityIDs) != len(t.Key)):
+			return fmt.Errorf("files[%d]: equality_ids must be those of the key of an upsert by equality_delete", i)
 		case f.SpecID < 0 || f.SortOrderID < 0 || f.Rows < 0 || f.Bytes < 0:
 			return fmt.Errorf("files[%d]: spec_id, sort_order_id, rows and bytes must not be negative", i)
 		}
@@ -408,6 +419,36 @@ func (t *TableIntent) validate() error {
 				return fmt.Errorf("files[%d]: partition[%d]: %w", i, j, err)
 			}
 		}
+	}
+	return nil
+}
+
+// checkUpsert checks the key and the strategy, and that an upsert which adds
+// rows by equality deletes has them: without, it would keep the old rows.
+func (t *TableIntent) checkUpsert() error {
+	if t.Mode != "upsert" {
+		if t.Strategy != "" {
+			return fmt.Errorf("strategy belongs to an upsert, not to mode %q", t.Mode)
+		}
+		return nil
+	}
+	seen := make(map[string]bool, len(t.Key))
+	for i, c := range t.Key {
+		if seen[c] {
+			return fmt.Errorf("key[%d]: column %q is listed twice", i, c)
+		}
+		seen[c] = true
+	}
+	switch t.Strategy {
+	case StrategyCopyOnWrite:
+		return nil
+	case StrategyEqualityDelete:
+	default:
+		return fmt.Errorf("unknown strategy %q of an upsert", t.Strategy)
+	}
+	is := func(content string) func(File) bool { return func(f File) bool { return f.Content == content } }
+	if len(t.Files) > 0 && !(slices.ContainsFunc(t.Files, is(ContentData)) && slices.ContainsFunc(t.Files, is(ContentEqualityDelete))) {
+		return errors.New("files: an upsert by equality_delete needs data files and equality deletes")
 	}
 	return nil
 }

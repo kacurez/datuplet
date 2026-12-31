@@ -79,7 +79,7 @@ func (e invalidInput) Unwrap() error { return e.error }
 // type failure the caller must fix (gRPC InvalidArgument, HTTP 400).
 func isInvalidArgument(err error) bool {
 	var in invalidInput
-	return errors.As(err, &in) || errors.Is(err, ErrInvalidPartition) || errors.Is(err, ErrInvalidClustering) || errors.Is(err, ErrInvalidVariant) || errors.Is(err, ErrInvalidTemporal) || errors.Is(err, format.ErrColumns)
+	return errors.As(err, &in) || errors.Is(err, ErrInvalidPartition) || errors.Is(err, ErrInvalidClustering) || errors.Is(err, ErrInvalidKey) || errors.Is(err, ErrInvalidVariant) || errors.Is(err, ErrInvalidTemporal) || errors.Is(err, format.ErrColumns)
 }
 
 // partitionStatus returns a partitioning or variant failure as gRPC
@@ -138,7 +138,7 @@ func checkLayout(out *iospec.Output, bucket, table string, target *dglakekeeper.
 	if target != nil && target.Plan.Mismatch != "" {
 		return status.Errorf(codes.FailedPrecondition, "table %s.%s: %s; write.mode %s cannot change a table's layout: declare the one it has, or change it with write.mode replace", bucket, table, target.Plan.Mismatch, mode)
 	}
-	return nil
+	return checkUpsertTarget(out, bucket, table, target)
 }
 
 // resolveStatus maps a name resolution failure to its gRPC status.
@@ -190,6 +190,10 @@ func (s *ServerV2) openWriter(ctx context.Context, req *pb.OpenWriterRequest) (*
 		if err != nil {
 			return nil, status.Errorf(codes.InvalidArgument, "invalid schema: %v", err)
 		}
+	}
+
+	if err := checkUpsert(out, bucket, table, sch); err != nil {
+		return nil, err
 	}
 
 	// Resolve the per-table write target. Two paths only:
@@ -345,11 +349,14 @@ func (s *ServerV2) registerWriter(ws *writerState) error {
 	i := slices.IndexFunc(s.outputs, func(t *outputTable) bool { return t.bucket == ws.bucket && t.table == ws.table })
 	if i < 0 {
 		i = len(s.outputs)
-		s.outputs = append(s.outputs, &outputTable{bucket: ws.bucket, table: ws.table, mode: mode})
+		s.outputs = append(s.outputs, &outputTable{bucket: ws.bucket, table: ws.table, mode: mode, key: ws.output.Key()})
 	}
 	t := s.outputs[i]
 	if t.mode != mode {
 		return status.Errorf(codes.FailedPrecondition, "table %s.%s already has a writer with another write.mode than %s in this component: two outputs entries cover the table; give them the same write.mode, or write through one of them", ws.bucket, ws.table, ws.output.WriteMode())
+	}
+	if !slices.Equal(t.key, ws.output.Key()) {
+		return status.Errorf(codes.FailedPrecondition, "table %s.%s already has a writer with another write.key in this component: two outputs entries cover the table; give them the same write.key, or write through one of them", ws.bucket, ws.table)
 	}
 	s.writerCounter++
 	ws.writerID = fmt.Sprintf("w%d", s.writerCounter)
@@ -544,6 +551,8 @@ func commitMode(out *iospec.Output) icebergjob.WriteMode {
 		return icebergjob.WriteModeAppend
 	case iospec.WriteModeReplacePartitions:
 		return icebergjob.WriteModeReplacePartitions
+	case iospec.WriteModeUpsert:
+		return icebergjob.WriteModeUpsert
 	}
 	return icebergjob.WriteModeFullLoad
 }

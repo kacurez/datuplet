@@ -139,11 +139,6 @@ func (s *ServerV2) commitIntent(ctx context.Context) (*commitproto.Intent, error
 			intent.Tables = append(intent.Tables, table)
 		}
 	}
-	if s.config.Preview == nil { // a preview's is never sent
-		if err := intent.Validate(); err != nil {
-			return nil, status.Errorf(codes.FailedPrecondition, "nothing was committed: %v", err)
-		}
-	}
 	return intent, nil
 }
 
@@ -208,11 +203,19 @@ func (t *outputTable) intent() (in commitproto.TableIntent, ok bool, err error) 
 // pipeline-api. An error means that nothing was committed by this gateway. A
 // preview only commits, to its scratch tables: nothing carries it out later.
 func (s *ServerV2) carryOut(ctx context.Context, outputs []*outputTable, intent *commitproto.Intent) (*pb.CommitResponse, string, error) {
-	prepared := &commitproto.PreparedIntent{IntentID: uuid.New(), Intent: *intent}
 	preview := s.config.Preview != nil
 	if !preview {
 		if err := s.checkSoleWriter(ctx, outputs, intent); err != nil {
 			return nil, "", err
+		}
+	}
+	if err := s.addDeletes(ctx, outputs, intent); err != nil {
+		return nil, "", err
+	}
+	prepared := &commitproto.PreparedIntent{IntentID: uuid.New(), Intent: *intent}
+	if !preview {
+		if err := intent.Validate(); err != nil {
+			return nil, "", status.Errorf(codes.FailedPrecondition, "nothing was committed: %v", err)
 		}
 		stored, err := s.protocol.Prepare(ctx, commitproto.PrepareRequest{Epoch: s.begun.Epoch, Intent: intent})
 		if err != nil {
