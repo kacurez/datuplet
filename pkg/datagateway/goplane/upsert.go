@@ -1,7 +1,9 @@
 package goplane
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"fmt"
 	"hash/maphash"
 	"slices"
@@ -20,8 +22,19 @@ import (
 )
 
 const (
-	keyBatchRows      = 64 << 10 // rows of a batch of a delete file
-	deleteFileWriters = 8        // delete files written at a time
+	// maxKeyBytes bounds the encoded keys that a table's writers hold together.
+	maxKeyBytes int64 = 512 << 20
+
+	// A batch of a delete file ends at either, at most one key above the bytes:
+	// the offsets of an Arrow string column are int32.
+	keyBatchRows  = 64 << 10
+	keyBatchBytes = 8 << 20
+
+	deleteRowGroupBytes = 32 << 20 // uncompressed
+	deleteFileWriters   = 8        // delete files written at a time
+
+	minKeyChunk = 256
+	maxKeyChunk = 1 << 20
 )
 
 func invalidKey(format string, args ...any) error {
@@ -29,28 +42,48 @@ func invalidKey(format string, args ...any) error {
 }
 
 // keySet is the datagateway.KeySet of one table: the keys of each partition as
-// Arrow batches, and a 128-bit hash of every key to find a repeated one.
+// appendKey encodes them, and where the key with a hash is, to find a repeated
+// one.
 type keySet struct {
-	plane  *Plane
-	spec   datagateway.KeySetSpec
-	ids    []int
-	types  []iceberg.Type
-	schema *arrow.Schema // the key columns in the table's types, with field ids
+	plane    *Plane
+	spec     datagateway.KeySetSpec
+	ids      []int
+	types    []iceberg.Type
+	schema   *arrow.Schema // the key columns in the table's types, with field ids
+	hash     func([]byte) uint64
+	maxBytes int64
 
 	mu    sync.Mutex
-	seeds [2]maphash.Seed
-	seen  map[[2]uint64]struct{}
-	parts map[string]*partitionKeys // by tuple key
+	bytes int64             // of the keys
+	seen  map[uint64]keyRef // by hash, or the next free number after it
+	parts map[string]int    // index in order, by tuple key
 	order []*partitionKeys
 }
 
+// keyRef is the place of a key: a partition, its chunk, and the offset there.
+type keyRef struct{ part, chunk, off uint32 }
+
 // partitionKeys are the keys written to one partition.
 type partitionKeys struct {
-	tuple   map[int]any
-	path    string // partition directory; "" for an unpartitioned spec
-	batches []arrow.RecordBatch
-	last    *array.RecordBuilder
-	rows    int // of last
+	tuple  map[int]any
+	path   string   // partition directory; "" for an unpartitioned spec
+	chunks [][]byte // encoded keys, one after the other; no key spans two
+}
+
+// add stores key and returns its chunk and offset.
+func (p *partitionKeys) add(key []byte) (chunk, off uint32) {
+	last := len(p.chunks) - 1
+	if last < 0 || len(p.chunks[last])+len(key) > cap(p.chunks[last]) {
+		size := minKeyChunk
+		if last >= 0 {
+			size = min(2*cap(p.chunks[last]), maxKeyChunk)
+		}
+		p.chunks = append(p.chunks, make([]byte, 0, max(size, len(key))))
+		last++
+	}
+	off = uint32(len(p.chunks[last]))
+	p.chunks[last] = append(p.chunks[last], key...)
+	return uint32(last), off
 }
 
 // OpenKeySet returns the empty key set of a table.
@@ -62,8 +95,9 @@ func (p *Plane) OpenKeySet(spec datagateway.KeySetSpec) (datagateway.KeySet, err
 	if err != nil {
 		return nil, fmt.Errorf("goplane: arrow schema of %s: %w", spec.Table, err)
 	}
-	k := &keySet{plane: p, spec: spec, seen: map[[2]uint64]struct{}{}, parts: map[string]*partitionKeys{},
-		seeds: [2]maphash.Seed{maphash.MakeSeed(), maphash.MakeSeed()}}
+	seed := maphash.MakeSeed()
+	k := &keySet{plane: p, spec: spec, seen: map[uint64]keyRef{}, parts: map[string]int{}, maxBytes: maxKeyBytes,
+		hash: func(key []byte) uint64 { return maphash.Bytes(seed, key) }}
 	var fields []arrow.Field
 	for _, name := range spec.Key {
 		i := slices.IndexFunc(spec.TableSchema.Fields(), func(f iceberg.NestedField) bool { return f.Name == name })
@@ -183,11 +217,11 @@ func (c *keyColumns) add(rec arrow.RecordBatch, g *rowGroup, part *partitioner) 
 	if g != nil {
 		n, tupleKey, tuple, path = len(g.rows), g.key, g.tuple, part.path(g.tuple)
 	}
-	p := k.parts[tupleKey]
-	if p == nil {
-		p = &partitionKeys{tuple: tuple, path: path, last: array.NewRecordBuilder(memory.DefaultAllocator, k.schema)}
-		k.parts[tupleKey] = p
-		k.order = append(k.order, p)
+	at, ok := k.parts[tupleKey]
+	if !ok {
+		at = len(k.order)
+		k.parts[tupleKey] = at
+		k.order = append(k.order, &partitionKeys{tuple: tuple, path: path})
 	}
 	vals := make([]any, len(c.cols))
 	var key []byte
@@ -208,22 +242,38 @@ func (c *keyColumns) add(rec arrow.RecordBatch, g *rowGroup, part *partitioner) 
 			}
 			vals[j], key = v, appendKey(key, v)
 		}
-		hash := [2]uint64{maphash.Bytes(k.seeds[0], key), maphash.Bytes(k.seeds[1], key)}
-		if _, ok := k.seen[hash]; ok {
+		h, found := k.find(key)
+		if found {
 			return invalidKey("table %s: the key (%s) was written twice in this run; an upsert needs one row per key: keep the latest one", k.spec.Table, k.describe(vals))
 		}
 		if int64(len(k.seen)) >= k.spec.MaxKeys {
-			return invalidKey("table %s: more than %d keys in one run (gateway.upsertMaxKeys), which are kept in memory; write smaller batches, or use write.strategy copy_on_write", k.spec.Table, k.spec.MaxKeys)
+			return invalidKey("table %s: more than %d keys in one run (gateway.upsertMaxKeys), which are kept in memory; %s", k.spec.Table, k.spec.MaxKeys, smallerRuns)
 		}
-		k.seen[hash] = struct{}{}
-		for j, v := range vals {
-			appendKeyValue(p.last.Field(j), v)
+		if k.bytes+int64(len(key)) > k.maxBytes {
+			return invalidKey("table %s: the keys of one run take more than %g MiB, the limit for what is kept in memory; %s, or use a shorter key", k.spec.Table, float64(k.maxBytes)/(1<<20), smallerRuns)
 		}
-		if p.rows++; p.rows == keyBatchRows {
-			p.batches, p.rows = append(p.batches, p.last.NewRecordBatch()), 0
-		}
+		k.bytes += int64(len(key))
+		chunk, off := k.order[at].add(key)
+		k.seen[h] = keyRef{uint32(at), chunk, off}
 	}
 	return nil
+}
+
+const smallerRuns = "split the rows into smaller runs, for example one per partition of the table"
+
+// find reports whether the set has key, and else returns its place in seen. Keys
+// with the same hash take the numbers after it.
+func (k *keySet) find(key []byte) (h uint64, found bool) {
+	for h = k.hash(key); ; h++ {
+		ref, ok := k.seen[h]
+		if !ok {
+			return h, false
+		}
+		// The encoding of a key is never the start of another one's.
+		if bytes.HasPrefix(k.order[ref.part].chunks[ref.chunk][ref.off:], key) {
+			return h, true
+		}
+	}
 }
 
 func (k *keySet) describe(vals []any) string {
@@ -276,7 +326,7 @@ func (k *keySet) writeDeletes(ctx context.Context, i int, p *partitionKeys) (dat
 		return out, err
 	}
 	w, err := k.plane.OpenTableWriter(ctx, datagateway.WriterSpec{
-		DataPrefix: prefix, FilePrefix: name, Creds: k.spec.Creds, Table: k.spec.Table,
+		DataPrefix: prefix, FilePrefix: name, Creds: k.spec.Creds, Table: k.spec.Table, BufferBytes: deleteRowGroupBytes,
 		Schema: k.schema, TableSchema: k.spec.TableSchema, FieldIDs: true,
 		TargetFileBytes: 1 << 60, // one file
 	})
@@ -284,17 +334,9 @@ func (k *keySet) writeDeletes(ctx context.Context, i int, p *partitionKeys) (dat
 		return out, err
 	}
 	defer w.Abort()
-	if p.rows > 0 {
-		p.batches, p.rows = append(p.batches, p.last.NewRecordBatch()), 0
+	if err := k.batches(p, func(rec arrow.RecordBatch) error { return w.Write(ctx, rec) }); err != nil {
+		return out, err
 	}
-	p.last.Release()
-	for _, rec := range p.batches {
-		if err := w.Write(ctx, rec); err != nil {
-			return out, err
-		}
-		rec.Release()
-	}
-	p.batches = nil
 	files, err := w.Close(ctx)
 	if err != nil {
 		return out, err
@@ -308,6 +350,68 @@ func (k *keySet) writeDeletes(ctx context.Context, i int, p *partitionKeys) (dat
 	}
 	out.Partition, out.EqualityIDs = p.tuple, k.ids
 	return out, nil
+}
+
+// batches calls write with the keys of p, and frees them.
+func (k *keySet) batches(p *partitionKeys, write func(arrow.RecordBatch) error) error {
+	b := array.NewRecordBuilder(memory.DefaultAllocator, k.schema)
+	defer b.Release()
+	rows, size := 0, 0
+	flush := func() error {
+		if rows == 0 {
+			return nil
+		}
+		rec := b.NewRecordBatch()
+		defer rec.Release()
+		rows, size = 0, 0
+		return write(rec)
+	}
+	for i, keys := range p.chunks {
+		for len(keys) > 0 {
+			rest := keys
+			for _, f := range b.Fields() {
+				rest = appendEncodedKey(f, rest)
+			}
+			rows, size = rows+1, size+len(keys)-len(rest)
+			keys = rest
+			if rows == keyBatchRows || size >= keyBatchBytes {
+				if err := flush(); err != nil {
+					return err
+				}
+			}
+		}
+		p.chunks[i] = nil
+	}
+	return flush()
+}
+
+// appendEncodedKey appends to b the first value of key, which appendKey made
+// from a value of b's column, and returns the rest of key.
+func appendEncodedKey(b array.Builder, key []byte) []byte {
+	key = key[1:] // the type
+	switch b := b.(type) {
+	case *array.Int32Builder:
+		b.Append(int32(binary.LittleEndian.Uint32(key)))
+		return key[4:]
+	case *array.Int64Builder:
+		b.Append(int64(binary.LittleEndian.Uint64(key)))
+		return key[8:]
+	case *array.StringBuilder:
+		n, at := binary.Uvarint(key)
+		end := at + int(n)
+		b.BinaryBuilder.Append(key[at:end])
+		return key[end:]
+	case *array.BooleanBuilder:
+		b.Append(key[0] == 1)
+		return key[1:]
+	case *array.Date32Builder:
+		b.Append(arrow.Date32(binary.LittleEndian.Uint32(key)))
+		return key[4:]
+	case *array.TimestampBuilder:
+		b.Append(arrow.Timestamp(binary.LittleEndian.Uint64(key)))
+		return key[8:]
+	}
+	panic(fmt.Sprintf("goplane: no key values of type %s", b.Type()))
 }
 
 // withFieldIDs returns s, whose fields are top-level columns of sc, with the

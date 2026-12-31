@@ -5,6 +5,7 @@ package goplane
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -371,13 +372,71 @@ func TestIntegrationUpsertMissingDeletes(t *testing.T) {
 	}
 }
 
+// TestIntegrationUpsertOlderSpec: rows of an older partition spec that become
+// live after prepare block the recovery, which could never replace them.
+func TestIntegrationUpsertOlderSpec(t *testing.T) {
+	ctx := context.Background()
+	u := newUpsertHarness(t, "3")
+	ident := catalog.ToIdentifier(u.ns, "parts")
+	cat, err := u.r.Catalog(ctx)
+	u.must(err)
+	u.must(cat.CreateNamespace(ctx, table.Identifier{u.ns}, nil))
+	sc := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64},
+		iceberg.NestedField{ID: 2, Name: "name", Type: iceberg.PrimitiveTypes.String},
+		iceberg.NestedField{ID: 3, Name: "ts", Type: iceberg.PrimitiveTypes.TimestampTz})
+	_, err = cat.CreateTable(ctx, ident, sc, catalog.WithProperties(iceberg.Properties{table.PropertyFormatVersion: "3"}))
+	u.must(err)
+	parts := u.outputs[1]
+	load := func(run uuid.UUID, out iospec.Output, stop stopPoint, ids ...int64) error {
+		t.Helper()
+		srv, err := u.gateway(run, stop, out)
+		u.must(err)
+		var rows []partitionEvent
+		for _, id := range ids {
+			rows = append(rows, upsertRow(id, "a"))
+		}
+		uploadThroughServer(t, srv, "parts", partitionBatch(rows))
+		resp, err := srv.Commit(ctx, &pb.CommitRequest{})
+		if err == nil && !resp.Success {
+			err = errors.New(resp.Error)
+		}
+		return err
+	}
+	first := u.newRun()
+	u.must(load(first, iospec.Output{Table: parts.Table, Write: &iospec.Write{Mode: "append"}}, stopPoint{}, 1, 2))
+	old := loadLK(t, u.r, u.ns, "parts").CurrentSnapshot().SnapshotID
+	second := u.newRun(first)
+	u.must(load(second, iospec.Output{Table: parts.Table, PartitionBy: parts.PartitionBy, Write: &iospec.Write{Mode: "replace"}}, stopPoint{}, 1, 2))
+
+	run := u.newRun(second)
+	if err := load(run, parts, stopPrepareResponse, 1, 3); err == nil {
+		t.Fatal("the gateway did not stop after prepare")
+	}
+	txn := loadLK(t, u.r, u.ns, "parts").NewTransaction()
+	u.must(txn.RollbackToSnapshot(old))
+	_, err = txn.Commit(ctx)
+	u.must(err)
+
+	if _, err := u.gateway(run, stopPoint{}, parts); err == nil || datagateway.IsAlreadyCommitted(err) || !strings.Contains(err.Error(), "older partition spec") {
+		t.Errorf("the retry got %v", err)
+	}
+	if in := u.unresolved(); in == nil || !in.Blocked {
+		t.Errorf("intent %+v, want it blocked", in)
+	}
+	if got := loadLK(t, u.r, u.ns, "parts").CurrentSnapshot().SnapshotID; got != old {
+		t.Error("the recovery changed the table")
+	}
+}
+
 func TestIntegrationUpsertRefusals(t *testing.T) {
 	ctx := context.Background()
 	fx := sharedFixture(t)
 	ns := "upr-" + uuid.NewString()[:8]
+	maxKeys := int64(3)
 	server := func(out iospec.Output) *datagateway.ServerV2 {
 		out.Table = ns + ".t"
-		return startConfiguredServer(t, fx, datagateway.Config{RunID: uuid.NewString(), Outputs: []iospec.Output{out}, UpsertMaxKeys: 3, MaxPendingDeleteKeys: 4})
+		return startConfiguredServer(t, fx, datagateway.Config{RunID: uuid.NewString(), Outputs: []iospec.Output{out}, UpsertMaxKeys: maxKeys, MaxPendingDeleteKeys: 4})
 	}
 	upsert := iospec.Output{Write: &iospec.Write{Mode: "upsert", Key: []string{"id"}}}
 	// load returns why the rows were refused, "" if they were committed.
@@ -435,6 +494,12 @@ func TestIntegrationUpsertRefusals(t *testing.T) {
 		t.Errorf("the table exists: %v, %v", ok, err)
 	}
 
+	// The table has no rows, but it could when the commit is made.
+	maxKeys = 5
+	if got := load(1, 2, 3, 4, 5); !strings.Contains(got, "has 0 pending equality deletes, and this run would add 5: the limit is 4") {
+		t.Errorf("more keys than can be pending into an empty table: %q", got)
+	}
+	maxKeys = 3
 	for _, step := range []struct {
 		ids  []int64
 		want string

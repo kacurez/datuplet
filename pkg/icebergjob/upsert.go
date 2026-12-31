@@ -5,11 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"strconv"
+	"sync/atomic"
 
 	"github.com/apache/arrow-go/v18/parquet/schema"
 	"github.com/apache/iceberg-go"
 	icebergtable "github.com/apache/iceberg-go/table"
+	"golang.org/x/sync/errgroup"
 )
 
 // split returns the data files and the equality delete files of files, which are
@@ -59,7 +60,8 @@ func stageUpsert(ctx context.Context, tbl *icebergtable.Table, txn *icebergtable
 
 // CheckUpsert reports whether tbl has data files that an upsert may have to
 // delete rows of. It fails when equality deletes cannot reach some of them: those
-// of a partitioned spec apply only to files of the same spec and partition.
+// of a partitioned spec apply only to files of the same spec and partition. That
+// error is IsNotApplicable.
 func CheckUpsert(ctx context.Context, tbl *icebergtable.Table) (hasData bool, err error) {
 	snap := tbl.CurrentSnapshot()
 	if snap == nil {
@@ -79,7 +81,7 @@ func CheckUpsert(ctx context.Context, tbl *icebergtable.Table) (hasData bool, er
 			continue
 		}
 		if int(m.PartitionSpecID()) != spec.ID() && !spec.IsUnpartitioned() {
-			return false, fmt.Errorf("table has files under an older partition spec (spec id %d, current %d), whose rows an upsert cannot replace; run a replace first", m.PartitionSpecID(), spec.ID())
+			return false, notApplicable("table has files under an older partition spec (spec id %d, current %d), whose rows an upsert cannot replace; run a replace first", m.PartitionSpecID(), spec.ID())
 		}
 		hasData = true
 	}
@@ -87,29 +89,52 @@ func CheckUpsert(ctx context.Context, tbl *icebergtable.Table) (hasData bool, er
 }
 
 // PendingEqualityDeletes returns how many records the live equality delete files
-// of tbl have: what every reader has to load until compaction removes them.
+// of tbl have: what every reader has to load until compaction removes them. It
+// reads the delete manifests. The total in the snapshot summary can be too small:
+// iceberg-go counts from zero when the parent snapshot has none.
 func PendingEqualityDeletes(ctx context.Context, tbl *icebergtable.Table) (int64, error) {
 	snap := tbl.CurrentSnapshot()
 	if snap == nil {
 		return 0, nil
 	}
-	if snap.Summary != nil {
-		if n, err := strconv.ParseInt(snap.Summary.Properties["total-equality-deletes"], 10, 64); err == nil {
-			return n, nil
-		}
-	}
-	_, deletes, err := currentSnapshotFiles(ctx, tbl)
+	fs, err := tbl.FS(ctx)
 	if err != nil {
+		return 0, fmt.Errorf("open table FS: %w", err)
+	}
+	manifests, err := snap.Manifests(fs)
+	if err != nil {
+		return 0, fmt.Errorf("read manifest list: %w", err)
+	}
+	var total atomic.Int64
+	g, ctx := errgroup.WithContext(ctx)
+	g.SetLimit(deleteManifestReaders)
+	for _, m := range manifests {
+		if m.ManifestContent() != iceberg.ManifestContentDeletes {
+			continue
+		}
+		g.Go(func() error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			entries, err := m.FetchEntries(fs, true)
+			if err != nil {
+				return fmt.Errorf("read delete manifest: %w", err)
+			}
+			for _, e := range entries {
+				if f := e.DataFile(); f.ContentType() == iceberg.EntryContentEqDeletes {
+					total.Add(f.Count())
+				}
+			}
+			return nil
+		})
+	}
+	if err := g.Wait(); err != nil {
 		return 0, err
 	}
-	var n int64
-	for _, f := range deletes {
-		if f.ContentType() == iceberg.EntryContentEqDeletes {
-			n += f.Count()
-		}
-	}
-	return n, nil
+	return total.Load(), nil
 }
+
+const deleteManifestReaders = 8 // at a time
 
 // keySchema returns the columns ids of sc, which is what an equality delete file
 // has.

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"path"
 	"slices"
 	"strings"
@@ -200,7 +201,7 @@ func TestUpsertRefusesKeys(t *testing.T) {
 		"in one batch":   {[]string{"id"}, 10, []arrow.RecordBatch{events(evRow{7, "a", 0}, evRow{7, "b", 0})}, "the key (id=7) was written twice"},
 		"in two writers": {[]string{"id", "name"}, 10, []arrow.RecordBatch{events(evRow{7, "a", 0}), events(evRow{7, "b", 0}, evRow{7, "a", 1})}, `the key (id=7, name="a") was written twice`},
 		"null":           {[]string{"id", "name"}, 10, []arrow.RecordBatch{events(evRow{7, "", 0})}, `no value in column "name"`},
-		"too many":       {[]string{"id"}, 2, []arrow.RecordBatch{events(evRow{1, "a", 0}, evRow{2, "a", 0}), events(evRow{3, "a", 0})}, "more than 2 keys in one run (gateway.upsertMaxKeys)"},
+		"too many":       {[]string{"id"}, 2, []arrow.RecordBatch{events(evRow{1, "a", 0}, evRow{2, "a", 0}), events(evRow{3, "a", 0})}, "more than 2 keys in one run (gateway.upsertMaxKeys), which are kept in memory; split the rows into smaller runs"},
 		"no column":      {[]string{"nope"}, 2, nil, `no column "nope"`},
 	} {
 		for _, fields := range [][]lakekeeper.PartitionField{nil, {{SourceColumn: "id", Transform: "bucket[4]"}}} {
@@ -231,6 +232,97 @@ func TestUpsertRefusesKeys(t *testing.T) {
 	spec.Keys, spec.Schema = keys, arrow.NewSchema(eventSchema.Fields()[1:], nil)
 	if _, err := pt.p.OpenTableWriter(context.Background(), spec); !errors.Is(err, datagateway.ErrInvalidKey) {
 		t.Errorf("rows without the key column: %v", err)
+	}
+}
+
+// Keys with the same hash are different keys.
+func TestUpsertHashCollision(t *testing.T) {
+	pt := newPartTable(t, eventSchema, lakekeeper.PartitionField{SourceColumn: "id", Transform: "bucket[2]"})
+	write := func(recs ...arrow.RecordBatch) ([]datagateway.WrittenFile, error) {
+		keys, err := pt.openKeys(100, "id", "name")
+		if err != nil {
+			t.Fatal(err)
+		}
+		keys.(*keySet).hash = func([]byte) uint64 { return math.MaxUint64 }
+		for _, rec := range recs {
+			spec := pt.spec()
+			spec.Keys = keys
+			w := openWriter(t, pt.p, spec)
+			write(t, w, rec)
+			if _, err := w.Close(context.Background()); err != nil {
+				return nil, err
+			}
+		}
+		return keys.WriteDeletes(context.Background())
+	}
+	files, err := write(events(evRow{1, "a", 0}, evRow{2, "a", 0}, evRow{1, "ab", 0}), events(evRow{3, "a", 0}, evRow{1, "b", 0}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rows int64
+	for _, f := range files {
+		rows += f.Rows
+	}
+	if rows != 5 {
+		t.Errorf("%d keys, want 5", rows)
+	}
+	_, err = write(events(evRow{1, "a", 0}, evRow{2, "a", 0}), events(evRow{3, "a", 0}, evRow{2, "a", 1}))
+	if !errors.Is(err, datagateway.ErrInvalidKey) || !strings.Contains(err.Error(), `the key (id=2, name="a") was written twice`) {
+		t.Errorf("a repeated key: %v", err)
+	}
+}
+
+// Wide keys: a batch of a delete file is bounded in bytes, and so are all keys of
+// the table together.
+func TestUpsertWideKeys(t *testing.T) {
+	const width = 1 << 20
+	pt := newPartTable(t, eventSchema)
+	keys, err := pt.openKeys(1000, "name", "id")
+	if err != nil {
+		t.Fatal(err)
+	}
+	k := keys.(*keySet)
+	if k.maxBytes != 512<<20 {
+		t.Errorf("maxBytes = %d", k.maxBytes)
+	}
+	k.maxBytes = 21 << 20
+	add := func(id int64) error {
+		spec := pt.spec()
+		spec.Keys = keys
+		w := openWriter(t, pt.p, spec)
+		write(t, w, events(evRow{id, strings.Repeat("x", width), 0}))
+		_, err := w.Close(context.Background())
+		return err
+	}
+	for id := range int64(20) { // each with a writer of its own
+		if err := add(id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := add(20); !errors.Is(err, datagateway.ErrInvalidKey) || !strings.Contains(err.Error(), "take more than 21 MiB") || !strings.Contains(err.Error(), "smaller runs") {
+		t.Errorf("over the budget: %v", err)
+	}
+	p := *k.order[0]
+	p.chunks = slices.Clone(p.chunks)
+	var ids []int64
+	if err := k.batches(&p, func(rec arrow.RecordBatch) error {
+		size := 0
+		for i := range int(rec.NumRows()) {
+			size += len(rec.Column(0).(*array.String).Value(i))
+			ids = append(ids, rec.Column(1).(*array.Int64).Value(i))
+		}
+		if size > keyBatchBytes+width {
+			t.Errorf("a batch with %d bytes of keys", size)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(ids) != 20 || !slices.IsSorted(ids) {
+		t.Errorf("ids %v", ids)
+	}
+	if files, err := keys.WriteDeletes(context.Background()); err != nil || len(files) != 1 || files[0].Rows != 20 {
+		t.Errorf("delete files %+v, %v", files, err)
 	}
 }
 
@@ -401,7 +493,7 @@ func TestUpsertCommitChecks(t *testing.T) {
 	}
 	pt.tbl = pt.reload()
 	data, deletes = pt.upsertFiles([]string{"id", "name"}, events(evRow{1, "a", 0}))
-	if err := pt.commitUpsert(append(data, deletes...)); err == nil || !strings.Contains(err.Error(), "older partition spec") {
+	if err := pt.commitUpsert(append(data, deletes...)); !icebergjob.IsNotApplicable(err) || !strings.Contains(err.Error(), "older partition spec") {
 		t.Errorf("an upsert over files of an older spec: %v", err)
 	}
 }
@@ -446,20 +538,41 @@ func TestUpsertVariantRaw(t *testing.T) {
 }
 
 // The other modes on a table with equality deletes: these do not apply to rows
-// that are written later.
+// that are written later, and still apply to the older ones that stay.
 func TestOtherModesAfterUpsert(t *testing.T) {
+	bucket := func(id int64) any {
+		return iceberg.BucketTransform{NumBuckets: 2}.Apply(iceberg.Optional[iceberg.Literal]{Valid: true, Val: iceberg.NewLiteral(id)}).Val.Any()
+	}
+	version := func(name string, ids ...int64) arrow.RecordBatch {
+		var out []evRow
+		for _, id := range ids {
+			out = append(out, evRow{id, name, 0})
+		}
+		return events(out...)
+	}
 	for _, fields := range [][]lakekeeper.PartitionField{nil, {{SourceColumn: "id", Transform: "bucket[2]"}}} {
-		for mode, want := range map[icebergjob.WriteMode]int{icebergjob.WriteModeAppend: 3, icebergjob.WriteModeFullLoad: 1, icebergjob.WriteModeReplacePartitions: 0} {
+		for _, mode := range []icebergjob.WriteMode{icebergjob.WriteModeAppend, icebergjob.WriteModeFullLoad, icebergjob.WriteModeReplacePartitions} {
 			if mode == icebergjob.WriteModeReplacePartitions && fields == nil {
 				continue
 			}
 			pt := newPartTable(t, eventSchema, fields...)
-			pt.upsert([]string{"id"}, events(evRow{1, "a", 0}, evRow{2, "a", 0}))
-			pt.upsert([]string{"id"}, events(evRow{1, "b", 0}, evRow{2, "b", 0}))
-			pt.commit(pt.write(pt.spec(), events(evRow{1, "c", 0})), mode)
-			rows := pt.rows()
-			if want > 0 && len(rows) != want || !slices.ContainsFunc(rows, func(r string) bool { return strings.HasPrefix(r, "1|c|") }) {
-				t.Errorf("%s of %v: rows %v", mode, fields, rows)
+			pt.upsert([]string{"id"}, version("a", 1, 2, 3, 4, 5, 6))
+			pt.upsert([]string{"id"}, version("b", 1, 2, 3, 4))
+			live := map[int64]string{1: "b", 2: "b", 3: "b", 4: "b", 5: "a", 6: "a"}
+			pt.commit(pt.write(pt.spec(), version("c", 1)), mode)
+			recs := []arrow.RecordBatch{version("c", 1)}
+			stay := 0
+			for id, name := range live {
+				if mode == icebergjob.WriteModeAppend || mode == icebergjob.WriteModeReplacePartitions && bucket(id) != bucket(1) {
+					recs = append(recs, version(name, id))
+					stay++
+				}
+			}
+			if mode == icebergjob.WriteModeReplacePartitions && (stay == 0 || stay == len(live)) {
+				t.Fatalf("%d of %d rows are in the other bucket", stay, len(live))
+			}
+			if got, want := pt.rows(), allRows(recs); !slices.Equal(got, want) {
+				t.Errorf("%s of %v: rows\n%v\nwant\n%v", mode, fields, got, want)
 			}
 		}
 	}

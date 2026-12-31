@@ -197,7 +197,9 @@ func (s *ServerV2) addDeletes(ctx context.Context, outputs []*outputTable, inten
 }
 
 // checkPendingDeletes refuses an upsert of t that would leave more deleted keys
-// in the table than readers can be asked to load, or that cannot be made.
+// in the table than readers can be asked to load, or that cannot be made. The
+// keys count for a table without rows too: a concurrent commit can add some
+// before this one, which then deletes.
 func (s *ServerV2) checkPendingDeletes(ctx context.Context, t *outputTable) error {
 	if s.lakekeeperResolver == nil {
 		return nil
@@ -213,12 +215,8 @@ func (s *ServerV2) checkPendingDeletes(ctx context.Context, t *outputTable) erro
 	if err != nil {
 		return unavailable(err)
 	}
-	hasData, err := icebergjob.CheckUpsert(ctx, tbl)
-	if err != nil {
+	if _, err := icebergjob.CheckUpsert(ctx, tbl); err != nil {
 		return status.Errorf(codes.FailedPrecondition, "nothing was committed: table %s.%s: %v", t.bucket, t.table, err)
-	}
-	if !hasData { // the commit adds no deletes
-		return nil
 	}
 	pending, err := icebergjob.PendingEqualityDeletes(ctx, tbl)
 	if err != nil {
@@ -229,7 +227,11 @@ func (s *ServerV2) checkPendingDeletes(ctx context.Context, t *outputTable) erro
 		limit = defaultMaxPendingDeleteKeys
 	}
 	if n := t.keys.Len(); pending+n > limit {
-		return status.Errorf(codes.FailedPrecondition, "nothing was committed: table %s.%s has %d pending equality deletes, and this run would add %d: the limit is %d (gateway.maxPendingDeleteKeys), because every reader loads them; compact the table with the iceberg-maintenance component and run it again", t.bucket, t.table, pending, n, limit)
+		hint := "compact the table with the iceberg-maintenance component and run it again"
+		if n > limit {
+			hint = "split the rows into smaller runs, or load a new table with write.mode replace"
+		}
+		return status.Errorf(codes.FailedPrecondition, "nothing was committed: table %s.%s has %d pending equality deletes, and this run would add %d: the limit is %d (gateway.maxPendingDeleteKeys), because every reader loads them; %s", t.bucket, t.table, pending, n, limit, hint)
 	}
 	return nil
 }
