@@ -137,10 +137,15 @@ wrong: with `updated_at` as the window column, every day with one updated order
 would lose its orders that were not updated.
 
 - The entry needs `partitionBy` with at least one field that is not `void`. An
-  existing table must be partitioned, or the write fails.
-- With a window in days, `month` and `year` partitions are rejected; with a
-  window in hours, `day` partitions too. Such a partition can begin before the
-  window.
+  existing table must be partitioned by exactly these fields, in this order, or
+  the write fails.
+- With a `window` input, `partitionBy` must contain a `day` or `hour` field, or
+  an `hour` field when the window is in hours; other fields, such as
+  `bucket[N]`, are fine in addition. Without one, or with a coarser time field
+  (`month`, `year`, or `day` with a window in hours), the pipeline is rejected:
+  such a partition can hold rows older than the window. When that field's column
+  is not named like the window column, validation warns; make sure it is derived
+  from the window column.
 - A partition the run writes no rows to is not emptied, and a run without rows
   changes nothing.
 - As with `replace`, a table takes one writer per component run.

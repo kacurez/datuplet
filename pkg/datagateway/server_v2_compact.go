@@ -86,6 +86,9 @@ func (s *ServerV2) CompactTable(ctx context.Context, req *pb.CompactTableRequest
 		bucket, table, component, st, res.FilesBefore, res.FilesAfter, res.FilesRemoved, res.FilesAdded,
 		res.FilesSkipped, res.FilesDeferred, res.Groups, res.BytesBefore, res.BytesAfter,
 		res.SnapshotBefore, res.SnapshotAfter, res.Duration.Round(time.Millisecond))
+	if res.Reason != "" {
+		log.Printf("compaction %s.%s (component=%s): %s because %s", bucket, table, component, st, res.Reason)
+	}
 
 	return &pb.CompactTableResponse{
 		Status:         st,

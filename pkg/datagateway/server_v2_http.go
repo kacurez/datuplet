@@ -11,6 +11,8 @@ import (
 	"strings"
 
 	"github.com/apache/arrow-go/v18/arrow"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/datuplet/datuplet/pkg/datagateway/format"
 	pb "github.com/datuplet/datuplet/pkg/datagateway/proto/v2"
@@ -81,6 +83,10 @@ func (s *ServerV2) handleWrite(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		if isInvalidArgument(err) {
 			s.httpError(w, http.StatusBadRequest, err.Error(), "INVALID_ARGUMENT")
+			return
+		}
+		if status.Code(err) == codes.FailedPrecondition {
+			s.httpError(w, http.StatusBadRequest, err.Error(), "FAILED_PRECONDITION")
 			return
 		}
 		s.httpError(w, http.StatusInternalServerError, err.Error(), "PROCESS_ERROR")

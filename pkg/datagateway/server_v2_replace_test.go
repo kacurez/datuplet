@@ -2,6 +2,7 @@ package datagateway
 
 import (
 	"context"
+	"net/http"
 	"slices"
 	"strings"
 	"sync"
@@ -13,6 +14,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	dglakekeeper "github.com/datuplet/datuplet/pkg/datagateway/lakekeeper"
 	pb "github.com/datuplet/datuplet/pkg/datagateway/proto/v2"
 	"github.com/datuplet/datuplet/pkg/icebergjob"
 	"github.com/datuplet/datuplet/pkg/pipeline/iospec"
@@ -173,6 +175,91 @@ func TestReplacePartitionsNeedsPartitionedTable(t *testing.T) {
 		for range 2 {
 			_, err = s.WriteChunk(ctx, &pb.WriteChunkRequest{WriterId: w.WriterId, Data: []byte("id,name\n1,a\n")})
 			rejected(t, err)
+		}
+		if len(p.writers) != 0 {
+			t.Fatalf("%d plane writers opened", len(p.writers))
+		}
+	})
+}
+
+// replace_partitions replaces the partitions the table has, so a declared
+// partitionBy that is not the table's is rejected. Other modes write with the
+// table's spec.
+func TestReplacePartitionsNeedsDeclaredSpec(t *testing.T) {
+	ctx := context.Background()
+	schema := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64},
+		iceberg.NestedField{ID: 2, Name: "ts", Type: iceberg.PrimitiveTypes.Timestamp})
+	month, day := iospec.PartitionField{Column: "ts", Transform: "month"}, iospec.PartitionField{Column: "ts", Transform: "day"}
+	id, bucket := iospec.PartitionField{Column: "id"}, iospec.PartitionField{Column: "id", Transform: "bucket[4]"}
+	create := func(t *testing.T, cat catalog.Catalog, fields ...iospec.PartitionField) {
+		t.Helper()
+		spec, err := dglakekeeper.BuildPartitionSpec(partitionFields(&iospec.Output{PartitionBy: fields}), schema)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := cat.CreateNamespace(ctx, icebergtable.Identifier{"raw"}, nil); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := cat.CreateTable(ctx, icebergtable.Identifier{"raw", "orders"}, schema, catalog.WithPartitionSpec(&spec)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	open := func(s *ServerV2) (*pb.OpenWriterResponse, error) {
+		return s.OpenWriter(ctx, &pb.OpenWriterRequest{Table: "orders", InputFormat: pb.DataFormat_FORMAT_CSV})
+	}
+	type fields = []iospec.PartitionField
+	for _, tc := range []struct {
+		name            string
+		table, declared fields
+		want            string // "" when accepted
+	}{
+		{"same", fields{month, bucket}, fields{month, bucket}, ""},
+		{"transform", fields{month}, fields{day}, "partitionBy [day(ts)] differs from the existing table's partition spec [month(ts)]"},
+		{"column", fields{id}, fields{{Column: "ts"}}, "partitionBy [identity(ts)] differs from the existing table's partition spec [identity(id)]"},
+		{"order", fields{month, bucket}, fields{bucket, month}, "partitionBy [bucket[4](id), month(ts)] differs"},
+		{"fewer fields", fields{day, bucket}, fields{day}, "partition spec [day(ts), bucket[4](id)]"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _, cat := partitionedServer(t)
+			s.config.Outputs = replacePartitionsOutput(tc.declared...)
+			create(t, cat, tc.table...)
+			_, err := open(s)
+			if tc.want == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+			if status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), tc.want) || !strings.Contains(err.Error(), "raw.orders") {
+				t.Fatalf("err = %v, want FailedPrecondition with %q", err, tc.want)
+			}
+		})
+	}
+
+	t.Run("append keeps the table's spec", func(t *testing.T) {
+		s, _, cat := partitionedServer(t)
+		s.config.Outputs = []iospec.Output{{Table: "raw.orders", Write: &iospec.Write{Mode: "append"}, PartitionBy: fields{day}}}
+		create(t, cat, month)
+		if _, err := open(s); err != nil {
+			t.Fatal(err)
+		}
+	})
+	t.Run("table created after OpenWriter", func(t *testing.T) {
+		s, p, cat := partitionedServer(t)
+		s.config.Outputs = replacePartitionsOutput(day)
+		w, err := open(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		create(t, cat, month)
+		row := []byte("id,ts\n1,2026-01-02T03:04:05\n")
+		if _, err = s.WriteChunk(ctx, &pb.WriteChunkRequest{WriterId: w.WriterId, Data: row}); status.Code(err) != codes.FailedPrecondition {
+			t.Fatalf("WriteChunk: %v, want FailedPrecondition", err)
+		}
+		resp := httpWrite(s, w.WriterId, row)
+		if e := decodeHTTPError(t, resp); resp.Code != http.StatusBadRequest || e.Code != "FAILED_PRECONDITION" {
+			t.Fatalf("HTTP = %d %+v, want 400 FAILED_PRECONDITION", resp.Code, e)
 		}
 		if len(p.writers) != 0 {
 			t.Fatalf("%d plane writers opened", len(p.writers))

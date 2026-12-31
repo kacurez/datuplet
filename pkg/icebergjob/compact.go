@@ -54,7 +54,9 @@ const (
 // count the table's live data files; in a dry run FilesAdded, FilesAfter and
 // BytesAfter are the planner's estimates.
 type CompactResult struct {
-	Status                                            CompactStatus
+	Status CompactStatus
+	// Reason says why the status is SUPERSEDED; empty for any other.
+	Reason                                            string
 	FilesBefore, FilesRemoved, FilesAdded, FilesAfter int
 	FilesSkipped, FilesDeferred, Groups               int
 	BytesBefore, BytesAfter                           int64
@@ -78,6 +80,10 @@ var (
 	errSuperseded = errors.New("icebergjob: superseded")
 )
 
+// supersededHistory is the reason when the snapshot a compaction was planned
+// on is not in the table's history any more.
+const supersededHistory = "the planned snapshot is no longer an ancestor of the current one (rollback, branch reset or snapshot expiry); run the compaction again"
+
 // CompactOperationKey is the idempotency key of one compaction: stable
 // across Job retries of a run, distinct per component and table.
 func CompactOperationKey(runID, componentName, bucket, tableName string) string {
@@ -97,9 +103,11 @@ func CompactOperationKey(runID, componentName, bucket, tableName string) string 
 //
 // A snapshot already carrying operationKey yields ALREADY_COMMITTED. Before
 // every commit attempt the table is reloaded: when a planned input is no
-// longer live, or a delete file that can apply to one was added since
-// planning, the result is SUPERSEDED. Written files are deleted only when no commit was submitted
-// or every submission was rejected with a 409.
+// longer live (another file at its path does not count), a delete file that
+// can apply to one was added since planning, or the planned snapshot is not
+// in the history any more, the result is SUPERSEDED with a Reason. Written
+// files are deleted only when no commit was submitted or every submission was
+// rejected with a 409.
 func CompactTable(ctx context.Context, cat catalog.Catalog, ident icebergtable.Identifier, opts CompactOpts, auditProps iceberg.Properties, operationKey string) (*CompactResult, error) {
 	start := time.Now()
 	res, err := compactTable(ctx, cat, ident, opts, auditProps, operationKey)
@@ -182,6 +190,11 @@ func compactTable(ctx context.Context, cat catalog.Catalog, ident icebergtable.I
 		return res, nil
 	}
 
+	planned, err := plannedEntries(ctx, tbl, groups)
+	if err != nil {
+		return nil, fmt.Errorf("CompactTable: list planned files: %w", err)
+	}
+
 	var results []icebergtable.CompactionGroupResult
 	cleanup := func() { deleteWritten(ctx, tbl, results) }
 	for _, g := range groups {
@@ -199,11 +212,9 @@ func compactTable(ctx context.Context, cat catalog.Catalog, ident icebergtable.I
 			return nil, fmt.Errorf("CompactTable: %w", classifyUnsupported(err))
 		}
 	}
-	var planned []iceberg.DataFile
 	var removed, added int
 	var bytesRemoved, bytesAdded int64
 	for _, gr := range results {
-		planned = append(planned, gr.OldDataFiles...)
 		removed += len(gr.OldDataFiles)
 		added += len(gr.NewDataFiles)
 		bytesRemoved += gr.BytesBefore
@@ -225,11 +236,12 @@ func compactTable(ctx context.Context, cat catalog.Catalog, ident icebergtable.I
 			hit = s
 			return errIdempotencyHit
 		}
-		ok, err := planStillValid(ctx, fresh, base, planned)
+		reason, err := planSuperseded(ctx, fresh, base, planned)
 		if err != nil {
 			return fmt.Errorf("%w: %w", ErrHistoryUnverifiable, err)
 		}
-		if !ok {
+		if reason != "" {
+			res.Reason = reason
 			supersededAt = snapshotIDOf(fresh)
 			return errSuperseded
 		}
@@ -253,6 +265,7 @@ func compactTable(ctx context.Context, cat catalog.Catalog, ident icebergtable.I
 		}
 		if err := rw.Commit(ctx); err != nil {
 			if isMissingInput(err) {
+				res.Reason = err.Error()
 				supersededAt = snapshotIDOf(fresh)
 				return errSuperseded
 			}
@@ -340,34 +353,72 @@ func capGroups(groups []compaction.Group, maxInputs, minInputs int) ([]compactio
 	return out, deferred
 }
 
-// planStillValid reports whether a rewrite of the planned files, read at
-// base, may be committed on tbl: every one of them is still live, and no
-// delete file that can apply to one was added since. A base outside the
-// current ancestry (rollback, branch reset, expired snapshots) makes it
-// invalid: the deletes applied at base may be undone.
-func planStillValid(ctx context.Context, tbl *icebergtable.Table, base *icebergtable.Snapshot, planned []iceberg.DataFile) (bool, error) {
-	cur := tbl.CurrentSnapshot()
-	if cur == nil {
-		return false, nil
-	}
-	between, found := icebergtable.AncestorsBetween(cur.SnapshotID, base.SnapshotID, tbl.Metadata().SnapshotByID)
-	if !found {
-		return false, nil
-	}
-	if len(between) == 0 {
-		return true, nil
+// plannedEntries returns the manifest entries of the groups' data files in
+// tbl's current snapshot.
+func plannedEntries(ctx context.Context, tbl *icebergtable.Table, groups []compaction.Group) ([]iceberg.ManifestEntry, error) {
+	paths := map[string]bool{}
+	for _, g := range groups {
+		for _, t := range g.Tasks {
+			paths[t.File.FilePath()] = true
+		}
 	}
 	entries, err := currentSnapshotEntries(ctx, tbl)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
-	return plannedUntouched(entries, planned, base.SequenceNumber, tbl.Metadata().PartitionSpecs())
+	var out []iceberg.ManifestEntry
+	for _, e := range entries {
+		if df := e.DataFile(); df.ContentType() == iceberg.EntryContentData && paths[df.FilePath()] {
+			out = append(out, e)
+		}
+	}
+	return out, nil
 }
 
-// plannedUntouched is planStillValid's check of a snapshot's live entries.
-// Of the delete files newer than baseSeq only those of one other partition or
+// fileIdentity tells a data file from another one written to the same path
+// later. Manifest rewrites keep all of it.
+type fileIdentity struct {
+	dataSeq, fileSeq, records, size int64
+}
+
+func identityOf(e iceberg.ManifestEntry) fileIdentity {
+	id := fileIdentity{dataSeq: e.SequenceNum(), fileSeq: -1, records: e.DataFile().Count(), size: e.DataFile().FileSizeBytes()}
+	if seq := e.FileSequenceNum(); seq != nil {
+		id.fileSeq = *seq
+	}
+	return id
+}
+
+// planSuperseded returns why a rewrite of the planned files, read at base,
+// must not be committed on tbl: one of them is no longer live, or a delete
+// file that can apply to one was added since. It is empty when the rewrite is
+// still valid. base must be an ancestor of the current snapshot: after a
+// rollback or a branch reset the deletes applied at base may be undone. An
+// expiry that removed a snapshot between the two looks the same and is
+// treated the same.
+func planSuperseded(ctx context.Context, tbl *icebergtable.Table, base *icebergtable.Snapshot, planned []iceberg.ManifestEntry) (string, error) {
+	cur := tbl.CurrentSnapshot()
+	if cur == nil {
+		return supersededHistory, nil
+	}
+	between, found := icebergtable.AncestorsBetween(cur.SnapshotID, base.SnapshotID, tbl.Metadata().SnapshotByID)
+	if !found {
+		return supersededHistory, nil
+	}
+	if len(between) == 0 {
+		return "", nil
+	}
+	entries, err := currentSnapshotEntries(ctx, tbl)
+	if err != nil {
+		return "", err
+	}
+	return plannedChanged(entries, planned, base.SequenceNumber, tbl.Metadata().PartitionSpecs())
+}
+
+// plannedChanged is planSuperseded's check of a snapshot's live entries. Of
+// the delete files newer than baseSeq only those of one other partition or
 // one other data file are harmless.
-func plannedUntouched(entries []iceberg.ManifestEntry, planned []iceberg.DataFile, baseSeq int64, specs []iceberg.PartitionSpec) (bool, error) {
+func plannedChanged(entries, planned []iceberg.ManifestEntry, baseSeq int64, specs []iceberg.PartitionSpec) (string, error) {
 	specByID := make(map[int]iceberg.PartitionSpec, len(specs))
 	for _, spec := range specs {
 		specByID[spec.ID()] = spec
@@ -384,19 +435,22 @@ func plannedUntouched(entries []iceberg.ManifestEntry, planned []iceberg.DataFil
 		return key, nil
 	}
 
-	paths, partitions := make(map[string]bool, len(planned)), map[string]bool{}
-	for _, df := range planned {
-		key, err := partitionOf(df)
+	files, partitions := make(map[string]fileIdentity, len(planned)), map[string]bool{}
+	for _, e := range planned {
+		key, err := partitionOf(e.DataFile())
 		if err != nil {
-			return false, err
+			return "", err
 		}
-		paths[df.FilePath()], partitions[key] = true, true
+		files[e.DataFile().FilePath()], partitions[key] = identityOf(e), true
 	}
 	live := 0
 	for _, e := range entries {
 		df := e.DataFile()
 		if df.ContentType() == iceberg.EntryContentData {
-			if paths[df.FilePath()] {
+			if id, ok := files[df.FilePath()]; ok {
+				if id != identityOf(e) {
+					return fmt.Sprintf("planned file %s was replaced by another file at the same path", df.FilePath()), nil
+				}
 				live++
 			}
 			continue
@@ -404,21 +458,24 @@ func plannedUntouched(entries []iceberg.ManifestEntry, planned []iceberg.DataFil
 		if seq := e.FileSequenceNum(); seq != nil && *seq <= baseSeq {
 			continue
 		}
-		if ref := df.ReferencedDataFile(); ref != nil {
-			if paths[*ref] {
-				return false, nil
+		if path := singleDataFile(df); path != "" {
+			if _, ok := files[path]; ok {
+				return fmt.Sprintf("delete file %s was added for planned file %s", df.FilePath(), path), nil
 			}
 			continue
 		}
 		key, err := partitionOf(df)
 		if err != nil {
-			return false, err
+			return "", err
 		}
 		if spec := specByID[int(df.SpecID())]; spec.IsUnpartitioned() || partitions[key] {
-			return false, nil
+			return fmt.Sprintf("delete file %s, which can apply to a planned file, was added", df.FilePath()), nil
 		}
 	}
-	return live == len(paths), nil
+	if live != len(files) {
+		return fmt.Sprintf("%d of the %d planned files are live", live, len(files)), nil
+	}
+	return "", nil
 }
 
 // isMissingInput recognises iceberg-go's staging error for a file to delete

@@ -197,12 +197,55 @@ func TestValidateComponent(t *testing.T) {
 			[]want{{".outputs[1].partitionBy[0].transform", "a window in hours"}}},
 		{"hours into month", []Input{window("36h")}, output("replace_partitions", "month"),
 			[]want{{".outputs[1].partitionBy[0].transform", "a window in hours cannot safely replace monthly partitions"}}},
-		{"no window", []Input{all}, output("replace_partitions", "month"), nil},
+		{"days into bucket only", []Input{window("7d")}, output("replace_partitions", "bucket[4]"),
+			[]want{{".outputs[1].partitionBy", "needs a day or hour partition field"}}},
+		{"days into identity and truncate", []Input{window("7d")}, output("replace_partitions", "", "truncate[4]"),
+			[]want{{".outputs[1].partitionBy", "needs a day or hour partition field"}}},
+		{"hours into bucket only", []Input{window("36h")}, output("replace_partitions", "bucket[4]"),
+			[]want{{".outputs[1].partitionBy", "needs an hour partition field"}}},
+		{"days into bucket and day", []Input{window("7d")}, output("replace_partitions", "bucket[4]", "day"), nil},
+		{"days without partitionBy", []Input{window("7d")}, output("replace_partitions"), nil}, // ValidateOutputs reports it
+		{"no window", []Input{all}, output("replace_partitions", "bucket[4]", "month"), nil},
+		{"append", []Input{window("7d")}, output("append", "bucket[4]"), nil},
 		{"replace", []Input{window("7d")}, output("replace", "month"), nil},
 		{"invalid last", []Input{window("7w")}, output("replace_partitions", "month"), nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			checkFindings(t, ValidateComponent("io", tc.in, []Output{{Bucket: "raw"}, tc.out}), tc.wants)
+		})
+	}
+}
+
+// The window column and the partition's time column may have different names
+// (the SQL can rename it), which is worth a warning.
+func TestValidateComponentWindowColumn(t *testing.T) {
+	window := func(column string) Input {
+		return Input{Table: "raw." + column, Read: &Read{Mode: ReadModeWindow, Column: column, Last: "7d"}}
+	}
+	day := func(column string) PartitionField { return PartitionField{Column: column, Transform: "day"} }
+	for _, tc := range []struct {
+		name   string
+		in     []Input
+		fields []PartitionField
+		want   []string
+	}{
+		{"same", []Input{window("ts")}, []PartitionField{{Column: "id"}, day("ts")}, nil},
+		{"one of two time fields", []Input{window("ts")}, []PartitionField{day("other"), day("ts")}, nil},
+		{"different", []Input{window("updated_at")}, []PartitionField{{Column: "id"}, day("order_ts")},
+			[]string{"window column updated_at, partition time column order_ts: make sure order_ts is derived from updated_at"}},
+		{"one window of two, repeated", []Input{window("ts"), window("seen"), window("seen")}, []PartitionField{{Column: "id"}, day("ts")},
+			[]string{"window column seen, partition time column ts"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := ValidateComponent("io", tc.in, []Output{{Table: "mart.a", Write: &Write{Mode: WriteModeReplacePartitions}, PartitionBy: tc.fields}})
+			if len(got) != len(tc.want) {
+				t.Fatalf("findings = %+v, want %q", got, tc.want)
+			}
+			for i, f := range got {
+				if f.Severity != "warning" || f.Path != "io.outputs[0].partitionBy[1].column" || !strings.Contains(f.Message, tc.want[i]) {
+					t.Errorf("finding = %+v, want a warning with %q", f, tc.want[i])
+				}
+			}
 		})
 	}
 }

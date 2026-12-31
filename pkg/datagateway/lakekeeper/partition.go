@@ -89,7 +89,9 @@ func LoadOrCreateTable(ctx context.Context, cat catalog.Catalog, ns, tbl string,
 		return nil, "", fmt.Errorf("table %s.%s: %w", ns, tbl, err)
 	}
 	if !created {
-		warning = specDiffers(t, fields)
+		if diff := SpecDiffers(t.Spec(), t.Schema(), fields); diff != "" {
+			warning = diff + "; the table's spec is used (drop the table to change it)"
+		}
 	}
 	return t, warning, nil
 }
@@ -188,12 +190,10 @@ func topLevelField(sc *iceberg.Schema, name string) (iceberg.NestedField, bool) 
 	return iceberg.NestedField{}, false
 }
 
-// specDiffers returns the warning for an existing table whose current spec
-// is not the configured fields as (source column, transform) pairs in order,
+// SpecDiffers compares a table's partition spec with the configured fields as
+// (source column, transform) pairs in order. It returns a message naming both,
 // or "" when they match.
-func specDiffers(t *icebergtable.Table, fields []PartitionField) string {
-	spec := t.Spec()
-	sc := t.Schema()
+func SpecDiffers(spec iceberg.PartitionSpec, sc *iceberg.Schema, fields []PartitionField) string {
 	have := make([]string, 0, spec.NumFields())
 	same := spec.NumFields() == len(fields)
 	i := 0
@@ -213,6 +213,6 @@ func specDiffers(t *icebergtable.Table, fields []PartitionField) string {
 	for i, f := range fields {
 		want[i] = f.String()
 	}
-	return fmt.Sprintf("partitionBy [%s] differ from the existing table's partition spec [%s]; the table's spec is used (drop the table to change it)",
+	return fmt.Sprintf("partitionBy [%s] differs from the existing table's partition spec [%s]",
 		strings.Join(want, ", "), strings.Join(have, ", "))
 }

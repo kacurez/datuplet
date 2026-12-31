@@ -91,8 +91,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Changed
 
 - **Compaction tolerates changes to files it does not rewrite.** It ends
-  `SUPERSEDED` only when an input is gone or a new delete file could apply to
-  one, no longer after every concurrent commit that is not an append.
+  `SUPERSEDED` only when an input is gone, a new delete file could apply to one,
+  or a rollback or snapshot expiry cut off the planned snapshot, no longer
+  after every concurrent commit that is not an append.
 - **BREAKING: Datuplet no longer ships an OpenFGA model; Lakekeeper v0.15.3;
   fresh install required.** `lakekeeper migrate` installs Lakekeeper's own
   model 4.15 (this replaces the 4.13 fork below), with Lakekeeper subchart

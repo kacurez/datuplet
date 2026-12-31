@@ -1,6 +1,7 @@
 package icebergjob
 
 import (
+	"bytes"
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
@@ -78,10 +79,34 @@ func appendDecimal(b []byte, v iceberg.Decimal) []byte {
 	return append(append(strconv.AppendInt(append(b, 'd'), int64(v.Scale), 10), ':'), v.Val.BigInt().String()...)
 }
 
+// deleteFilePathID is the reserved field id of file_path in a position delete file.
+const deleteFilePathID = 2147483546
+
+// singleDataFile returns the path of the one data file a position delete file
+// applies to: its referenced_data_file, or else its equal file_path bounds.
+// It is empty for one that can apply to its whole partition and for an
+// equality delete file. iceberg-go's scan planning uses the same rule and
+// ignores the partition of a delete file that has such a path.
+func singleDataFile(df iceberg.DataFile) string {
+	if df.ContentType() != iceberg.EntryContentPosDeletes {
+		return ""
+	}
+	if ref := df.ReferencedDataFile(); ref != nil && *ref != "" {
+		return *ref
+	}
+	lower, upper := df.LowerBoundValues()[deleteFilePathID], df.UpperBoundValues()[deleteFilePathID]
+	if !bytes.Equal(lower, upper) {
+		return ""
+	}
+	return string(lower)
+}
+
 // filesOfPartitions selects from a table's live files those that
 // REPLACE_PARTITIONS removes: the data files whose partition is in tuples, and
-// the delete files of those partitions or of a removed data file. A delete
-// file of an unpartitioned spec stays: it can apply to any partition.
+// the delete files that apply to them. A delete file of a single data file
+// (singleDataFile) goes when that data file does, whatever partition it is
+// tagged with; any other goes with its partition. One of an unpartitioned
+// spec stays: it can apply to any partition.
 //
 // spec is the table's current spec. A data file of another spec is an error,
 // because its partition cannot be compared.
@@ -117,9 +142,9 @@ func filesOfPartitions(spec iceberg.PartitionSpec, tuples []map[int]any, data, d
 		}
 	}
 	for _, df := range deletes {
-		ref := df.ReferencedDataFile()
-		ok := ref != nil && removed[*ref]
-		if !ok && int(df.SpecID()) == spec.ID() {
+		path := singleDataFile(df)
+		ok := removed[path]
+		if path == "" && int(df.SpecID()) == spec.ID() {
 			if ok, err = inReplaced(df); err != nil {
 				return nil, nil, err
 			}

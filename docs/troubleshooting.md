@@ -297,9 +297,10 @@ kubectl logs -n datuplet <component-pod-name> -c gateway
   The budget is a flush trigger on encoded pages, not a hard bound (without it
   each open file held ~82 MiB: `bucket[8]` peaked at 1 174 MiB against 517 MiB
   unpartitioned).
-- The gateway log shows `partitionBy [...] differ from the existing
+- The gateway log shows `partitionBy [...] differs from the existing
   table's partition spec [...]`. The table already existed with another spec,
-  which is used; drop the table to repartition it.
+  which is used; drop the table to repartition it. A `replace_partitions` output
+  fails with this message instead: declare the table's spec, or drop the table.
 
 ---
 

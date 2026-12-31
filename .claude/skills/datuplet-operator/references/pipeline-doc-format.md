@@ -90,8 +90,8 @@ has no alias (see `docs/pipeline-api.md`).
 - `append` — adds rows. Set it explicitly when runs should accumulate.
 - `replace_partitions` — replaces the partitions the run writes rows to; table
   entries with `partitionBy` only. The component must write **every** row of
-  those partitions. Pair it with a `window` input on the partition column and
-  `day` partitions (`examples/pipelines/incremental-window.yaml`).
+  those partitions. With a `window` input `partitionBy` must have a `day` (or
+  `hour`) field, on the window column (`examples/pipelines/incremental-window.yaml`).
 
 ## Secret references
 

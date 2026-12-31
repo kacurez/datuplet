@@ -4,10 +4,14 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"os"
 	"slices"
 	"strings"
 	"testing"
 
+	"github.com/apache/arrow-go/v18/arrow/array"
+	"github.com/apache/arrow-go/v18/arrow/memory"
+	"github.com/apache/arrow-go/v18/parquet/pqarrow"
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/catalog"
 	icebergtable "github.com/apache/iceberg-go/table"
@@ -77,6 +81,15 @@ func TestFilesOfPartitions(t *testing.T) {
 		}
 		return b.Build()
 	}
+	// bounded is a position delete file without a reference whose file_path
+	// bounds are lower and upper.
+	bounded := func(path string, tuple map[int]any, lower, upper string) iceberg.DataFile {
+		b, err := iceberg.NewDataFileBuilder(spec, iceberg.EntryContentPosDeletes, path, iceberg.ParquetFile, tuple, nil, nil, 1, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b.LowerBoundValues(map[int][]byte{deleteFilePathID: []byte(lower)}).UpperBoundValues(map[int][]byte{deleteFilePathID: []byte(upper)}).Build()
+	}
 	const isData, pos, eq = iceberg.EntryContentData, iceberg.EntryContentPosDeletes, iceberg.EntryContentEqDeletes
 	data := []iceberg.DataFile{
 		file(spec, isData, "a0", tuple("a", int32(0)), ""),
@@ -93,6 +106,10 @@ func TestFilesOfPartitions(t *testing.T) {
 		file(*iceberg.UnpartitionedSpec, pos, "ref-a0", nil, "a0"),
 		file(*iceberg.UnpartitionedSpec, pos, "ref-a1", nil, "a1"),
 		file(older, eq, "older-a", map[int]any{1000: "a"}, ""),
+		file(spec, pos, "a0-ref-a1", tuple("a", int32(0)), "a1"),
+		file(spec, pos, "a1-ref-a0", tuple("a", int32(1)), "a0"),
+		bounded("a0-bound-a1", tuple("a", int32(0)), "a1", "a1"),
+		bounded("a0-bounds", tuple("a", int32(0)), "a0", "a0-2"),
 	}
 	paths := func(files []iceberg.DataFile) string {
 		var out []string
@@ -105,9 +122,9 @@ func TestFilesOfPartitions(t *testing.T) {
 		tuples               []map[int]any
 		wantData, wantDelete string
 	}{
-		{[]map[int]any{tuple("a", int32(0)), tuple("a", int32(0)), tuple("z", int32(0))}, "a0 a0-2", "pos-a0 eq-a0 ref-a0"},
+		{[]map[int]any{tuple("a", int32(0)), tuple("a", int32(0)), tuple("z", int32(0))}, "a0 a0-2", "pos-a0 eq-a0 ref-a0 a1-ref-a0 a0-bounds"},
 		{[]map[int]any{tuple(nil, int32(0))}, "null0", ""},
-		{[]map[int]any{tuple("", int32(0)), tuple("a", int32(1))}, "a1 empty0", "eq-a1 ref-a1"},
+		{[]map[int]any{tuple("", int32(0)), tuple("a", int32(1))}, "a1 empty0", "eq-a1 ref-a1 a0-ref-a1 a0-bound-a1"},
 		{nil, "", ""},
 	} {
 		oldData, oldDeletes, err := filesOfPartitions(spec, tc.tuples, data, deletes)
@@ -255,6 +272,35 @@ func TestReplacePartitionsRejected(t *testing.T) {
 		t.Fatalf("unpartitioned table: err = %v", err)
 	}
 
+	// Partition metadata of a spec that partitions nothing: every file has
+	// the same tuple, so the commit would replace the whole table.
+	void := icebergtable.Identifier{"ns1", "void"}
+	id := iceberg.PartitionDataIDStart
+	voidSpec, err := iceberg.NewPartitionSpecOpts(iceberg.AddPartitionFieldByName("name", "name_void", iceberg.VoidTransform{}, partIceSchema, &id))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.cat.CreateTable(ctx, void, partIceSchema, catalog.WithPartitionSpec(&voidSpec)); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		ident icebergtable.Identifier
+		tuple map[int]any
+	}{{flat, map[int]any{}}, {void, map[int]any{id: nil}}} {
+		part := &PartitionedFiles{SpecID: mustLoad(t, fx.cat, tc.ident).Metadata().DefaultPartitionSpec(), Tuples: []map[int]any{tc.tuple}}
+		seed := writeRows(t, fx, tc.ident, "seed.parquet", []int64{1}, "a")
+		if _, err := CommitTableFiles(ctx, fx.cat, tc.ident, []string{seed}, part, WriteModeAppend, nil, "seed"); err != nil {
+			t.Fatal(err)
+		}
+		next := writeRows(t, fx, tc.ident, "next.parquet", []int64{2}, "b")
+		if _, err := CommitTableFiles(ctx, fx.cat, tc.ident, []string{next}, part, WriteModeReplacePartitions, nil, "next"); err == nil || !strings.Contains(err.Error(), "is unpartitioned") {
+			t.Errorf("%v with partition metadata: err = %v", tc.ident, err)
+		}
+		if got := scanIDs(t, mustLoad(t, fx.cat, tc.ident)); !slices.Equal(got, []int64{1}) {
+			t.Errorf("%v: rows %v, want [1]", tc.ident, got)
+		}
+	}
+
 	ident := partTable(t, fx, "part", true, nil)
 	a := writeRows(t, fx, ident, "name=a/f-0.parquet", []int64{1}, "a")
 	if _, err := CommitTableFiles(ctx, fx.cat, ident, []string{a}, tuples("a"), WriteModeAppend, nil, "k"); err != nil {
@@ -275,5 +321,146 @@ func TestReplacePartitionsRejected(t *testing.T) {
 	}
 	if got := scanIDs(t, mustLoad(t, fx.cat, ident)); !slices.Equal(got, []int64{1}) {
 		t.Fatalf("rows %v, want [1]", got)
+	}
+}
+
+// writePositionDelete commits a v2 position delete file tagged with the
+// partition name=tag that deletes row 0 of the data file target, which only
+// its equal file_path bounds name (iceberg-go writes no referenced_data_file
+// into v2 manifests).
+func writePositionDelete(t *testing.T, fx *commitSharedFixture, ident icebergtable.Identifier, file, tag, target string) {
+	t.Helper()
+	tbl := mustLoad(t, fx.cat, ident)
+	sc, err := icebergtable.SchemaToArrowSchema(iceberg.PositionalDeleteSchema, nil, true, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := array.NewRecordBuilder(memory.NewGoAllocator(), sc)
+	defer b.Release()
+	b.Field(0).(*array.StringBuilder).Append(target)
+	b.Field(1).(*array.Int64Builder).Append(0)
+	rec := b.NewRecordBatch()
+	defer rec.Release()
+	path := strings.TrimRight(tbl.Location(), "/") + "/data/" + file
+	out, err := os.Create(strings.TrimPrefix(path, "file://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, err := pqarrow.NewFileWriter(sc, out, nil, pqarrow.DefaultWriterProps())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Write(rec); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(strings.TrimPrefix(path, "file://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	df, err := iceberg.NewDataFileBuilder(tbl.Spec(), iceberg.EntryContentPosDeletes, path, iceberg.ParquetFile,
+		map[int]any{iceberg.PartitionDataIDStart: tag}, nil, nil, 1, info.Size())
+	if err != nil {
+		t.Fatal(err)
+	}
+	bound := map[int][]byte{deleteFilePathID: []byte(target)}
+	addDelete(t, fx, ident, df.LowerBoundValues(bound).UpperBoundValues(bound).Build())
+}
+
+func addDelete(t *testing.T, fx *commitSharedFixture, ident icebergtable.Identifier, df iceberg.DataFile) {
+	t.Helper()
+	ctx := context.Background()
+	txn := mustLoad(t, fx.cat, ident).NewTransaction()
+	if err := txn.NewRowDelta(nil).AddDeletes(df).Commit(ctx); err != nil {
+		t.Fatalf("RowDelta: %v", err)
+	}
+	if _, err := txn.Commit(ctx); err != nil {
+		t.Fatalf("commit delete file: %v", err)
+	}
+}
+
+// retagDeletionVector deletes the row id with a deletion vector tagged with
+// the partition name=tag: it commits the delete, rolls it back and adds the
+// written vector again under that tuple.
+func retagDeletionVector(t *testing.T, fx *commitSharedFixture, ident icebergtable.Identifier, tag string, id int64) {
+	t.Helper()
+	ctx := context.Background()
+	before := mustLoad(t, fx.cat, ident)
+	_, had, err := currentSnapshotFiles(ctx, before)
+	if err != nil {
+		t.Fatal(err)
+	}
+	positionDelete(t, fx.cat, ident, id)
+	tbl := mustLoad(t, fx.cat, ident)
+	_, deletes, err := currentSnapshotFiles(ctx, tbl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	i := slices.IndexFunc(deletes, func(df iceberg.DataFile) bool {
+		return !slices.ContainsFunc(had, func(h iceberg.DataFile) bool { return h.FilePath() == df.FilePath() })
+	})
+	if i < 0 || deletes[i].ReferencedDataFile() == nil {
+		t.Fatalf("no new deletion vector among %d delete files", len(deletes))
+	}
+	dv := deletes[i]
+	txn := tbl.NewTransaction()
+	if err := txn.RollbackToSnapshot(before.CurrentSnapshot().SnapshotID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := txn.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	b, err := iceberg.NewDataFileBuilder(tbl.Spec(), dv.ContentType(), dv.FilePath(), dv.FileFormat(),
+		map[int]any{iceberg.PartitionDataIDStart: tag}, nil, nil, dv.Count(), dv.FileSizeBytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	addDelete(t, fx, ident, b.ReferencedDataFile(*dv.ReferencedDataFile()).
+		ContentOffset(*dv.ContentOffset()).ContentSizeInBytes(*dv.ContentSizeInBytes()).Build())
+}
+
+// A position delete file that names one data file goes with that file, not
+// with the partition it is tagged with.
+func TestReplacePartitionsKeepsDeletesOfOtherPartitions(t *testing.T) {
+	ctx := context.Background()
+	for version, name := range map[string]string{"2": "bounds", "3": "reference"} {
+		t.Run(name, func(t *testing.T) {
+			fx := newCommitSharedFixture(t, icebergtable.Identifier{"ns1", "base"})
+			ident := partTable(t, fx, "cross", true, iceberg.Properties{
+				icebergtable.PropertyFormatVersion: version,
+				icebergtable.CommitNumRetriesKey:   "0",
+				icebergtable.WriteDeleteModeKey:    icebergtable.WriteModeMergeOnRead,
+			})
+			commit := func(mode WriteMode, key string, paths []string, part *PartitionedFiles) {
+				t.Helper()
+				if _, err := CommitTableFiles(ctx, fx.cat, ident, paths, part, mode, nil, key); err != nil {
+					t.Fatalf("%s: %v", key, err)
+				}
+			}
+			a := writeRows(t, fx, ident, "name=a/0.parquet", []int64{1, 2}, "a")
+			b := writeRows(t, fx, ident, "name=b/0.parquet", []int64{3, 4}, "b")
+			commit(WriteModeAppend, "seed", []string{a, b}, tuples("a", "b"))
+			if version == "3" {
+				retagDeletionVector(t, fx, ident, "a", 3)
+				retagDeletionVector(t, fx, ident, "b", 1)
+			} else {
+				writePositionDelete(t, fx, ident, "tag-a-of-b.parquet", "a", b)
+				writePositionDelete(t, fx, ident, "tag-b-of-a.parquet", "b", a)
+			}
+			if got := scanIDs(t, mustLoad(t, fx.cat, ident)); !slices.Equal(got, []int64{2, 4}) {
+				t.Fatalf("setup: rows %v, want [2 4]", got)
+			}
+
+			commit(WriteModeReplacePartitions, "replace", []string{writeRows(t, fx, ident, "name=a/1.parquet", []int64{1, 5}, "a")}, tuples("a"))
+			tbl := mustLoad(t, fx.cat, ident)
+			if got := scanIDs(t, tbl); !slices.Equal(got, []int64{1, 4, 5}) {
+				t.Errorf("rows %v, want [1 4 5]: row 3 of partition b was deleted", got)
+			}
+			if _, deletes := liveCounts(t, tbl); deletes != 1 {
+				t.Errorf("%d delete files, want only the one of partition b's file", deletes)
+			}
+		})
 	}
 }

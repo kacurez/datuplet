@@ -211,7 +211,8 @@ var assignFirstRowIDs = func(builders []*iceberg.DataFileBuilder, files []iceber
 // empties the table; if it is empty already there is no snapshot, and so no
 // stored commit key.
 //
-// REPLACE_PARTITIONS needs part. Every attempt selects the files to remove
+// REPLACE_PARTITIONS needs part and a table whose current spec has a field
+// that is not void. Every attempt selects the files to remove
 // from the fresh snapshot (filesOfPartitions), so files that a concurrent
 // commit added to a replaced partition go too. Without dataPaths nothing is
 // replaced.
@@ -314,6 +315,11 @@ func CommitTableFiles(
 			}
 		}
 		if mode == WriteModeReplacePartitions {
+			// All files of such a table have the same tuple, so the commit
+			// would replace the whole table.
+			if spec := fresh.Spec(); spec.IsUnpartitioned() {
+				return fmt.Errorf("CommitTableFiles: %s needs a partitioned table; %v is unpartitioned (spec id %d)", mode, ident, spec.ID())
+			}
 			data, deletes, err := currentSnapshotFiles(ctx, fresh)
 			if err != nil {
 				return fmt.Errorf("list current snapshot files: %w", err)

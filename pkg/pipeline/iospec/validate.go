@@ -3,6 +3,7 @@ package iospec
 import (
 	"fmt"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -17,10 +18,17 @@ type Finding struct {
 	Severity string `json:"severity"` // "error" | "warning"
 }
 
-const severityError = "error"
+const (
+	severityError   = "error"
+	severityWarning = "warning"
+)
 
 func errorf(path, format string, args ...any) Finding {
 	return Finding{Path: path, Message: fmt.Sprintf(format, args...), Severity: severityError}
+}
+
+func warningf(path, format string, args ...any) Finding {
+	return Finding{Path: path, Message: fmt.Sprintf(format, args...), Severity: severityWarning}
 }
 
 var (
@@ -144,13 +152,20 @@ func ValidateOutputs(path string, outputs []Output) []Finding {
 //
 // replace_partitions replaces whole partitions, so the window that feeds it
 // must cover every partition it touches: the start of the window is rounded to
-// a day or an hour, and a partition coarser than that can begin before it.
+// a day or an hour, and a partition coarser than that can begin before it. One
+// without a time field (bucket[4](id)) has rows of every age. That the time
+// field is the window column cannot be checked, because the component may
+// rename columns; different names are a warning.
 func ValidateComponent(path string, inputs []Input, outputs []Output) []Finding {
 	unit := "" // the finest one: h if any window is in hours
+	var columns []string
 	for i := range inputs {
 		in := &inputs[i]
 		if in.ReadMode() != ReadModeWindow {
 			continue
+		}
+		if in.Read.Column != "" && !slices.Contains(columns, in.Read.Column) {
+			columns = append(columns, in.Read.Column)
 		}
 		if m := lastRegex.FindStringSubmatch(in.Read.Last); m != nil && unit != "h" {
 			unit = m[2]
@@ -161,19 +176,46 @@ func ValidateComponent(path string, inputs []Input, outputs []Output) []Finding 
 	}
 	windowIn := map[string]string{"d": "days", "h": "hours"}[unit]
 	tooCoarse := map[string]string{"year": "yearly", "month": "monthly"}
+	aligned, needs := []string{"day", "hour"}, "a day or hour"
 	if unit == "h" {
 		tooCoarse["day"] = "daily"
+		aligned, needs = []string{"hour"}, "an hour"
 	}
 	var findings []Finding
 	for i := range outputs {
 		out := &outputs[i]
-		if out.WriteMode() != WriteModeReplacePartitions {
+		// ValidateOutputs reports a replace_partitions output without partitions.
+		if out.WriteMode() != WriteModeReplacePartitions || !out.DeclaresPartitions() {
 			continue
 		}
+		coarse, first := false, -1 // first is the first time field aligned with the window
+		var timeColumns []string
 		for j, f := range out.PartitionBy {
+			if slices.Contains(aligned, f.EffectiveTransform()) {
+				if first < 0 {
+					first = j
+				}
+				timeColumns = append(timeColumns, f.Column)
+			}
 			if partitions, bad := tooCoarse[f.EffectiveTransform()]; bad {
+				coarse = true
 				findings = append(findings, errorf(fmt.Sprintf("%s.outputs[%d].partitionBy[%d].transform", path, i, j),
 					"a window in %s cannot safely replace %s partitions: the first one can begin before the window, and its older rows would be lost", windowIn, partitions))
+			}
+		}
+		switch {
+		case coarse:
+			continue
+		case first < 0:
+			findings = append(findings, errorf(fmt.Sprintf("%s.outputs[%d].partitionBy", path, i),
+				"write.mode replace_partitions with a window in %s needs %s partition field on the window column: a partition must be time-aligned with the window, or its rows older than the window would be lost", windowIn, needs))
+			continue
+		}
+		for _, c := range columns {
+			if !slices.Contains(timeColumns, c) {
+				y := timeColumns[0]
+				findings = append(findings, warningf(fmt.Sprintf("%s.outputs[%d].partitionBy[%d].column", path, i, first),
+					"window column %s, partition time column %s: make sure %s is derived from %s", c, y, y, c))
 			}
 		}
 	}

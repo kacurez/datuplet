@@ -171,9 +171,9 @@ the table's data on every run. Set `write: {mode: append}` to accumulate.
 Iceberg partition spec from the output's `partitionBy`; an existing table
 is always written with its own current spec. Changing `partitionBy` on an
 existing table only logs a warning naming both specs (`replace` replaces files,
-not the table); drop the table to change its partitioning. `replace_partitions`
-replaces the partitions the table has, not the ones declared: with days declared
-over a table partitioned by month, a run replaces whole months.
+not the table); drop the table to change its partitioning. With
+`replace_partitions` the mismatch fails the write, because the commit replaces
+the partitions the table has: with days declared over months, whole months.
 
 **Iceberg v3 is the default for new tables.** The gateway creates every new
 table as format-version 3, and Lakekeeper warehouses default to v3. Existing v2
@@ -543,7 +543,10 @@ named future work in the design spec (§10), not oversights.
   rewriting, or adds a delete file that could apply to one (a delete file of an
   unpartitioned spec always counts), makes the whole run end `SUPERSEDED`: a
   `replace`, or a `replace_partitions` of one partition it compacts. After
-  appends and changes to other partitions the compaction re-stages and commits. The `409 compaction_running` gate covers
+  appends and changes to other partitions the compaction re-stages and commits.
+  A compaction planned before a snapshot expiry or a rollback also ends
+  `SUPERSEDED` when its snapshot is cut off from the current history; the gateway
+  log gives the reason, and the next compaction does the work. The `409 compaction_running` gate covers
   on-demand runs only; a pipeline-stage compactor is not serialised against
   other runs of the same table.
 - **Mixed row lineage.** Compacting files with mixed row lineage drops the

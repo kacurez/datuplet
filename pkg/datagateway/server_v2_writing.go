@@ -105,8 +105,11 @@ func adoptTarget(ws *writerState, target *dglakekeeper.WriterTarget) {
 }
 
 // checkReplacePartitions fails a write.mode replace_partitions output on an
-// unpartitioned table. target is nil while the table does not exist and waits
-// for the first chunk's schema: it will get the declared partitionBy.
+// unpartitioned table, and on one whose spec is not the declared partitionBy:
+// the commit replaces the partitions the table has, so with days declared over
+// months it would replace whole months. target is nil while the table does not
+// exist and waits for the first chunk's schema: it will get the declared
+// partitionBy.
 func checkReplacePartitions(out *iospec.Output, bucket, table string, target *dglakekeeper.WriterTarget) error {
 	if out.WriteMode() != iospec.WriteModeReplacePartitions {
 		return nil
@@ -116,6 +119,12 @@ func checkReplacePartitions(out *iospec.Output, bucket, table string, target *dg
 		partitioned = !target.Spec.IsUnpartitioned()
 	}
 	if partitioned {
+		if target == nil || len(out.PartitionBy) == 0 {
+			return nil
+		}
+		if diff := dglakekeeper.SpecDiffers(target.Spec, target.Schema, partitionFields(out)); diff != "" {
+			return status.Errorf(codes.FailedPrecondition, "table %s.%s: %s, and write.mode replace_partitions would replace the partitions the table has; declare the table's spec, or drop the table to change it", bucket, table, diff)
+		}
 		return nil
 	}
 	return fmt.Errorf("%w: table %s.%s is not partitioned, and write.mode replace_partitions needs a partitioned table; use write.mode replace, or write to a new table with partitionBy", ErrInvalidPartition, bucket, table)
