@@ -3,6 +3,7 @@ package datagateway
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 
 	"github.com/apache/arrow-go/v18/arrow"
@@ -15,11 +16,11 @@ import (
 	"github.com/datuplet/datuplet/pkg/pipeline/iospec"
 )
 
-// ErrInvalidTemporal marks a date, timestamp or timestamptz column the
-// gateway cannot write: a declaration conflicting with the table's column
-// type, or a value that does not convert. The server returns it as gRPC
+// ErrInvalidTemporal marks a column the gateway cannot write: a declaration
+// conflicting with the table's column type, or a date or timestamp value that
+// does not convert. The server returns it as gRPC
 // InvalidArgument (HTTP 400).
-var ErrInvalidTemporal = errors.New("invalid date or timestamp column")
+var ErrInvalidTemporal = errors.New("invalid column type")
 
 func invalidTemporal(format string, args ...any) error {
 	return fmt.Errorf("%w: "+format, append([]any{ErrInvalidTemporal}, args...)...)
@@ -62,6 +63,56 @@ func checkTemporalTarget(declared map[string]schema.DataType, table *iceberg.Sch
 		}
 	}
 	return nil
+}
+
+// promotable lists the declared types a table column of a wider type takes.
+var promotable = map[[2]string]bool{
+	{"int", "long"}:     true,
+	{"float", "double"}: true,
+}
+
+// checkDeclaredTarget rejects a declared output column that the table already
+// has with another type. It runs before any automatic conversion, which would
+// otherwise follow the table's type. Variant columns are exempt: a declared
+// variant is checkVariantTarget's, and a column the table has as variant is
+// written as variant whatever its declaration (spec C3b).
+func checkDeclaredTarget(cols []iospec.Column, table *iceberg.Schema) error {
+	for _, c := range cols {
+		f, ok := tableColumn(table, c.Name)
+		if !ok || c.Type == "variant" || isIcebergVariant(f.Type) {
+			continue
+		}
+		have := f.Type.String()
+		if c.Type == have || promotable[[2]string{c.Type, have}] {
+			continue
+		}
+		return invalidTemporal("column %q is declared %s but the existing table has it as %s", c.Name, c.Type, f.Type)
+	}
+	return nil
+}
+
+// textTemporalColumns returns the columns whose text input must reach
+// toTemporal unconverted, so that only its strict grammar is accepted: those
+// declared by the output entry, typed so by the writer's schema, or having
+// such a type in the existing table.
+func textTemporalColumns(declared map[string]schema.DataType, writer *schema.Schema, table *iceberg.Schema) map[string]schema.DataType {
+	cols := maps.Clone(declared)
+	if writer != nil {
+		for _, c := range writer.Columns() {
+			switch c.Type {
+			case schema.TypeDate, schema.TypeTimestamp, schema.TypeTimestampTz:
+				cols[c.Name] = c.Type
+			}
+		}
+	}
+	if table != nil {
+		for _, f := range table.Fields() {
+			if dt, ok := icebergTemporal(f.Type); ok {
+				cols[f.Name] = dt
+			}
+		}
+	}
+	return cols
 }
 
 // convertibleToTemporal reports whether a column of type from can be written
@@ -140,7 +191,7 @@ func toTemporal(arr arrow.Array, to arrow.DataType, mem memory.Allocator) (arrow
 			case *array.Date32:
 				days = int32(a.Value(i))
 			case *array.Date64:
-				days = int32(a.Value(i).ToTime().Unix() / 86400)
+				days, err = date64Days(int64(a.Value(i)))
 			case array.StringLike:
 				days, err = temporal.Date(a.Value(i))
 			}
@@ -164,6 +215,19 @@ func toTemporal(arr arrow.Array, to arrow.DataType, mem memory.Allocator) (arrow
 		}
 	}
 	return b.NewArray(), nil
+}
+
+// date64Days converts a Date64 value (milliseconds) to the day it falls on.
+func date64Days(ms int64) (int32, error) {
+	const day = 86_400_000
+	d := ms / day
+	if ms%day < 0 {
+		d--
+	}
+	if d < math.MinInt32 || d > math.MaxInt32 {
+		return 0, errors.New("out of range")
+	}
+	return int32(d), nil
 }
 
 // toMicros converts a timestamp value of the given unit to microseconds.

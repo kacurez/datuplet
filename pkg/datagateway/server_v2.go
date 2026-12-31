@@ -150,6 +150,11 @@ type writerState struct {
 	variantCols map[string]bool
 	// temporalCols are the columns declared date, timestamp or timestamptz.
 	temporalCols map[string]schema.DataType
+	// parseCols are the columns text input is parsed as strings for (see
+	// textTemporalColumns); parseSchema is the component's schema with them
+	// so typed, nil when the schema is inferred or the format is not text.
+	parseCols   map[string]schema.DataType
+	parseSchema *schema.Schema
 
 	// Input format for Content-Type validation
 	inputFormat format.DataFormat

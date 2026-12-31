@@ -98,6 +98,9 @@ func main() {
 
 	// Check for errors.
 	for e := range errCh {
+		if sdk.IsUserError(e) {
+			sdk.ExitUserError(fmt.Sprintf("table write failed: %v", e))
+		}
 		sdk.ExitAppError(fmt.Sprintf("table write failed: %v", e))
 	}
 

@@ -19,6 +19,8 @@ import (
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/memory"
+	"github.com/apache/arrow-go/v18/parquet/file"
+	"github.com/apache/arrow-go/v18/parquet/schema"
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/catalog"
 	"github.com/apache/iceberg-go/table"
@@ -327,7 +329,8 @@ func TestIntegrationServerTemporalColumns(t *testing.T) {
 		iospec.Column{Name: "at", Type: "timestamptz"})
 
 	for _, csv := range []string{
-		"id,d,local,at\n0,2026-01-02,2026-01-02T12:00:00,2026-01-02T01:00:00+02:00\n",
+		"id,d,local,at\n0,2026-01-02,2026-01-02T12:00:00,2026-01-02T01:00:00+02:00\n" +
+			"2,2026-01-01,2026-01-01T12:00:00,2026-01-01T23:30:00-02:00\n",
 		"id,d,local,at\n1,2026-01-03,2026-01-03T12:00:00+01:00,2026-01-03T12:00:00\n",
 	} {
 		open, err := srv.OpenWriter(ctx, &pb.OpenWriterRequest{Bucket: ns, Table: tbl, InputFormat: pb.DataFormat_FORMAT_CSV})
@@ -360,7 +363,8 @@ func TestIntegrationServerTemporalColumns(t *testing.T) {
 	if got := strings.Join(types, " "); got != "id:long d:date local:timestamp at:timestamptz" {
 		t.Errorf("schema = %s", got)
 	}
-	if spec := tb.Spec(); spec.NumFields() != 1 || spec.Field(0).Name != "at_day" || spec.Field(0).Transform.String() != "day" {
+	spec := tb.Spec()
+	if spec.NumFields() != 1 || spec.Field(0).Name != "at_day" || spec.Field(0).Transform.String() != "day" {
 		t.Errorf("table spec = %v, want day(at)", spec)
 	}
 
@@ -383,11 +387,45 @@ func TestIntegrationServerTemporalColumns(t *testing.T) {
 	want := map[int64]string{
 		0: "2026-01-02 2026-01-02T12:00:00Z 2026-01-01T23:00:00Z",
 		1: "2026-01-03 2026-01-03T11:00:00Z 2026-01-03T12:00:00Z",
+		2: "2026-01-01 2026-01-01T12:00:00Z 2026-01-02T01:30:00Z",
 	}
 	if fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Errorf("rows = %v, want %v", got, want)
 	}
-	if read := serverReadIDs(t, srv, ns, tbl); read[0] != 1 || read[1] != 1 {
+
+	// Each committed file holds the rows of its UTC day, with microsecond
+	// timestamp annotations.
+	tasks, err := tb.Scan().PlanFiles(ctx)
+	if err != nil {
+		t.Fatalf("PlanFiles: %v", err)
+	}
+	days := map[string][]int64{}
+	for _, task := range tasks {
+		day := task.File.Partition()[spec.Field(0).FieldID].(iceberg.Date)
+		path := filepath.Join(t.TempDir(), "f.parquet")
+		if err := os.WriteFile(path, objectBytes(t, fx, task.File.FilePath()), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		key := day.ToTime().Format(time.DateOnly)
+		days[key] = append(days[key], readIDs(t, path)...)
+
+		f, err := file.OpenParquetFile(path, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sc := f.MetaData().Schema
+		for name, utc := range map[string]bool{"local": false, "at": true} {
+			lt, ok := sc.Column(sc.ColumnIndexByName(name)).LogicalType().(schema.TimestampLogicalType)
+			if !ok || lt.TimeUnit() != schema.TimeUnitMicros || lt.IsAdjustedToUTC() != utc {
+				t.Errorf("column %s: parquet type %s, want microseconds, adjusted to UTC %v", name, sc.Column(sc.ColumnIndexByName(name)).LogicalType(), utc)
+			}
+		}
+		f.Close()
+	}
+	if got, want := fmt.Sprint(days), "map[2026-01-01:[0] 2026-01-02:[2] 2026-01-03:[1]]"; got != want {
+		t.Errorf("rows by partition day = %s, want %s", got, want)
+	}
+	if read := serverReadIDs(t, srv, ns, tbl); read[0] != 1 || read[1] != 1 || read[2] != 1 {
 		t.Errorf("gateway read = %v", read)
 	}
 }

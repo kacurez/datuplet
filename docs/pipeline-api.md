@@ -196,14 +196,20 @@ SDK as `sdk.OutputTableRef.Columns`); `type` is one of `int`, `long`,
 | `variant` | Iceberg v3 VARIANT | the gateway stores the column as VARIANT (the table is created as format v3). The component is told the column is `string` and sends JSON text, which the gateway parses; invalid JSON fails the write naming the row and column. Scalar caveat for components told `string`: see [Raw JSON into VARIANT](#raw-json-into-variant) |
 
 **Date and timestamp parsing.** Text for these columns is strict: `date` is
-`YYYY-MM-DD`; `timestamp` and `timestamptz` are RFC 3339 (`2026-01-02T12:00:00`,
-with optional fraction, `Z` or `±hh:mm`). A value without a zone is taken as
-UTC; a value with an offset is converted to UTC, and `timestamp` then drops
+`YYYY-MM-DD`; `timestamp` and `timestamptz` are
+`YYYY-MM-DDTHH:MM:SS[.fraction][Z|±HH:MM]`: RFC 3339 with an uppercase `T` and
+`Z` only (no space separator), offset hours `00`–`23` and minutes `00`–`59`,
+and at most 9 fraction digits, truncated to microseconds. A value without a
+zone is taken as UTC; a value with an offset is converted to UTC, and `timestamp` then drops
 the zone. Null stays null. Numbers (epoch seconds) are not accepted, and any
 other value fails the run naming the column, row and value. Arrow or Parquet
-dates and timestamps in another unit are converted to the declared type. A
-declared type that differs from the existing table's column type fails the
-write. An undeclared DuckDB `DATE`, `TIMESTAMP` or `TIMESTAMPTZ` column from
+dates and timestamps in another unit are converted to the declared type. The
+same strictness applies to text written into a column that the writer's schema
+or the existing table types as date or timestamp.
+
+A declared column type, of any kind, that differs from the existing table's
+column type fails the write. Exceptions: `int` into a `long` column, `float`
+into a `double` column, and a column the table has as `variant`. An undeclared DuckDB `DATE`, `TIMESTAMP` or `TIMESTAMPTZ` column from
 `sql-transform` creates `date`, `timestamp` or `timestamptz`.
 
 A partition source column that is declared here must have a type its transform

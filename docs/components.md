@@ -234,7 +234,7 @@ declared mapping: `fields` selects/renames from the source record first, and
 the mapping then types the resulting (already-renamed) columns by name.
 
 `date`, `timestamp` and `timestamptz` columns take JSON **strings only**
-(`YYYY-MM-DD`; RFC 3339 with or without `Z`/offset); null stays null. A value
+(`YYYY-MM-DD`; `YYYY-MM-DDTHH:MM:SS[.fraction]` with or without `Z`/`±HH:MM`); null stays null. A value
 with an offset is converted to UTC (a `timestamp` column then drops the zone),
 and one without a zone is taken as UTC. Epoch numbers and unparseable strings
 fail the run as a user error naming the column, row index and value. Rules:

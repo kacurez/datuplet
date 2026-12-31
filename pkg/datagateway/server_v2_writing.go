@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/apache/arrow-go/v18/arrow"
+	"github.com/apache/iceberg-go"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
@@ -186,7 +187,12 @@ func (s *ServerV2) openWriter(ctx context.Context, req *pb.OpenWriterRequest) (*
 		return nil, fmt.Errorf("no storage backend configured (need lakekeeper resolver or local data dir)")
 	}
 
+	var tableSchema *iceberg.Schema
 	if target != nil {
+		tableSchema = target.Schema
+		if err := checkDeclaredTarget(out.Columns, target.Schema); err != nil {
+			return nil, err
+		}
 		// Writer resolution fails before any upload on a variant column the
 		// table cannot take (spec C2, C3b).
 		if sch != nil {
@@ -195,15 +201,20 @@ func (s *ServerV2) openWriter(ctx context.Context, req *pb.OpenWriterRequest) (*
 			}
 		} else if err := checkVariantTarget(sortedNames(variantCols), target.Schema, target.FormatVersion); err != nil {
 			return nil, err
-		} else if err := checkTemporalTarget(temporalCols, target.Schema); err != nil {
-			return nil, err
 		}
 		addTableVariantColumns(variantCols, target.Schema)
 	}
 	// Text formats parse declared variant columns as variant, so JSON keeps
 	// its JSON-native values (spec C4).
+	// Date and timestamp columns are parsed as strings and converted by the
+	// gateway's strict parser; sch keeps their types for the destination.
+	parseCols := textTemporalColumns(temporalCols, sch, tableSchema)
+	var parseSchema *schema.Schema
 	if sch != nil && isTextFormat(inputFormat) {
 		if sch, _, err = overlayColumns(sch, variantCols, nil); err != nil {
+			return nil, fmt.Errorf("invalid schema: %w", err)
+		}
+		if parseSchema, _, err = overlayColumns(sch, variantCols, parseCols); err != nil {
 			return nil, fmt.Errorf("invalid schema: %w", err)
 		}
 	}
@@ -225,6 +236,8 @@ func (s *ServerV2) openWriter(ctx context.Context, req *pb.OpenWriterRequest) (*
 		schemaInferred: sch == nil,
 		variantCols:    variantCols,
 		temporalCols:   temporalCols,
+		parseCols:      parseCols,
+		parseSchema:    parseSchema,
 	}
 	ws := s.writers[writerID]
 	if target != nil {

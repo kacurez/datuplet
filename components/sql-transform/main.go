@@ -51,7 +51,7 @@ func main() {
 	if err := run(ctx); err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 		var ue *userErr
-		if errors.As(err, &ue) {
+		if errors.As(err, &ue) || sdk.IsUserError(err) {
 			sdk.ExitUserError(err.Error())
 		}
 		sdk.ExitAppError(err.Error())

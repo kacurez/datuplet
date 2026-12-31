@@ -122,16 +122,25 @@ func (s *ServerV2) processWriteChunk(ctx context.Context, ws *writerState, data 
 	return s.processParsedRecord(ctx, ws, record, inferredSchema)
 }
 
+// inputSchema is the schema ws's next chunk is parsed with, nil to infer it.
+func inputSchema(ws *writerState) *schema.Schema {
+	if ws.parseSchema != nil {
+		return ws.parseSchema
+	}
+	return ws.schema
+}
+
 // parseChunk parses data with ws's input schema. A first chunk of a text
-// format whose inferred schema lacks a declared variant column is parsed
-// again with it, so JSON keeps its JSON-native values (spec C4).
+// format whose inferred schema does not type a variant, date or timestamp
+// column as the writer needs it is parsed again with it, so JSON keeps its
+// JSON-native values (spec C4) and dates are parsed strictly.
 func parseChunk(ws *writerState, data []byte) (arrow.Record, *schema.Schema, error) {
-	in := ws.schema
+	in := inputSchema(ws)
 	record, inferred, err := ws.adapter.Parse(data, in)
 	if err != nil || in != nil || inferred == nil || !isTextFormat(ws.inputFormat) {
 		return record, inferred, err
 	}
-	over, changed, err := overlayColumns(inferred, ws.variantCols, ws.temporalCols)
+	over, changed, err := overlayColumns(inferred, ws.variantCols, ws.parseCols)
 	if err != nil || !changed {
 		if err != nil {
 			record.Release()
@@ -149,7 +158,7 @@ func parseChunk(ws *writerState, data []byte) (arrow.Record, *schema.Schema, err
 // gateway's #1 ingest allocation site (run 40556560 profile).
 func (s *ServerV2) processWriteChunkReader(ctx context.Context, ws *writerState, r io.Reader, sa format.StreamingAdapter) (*pb.WriteChunkResponse, error) {
 	Debugf("processWriteChunkReader: writer=%s format=%s mode=streaming", ws.writerID, ws.inputFormat)
-	if ws.schema == nil && len(ws.variantCols)+len(ws.temporalCols) > 0 && isTextFormat(ws.inputFormat) {
+	if ws.schema == nil && len(ws.variantCols)+len(ws.parseCols) > 0 && isTextFormat(ws.inputFormat) {
 		// The schema-less first chunk may be parsed twice (parseChunk).
 		data, err := io.ReadAll(r)
 		if err != nil {
@@ -158,7 +167,7 @@ func (s *ServerV2) processWriteChunkReader(ctx context.Context, ws *writerState,
 		return s.processWriteChunk(ctx, ws, data)
 	}
 
-	record, inferredSchema, err := sa.ParseReader(r, ws.schema)
+	record, inferredSchema, err := sa.ParseReader(r, inputSchema(ws))
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse input: %w", err)
 	}
@@ -273,6 +282,9 @@ func (s *ServerV2) ensureTableWriter(ctx context.Context, ws *writerState, infer
 			return nil, nil, nil, fmt.Errorf("lakekeeper deferred create %s.%s: %w", ws.bucket, ws.table, lkErr)
 		}
 		adoptTarget(ws, target)
+		if err := checkDeclaredTarget(ws.output.Columns, ws.tableSchema); err != nil {
+			return nil, nil, nil, err
+		}
 		if dest, err = destinationSchema(inSchema, ws.variantCols, ws.temporalCols, ws.tableSchema, ws.formatVersion); err != nil {
 			return nil, nil, nil, err
 		}

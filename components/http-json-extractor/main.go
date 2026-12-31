@@ -176,7 +176,7 @@ func main() {
 	if compCfg.Pagination != nil && compCfg.Pagination.Type != "" {
 		if err := runPaginatedExtraction(ctx, client, &compCfg, outputTable); err != nil {
 			var we *dgarrow.WriteError
-			if errors.As(err, &we) {
+			if errors.As(err, &we) && !sdk.IsUserError(err) {
 				sdk.ExitAppError(fmt.Sprintf("paginated extraction failed: %v", err))
 			}
 			sdk.ExitUserError(fmt.Sprintf("paginated extraction failed: %v", err))
@@ -220,7 +220,7 @@ func main() {
 	if err != nil {
 		finishQuietly(sink)
 		var we *dgarrow.WriteError
-		if errors.As(err, &we) {
+		if errors.As(err, &we) && !sdk.IsUserError(err) {
 			sdk.ExitAppError(err.Error())
 		}
 		// Everything else, including a *dgarrow.TypeViolationError bubbled up
@@ -238,7 +238,7 @@ func main() {
 		// it must NOT fall through to ExitAppError unconditionally. Same
 		// WriteError-first classification as the decode-path above.
 		var we *dgarrow.WriteError
-		if errors.As(err, &we) {
+		if errors.As(err, &we) && !sdk.IsUserError(err) {
 			sdk.ExitAppError(err.Error())
 		}
 		sdk.ExitUserError(fmt.Sprintf("output table %q: %v", outputTable, err))

@@ -706,6 +706,10 @@ func TestDeclaredTemporalColumns(t *testing.T) {
 		{"timestamp", "2026-01-02T12:00:00+01:00", true},
 		{"timestamptz", "2026-01-02T12:00:00", true},
 		{"timestamptz", json.Number("1767355200"), false},
+		{"timestamptz", "2026-01-02T12:00:00+24:00", false},
+		{"timestamptz", "2026-01-02T12:00:00+01:60", false},
+		{"timestamp", "2026-01-02T1:00:00Z", false},
+		{"timestamp", "2026-01-02 12:00:00", false},
 		{"timestamptz", nil, true},
 	} {
 		dt, err := ArrowTypeFor(tc.typ)
