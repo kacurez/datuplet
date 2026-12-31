@@ -69,12 +69,3 @@ const (
 	DefaultChunkSize      = 32 * 1024 * 1024  // 32MB - component chunk size
 	DefaultTargetFileSize = 128 * 1024 * 1024 // 128MB - Parquet file rotation
 )
-
-// Bounds of the gateway settings that shape Parquet row groups. The CRD has
-// the same.
-const (
-	MinBufferSize   = 1 << 20
-	MaxBufferSize   = 1 << 30
-	MinRowGroupSize = 1024
-	MaxRowGroupSize = 1 << 20
-)

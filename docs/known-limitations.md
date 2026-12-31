@@ -171,7 +171,7 @@ the table's data on every run. Set `write: {mode: append}` to accumulate.
 Its commit changes the table and replaces the files in one step. Under `append`
 and `replace_partitions` a `partitionBy` or `clusterBy` that differs from the
 table's fails the write with an error naming both. A removed `clusterBy` leaves
-the table's sort order, and the gateway keeps sorting by it. An output without `partitionBy` takes the
+the table's sort order, and the gateway keeps sorting by it if `clusterBy` could declare it (otherwise it writes unsorted files). An output without `partitionBy` takes the
 table's, so removing `partitionBy` does not unpartition a table; drop it, or
 declare only a `void` field. A format version 1 table keeps its old fields, so
 `replace` refuses to change it too.

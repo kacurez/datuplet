@@ -23,7 +23,7 @@ import (
 type catalogResolver struct{ cat *hadoop.Catalog }
 
 func (r *catalogResolver) LoadOrCreateForWrite(ctx context.Context, ns, tbl string, sp dglakekeeper.SchemaProvider, layout dglakekeeper.Layout) (*dglakekeeper.WriterTarget, error) {
-	t, diff, err := dglakekeeper.LoadOrCreateTable(ctx, r.cat, ns, tbl, sp, layout)
+	t, plan, err := dglakekeeper.LoadOrCreateTable(ctx, r.cat, ns, tbl, sp, layout)
 	if err != nil {
 		return nil, err
 	}
@@ -31,7 +31,7 @@ func (r *catalogResolver) LoadOrCreateForWrite(ctx context.Context, ns, tbl stri
 	return &dglakekeeper.WriterTarget{
 		ClusterBy: clusterBy, SortOrderID: orderID,
 		BasePath: strings.TrimRight(t.Location(), "/") + "/data/", Spec: t.Spec(), Schema: t.Schema(),
-		FormatVersion: t.Metadata().Version(), Diff: diff,
+		FormatVersion: t.Metadata().Version(), Plan: plan,
 	}, nil
 }
 

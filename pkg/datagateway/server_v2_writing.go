@@ -104,7 +104,7 @@ func adoptTarget(ws *writerState, target *dglakekeeper.WriterTarget) {
 	ws.partSpec = &spec
 	ws.tableSchema = target.Schema
 	ws.formatVersion = target.FormatVersion
-	ws.layout = target.Diff.Change
+	ws.layout = target.Plan.Layout
 	ws.clusterBy, ws.sortOrderID = target.ClusterBy, target.SortOrderID
 }
 
@@ -126,8 +126,8 @@ func checkLayout(out *iospec.Output, bucket, table string, target *dglakekeeper.
 			return fmt.Errorf("%w: table %s.%s is not partitioned, and write.mode replace_partitions needs a partitioned table; use write.mode replace, or write to a new table with partitionBy", ErrInvalidPartition, bucket, table)
 		}
 	}
-	if target != nil && target.Diff.Mismatch != "" {
-		return status.Errorf(codes.FailedPrecondition, "table %s.%s: %s; write.mode %s cannot change a table's layout: declare the one it has, or change it with write.mode replace", bucket, table, target.Diff.Mismatch, mode)
+	if target != nil && target.Plan.Mismatch != "" {
+		return status.Errorf(codes.FailedPrecondition, "table %s.%s: %s; write.mode %s cannot change a table's layout: declare the one it has, or change it with write.mode replace", bucket, table, target.Plan.Mismatch, mode)
 	}
 	return nil
 }

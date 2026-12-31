@@ -319,6 +319,7 @@ func TestValidateClusterBy(t *testing.T) {
 	}{
 		{"with partitionBy", Output{Table: "raw.a", PartitionBy: []PartitionField{{Column: "id"}}, ClusterBy: []string{"id", "undeclared"}, Columns: cols}, nil},
 		{"empty column", Output{Table: "raw.a", ClusterBy: []string{"a", ""}}, []want{{"[0].clusterBy[1]", "column is required"}}},
+		{"nested column", Output{Table: "raw.a", ClusterBy: []string{"a.b"}}, []want{{"[0].clusterBy[0]", `cluster column "a.b" must be a top-level column, without dots`}}},
 		{"repeated column", Output{Table: "raw.a", ClusterBy: []string{"a", "b", "a"}}, []want{{"[0].clusterBy[2]", `duplicate cluster column "a"`}}},
 		{"variant", Output{Table: "raw.a", ClusterBy: []string{"v"}, Columns: cols}, []want{{"[0].clusterBy[0]", `cannot cluster by column "v" of type variant`}}},
 		{"bucket entry", Output{Bucket: "raw", ClusterBy: []string{"a"}}, []want{{"[0].clusterBy", "clusterBy belongs to table entries"}}},

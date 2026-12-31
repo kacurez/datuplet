@@ -7,6 +7,8 @@ import (
 
 	"github.com/apache/iceberg-go"
 	icebergtable "github.com/apache/iceberg-go/table"
+
+	"github.com/datuplet/datuplet/pkg/icebergjob"
 )
 
 // ErrInvalidClustering marks a clusterBy the gateway cannot write; the server
@@ -49,7 +51,8 @@ func sortable(t iceberg.Type) bool {
 
 // ClusterColumns returns the clusterBy columns that give t its sort order and
 // the id of that order. A table without an order, or with one that clusterBy
-// cannot declare (another engine's), has none.
+// cannot declare (another engine's), has none: its files are written unsorted
+// and claim no order.
 func ClusterColumns(t *icebergtable.Table) (columns []string, orderID int) {
 	order := t.SortOrder()
 	for _, f := range order.Fields() {
@@ -68,13 +71,19 @@ func ClusterColumns(t *icebergtable.Table) (columns []string, orderID int) {
 }
 
 // orderDiffers names the declared cluster columns and t's sort order, or
-// returns "" when they are the same.
-func orderDiffers(t *icebergtable.Table, columns []string) string {
-	order := t.SortOrder()
-	want, have := make([]string, len(columns)), make([]string, 0, order.Len())
-	for i, c := range columns {
-		want[i] = c + " asc nulls-first"
+// returns "" when they are the same: by column id, transform, direction and null
+// order. A column the gateway cannot sort by is an error, also when t's order
+// has it.
+func orderDiffers(t *icebergtable.Table, columns []string) (string, error) {
+	declared, err := BuildSortOrder(columns, t.Schema())
+	if err != nil {
+		return "", err
 	}
+	order := t.SortOrder()
+	if icebergjob.SameOrder(declared, order) {
+		return "", nil
+	}
+	have := make([]string, 0, order.Len())
 	for _, f := range order.Fields() {
 		name, _ := t.Schema().FindColumnName(f.SourceID())
 		if _, identity := f.Transform.(iceberg.IdentityTransform); !identity {
@@ -82,9 +91,5 @@ func orderDiffers(t *icebergtable.Table, columns []string) string {
 		}
 		have = append(have, fmt.Sprintf("%s %s %s", name, f.Direction, f.NullOrder))
 	}
-	w, h := strings.Join(want, ", "), strings.Join(have, ", ")
-	if w == h {
-		return ""
-	}
-	return fmt.Sprintf("clusterBy [%s] differs from the existing table's sort order [%s]", strings.Join(columns, ", "), h)
+	return fmt.Sprintf("clusterBy [%s] differs from the existing table's sort order [%s]", strings.Join(columns, ", "), strings.Join(have, ", ")), nil
 }

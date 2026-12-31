@@ -3,6 +3,7 @@
 package icebergjob
 
 import (
+	"context"
 	"testing"
 
 	"github.com/apache/iceberg-go"
@@ -52,5 +53,35 @@ func TestIntegrationLayoutChange(t *testing.T) {
 			e := newCmpEnv(t, "layout_"+name, false, iceberg.Properties{icebergtable.PropertyFormatVersion: "3"})
 			check(t, e.cat, e.ident, e.writeFile)
 		})
+	}
+}
+
+// Lakekeeper refuses a commit when only the table's default spec or sort order
+// changed since the attempt read it, and the next attempt restores the declared
+// layout.
+func TestIntegrationLayoutRequirements(t *testing.T) {
+	e := newCmpEnv(t, "layout_requirements", false, iceberg.Properties{icebergtable.PropertyFormatVersion: "3"})
+	ours := &Layout{PartitionSpec: iceberg.NewPartitionSpec(layoutByName), DeclaresSpec: true, SortOrder: sortedBy(t, 1), DeclaresOrder: true}
+	evolve(t, e.cat, e.ident, ours)
+	for name, theirs := range map[string]*Layout{
+		"spec":  {PartitionSpec: iceberg.NewPartitionSpec(layoutByTens), DeclaresSpec: true},
+		"order": {SortOrder: sortedBy(t, 2), DeclaresOrder: true},
+	} {
+		tbl := mustLoad(t, e.cat, e.ident)
+		spec := tbl.Spec()
+		part := &PartitionedFiles{Tuples: []map[int]any{{spec.Field(0).FieldID: "a"}}, SortOrderIDs: []int{tbl.SortOrder().OrderID()},
+			Layout: &Layout{PartitionSpec: spec, SortOrder: tbl.SortOrder(), DeclaresSpec: true, DeclaresOrder: true}}
+		cat := &hookCatalog{Catalog: e.cat, commit: func(n int, next func() (icebergtable.Metadata, string, error)) (icebergtable.Metadata, string, error) {
+			if n == 1 {
+				evolve(t, e.cat, e.ident, theirs)
+			}
+			return next()
+		}}
+		if _, err := CommitTableFiles(context.Background(), cat, e.ident, []string{e.writeFile(name+".parquet", []int64{1}, "a")}, part, WriteModeFullLoad, nil, name); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if err := ours.check(mustLoad(t, e.cat, e.ident)); err != nil || cat.commits != 2 {
+			t.Errorf("%s: %v after %d commits, want the declared layout after 2", name, err, cat.commits)
+		}
 	}
 }

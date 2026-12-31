@@ -204,11 +204,11 @@ func TestDeclaredPartitionByMustMatchTable(t *testing.T) {
 					want = tc.table
 				}
 				ws := s.writers[w.WriterId]
-				if diff := dglakekeeper.SpecDiffers(*ws.partSpec, ws.tableSchema, partitionFields(&iospec.Output{PartitionBy: want})); diff != "" {
-					t.Fatalf("writer spec: %s", diff)
+				if diff, err := dglakekeeper.SpecDiffers(*ws.partSpec, ws.tableSchema, partitionFields(&iospec.Output{PartitionBy: want})); diff != "" || err != nil {
+					t.Fatalf("writer spec: %s, %v", diff, err)
 				}
-				if (ws.layout != nil) != (tc.want != "") {
-					t.Fatalf("layout change = %+v", ws.layout)
+				if ws.layout == nil || ws.layout.DeclaresSpec != (tc.declared != nil) || ws.layout.DeclaresOrder || !ws.layout.PartitionSpec.Equals(*ws.partSpec) {
+					t.Fatalf("layout = %+v", ws.layout)
 				}
 			})
 		}
@@ -218,15 +218,14 @@ func TestDeclaredPartitionByMustMatchTable(t *testing.T) {
 		for _, tc := range []struct {
 			mode, table, declared string // comma-separated columns
 			want                  string // error, or the columns the writer sorts by
-			changes               bool
 		}{
 			{mode: "append", table: "id", declared: "id", want: "id"},
 			{mode: "append", table: "id", want: "id"},
 			{mode: "append", table: "", want: ""},
 			{mode: "append", table: "", declared: "id", want: "clusterBy [id] differs from the existing table's sort order []"},
 			{mode: "append", table: "id,ts", declared: "ts,id", want: "clusterBy [ts, id] differs from the existing table's sort order [id asc nulls-first, ts asc nulls-first]"},
-			{mode: "replace", table: "id", declared: "ts,id", want: "ts,id", changes: true},
-			{mode: "replace", table: "", declared: "id", want: "id", changes: true},
+			{mode: "replace", table: "id", declared: "ts,id", want: "ts,id"},
+			{mode: "replace", table: "", declared: "id", want: "id"},
 			{mode: "replace", table: "id", want: "id"},
 			{mode: "replace", table: "", declared: "nope", want: `column "nope" is not in the table schema`},
 		} {
@@ -264,8 +263,8 @@ func TestDeclaredPartitionByMustMatchTable(t *testing.T) {
 					return
 				}
 				ws := s.writers[w.WriterId]
-				if got := strings.Join(ws.clusterBy, ","); got != tc.want || (ws.sortOrderID != 0) != (tc.want != "") || (ws.layout != nil) != tc.changes {
-					t.Fatalf("clusterBy %q, order %d, change %v; want %q", got, ws.sortOrderID, ws.layout, tc.want)
+				if got := strings.Join(ws.clusterBy, ","); got != tc.want || (ws.sortOrderID != 0) != (tc.want != "") || ws.layout.DeclaresOrder != (tc.declared != "") {
+					t.Fatalf("clusterBy %q, order %d, layout %+v; want %q", got, ws.sortOrderID, ws.layout, tc.want)
 				}
 			})
 		}

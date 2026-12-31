@@ -3,7 +3,7 @@ package validate
 import (
 	"fmt"
 
-	"github.com/datuplet/datuplet/pkg/pipeline/config"
+	"github.com/datuplet/datuplet/pkg/pipeline/iospec"
 
 	datupletv1 "github.com/datuplet/datuplet/pkg/k8s/api/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -84,19 +84,11 @@ func checkGatewayBounds(p *datupletv1.Pipeline, pol *Policy) []Finding {
 }
 
 // checkRowGroupSettings reports gateway.bufferSize and gateway.rowGroupSize
-// outside their fixed bounds. Zero is unset.
+// outside their fixed bounds.
 func checkRowGroupSettings(p *datupletv1.Pipeline) []Finding {
 	var findings []Finding
-	check := func(name string, value, lowest, highest int64) {
-		if value != 0 && (value < lowest || value > highest) {
-			findings = append(findings, Finding{
-				Path:     "gateway." + name,
-				Message:  fmt.Sprintf("gateway.%s=%d is not in %d-%d", name, value, lowest, highest),
-				Severity: severityError,
-			})
-		}
+	for _, f := range iospec.ValidateRowGroupSettings("gateway.bufferSize", p.Spec.Gateway.BufferSize, "gateway.rowGroupSize", p.Spec.Gateway.RowGroupSize) {
+		findings = append(findings, Finding(f))
 	}
-	check("bufferSize", p.Spec.Gateway.BufferSize, config.MinBufferSize, config.MaxBufferSize)
-	check("rowGroupSize", p.Spec.Gateway.RowGroupSize, config.MinRowGroupSize, config.MaxRowGroupSize)
 	return findings
 }

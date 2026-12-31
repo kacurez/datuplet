@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"time"
 
 	"github.com/datuplet/datuplet/pkg/pipeline/iospec"
@@ -69,7 +70,8 @@ func LoadGatewayConfigFile(path string) (*GatewayConfig, error) {
 			return nil, fmt.Errorf("failed to parse config file: %w", err)
 		}
 		var errs []error
-		for _, f := range append(iospec.ValidateInputs("inputs", cfg.Inputs), iospec.ValidateOutputs("outputs", cfg.Outputs)...) {
+		for _, f := range slices.Concat(iospec.ValidateInputs("inputs", cfg.Inputs), iospec.ValidateOutputs("outputs", cfg.Outputs),
+			iospec.ValidateRowGroupSettings("gateway.buffer_size", cfg.Gateway.BufferSize, "gateway.row_group_size", cfg.Gateway.RowGroupSize)) {
 			errs = append(errs, fmt.Errorf("%s: %s", f.Path, f.Message))
 		}
 		if len(errs) > 0 {

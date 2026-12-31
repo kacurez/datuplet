@@ -127,7 +127,7 @@ func TestIntegrationClusterBy(t *testing.T) {
 		t.Fatal(err)
 	}
 	var paths []string
-	part := &icebergjob.PartitionedFiles{SpecID: target.Spec.ID(), Layout: target.Diff.Change}
+	part := &icebergjob.PartitionedFiles{SpecID: target.Spec.ID(), Layout: target.Plan.Layout}
 	for _, f := range files {
 		paths = append(paths, f.Path)
 		part.Tuples = append(part.Tuples, f.Partition)

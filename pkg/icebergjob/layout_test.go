@@ -29,7 +29,7 @@ type layoutRows struct {
 func layoutJob(t *testing.T, cat catalog.Catalog, ident icebergtable.Identifier, write func(file string, ids []int64, name string) string,
 	key string, fields []iceberg.PartitionField, files ...layoutRows) ([]string, *PartitionedFiles) {
 	t.Helper()
-	layout := &Layout{PartitionSpec: iceberg.NewPartitionSpec(fields...)}
+	layout := &Layout{PartitionSpec: iceberg.NewPartitionSpec(fields...), DeclaresSpec: true}
 	_, staged, err := layout.Stage(mustLoad(t, cat, ident))
 	if err != nil {
 		t.Fatalf("%s: Stage: %v", key, err)
@@ -134,14 +134,9 @@ func checkLayoutChange(t *testing.T, cat catalog.Catalog, ident icebergtable.Ide
 			checkLineage(t, tbl, next, int64(len(ids)), next+int64(len(ids)))
 		}
 		for id, want := range history {
-			at, err := tbl.Scan(icebergtable.WithSnapshotID(id)).ToArrowTable(ctx)
-			if err != nil {
-				t.Fatalf("%s: read old snapshot: %v", step.name, err)
+			if got := scanIDs(t, tbl, icebergtable.WithSnapshotID(id)); !slices.Equal(got, want) {
+				t.Fatalf("%s: old snapshot %d has rows %v, want %v", step.name, id, got, want)
 			}
-			if at.NumRows() != int64(len(want)) {
-				t.Fatalf("%s: old snapshot has %d rows, want %v", step.name, at.NumRows(), want)
-			}
-			at.Release()
 		}
 		history[tbl.CurrentSnapshot().SnapshotID] = ids
 	}
@@ -155,24 +150,28 @@ func checkLayoutChange(t *testing.T, cat catalog.Catalog, ident icebergtable.Ide
 	checkLayout(t, mustLoad(t, cat, ident), "append", fields{layoutByTens}, []int64{31, 32, 41})
 }
 
+// sortedBy is the order clusterBy gives one column.
+func sortedBy(t *testing.T, column int) icebergtable.SortOrder {
+	t.Helper()
+	order, err := icebergtable.NewSortOrder(1, []icebergtable.SortField{{SourceIDs: []int{column}, Transform: iceberg.IdentityTransform{},
+		Direction: icebergtable.SortASC, NullOrder: icebergtable.NullsFirst}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return order
+}
+
 // checkSortOrderChange changes the sort order of ident, an unpartitioned v3
 // table, with and without the partitioning, against a commit that adds another
 // sort order first.
 func checkSortOrderChange(t *testing.T, cat catalog.Catalog, ident icebergtable.Identifier, write func(file string, ids []int64, name string) string) {
 	t.Helper()
 	ctx := context.Background()
-	by := func(column int) *icebergtable.SortOrder {
-		order, err := icebergtable.NewSortOrder(1, []icebergtable.SortField{{SourceIDs: []int{column}, Transform: iceberg.IdentityTransform{},
-			Direction: icebergtable.SortASC, NullOrder: icebergtable.NullsFirst}})
-		if err != nil {
-			t.Fatal(err)
-		}
-		return &order
-	}
-	replace := func(cat catalog.Catalog, key string, order *icebergtable.SortOrder, fields []iceberg.PartitionField, files ...layoutRows) {
+	by := func(column int) icebergtable.SortOrder { return sortedBy(t, column) }
+	replace := func(cat catalog.Catalog, key string, order icebergtable.SortOrder, fields []iceberg.PartitionField, files ...layoutRows) {
 		t.Helper()
 		paths, part := layoutJob(t, cat, ident, write, key, fields, files...)
-		part.Layout.SortOrder = order
+		part.Layout.SortOrder, part.Layout.DeclaresOrder = order, true
 		_, staged, err := part.Layout.Stage(mustLoad(t, cat, ident))
 		if err != nil {
 			t.Fatal(err)
@@ -312,12 +311,161 @@ func TestLayoutChangeRefused(t *testing.T) {
 	write := func(file string, ids []int64, name string) string { return writeRows(t, fx, ident, file, ids, name) }
 	paths, part := layoutJob(t, fx.cat, ident, write, "k", []iceberg.PartitionField{layoutByName}, layoutRows{"a", []int64{1}})
 	for _, mode := range []WriteMode{WriteModeAppend, WriteModeReplacePartitions} {
-		if _, err := CommitTableFiles(context.Background(), fx.cat, ident, paths, part, mode, nil, "k"); err == nil || !strings.Contains(err.Error(), "only FULL_LOAD changes a table's layout") {
+		if _, err := CommitTableFiles(context.Background(), fx.cat, ident, paths, part, mode, nil, "k"); err == nil || !strings.Contains(err.Error(), "partition spec changed during the run") {
 			t.Errorf("%s: err = %v", mode, err)
 		}
 	}
-	missing := &Layout{PartitionSpec: iceberg.NewPartitionSpec(iceberg.PartitionField{SourceIDs: []int{9}, Name: "x", Transform: iceberg.IdentityTransform{}})}
+	missing := &Layout{DeclaresSpec: true, PartitionSpec: iceberg.NewPartitionSpec(iceberg.PartitionField{SourceIDs: []int{9}, Name: "x", Transform: iceberg.IdentityTransform{}})}
 	if _, _, err := missing.Stage(mustLoad(t, fx.cat, ident)); err == nil || !strings.Contains(err.Error(), "no column with id 9") {
 		t.Errorf("missing column: err = %v", err)
+	}
+}
+
+// evolve changes only the layout of ident, as another engine does.
+func evolve(t *testing.T, cat catalog.Catalog, ident icebergtable.Identifier, change *Layout) {
+	t.Helper()
+	txn, _, err := change.Stage(mustLoad(t, cat, ident))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := txn.Commit(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Another engine changes the layout between the attempt's load of the table and
+// its commit. A replace changes a declared part back, the other modes fail, and
+// a part that is not declared stays as the other engine left it.
+func TestLayoutChangedBeforeCommit(t *testing.T) {
+	type fields = []iceberg.PartitionField
+	spec := func(f ...iceberg.PartitionField) iceberg.PartitionSpec { return iceberg.NewPartitionSpec(f...) }
+	const specChange, orderChange = "partition spec changed during the run (", "sort order changed during the run ([1 asc nulls-first] → [2 asc nulls-first]); run it again"
+	for _, tc := range []struct {
+		name         string
+		spec, order  bool // declared; the table has them at first
+		theirs       Layout
+		mode         WriteMode
+		noFiles      bool
+		wantErr      string
+		fields       fields
+		order1, ours bool // the table's final order is by column 1, its rows ours
+		commits      int
+	}{
+		{name: "declared spec, replace", spec: true, theirs: Layout{PartitionSpec: spec(layoutByTens), DeclaresSpec: true}, mode: WriteModeFullLoad,
+			fields: fields{layoutByName}, order1: true, ours: true, commits: 2},
+		{name: "declared spec, replace without files", spec: true, theirs: Layout{PartitionSpec: spec(layoutByTens), DeclaresSpec: true}, mode: WriteModeFullLoad, noFiles: true,
+			fields: fields{layoutByName}, order1: true, ours: true, commits: 2},
+		{name: "declared spec, append", spec: true, theirs: Layout{PartitionSpec: spec(layoutByTens), DeclaresSpec: true}, mode: WriteModeAppend,
+			wantErr: specChange + "[identity(2)] → [truncate[10](1)]); run it again", fields: fields{layoutByTens}, order1: true, commits: 1},
+		{name: "declared spec, replace_partitions", spec: true, theirs: Layout{PartitionSpec: spec(layoutByTens), DeclaresSpec: true}, mode: WriteModeReplacePartitions,
+			wantErr: specChange, fields: fields{layoutByTens}, order1: true, commits: 1},
+		{name: "declared order, replace", order: true, theirs: Layout{SortOrder: sortedBy(t, 2), DeclaresOrder: true}, mode: WriteModeFullLoad,
+			fields: fields{layoutByName}, order1: true, ours: true, commits: 2},
+		{name: "declared order, append", order: true, theirs: Layout{SortOrder: sortedBy(t, 2), DeclaresOrder: true}, mode: WriteModeAppend,
+			wantErr: orderChange, fields: fields{layoutByName}, commits: 1},
+		{name: "declared order, their spec", order: true, theirs: Layout{PartitionSpec: spec(layoutByTens), DeclaresSpec: true}, mode: WriteModeFullLoad,
+			wantErr: specChange, fields: fields{layoutByTens}, order1: true, commits: 1},
+		{name: "declared order, their spec, without files", order: true, theirs: Layout{PartitionSpec: spec(layoutByTens), DeclaresSpec: true}, mode: WriteModeFullLoad, noFiles: true,
+			fields: fields{layoutByTens}, order1: true, ours: true, commits: 2},
+		{name: "declared spec, their order", spec: true, theirs: Layout{SortOrder: sortedBy(t, 2), DeclaresOrder: true}, mode: WriteModeFullLoad,
+			fields: fields{layoutByName}, ours: true, commits: 1},
+		{name: "nothing declared, their spec", theirs: Layout{PartitionSpec: spec(layoutByTens), DeclaresSpec: true}, mode: WriteModeAppend,
+			wantErr: specChange, fields: fields{layoutByTens}, order1: true, commits: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := newCommitSharedFixture(t, icebergtable.Identifier{"ns1", "base"})
+			ident := partTable(t, fx, "drift", true, v3Props)
+			evolve(t, fx.cat, ident, &Layout{SortOrder: sortedBy(t, 1), DeclaresOrder: true})
+			tbl := mustLoad(t, fx.cat, ident)
+			layout := &Layout{PartitionSpec: tbl.Spec(), SortOrder: tbl.SortOrder(), DeclaresSpec: tc.spec, DeclaresOrder: tc.order}
+			job := func(name string, id int64) ([]string, *PartitionedFiles) {
+				return []string{writeRows(t, fx, ident, name+".parquet", []int64{id}, "a")}, &PartitionedFiles{SpecID: layout.PartitionSpec.ID(), Layout: layout,
+					Tuples: []map[int]any{{layout.PartitionSpec.Field(0).FieldID: "a"}}, SortOrderIDs: []int{layout.SortOrder.OrderID()}}
+			}
+			paths, part := job("seed", 1)
+			if _, err := CommitTableFiles(context.Background(), fx.cat, ident, paths, part, WriteModeAppend, nil, "seed"); err != nil {
+				t.Fatal(err)
+			}
+			paths, part = job("ours", 2)
+			if tc.noFiles {
+				paths, part.Tuples, part.SortOrderIDs = nil, nil, nil
+			}
+			if !tc.spec && !tc.order {
+				part.Layout = nil
+			}
+			cat := &unknownCatalog{Catalog: fx.cat, before: func(n int) {
+				if n == 1 {
+					evolve(t, fx.cat, ident, &tc.theirs)
+				}
+			}}
+			_, err := CommitTableFiles(context.Background(), cat, ident, paths, part, tc.mode, nil, "ours")
+			if tc.wantErr == "" && err != nil || tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)) {
+				t.Fatalf("err = %v, want %q", err, tc.wantErr)
+			}
+			if cat.commits != tc.commits {
+				t.Errorf("%d commits, want %d", cat.commits, tc.commits)
+			}
+			tbl = mustLoad(t, fx.cat, ident)
+			if got := tbl.Spec(); !SameSpec(got, spec(tc.fields...)) {
+				t.Errorf("spec %v, want fields %v", got, tc.fields)
+			}
+			if got, want := tbl.SortOrder(), sortedBy(t, map[bool]int{true: 1, false: 2}[tc.order1]); !SameOrder(got, want) {
+				t.Errorf("sort order %v, want %v", got, want)
+			}
+			want := []int64{1}
+			if tc.ours {
+				want = []int64{2}
+				if tc.noFiles {
+					want = nil
+				}
+			}
+			if got := scanIDs(t, tbl); !slices.Equal(got, want) {
+				t.Errorf("rows %v, want %v", got, want)
+			}
+		})
+	}
+}
+
+// A replace that finds the declared layout and nothing to remove commits
+// nothing.
+func TestMatchingLayoutWithoutFiles(t *testing.T) {
+	fx := newCommitSharedFixture(t, icebergtable.Identifier{"ns1", "base"})
+	ident := partTable(t, fx, "match", true, v3Props)
+	cat := &raceCatalog{Catalog: fx.cat}
+	part := &PartitionedFiles{Layout: &Layout{PartitionSpec: iceberg.NewPartitionSpec(layoutByName), DeclaresSpec: true}}
+	res, err := CommitTableFiles(context.Background(), cat, ident, nil, part, WriteModeFullLoad, nil, "k")
+	if err != nil || cat.commits != 0 || res.LayoutChanged || res.SnapshotIDAfter != "" {
+		t.Fatalf("result %+v, %v after %d commits, want none", res, err, cat.commits)
+	}
+}
+
+// Tuples move to the field ids the table's spec has: in the manifests, and to
+// find the partitions to replace. A value that is not there is not null.
+func TestTuplesFollowFieldIDs(t *testing.T) {
+	fx := newCommitSharedFixture(t, icebergtable.Identifier{"ns1", "base"})
+	ident := partTable(t, fx, "ids", true, v3Props)
+	planned := layoutByName
+	planned.FieldID = 1005
+	layout := &Layout{PartitionSpec: iceberg.NewPartitionSpec(planned), DeclaresSpec: true}
+	commit := func(file string, id int64, tuple map[int]any) error {
+		_, err := CommitTableFiles(context.Background(), fx.cat, ident, []string{writeRows(t, fx, ident, file, []int64{id}, "a")},
+			&PartitionedFiles{Layout: layout, Tuples: []map[int]any{tuple}}, WriteModeReplacePartitions, nil, file)
+		return err
+	}
+	for id := range int64(2) {
+		if err := commit(fmt.Sprintf("%d.parquet", id), id, map[int]any{1005: "a"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tbl := mustLoad(t, fx.cat, ident)
+	if got := scanIDs(t, tbl); !slices.Equal(got, []int64{1}) {
+		t.Fatalf("rows %v, want the first file replaced", got)
+	}
+	data, _, err := currentSnapshotFiles(context.Background(), tbl)
+	if err != nil || len(data) != 1 || data[0].Partition()[1000] != "a" {
+		t.Fatalf("files %v, %v; want the tuple under field id 1000", data, err)
+	}
+	if err := commit("other.parquet", 3, map[int]any{1000: "a"}); err == nil || !strings.Contains(err.Error(), "has no value for field 1005") {
+		t.Fatalf("err = %v, want the missing value", err)
 	}
 }

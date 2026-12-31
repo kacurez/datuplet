@@ -49,7 +49,7 @@ func validateWindow(path string, r *Read, mode string) []Finding {
 	switch {
 	case r.Column == "":
 		findings = append(findings, errorf(path+".column", "read.column is required with read.mode window"))
-	case !windowColumnRegex.MatchString(r.Column):
+	case !topLevelColumnRegex.MatchString(r.Column):
 		findings = append(findings, errorf(path+".column", "read.column %q must be a top-level column, without dots", r.Column))
 	}
 	switch {
@@ -61,4 +61,6 @@ func validateWindow(path string, r *Read, mode string) []Finding {
 	return findings
 }
 
-var windowColumnRegex = regexp.MustCompile(`^[^.]+$`)
+// topLevelColumnRegex applies to read.column and clusterBy, which the gateway
+// looks up among the top-level columns only.
+var topLevelColumnRegex = regexp.MustCompile(`^[^.]+$`)

@@ -75,6 +75,8 @@ test('clusterBy keeps column order and reports what the server rejects', () => {
   assert.deepEqual(entryHints(e), []);
   setClusterBy(e, 'a, a, v');
   assert.equal(entryHints(e).length, 2);
+  setClusterBy(e, 'a.b');
+  assert.deepEqual(entryHints(e), ['clusterBy: a.b must be a top-level column, without dots.']);
   setClusterBy(e, ' ');
   assert.ok(!('clusterBy' in e));
   assert.deepEqual(invalidFields({ bucket: 'raw', clusterBy: ['a'] }, 'outputs'), ['clusterBy']);

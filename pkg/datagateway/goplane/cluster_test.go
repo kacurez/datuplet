@@ -407,7 +407,7 @@ func TestClusterPartitionRowsAreCopied(t *testing.T) {
 }
 
 func TestClusterBufferCappedByBudget(t *testing.T) {
-	size := recordBytes(shuffled(1000))
+	size := recordBytes(shuffled(1000)) + 1000*sortRowBytes
 	p := New(Config{PartitionBufferBytes: 2 * size})
 	defer p.Close()
 	log := captureLog(t)
@@ -436,5 +436,99 @@ func TestClusterRejectsColumnType(t *testing.T) {
 	_, err := p.OpenTableWriter(context.Background(), datagateway.WriterSpec{DataPrefix: localPrefix(t), FilePrefix: "f", Schema: clusterSchema, TableSchema: sc, ClusterBy: []string{"name"}})
 	if !errors.Is(err, datagateway.ErrInvalidClustering) || !strings.Contains(err.Error(), "utf8") || !strings.Contains(err.Error(), "long") {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+// The rows of one sort are limited by the memory it needs, not only by the
+// bytes of the buffer: a boolean takes a bit, its place in the order 16 bytes.
+func TestClusterSortMemoryWithinBudget(t *testing.T) {
+	const budget = 1 << 20
+	batch := func(at arrow.DataType, n int) arrow.RecordBatch {
+		b := array.NewRecordBuilder(memory.NewGoAllocator(), arrow.NewSchema([]arrow.Field{{Name: "c", Type: at}}, nil))
+		defer b.Release()
+		for i := range n {
+			if fb, ok := b.Field(0).(*array.Float64Builder); ok {
+				fb.Append(float64(i % 7))
+			} else {
+				b.Field(0).(*array.BooleanBuilder).Append(i%3 == 0)
+			}
+		}
+		return b.NewRecordBatch()
+	}
+	for _, tc := range []struct {
+		name   string
+		at     arrow.DataType
+		it     iceberg.Type
+		perRow float64 // a row's value, its copy, the order and the scratch, a float's key
+	}{
+		{"boolean", arrow.FixedWidthTypes.Boolean, iceberg.PrimitiveTypes.Bool, 2./8 + 16},
+		{"double", arrow.PrimitiveTypes.Float64, iceberg.PrimitiveTypes.Float64, 2*8 + 16 + 9},
+	} {
+		for _, batches := range []int{1, 100} {
+			t.Run(fmt.Sprintf("%s in %d", tc.name, batches), func(t *testing.T) {
+				const rows = 200_000
+				p := New(Config{PartitionBufferBytes: budget})
+				defer p.Close()
+				sc := iceberg.NewSchema(0, iceberg.NestedField{ID: 1, Name: "c", Type: tc.it})
+				recs := make([]arrow.RecordBatch, batches)
+				for i := range recs {
+					recs[i] = batch(tc.at, rows/batches)
+				}
+				files := clusterRun(t, p, sc, []string{"c"}, nil, recs...)
+				if len(files) != 1 || files[0].Rows != rows || files[0].SortOrderID != 0 {
+					t.Fatalf("files = %+v", files)
+				}
+				groups := readFooter(t, files[0].Path).rowGroups // one per sort: they are below RowGroupRows
+				if most := slices.Max(groups); float64(most)*tc.perRow > budget {
+					t.Fatalf("%d rows sorted at once need %.0f bytes, over the budget %d", most, float64(most)*tc.perRow, budget)
+				}
+				if want := int(rows*tc.perRow*2/budget) + 2; len(groups) > want {
+					t.Fatalf("%d sorts, want at most %d", len(groups), want)
+				}
+			})
+		}
+	}
+}
+
+// Every NaN is one value, the greatest, and -0 is before 0.
+func TestClusterNaNOrder(t *testing.T) {
+	schema := arrow.NewSchema([]arrow.Field{{Name: "d", Type: arrow.PrimitiveTypes.Float64}, {Name: "f", Type: arrow.PrimitiveTypes.Float32}, {Name: "k", Type: arrow.PrimitiveTypes.Int64}}, nil)
+	sc := iceberg.NewSchema(0, iceberg.NestedField{ID: 1, Name: "d", Type: iceberg.PrimitiveTypes.Float64},
+		iceberg.NestedField{ID: 2, Name: "f", Type: iceberg.PrimitiveTypes.Float32}, iceberg.NestedField{ID: 3, Name: "k", Type: iceberg.PrimitiveTypes.Int64})
+	inf, negZero := math.Inf(1), math.Copysign(0, -1)
+	rows := []struct { // k is the wanted position
+		d float64
+		f float32
+		k int64
+	}{
+		{math.Float64frombits(0x7ff8000000000001), math.Float32frombits(0x7fc00001), 5},
+		{0, 0, 3},
+		{math.Float64frombits(0xfff8000000000000), math.Float32frombits(0xffc00000), 7},
+		{inf, float32(inf), 4},
+		{math.Float64frombits(0xffffffffffffffff), math.Float32frombits(0xffffffff), 6},
+		{-inf, float32(-inf), 0},
+		{math.Float64frombits(0x7ff8000000000000), math.Float32frombits(0x7fc00000), 8},
+		{negZero, float32(negZero), 2},
+		{-1, -1, 1},
+	}
+	b := array.NewRecordBuilder(memory.NewGoAllocator(), schema)
+	defer b.Release()
+	for _, r := range rows {
+		b.Field(0).(*array.Float64Builder).Append(r.d)
+		b.Field(1).(*array.Float32Builder).Append(r.f)
+		b.Field(2).(*array.Int64Builder).Append(r.k)
+	}
+	rec := b.NewRecordBatch()
+	p := New(Config{})
+	defer p.Close()
+	defer rec.Release()
+	for _, column := range []string{"d", "f"} {
+		rec.Retain() // for the write
+		files := clusterRun(t, p, sc, []string{column, "k"}, nil, rec)
+		tbl := readTable(t, files[0].Path)
+		if got := values(tbl, 2); !slices.IsSorted(got) || len(got) != len(rows) {
+			t.Errorf("%s: order %v", column, got)
+		}
+		tbl.Release()
 	}
 }

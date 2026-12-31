@@ -16,8 +16,23 @@ import (
 // sorter orders the rows of a clustered table's write buffer: ascending, nulls
 // first, floats as Iceberg orders them.
 type sorter struct {
-	cols []int // writer columns, in cluster order
+	cols     []int // writer columns, in cluster order
+	rowBytes int64 // what sorting one row takes beside its data
 }
+
+// Sorting a buffer takes, beside the buffer,
+//
+//	bytes + rows * (16 + 9 * float columns)
+//
+// bytes for the copies of its columns, 8 bytes a row for the permutation and 8
+// for the scratch the kernel needs with nulls or several columns (always
+// counted), and per float column a key of 8 bytes and a validity bit. All open
+// buffers of a writer get one half of Config.PartitionBufferBytes and a sort the
+// other, so a buffer ends when its sort would take more (see bufferSorted).
+const (
+	sortRowBytes      = 16
+	sortFloatKeyBytes = 9
+)
 
 // newSorter resolves spec.ClusterBy, or returns nil for a table that is not
 // clustered. A column the writer does not have is null in every row and has no
@@ -41,6 +56,12 @@ func newSorter(spec datagateway.WriterSpec) (*sorter, error) {
 			return nil, fmt.Errorf("%w: cannot cluster by column %q: the writer has Arrow type %s, the table type %s", datagateway.ErrInvalidClustering, name, at, column.Type)
 		}
 		s.cols = append(s.cols, idx[0])
+		if at.ID() == arrow.FLOAT32 || at.ID() == arrow.FLOAT64 {
+			s.rowBytes += sortFloatKeyBytes
+		}
+	}
+	if len(s.cols) > 0 {
+		s.rowBytes += sortRowBytes
 	}
 	return s, nil
 }
@@ -62,39 +83,107 @@ func (s *sorter) indices(ctx context.Context, cols []arrow.Array) (arrow.Array, 
 }
 
 // sortKey returns an array that sorts like col. The kernel puts NaN next to the
-// nulls and does not order -0 and 0; Iceberg has -0 before 0 and NaN last,
-// which is the order of the bits as sign and magnitude.
+// nulls and does not order -0 and 0. Here -0 is before 0, as in the Iceberg spec
+// and its bounds, and every NaN is the same greatest value: the spec takes the
+// order of Java's comparisons, which know one NaN. (Its text also has a -NaN
+// before -Infinity, which they never yield.) Bounds leave NaN out, so its place
+// does not affect pruning.
 func sortKey(col arrow.Array) arrow.Array {
-	var bits func(i int) int64
+	var value func(i int) float64
 	switch col := col.(type) {
 	case *array.Float32:
-		bits = func(i int) int64 { return int64(math.Float64bits(float64(col.Value(i)))) }
+		value = func(i int) float64 { return float64(col.Value(i)) }
 	case *array.Float64:
-		bits = func(i int) int64 { return int64(math.Float64bits(col.Value(i))) }
+		value = col.Value
 	default:
 		col.Retain()
 		return col
 	}
 	b := array.NewInt64Builder(memory.DefaultAllocator)
 	defer b.Release()
-	b.Reserve(col.Len())
+	b.Resize(col.Len()) // Reserve would round up to a power of two
 	for i := range col.Len() {
 		if col.IsNull(i) {
 			b.UnsafeAppendBoolToBitmap(false)
 			continue
 		}
-		v := bits(i)
-		if v < 0 {
-			v ^= math.MaxInt64
+		v := value(i)
+		key := int64(math.Float64bits(v))
+		switch {
+		case math.IsNaN(v):
+			key = math.MaxInt64
+		case key < 0:
+			key ^= math.MaxInt64
 		}
-		b.UnsafeAppend(v)
+		b.UnsafeAppend(key)
 	}
 	return b.NewArray()
 }
 
+// bufferSorted adds rec, size bytes, to f's buffer and flushes the buffer when
+// it holds BufferBytes, or when sorting more rows would take over half of the
+// memory budget; rec is split there.
+func (w *writer) bufferSorted(f *dataFile, rec arrow.RecordBatch, size int64) error {
+	rows, first := rec.NumRows(), int64(0)
+	rowSize := float64(size) / float64(rows)
+	need := max(rowSize+float64(w.sorter.rowBytes), 1./8) // memory a row's sort takes
+	for first < rows {
+		free := w.budget - f.buffered - f.bufferedRows*w.sorter.rowBytes
+		n := rows
+		if first > 0 || size+rows*w.sorter.rowBytes > free {
+			n = int64(min(float64(rows-first), max(0, float64(free)/need)))
+		}
+		if n == 0 && f.bufferedRows == 0 {
+			n = 1
+		}
+		if n > 0 {
+			part, bytes := rec, size
+			if n == rows {
+				rec.Retain()
+			} else {
+				var err error
+				if part, err = copyRows(rec, first, first+n); err != nil {
+					return fmt.Errorf("goplane: split batch for %s: %w", f.path, err)
+				}
+				bytes = int64(rowSize * float64(n))
+			}
+			f.buffer = append(f.buffer, part)
+			f.buffered += bytes
+			f.bufferedRows += n
+			first += n
+		}
+		if first < rows || f.buffered >= w.spec.BufferBytes {
+			if err := w.flushSorted(f); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// copyRows returns rows first to last of rec in buffers of their own; a slice
+// would keep all of rec in memory.
+func copyRows(rec arrow.RecordBatch, first, last int64) (arrow.RecordBatch, error) {
+	cols := make([]arrow.Array, 0, rec.NumCols())
+	defer func() {
+		for _, c := range cols {
+			c.Release()
+		}
+	}()
+	for _, col := range rec.Columns() {
+		part := array.NewSlice(col, first, last)
+		own, err := array.Concatenate([]arrow.Array{part}, memory.DefaultAllocator)
+		part.Release()
+		if err != nil {
+			return nil, err
+		}
+		cols = append(cols, own)
+	}
+	return array.NewRecordBatch(rec.Schema(), cols, last-first), nil
+}
+
 // flushSorted sorts what f buffers and writes it as row groups. The rows are
-// copied one column at a time, so the copies hold at most the largest column
-// beside the buffer.
+// copied one column at a time.
 func (w *writer) flushSorted(f *dataFile) error {
 	if len(f.buffer) == 0 {
 		return nil

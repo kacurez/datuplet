@@ -140,6 +140,10 @@ func TestLoadConfigFile_Errors(t *testing.T) {
 		{"unknown nested field", "gateway: {chunk: 1}\n", `unknown field "chunk"`},
 		{"old outputs", "outputs: {default_bucket: raw}\n", "outputs is a list of entries"},
 		{"unknown entry field", "outputs: [{bucket: raw, write_mode: APPEND}]\n", `unknown field "write_mode"`},
+		{"row group too small", "gateway: {row_group_size: 1}\n", "gateway.row_group_size=1 is not in 1024-1048576"},
+		{"row group too large", "gateway: {row_group_size: 1048577}\n", "gateway.row_group_size=1048577 is not in"},
+		{"negative buffer", "gateway: {buffer_size: -1}\n", "gateway.buffer_size=-1 is not in 1048576-1073741824"},
+		{"buffer too large", "gateway: {buffer_size: 1073741825}\n", "gateway.buffer_size=1073741825 is not in"},
 		{"bad entry", "inputs: [{table: users}]\n", `inputs[0].table: table "users" must be <bucket>.<table>`},
 		{"unavailable mode", "outputs: [{table: raw.a, write: {mode: upsert}}]\n", `outputs[0].write.mode: write.mode "upsert" is not available yet`},
 	} {

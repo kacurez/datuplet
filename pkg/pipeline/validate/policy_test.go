@@ -6,7 +6,7 @@ import (
 	"testing"
 
 	datupletv1 "github.com/datuplet/datuplet/pkg/k8s/api/v1"
-	"github.com/datuplet/datuplet/pkg/pipeline/config"
+	"github.com/datuplet/datuplet/pkg/pipeline/iospec"
 	corev1 "k8s.io/api/core/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -134,8 +134,8 @@ func TestRowGroupSettingsBounds(t *testing.T) {
 	}
 	gateway := crd.Spec.Versions[0].Schema.OpenAPIV3Schema.Properties["spec"].Properties["gateway"].Properties
 	for name, want := range map[string][2]float64{
-		"bufferSize":   {config.MinBufferSize, config.MaxBufferSize},
-		"rowGroupSize": {config.MinRowGroupSize, config.MaxRowGroupSize},
+		"bufferSize":   {iospec.MinBufferSize, iospec.MaxBufferSize},
+		"rowGroupSize": {iospec.MinRowGroupSize, iospec.MaxRowGroupSize},
 	} {
 		p, ok := gateway[name]
 		if !ok || p.Minimum == nil || p.Maximum == nil || *p.Minimum != want[0] || *p.Maximum != want[1] {

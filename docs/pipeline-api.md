@@ -347,7 +347,8 @@ row group statistics can skip data. `partitionBy` can be set too.
 - **Columns** are top-level columns of type `int`, `long`, `float`, `double`,
   `boolean`, `string`, `binary`, `date`, `timestamp` or `timestamptz`. Any other
   type (`variant`, `decimal`, nested types, …) fails the write. Validation
-  rejects an empty or repeated name and a column declared `variant`; whether a
+  rejects an empty or repeated name, a name with a dot and a column declared
+  `variant`; whether a
   column exists and can be sorted is checked when the writer opens.
 - **Sorting is per write buffer, not per file or table.** The gateway collects
   `gateway.bufferSize` bytes of rows for a file, sorts them and writes them as
@@ -357,7 +358,7 @@ row group statistics can skip data. `partitionBy` can be set too.
   `replace` changes it in the same commit as the data, and `append` and
   `replace_partitions` fail. An entry without `clusterBy` keeps the table's
   order, and the gateway sorts by it if `clusterBy` can express it (ascending,
-  nulls first, no transforms, types above).
+  nulls first, no transforms, types above); otherwise it writes unsorted files.
 
 The two settings are under the pipeline's top-level `gateway`:
 
@@ -370,9 +371,12 @@ Both also cut the row groups of outputs without `clusterBy`.
 
 **Memory.** The sort buffers of one table writer together hold at most half of
 the partition buffer budget (`DATUPLET_GATEWAY_PARTITION_BUFFER_BYTES`, default
-256 MiB); the other half is for the copies a sort makes. A larger `bufferSize`
+256 MiB); the other half is for a sort: a copy of the buffer, 16 bytes per row
+and 9 more per row and `float` or `double` cluster column. A larger `bufferSize`
 is lowered to that with a warning in the gateway log, so with the default budget
-at most 128 MiB is sorted at a time. The chart has no value for the budget.
+at most 128 MiB is sorted at a time. A buffer of very short rows ends before
+`bufferSize`, when its sort would need more than the other half. The chart has
+no value for the budget.
 
 ### API contract
 

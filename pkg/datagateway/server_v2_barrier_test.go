@@ -418,13 +418,38 @@ func TestCommitJobMergesPartitions(t *testing.T) {
 	}
 
 	// A change of the layout is part of the job, also without rows.
-	layout := &icebergjob.Layout{PartitionSpec: iceberg.NewPartitionSpecID(2)}
-	job, ok, err = table(&writerState{basePath: "x", layout: layout}).commitJob()
-	if err != nil || !ok || job.Partition == nil || job.Partition.Layout != layout || job.Partition.SpecID != 2 {
+	layout := func(id, field int, declared bool) *icebergjob.Layout {
+		return &icebergjob.Layout{PartitionSpec: iceberg.NewPartitionSpecID(id, iceberg.PartitionField{SourceIDs: []int{1}, FieldID: field, Name: "k", Transform: iceberg.IdentityTransform{}}), DeclaresSpec: declared}
+	}
+	empty := func(l *icebergjob.Layout) *writerState { return &writerState{basePath: "x", layout: l} }
+	full := func(l *icebergjob.Layout, spec int) *writerState {
+		return &writerState{basePath: "x", layout: l, files: []WrittenFile{{Path: "a", SpecID: spec, Partition: a}}}
+	}
+	job, ok, err = table(empty(layout(2, 1000, true))).commitJob()
+	if err != nil || !ok || job.Partition == nil || !job.Partition.Layout.DeclaresSpec || job.Partition.SpecID != 2 {
 		t.Errorf("empty job with a layout = %+v, %v, %v", job, ok, err)
 	}
-	if _, _, err := table(&writerState{basePath: "x", layout: layout}, &writerState{basePath: "x"}).commitJob(); status.Code(err) != codes.FailedPrecondition {
-		t.Errorf("mixed layouts: %v, want FailedPrecondition", err)
+	if job, ok, err = table(empty(layout(2, 1000, false))).commitJob(); err != nil || !ok || job.Partition != nil {
+		t.Errorf("empty job without a declared layout = %+v, %v, %v", job, ok, err)
+	}
+	// It is what any of the writers declares.
+	for _, ws := range [][]*writerState{{full(layout(2, 1000, true), 2), empty(layout(2, 1000, false))}, {empty(layout(2, 1000, false)), full(layout(2, 1000, true), 2)}} {
+		if job, ok, err = table(ws...).commitJob(); err != nil || !ok || !job.Partition.Layout.DeclaresSpec || len(job.Partition.Tuples) != 1 {
+			t.Errorf("job of a declared and an undeclared layout = %+v, %v, %v", job, ok, err)
+		}
+	}
+	// A writer without files counts too: the tuples of the others must not be
+	// taken for its layout's.
+	for name, ws := range map[string][]*writerState{
+		"no layout":                  {empty(layout(2, 1000, true)), empty(nil)},
+		"other field id, then empty": {full(layout(2, 1000, true), 2), empty(layout(2, 1001, true))},
+		"empty, then other field id": {empty(layout(2, 1001, true)), full(layout(2, 1000, true), 2)},
+		"other spec id":              {full(layout(2, 1000, false), 2), empty(layout(3, 1000, false))},
+		"file of another spec":       {full(layout(2, 1000, true), 3)},
+	} {
+		if _, _, err := table(ws...).commitJob(); status.Code(err) != codes.FailedPrecondition {
+			t.Errorf("%s: %v, want FailedPrecondition", name, err)
+		}
 	}
 }
 

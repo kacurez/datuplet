@@ -124,7 +124,7 @@ func newWriter(parent context.Context, spec datagateway.WriterSpec, local bool, 
 	}
 	w.idle = sync.NewCond(&w.mu)
 	if sort != nil {
-		w.budget /= 2 // the rest is for the copies of a sort
+		w.budget /= 2 // the rest is for a sort, see sortRowBytes
 	}
 	if spec.PartitionSpec != nil {
 		w.specID = spec.PartitionSpec.ID()
@@ -424,13 +424,7 @@ func (w *writer) feed(f *dataFile, rec arrow.RecordBatch, size int64) error {
 	f.rows += rec.NumRows()
 	f.fed += size
 	if w.sorter != nil {
-		rec.Retain()
-		f.buffer = append(f.buffer, rec)
-		f.buffered += size
-		if f.buffered >= w.spec.BufferBytes {
-			return w.flushSorted(f)
-		}
-		return nil
+		return w.bufferSorted(f, rec, size)
 	}
 	if limit := w.spec.BufferBytes; limit > 0 && f.buffered >= limit {
 		if err := flushRowGroup(f); err != nil {
@@ -742,9 +736,12 @@ type dataFile struct {
 	rows   int64
 	fed    int64 // uncompressed Arrow bytes fed
 
-	buffered int64               // the bytes of fed not yet in a finished row group
-	buffer   []arrow.RecordBatch // clustered tables: these rows, unsorted
-	flushes  int                 // clustered tables: buffers written
+	buffered int64 // the bytes of fed not yet in a finished row group
+
+	// Clustered tables only.
+	buffer       []arrow.RecordBatch // the rows of buffered, unsorted
+	bufferedRows int64
+	flushes      int // buffers written
 
 	// Partitioned writers only.
 	seq       int
@@ -779,7 +776,7 @@ func (f *dataFile) dropBuffer() {
 	for _, rec := range f.buffer {
 		rec.Release()
 	}
-	f.buffer, f.buffered = nil, 0
+	f.buffer, f.buffered, f.bufferedRows = nil, 0, 0
 }
 
 type countingWriter struct {

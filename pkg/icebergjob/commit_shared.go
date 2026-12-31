@@ -182,11 +182,10 @@ type PartitionedFiles struct {
 	SpecID int
 	Tuples []map[int]any
 	// SortOrderIDs, when set, is parallel to the data paths too: the table's
-	// sort order that all rows of the file follow, 0 for none. With a
-	// Layout.SortOrder it is the id Layout.Stage gave that order.
+	// sort order that all rows of the file follow, 0 for none.
 	SortOrderIDs []int
-	// Layout, when set, is what a FULL_LOAD changes the table's layout to; the
-	// files are written under its spec. It applies without files too.
+	// Layout, when set, is the layout the files were written for, with the
+	// parts the output declares. A FULL_LOAD applies it without files too.
 	Layout *Layout
 }
 
@@ -224,10 +223,17 @@ var assignFirstRowIDs = func(builders []*iceberg.DataFileBuilder, files []iceber
 // empties the table; if it is empty already there is no snapshot, and so no
 // stored commit key.
 //
-// With part.Layout FULL_LOAD changes the table's layout and replaces its files
-// in one catalog commit. Every attempt plans the change on the fresh table: the
-// ids of the new spec, and the tuples keyed by them, follow from the specs the
-// table has then.
+// With part.Layout FULL_LOAD changes the table's layout to what it declares and
+// replaces the files in one catalog commit. Every attempt plans the change on
+// the fresh table, also when the table had the layout before: the ids of the
+// new spec, and the tuples keyed by them, follow from the specs the table has
+// then. The other modes fail on an attempt that finds the table without the
+// declared layout. When the spec is not declared and has other fields now, the
+// tuples of the files are invalid and every mode fails.
+//
+// With part the commit also requires that the catalog's default spec, and with
+// a declared sort order its default sort order, are the ones the attempt saw:
+// a change of only these conflicts, and the next attempt sees it.
 //
 // REPLACE_PARTITIONS needs part and a table whose current spec has a field
 // that is not void. Every attempt selects the files to remove
@@ -276,9 +282,6 @@ func CommitTableFiles(
 	if part != nil {
 		layout = part.Layout
 	}
-	if layout != nil && mode != WriteModeFullLoad {
-		return nil, fmt.Errorf("CommitTableFiles: only %s changes a table's layout, not %s", WriteModeFullLoad, mode)
-	}
 
 	props := iceberg.Properties{}
 	for k, v := range snapshotProps {
@@ -311,6 +314,10 @@ func CommitTableFiles(
 	// What dataFiles were built for, with a layout.
 	var builtSpec *iceberg.PartitionSpec
 	var builtOrder int
+	var tuples []map[int]any // by the field ids of the spec they are built for
+	if part != nil {
+		tuples = part.Tuples
+	}
 
 	var unknown error // the last attempt the catalog answered with a 5xx
 	retry := catalogwriter.RetryOpts{Retryable: func(err error) bool {
@@ -335,9 +342,6 @@ func CommitTableFiles(
 			if oldData, oldDeletes, err = currentSnapshotFiles(ctx, fresh); err != nil {
 				return fmt.Errorf("list current snapshot files: %w", err)
 			}
-			if len(dataPaths)+len(oldData)+len(oldDeletes) == 0 && layout == nil {
-				return nil
-			}
 			if part == nil && len(dataPaths) > 0 && len(oldDeletes) > 0 {
 				spec := fresh.Spec()
 				if spec.NumFields() > 0 {
@@ -350,19 +354,28 @@ func CommitTableFiles(
 				part = flat
 			}
 		}
+		if part != nil {
+			// Every retry must check the layout again.
+			fresh = noReplay(fresh, cat, layout.requirements(fresh)...)
+		}
 		var txn *icebergtable.Transaction
+		layoutChanges := false
 		if layout != nil {
-			var staged *icebergtable.Table
-			if txn, staged, err = layout.Stage(noReplay(fresh, cat)); err != nil {
+			staged := fresh
+			if mode == WriteModeFullLoad {
+				if txn, staged, err = layout.Stage(fresh); err != nil {
+					return err
+				}
+			}
+			if err := layout.check(staged); err != nil {
 				return err
 			}
 			spec, orderIDs, orderID := staged.Spec(), part.SortOrderIDs, staged.Metadata().DefaultSortOrder()
 			if builtSpec == nil || !builtSpec.Equals(spec) || builtOrder != orderID {
-				tuples, err := layout.tuplesUnder(spec, part.Tuples)
-				if err != nil {
+				if tuples, err = layout.tuplesUnder(spec, part.Tuples); err != nil {
 					return err
 				}
-				if layout.SortOrder != nil {
+				if layout.DeclaresOrder {
 					orderIDs = slices.Clone(orderIDs)
 					for i, id := range orderIDs {
 						if id != 0 {
@@ -378,20 +391,22 @@ func CommitTableFiles(
 			if fresh.Metadata().Version() >= 3 {
 				assignFirstRowIDs(builders, dataFiles, fresh.Metadata().NextRowID())
 			}
-			result.LayoutChanged = unknown != nil && result.LayoutChanged || spec.ID() != fresh.Metadata().DefaultPartitionSpec() || orderID != fresh.Metadata().DefaultSortOrder()
+			layoutChanges = spec.ID() != fresh.Metadata().DefaultPartitionSpec() || orderID != fresh.Metadata().DefaultSortOrder()
+			result.LayoutChanged = unknown != nil && result.LayoutChanged || layoutChanges
 		} else if part != nil {
 			if cur := fresh.Metadata().DefaultPartitionSpec(); cur != part.SpecID {
 				return fmt.Errorf("partition spec changed during the run (spec id %d → %d)", part.SpecID, cur)
 			}
 			if fresh.Metadata().Version() >= 3 {
-				if part.SortOrderIDs != nil && flatSpec(fresh) {
-					fresh = noReplay(fresh, cat)
-				} else if n := fresh.Properties().GetUInt64(icebergtable.CommitNumRetriesKey, icebergtable.CommitNumRetriesDefault); n > 0 {
+				if n := fresh.Properties().GetUInt64(icebergtable.CommitNumRetriesKey, icebergtable.CommitNumRetriesDefault); n > 0 && !flatSpec(fresh) {
 					return fmt.Errorf("table %v has %s=%d: this v3 commit assigns explicit first_row_ids, which iceberg-go's internal retry does not re-base; set it to 0",
 						ident, icebergtable.CommitNumRetriesKey, n)
 				}
 				assignFirstRowIDs(builders, dataFiles, fresh.Metadata().NextRowID())
 			}
+		}
+		if len(dataPaths)+len(oldData)+len(oldDeletes) == 0 && !layoutChanges {
+			return nil
 		}
 		if mode == WriteModeReplacePartitions {
 			// All files of such a table have the same tuple, so the commit
@@ -403,13 +418,12 @@ func CommitTableFiles(
 			if err != nil {
 				return fmt.Errorf("list current snapshot files: %w", err)
 			}
-			if oldData, oldDeletes, err = filesOfPartitions(fresh.Spec(), part.Tuples, data, deletes); err != nil {
+			if oldData, oldDeletes, err = filesOfPartitions(fresh.Spec(), tuples, data, deletes); err != nil {
 				return err
 			}
-			fresh = noReplay(fresh, cat)
 		}
 		if txn == nil {
-			if unknown != nil {
+			if unknown != nil && part == nil {
 				// If the earlier attempt lands now, iceberg-go must not replay
 				// this one on top of it.
 				fresh = noReplay(fresh, cat)

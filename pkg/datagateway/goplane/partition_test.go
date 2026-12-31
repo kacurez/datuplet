@@ -53,7 +53,7 @@ type ptab struct {
 	sch       *arrow.Schema
 	p         *Plane
 	tbl       *table.Table
-	diff      lakekeeper.LayoutDiff
+	plan      lakekeeper.LayoutPlan
 	clusterBy []string // of the next resolve
 	n         int
 }
@@ -78,7 +78,7 @@ func (pt *ptab) resolve(fields ...lakekeeper.PartitionField) {
 	if err != nil {
 		pt.t.Fatal(err)
 	}
-	pt.tbl, pt.diff, err = lakekeeper.LoadOrCreateTable(context.Background(), pt.cat, "ns", "tbl",
+	pt.tbl, pt.plan, err = lakekeeper.LoadOrCreateTable(context.Background(), pt.cat, "ns", "tbl",
 		func(context.Context) (*dgschema.Schema, error) { return gw, nil }, lakekeeper.Layout{PartitionBy: fields, ClusterBy: pt.clusterBy})
 	if err != nil {
 		pt.t.Fatalf("LoadOrCreateTable: %v", err)
@@ -590,8 +590,8 @@ func TestExistingTableSpecWins(t *testing.T) {
 	t.Cleanup(func() { _ = pt.p.Close() })
 	pt.resolve(lakekeeper.PartitionField{SourceColumn: "id", Transform: "bucket[4]"})
 
-	if !strings.Contains(pt.diff.Mismatch, "[bucket[4](id)]") || !strings.Contains(pt.diff.Mismatch, "[identity(name)]") || pt.diff.Change != nil {
-		t.Fatalf("diff = %+v, want both the configured and the table spec", pt.diff)
+	if !strings.Contains(pt.plan.Mismatch, "[bucket[4](id)]") || !strings.Contains(pt.plan.Mismatch, "[identity(name)]") || pt.plan.Layout != nil {
+		t.Fatalf("diff = %+v, want both the configured and the table spec", pt.plan)
 	}
 	tspec := pt.tbl.Spec()
 	if tspec.NumFields() != 1 {
@@ -614,8 +614,8 @@ func TestExistingTableSpecWins(t *testing.T) {
 
 	// Configured fields equal to the table's: no difference.
 	pt.resolve(lakekeeper.PartitionField{SourceColumn: "name", Transform: "identity"})
-	if pt.diff != (lakekeeper.LayoutDiff{}) {
-		t.Fatalf("diff for matching fields: %+v", pt.diff)
+	if pt.plan.Mismatch != "" {
+		t.Fatalf("diff for matching fields: %+v", pt.plan)
 	}
 }
 

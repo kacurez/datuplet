@@ -41,54 +41,54 @@ type Layout struct {
 	Replace bool
 }
 
-// LayoutDiff is how a declared layout differs from an existing table's; the
-// zero value says that it does not.
-type LayoutDiff struct {
-	// Mismatch names both layouts. It is set when the write mode cannot change
-	// the table's.
+// LayoutPlan is what comes of a declared layout and an existing table's.
+type LayoutPlan struct {
+	// Mismatch names both layouts. It is set when they differ and the write
+	// mode cannot change the table's; then there is no Layout.
 	Mismatch string
-	// Change is what the commit must change the table's layout to.
-	Change *icebergjob.Layout
+	// Layout is the layout to write files for, which the commit makes sure of:
+	// the declared one, and the table's where none is declared.
+	Layout *icebergjob.Layout
 }
 
 // LoadOrCreateTable loads (ns, tbl) from cat or, when it is missing, creates
 // it from the schema provider's schema with the declared layout. It
 // returns the table as the catalog has it (the catalog may reassign field
-// ids) and checks that table's current spec for writing. With a diff.Change
-// the table is returned as the change will leave it: files are written for
-// that spec and sort order. Spec decisions 3–5.
-func LoadOrCreateTable(ctx context.Context, cat catalog.Catalog, ns, tbl string, sp SchemaProvider, layout Layout) (t *icebergtable.Table, diff LayoutDiff, err error) {
+// ids) and checks that table's current spec for writing. When the commit has to
+// change the table's layout, the table is returned as the change will leave it:
+// files are written for that spec and sort order. Spec decisions 3–5.
+func LoadOrCreateTable(ctx context.Context, cat catalog.Catalog, ns, tbl string, sp SchemaProvider, layout Layout) (t *icebergtable.Table, plan LayoutPlan, err error) {
 	ident := catalog.ToIdentifier(ns, tbl)
 	t, err = cat.LoadTable(ctx, ident)
 	created := false
 	if err != nil {
 		if !errors.Is(err, catalog.ErrNoSuchTable) {
-			return nil, diff, fmt.Errorf("lakekeeper: load %s.%s: %w", ns, tbl, err)
+			return nil, plan, fmt.Errorf("lakekeeper: load %s.%s: %w", ns, tbl, err)
 		}
 		if sp == nil {
-			return nil, diff, fmt.Errorf("lakekeeper: table %s.%s missing and no schema available to create it", ns, tbl)
+			return nil, plan, fmt.Errorf("lakekeeper: table %s.%s missing and no schema available to create it", ns, tbl)
 		}
 		gwSchema, schErr := sp(ctx)
 		if schErr != nil {
-			return nil, diff, fmt.Errorf("lakekeeper: schema provider for %s.%s: %w", ns, tbl, schErr)
+			return nil, plan, fmt.Errorf("lakekeeper: schema provider for %s.%s: %w", ns, tbl, schErr)
 		}
 		if gwSchema == nil {
-			return nil, diff, fmt.Errorf("lakekeeper: schema provider returned nil for %s.%s", ns, tbl)
+			return nil, plan, fmt.Errorf("lakekeeper: schema provider returned nil for %s.%s", ns, tbl)
 		}
 		icSchema, convErr := manifest.SchemaToIceberg(gwSchema)
 		if convErr != nil {
-			return nil, diff, fmt.Errorf("lakekeeper: cannot convert gateway schema for %s.%s: %w", ns, tbl, convErr)
+			return nil, plan, fmt.Errorf("lakekeeper: cannot convert gateway schema for %s.%s: %w", ns, tbl, convErr)
 		}
 		spec, specErr := BuildPartitionSpec(layout.PartitionBy, icSchema)
 		if specErr != nil {
-			return nil, diff, fmt.Errorf("table %s.%s: %w", ns, tbl, specErr)
+			return nil, plan, fmt.Errorf("table %s.%s: %w", ns, tbl, specErr)
 		}
 		order, orderErr := BuildSortOrder(layout.ClusterBy, icSchema)
 		if orderErr != nil {
-			return nil, diff, fmt.Errorf("table %s.%s: %w", ns, tbl, orderErr)
+			return nil, plan, fmt.Errorf("table %s.%s: %w", ns, tbl, orderErr)
 		}
 		if err := ensureNamespace(ctx, cat, ns); err != nil {
-			return nil, diff, err
+			return nil, plan, err
 		}
 		// No iceberg-go internal commit retry: it re-bases the snapshot's
 		// first-row-id but not the explicit per-file row ids of a
@@ -103,72 +103,83 @@ func LoadOrCreateTable(ctx context.Context, cat catalog.Catalog, ns, tbl string,
 		case errors.Is(err, catalog.ErrTableAlreadyExists):
 			// Concurrent committer race: the table exists after all.
 			if t, err = cat.LoadTable(ctx, ident); err != nil {
-				return nil, diff, fmt.Errorf("lakekeeper: load %s.%s after race: %w", ns, tbl, err)
+				return nil, plan, fmt.Errorf("lakekeeper: load %s.%s after race: %w", ns, tbl, err)
 			}
 		default:
-			return nil, diff, fmt.Errorf("lakekeeper: create %s.%s: %w", ns, tbl, err)
+			return nil, plan, fmt.Errorf("lakekeeper: create %s.%s: %w", ns, tbl, err)
 		}
 	}
 	if !created {
-		diff.Mismatch = layoutDiffers(t, layout)
-	}
-	if diff.Mismatch != "" && layout.Replace {
-		if t, diff.Change, err = changeLayout(t, layout); err != nil {
-			return nil, LayoutDiff{}, fmt.Errorf("table %s.%s: %w", ns, tbl, err)
+		if plan.Mismatch, err = layoutDiffers(t, layout); err != nil {
+			return nil, LayoutPlan{}, fmt.Errorf("table %s.%s: %w", ns, tbl, err)
 		}
-		diff.Mismatch = ""
+	}
+	if plan.Mismatch != "" && layout.Replace {
+		if t, err = changeLayout(t, layout); err != nil {
+			return nil, LayoutPlan{}, fmt.Errorf("table %s.%s: %w", ns, tbl, err)
+		}
+		plan.Mismatch = ""
 	}
 	if err := CheckWriteSpec(t); err != nil {
-		return nil, LayoutDiff{}, fmt.Errorf("table %s.%s: %w", ns, tbl, err)
+		return nil, LayoutPlan{}, fmt.Errorf("table %s.%s: %w", ns, tbl, err)
 	}
-	return t, diff, nil
+	if plan.Mismatch == "" {
+		plan.Layout = &icebergjob.Layout{PartitionSpec: t.Spec(), SortOrder: t.SortOrder(),
+			DeclaresSpec: len(layout.PartitionBy) > 0, DeclaresOrder: len(layout.ClusterBy) > 0}
+	}
+	return t, plan, nil
 }
 
 // layoutDiffers names the declared and the table's layout, or returns "" when
-// the table has everything layout declares.
-func layoutDiffers(t *icebergtable.Table, layout Layout) string {
+// the table has everything layout declares. The error is that of a layout t's
+// columns cannot have.
+func layoutDiffers(t *icebergtable.Table, layout Layout) (string, error) {
 	var diffs []string
 	if len(layout.PartitionBy) > 0 {
-		if d := SpecDiffers(t.Spec(), t.Schema(), layout.PartitionBy); d != "" {
+		d, err := SpecDiffers(t.Spec(), t.Schema(), layout.PartitionBy)
+		if err != nil {
+			return "", err
+		}
+		if d != "" {
 			diffs = append(diffs, d)
 		}
 	}
 	if len(layout.ClusterBy) > 0 {
-		if d := orderDiffers(t, layout.ClusterBy); d != "" {
+		d, err := orderDiffers(t, layout.ClusterBy)
+		if err != nil {
+			return "", err
+		}
+		if d != "" {
 			diffs = append(diffs, d)
 		}
 	}
-	return strings.Join(diffs, "; ")
+	return strings.Join(diffs, "; "), nil
 }
 
-// changeLayout returns the change that gives t the declared layout, and t as
-// the change will leave it. What layout does not declare stays.
-func changeLayout(t *icebergtable.Table, layout Layout) (*icebergtable.Table, *icebergjob.Layout, error) {
-	change := &icebergjob.Layout{PartitionSpec: t.Spec()}
-	if len(layout.PartitionBy) > 0 {
-		spec, err := BuildPartitionSpec(layout.PartitionBy, t.Schema())
-		if err != nil {
-			return nil, nil, err
-		}
-		change.PartitionSpec = spec
+// changeLayout returns t as a commit that gives it the declared layout will
+// leave it. What layout does not declare stays.
+func changeLayout(t *icebergtable.Table, layout Layout) (*icebergtable.Table, error) {
+	change := &icebergjob.Layout{DeclaresSpec: len(layout.PartitionBy) > 0, DeclaresOrder: len(layout.ClusterBy) > 0}
+	var err error
+	if change.PartitionSpec, err = BuildPartitionSpec(layout.PartitionBy, t.Schema()); err != nil {
+		return nil, err
 	}
-	if len(layout.ClusterBy) > 0 {
-		order, err := BuildSortOrder(layout.ClusterBy, t.Schema())
-		if err != nil {
-			return nil, nil, err
-		}
-		change.SortOrder = &order
+	if change.SortOrder, err = BuildSortOrder(layout.ClusterBy, t.Schema()); err != nil {
+		return nil, err
 	}
 	_, staged, err := change.Stage(t)
 	if err != nil {
-		return nil, nil, fmt.Errorf("%w: %w", ErrInvalidPartition, err)
+		return nil, fmt.Errorf("%w: %w", ErrInvalidPartition, err)
 	}
 	// A format version 1 table keeps the removed fields as void ones.
-	if diff := layoutDiffers(staged, layout); diff != "" {
-		return nil, nil, invalidPartition("%s, and a format version %d table cannot change to it; drop the table", diff, t.Metadata().Version())
+	diff, err := layoutDiffers(staged, layout)
+	if err != nil {
+		return nil, err
 	}
-	change.PartitionSpec = staged.Spec()
-	return staged, change, nil
+	if diff != "" {
+		return nil, invalidPartition("%s, and a format version %d table cannot change to it; drop the table", diff, t.Metadata().Version())
+	}
+	return staged, nil
 }
 
 // BuildPartitionSpec builds the spec a new table is created with from the
@@ -178,19 +189,9 @@ func changeLayout(t *icebergtable.Table, layout Layout) (*icebergtable.Table, *i
 func BuildPartitionSpec(fields []PartitionField, sc *iceberg.Schema) (iceberg.PartitionSpec, error) {
 	opts := make([]iceberg.PartitionOption, 0, len(fields))
 	for i, f := range fields {
-		src, ok := topLevelField(sc, f.SourceColumn)
-		if !ok {
-			return iceberg.PartitionSpec{}, invalidPartition("partition field %s: source column %q is not in the table schema", f, f.SourceColumn)
-		}
-		tr, err := parseTransform(f.Transform)
+		src, tr, err := resolveField(f, sc)
 		if err != nil {
-			return iceberg.PartitionSpec{}, invalidPartition("partition field %s: %v", f, err)
-		}
-		// iceberg-go rejects a variant source itself (NewPartitionSpecOpts);
-		// its error is the one surfaced.
-		_, isVariant := src.Type.(iceberg.VariantType)
-		if !isVariant && !tr.CanTransform(src.Type) {
-			return iceberg.PartitionSpec{}, invalidPartition("partition field %s: transform %s cannot be applied to column %q of type %s", f, tr, src.Name, src.Type)
+			return iceberg.PartitionSpec{}, err
 		}
 		name, err := iceberg.GeneratePartitionFieldName(sc, iceberg.PartitionField{SourceIDs: []int{src.ID}, Transform: tr})
 		if err != nil {
@@ -204,6 +205,25 @@ func BuildPartitionSpec(fields []PartitionField, sc *iceberg.Schema) (iceberg.Pa
 		return iceberg.PartitionSpec{}, fmt.Errorf("%w: partitionBy %v: %w", ErrInvalidPartition, fields, err)
 	}
 	return spec, nil
+}
+
+// resolveField returns the column of sc and the transform f names.
+func resolveField(f PartitionField, sc *iceberg.Schema) (iceberg.NestedField, iceberg.Transform, error) {
+	src, ok := topLevelField(sc, f.SourceColumn)
+	if !ok {
+		return src, nil, invalidPartition("partition field %s: source column %q is not in the table schema", f, f.SourceColumn)
+	}
+	tr, err := parseTransform(f.Transform)
+	if err != nil {
+		return src, nil, invalidPartition("partition field %s: %v", f, err)
+	}
+	// iceberg-go rejects a variant source itself (NewPartitionSpecOpts);
+	// its error is the one surfaced.
+	_, isVariant := src.Type.(iceberg.VariantType)
+	if !isVariant && !tr.CanTransform(src.Type) {
+		return src, nil, invalidPartition("partition field %s: transform %s cannot be applied to column %q of type %s", f, tr, src.Name, src.Type)
+	}
+	return src, tr, nil
 }
 
 // parseTransform parses a configured transform string; an unknown transform
@@ -265,29 +285,27 @@ func topLevelField(sc *iceberg.Schema, name string) (iceberg.NestedField, bool) 
 	return iceberg.NestedField{}, false
 }
 
-// SpecDiffers compares a table's partition spec with the configured fields as
-// (source column, transform) pairs in order. It returns a message naming both,
-// or "" when they match.
-func SpecDiffers(spec iceberg.PartitionSpec, sc *iceberg.Schema, fields []PartitionField) string {
+// SpecDiffers compares a table's partition spec with the configured fields, by
+// source column id (names are those of sc, the table's current schema) and
+// transform, in order. It returns a message naming both, or "" when they match.
+func SpecDiffers(spec iceberg.PartitionSpec, sc *iceberg.Schema, fields []PartitionField) (string, error) {
+	declared, want := make([]iceberg.PartitionField, len(fields)), make([]string, len(fields))
+	for i, f := range fields {
+		src, tr, err := resolveField(f, sc)
+		if err != nil {
+			return "", err
+		}
+		declared[i] = iceberg.PartitionField{SourceIDs: []int{src.ID}, Transform: tr}
+		want[i] = f.String()
+	}
+	if icebergjob.SameSpec(iceberg.NewPartitionSpec(declared...), spec) {
+		return "", nil
+	}
 	have := make([]string, 0, spec.NumFields())
-	same := spec.NumFields() == len(fields)
-	i := 0
 	for _, f := range spec.Fields() {
 		col, _ := sc.FindColumnName(f.SourceID())
 		have = append(have, f.Transform.String()+"("+col+")")
-		if same {
-			tr, err := parseTransform(fields[i].Transform)
-			same = err == nil && col == fields[i].SourceColumn && tr.Equals(f.Transform)
-		}
-		i++
-	}
-	if same {
-		return ""
-	}
-	want := make([]string, len(fields))
-	for i, f := range fields {
-		want[i] = f.String()
 	}
 	return fmt.Sprintf("partitionBy [%s] differs from the existing table's partition spec [%s]",
-		strings.Join(want, ", "), strings.Join(have, ", "))
+		strings.Join(want, ", "), strings.Join(have, ", ")), nil
 }

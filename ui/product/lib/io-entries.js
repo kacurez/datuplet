@@ -200,8 +200,8 @@ export function entryHints(e) {
   return [...hints, ...clusterHints(e)];
 }
 
-// clusterHints mirrors the server's clusterBy checks: the server puts no
-// pattern on column names, and only knows the type of declared columns.
+// clusterHints mirrors the server's clusterBy checks: a column is a top-level
+// one, and the server only knows the type of declared columns.
 function clusterHints(e) {
   if (!Array.isArray(e.clusterBy)) return [];
   const columns = e.clusterBy.map(text);
@@ -209,6 +209,9 @@ function clusterHints(e) {
   const hints = [];
   for (const name of new Set(columns.filter((c, i) => columns.indexOf(c) !== i))) {
     hints.push(`clusterBy: duplicate column ${name}.`);
+  }
+  for (const name of new Set(columns.filter((c) => c.includes('.')))) {
+    hints.push(`clusterBy: ${name} must be a top-level column, without dots.`);
   }
   for (const name of new Set(columns.filter((c) => variant.includes(c)))) {
     hints.push(`clusterBy: cannot cluster by ${name}, it is a variant column.`);

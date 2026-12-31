@@ -290,6 +290,7 @@ func TestCRDEntryRulesMatchValidator(t *testing.T) {
 			entries[`{bucket: raw, columns: [{name: c, type: long}]}`] = false
 			entries[`{table: raw.a, partitionBy: [{column: c}], clusterBy: [c, d]}`] = true
 			entries[`{table: raw.a, clusterBy: [""]}`] = false
+			entries[`{table: raw.a, clusterBy: [a.b]}`] = false
 			entries[`{bucket: raw, clusterBy: [c]}`] = false
 			entries[`{bucket: raw, partitionBy: [], clusterBy: [], columns: []}`] = true
 		}

@@ -431,6 +431,8 @@ func validateClusterBy(path string, columns []string, cols []Column) []Finding {
 		switch {
 		case name == "":
 			findings = append(findings, errorf(p, "column is required"))
+		case !topLevelColumnRegex.MatchString(name):
+			findings = append(findings, errorf(p, "cluster column %q must be a top-level column, without dots", name))
 		case slices.Contains(columns[:i], name):
 			findings = append(findings, errorf(p, "duplicate cluster column %q", name))
 		case slices.Contains(cols, Column{Name: name, Type: "variant"}):

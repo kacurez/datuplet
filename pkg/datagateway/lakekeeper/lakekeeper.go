@@ -110,8 +110,8 @@ type WriterTarget struct {
 	// Spec and Schema are the table's current default partition spec and
 	// schema as the catalog returned them (field ids may be reassigned on
 	// create); FormatVersion is its format version. Writers partition by
-	// Spec (spec decisions 4-5). With a Diff.Change, Spec is the one the
-	// table will have.
+	// Spec (spec decisions 4-5). When the commit changes the table's layout,
+	// Spec is the one the table will have.
 	Spec          iceberg.PartitionSpec
 	Schema        *iceberg.Schema
 	FormatVersion int
@@ -120,8 +120,8 @@ type WriterTarget struct {
 	ClusterBy   []string
 	SortOrderID int
 
-	// Diff is how the declared layout differs from an existing table's.
-	Diff LayoutDiff
+	// Plan is the layout to write files for, or how the declared one differs.
+	Plan LayoutPlan
 }
 
 // SchemaProvider returns the gateway-side schema for a table. The
@@ -156,7 +156,7 @@ func (r *Resolver) LoadOrCreateForWrite(ctx context.Context, ns, tbl string, sch
 	if err != nil {
 		return nil, fmt.Errorf("lakekeeper: new client: %w", err)
 	}
-	t, diff, err := LoadOrCreateTable(ctx, cli.Catalog, ns, tbl, schemaProvider, layout)
+	t, plan, err := LoadOrCreateTable(ctx, cli.Catalog, ns, tbl, schemaProvider, layout)
 	if err != nil {
 		return nil, err
 	}
@@ -183,7 +183,7 @@ func (r *Resolver) LoadOrCreateForWrite(ctx context.Context, ns, tbl string, sch
 		FormatVersion: t.Metadata().Version(),
 		ClusterBy:     clusterBy,
 		SortOrderID:   orderID,
-		Diff:          diff,
+		Plan:          plan,
 	}, nil
 }
 

@@ -24,9 +24,9 @@ func mustLoad(t *testing.T, cat catalog.Catalog, ident icebergtable.Identifier) 
 }
 
 // scanIDs returns the ids of tbl's current rows, deletes applied.
-func scanIDs(t *testing.T, tbl *icebergtable.Table) []int64 {
+func scanIDs(t *testing.T, tbl *icebergtable.Table, opts ...icebergtable.ScanOption) []int64 {
 	t.Helper()
-	at, err := tbl.Scan().ToArrowTable(context.Background())
+	at, err := tbl.Scan(opts...).ToArrowTable(context.Background())
 	if err != nil {
 		t.Fatalf("scan: %v", err)
 	}

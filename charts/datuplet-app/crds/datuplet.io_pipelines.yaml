@@ -216,7 +216,7 @@ spec:
                                   description: ClusterBy is the sort order of the table, ascending
                                     with nulls first; the gateway sorts what it writes by it
                                   items:
-                                    minLength: 1
+                                    pattern: ^[^.]+$
                                     type: string
                                   type: array
                                 columns:

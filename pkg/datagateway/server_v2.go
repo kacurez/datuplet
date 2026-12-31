@@ -175,8 +175,8 @@ type writerState struct {
 	creds      CredsSource
 	// partSpec and tableSchema are the table's current partition spec and
 	// schema once it exists (nil without a catalog: unpartitioned). layout is
-	// the change the commit makes to the table's layout, nil for none; then
-	// partSpec is the spec the table will have.
+	// the layout the files are written for, nil without a catalog. When the
+	// commit changes the table's, partSpec is the spec the table will have.
 	partSpec    *iceberg.PartitionSpec
 	layout      *icebergjob.Layout
 	clusterBy   []string // see WriterSpec.ClusterBy

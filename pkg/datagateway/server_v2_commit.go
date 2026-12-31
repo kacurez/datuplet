@@ -125,23 +125,34 @@ func (s *ServerV2) commitJobs(ctx context.Context) ([]CommitJob, error) {
 
 // commitJob merges the files of the table's writers into one commit. ok is
 // false when there is nothing to commit: no rows, unless a replace empties an
-// existing table. The job carries the change of the table's layout, if any.
+// existing table. The writers, also those without files, must have written for
+// one layout; the job carries it when an output declares a part of it.
 func (t *outputTable) commitJob() (job CommitJob, ok bool, err error) {
 	job = CommitJob{Namespace: t.bucket, Table: t.table, Mode: t.mode}
-	exists := false
+	changed := func() (CommitJob, bool, error) {
+		return job, false, status.Errorf(codes.FailedPrecondition, "nothing was committed: the layout of table %s.%s changed while it was written: its writers wrote for different ones; run it again", t.bucket, t.table)
+	}
+	exists, seen := false, false
 	var files []WrittenFile
 	var layout *icebergjob.Layout
 	for _, ws := range t.writers {
 		if ws.basePath == "" && len(ws.files) == 0 { // the table does not exist for it
 			continue
 		}
-		if exists && (ws.layout == nil) != (layout == nil) {
-			return job, false, status.Errorf(codes.FailedPrecondition, "nothing was committed: two writers of table %s.%s wrote different layouts", t.bucket, t.table)
+		if !seen {
+			layout, seen = ws.layout, true
+		} else if layout, ok = layout.Merge(ws.layout); !ok {
+			return changed()
 		}
-		exists, layout = exists || ws.basePath != "", ws.layout
+		for _, f := range ws.files {
+			if ws.layout != nil && f.SpecID != ws.layout.PartitionSpec.ID() {
+				return changed()
+			}
+		}
+		exists = exists || ws.basePath != ""
 		files = append(files, ws.files...)
 	}
-	if layout != nil {
+	if layout != nil && (layout.DeclaresSpec || layout.DeclaresOrder) {
 		job.Partition = &icebergjob.PartitionedFiles{SpecID: layout.PartitionSpec.ID(), Layout: layout}
 	}
 	if len(files) == 0 {
@@ -157,7 +168,7 @@ func (t *outputTable) commitJob() (job CommitJob, ok bool, err error) {
 	}
 	for _, f := range files {
 		if f.SpecID != first.SpecID || (f.Partition == nil) != (first.Partition == nil) {
-			return job, false, status.Errorf(codes.FailedPrecondition, "nothing was committed: the partition spec of table %s.%s changed while it was written", t.bucket, t.table)
+			return changed()
 		}
 		job.DataPaths = append(job.DataPaths, f.Path)
 		if job.Partition != nil {

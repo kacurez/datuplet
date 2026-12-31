@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -552,12 +553,14 @@ func snapshotIDOf(tbl *icebergtable.Table) int64 {
 // noReplay rebinds tbl to a catalog that turns iceberg-go's internal
 // refresh-and-replay after a 409 into the 409 itself, whatever the table's
 // commit.retry.num-retries: every retry must check the table's files again.
-func noReplay(tbl *icebergtable.Table, cat catalog.Catalog) *icebergtable.Table {
-	return icebergtable.New(tbl.Identifier(), tbl.Metadata(), tbl.MetadataLocation(), tbl.FS, &noReplayCatalog{Catalog: cat})
+// Its commits also carry reqs.
+func noReplay(tbl *icebergtable.Table, cat catalog.Catalog, reqs ...icebergtable.Requirement) *icebergtable.Table {
+	return icebergtable.New(tbl.Identifier(), tbl.Metadata(), tbl.MetadataLocation(), tbl.FS, &noReplayCatalog{Catalog: cat, reqs: reqs})
 }
 
 type noReplayCatalog struct {
 	catalog.Catalog
+	reqs       []icebergtable.Requirement
 	conflicted bool
 }
 
@@ -569,6 +572,12 @@ func (c *noReplayCatalog) LoadTable(ctx context.Context, ident icebergtable.Iden
 }
 
 func (c *noReplayCatalog) CommitTable(ctx context.Context, ident icebergtable.Identifier, reqs []icebergtable.Requirement, updates []icebergtable.Update) (icebergtable.Metadata, string, error) {
+	for _, r := range c.reqs {
+		// A change of the layout already requires its base.
+		if !slices.ContainsFunc(reqs, func(have icebergtable.Requirement) bool { return have.GetType() == r.GetType() }) {
+			reqs = append(slices.Clip(reqs), r)
+		}
+	}
 	md, loc, err := c.Catalog.CommitTable(ctx, ident, reqs, updates)
 	if errors.Is(err, rest.ErrCommitFailed) {
 		c.conflicted = true
