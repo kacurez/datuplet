@@ -359,6 +359,7 @@ func (h *HTTPHandlers) ListTables(w http.ResponseWriter, r *http.Request) {
 		}
 		refs, err := proxy.listAllTables(r.Context())
 		if err != nil {
+			log.Printf("storage: list tables (warehouse=%s): %v", warehouse.Name, err)
 			writeErrResp(w, http.StatusInternalServerError, "list tables")
 			return
 		}

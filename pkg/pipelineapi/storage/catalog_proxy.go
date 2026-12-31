@@ -2,7 +2,9 @@ package storage
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"sync/atomic"
 
 	"github.com/apache/iceberg-go/catalog"
 	icebergtable "github.com/apache/iceberg-go/table"
@@ -121,6 +123,10 @@ func (p *catalogProxy) listAllTables(ctx context.Context) ([]TableRef, error) {
 	}
 	for _, ns := range namespaces {
 		for ident, tErr := range p.cli.Catalog.ListTables(ctx, ns) {
+			if errors.Is(tErr, catalog.ErrNoSuchNamespace) {
+				// Dropped since the namespaces were listed.
+				break
+			}
 			if tErr != nil {
 				return nil, fmt.Errorf("list tables in %v: %w", ns, tErr)
 			}
@@ -129,11 +135,17 @@ func (p *catalogProxy) listAllTables(ctx context.Context) ([]TableRef, error) {
 	}
 
 	loaded := make([]*TableRef, len(idents))
+	var gone atomic.Int64
 	g, gctx := errgroup.WithContext(ctx)
 	g.SetLimit(8)
 	for i, ident := range idents {
 		g.Go(func() error {
 			tbl, lErr := p.cli.Catalog.LoadTable(gctx, ident)
+			if errors.Is(lErr, catalog.ErrNoSuchTable) {
+				// Dropped since it was listed.
+				gone.Add(1)
+				return nil
+			}
 			if lErr != nil {
 				// A table that fails to load (orphan, mid-creation,
 				// permission denied) is skipped rather than failing the
@@ -177,8 +189,8 @@ func (p *catalogProxy) listAllTables(ctx context.Context) ([]TableRef, error) {
 	// loaded, some skipped) is left as success — that's the intended
 	// orphan/mid-creation/permission-denied skip behavior above, and
 	// can't be distinguished from a partial outage without more signal.
-	if len(idents) > 0 && len(out) == 0 {
-		return nil, fmt.Errorf("failed to load any of %d catalog tables (lakekeeper/STS outage?)", len(idents))
+	if n := len(idents) - int(gone.Load()); n > 0 && len(out) == 0 {
+		return nil, fmt.Errorf("failed to load any of %d catalog tables (lakekeeper/STS outage?)", n)
 	}
 
 	return out, nil
