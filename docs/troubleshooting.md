@@ -512,6 +512,11 @@ or your own using `SetState`) fails with `FailedUser`:
 - `cursor: the run stopped at max_records or max_pages before the cursor could
   advance …`: all records within the limit have one value and more follow with
   it, or the API ignores `cursor.param`. Raise the limit.
+- `cursor: only empty pages came after max_records or max_pages …`: the source may
+  go on after them with the same value. If an empty page is its end, set
+  `page_size` or `stop_when_empty: true`; otherwise raise the limit.
+- `cursor: more than 10000 records or 16 MiB share one value of "<f>" …`: remove
+  the limit, or use a field with fewer records per value.
 
 Nothing is committed and the stored state is unchanged.
 

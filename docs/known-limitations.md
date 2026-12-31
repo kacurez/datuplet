@@ -755,8 +755,8 @@ example a late update stamped in the past, is missed either way. Within one run,
 
 **Keys cannot be deleted.** A component can set a key, also to `null`, but not
 remove it. `datuplet pipeline state <pipeline> --component <c> --reset` clears
-all of its state, together with its checkpoints. A full refresh that sets any key
-or replaces an `append` output replaces the whole stored object.
+all of its state, together with its checkpoints. The commit of a full
+refresh replaces the whole stored object with what that run set.
 
 ---
 

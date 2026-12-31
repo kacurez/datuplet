@@ -203,9 +203,9 @@ table. `http-json-extractor` does this with its
   with it.
 - A component that sets state needs an explicit `write.mode` on every output.
 - A full refresh starts from no state. If the component had some, the `append`
-  outputs it writes are replaced, since they were built from that state, and the
-  new state is what the run sets (none, if it sets nothing). An output it does not
-  open keeps its rows.
+  outputs it writes are replaced, since they were built from that state. Whatever the
+  write modes, the commit leaves exactly the state that the run sets (none, if it
+  sets nothing). An output it does not open keeps its rows.
 - A preview reads the state and stores nothing.
 - It is kept by pipeline and component name; renaming either starts from none.
 

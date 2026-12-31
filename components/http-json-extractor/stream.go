@@ -59,7 +59,23 @@ func decodeRecords(r io.Reader, arrayPath string, fn func(map[string]any) error)
 			return decodeWrappedObject(dec, arrayPath, fn)
 		}
 	}
-	return 0, fmt.Errorf("failed to parse JSON: unexpected top-level token %v", tok)
+	return 0, fmt.Errorf("failed to parse JSON: unexpected top-level token: %s", tokenType(tok))
+}
+
+// tokenType describes a token without its text, which can be private: an API
+// may echo the cursor.
+func tokenType(tok json.Token) string {
+	switch tok.(type) {
+	case json.Delim:
+		return "an object or array"
+	case string:
+		return "a string"
+	case json.Number, float64:
+		return "a number"
+	case bool:
+		return "a boolean"
+	}
+	return "null"
 }
 
 // decodeTopLevelArray handles bare arrays and the positional shape, fully
@@ -340,7 +356,7 @@ func drainToEOF(dec *json.Decoder) error {
 			return fmt.Errorf("failed to parse JSON: %w", err)
 		}
 		if depth == 0 {
-			return fmt.Errorf("failed to parse JSON: unexpected trailing data %v", tok)
+			return fmt.Errorf("failed to parse JSON: unexpected trailing data: %s", tokenType(tok))
 		}
 		if d, ok := tok.(json.Delim); ok {
 			switch d {

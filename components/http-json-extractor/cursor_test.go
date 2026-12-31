@@ -53,6 +53,7 @@ func TestCursorValues(t *testing.T) {
 		"2026-01-01T09:00:00.0000000001Z": "more than 9 digits",
 		strings.Repeat("7", 129):          "longer than 128",
 		"1e1001":                          "exponent", "1e-1001": "exponent", "1e99999999999999999999": "exponent",
+		"1e-9223372036854775808": "exponent",
 	} {
 		if _, err := parseCursorValue(s); err == nil || !strings.Contains(err.Error(), want) || s != "" && strings.Contains(err.Error(), s) {
 			t.Errorf("parseCursorValue(%q) = %v, want %q", s, err, want)
@@ -154,10 +155,12 @@ func (g *cursorGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	_, _ = io.WriteString(w, `{}`)
 }
 
-// source serves the ids above since, two per page when asked for pages.
+// source serves the ids above since, two per page when asked for pages, or the
+// given pages.
 type source struct {
 	mu      sync.Mutex
 	ids     []int
+	pages   [][]int
 	queries []string
 	fail    string // the page that answers 500
 }
@@ -173,12 +176,17 @@ func (s *source) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	since, _ := strconv.Atoi(q.Get("since"))
 	records := []string{}
-	for _, id := range s.ids {
+	page, _ := strconv.Atoi(q.Get("page"))
+	ids := s.ids
+	if s.pages != nil && page <= len(s.pages) {
+		ids = s.pages[page-1]
+	}
+	for _, id := range ids {
 		if id > since {
 			records = append(records, fmt.Sprintf(`{"meta":{"id":%d}}`, id))
 		}
 	}
-	if page, _ := strconv.Atoi(q.Get("page")); page > 0 {
+	if page > 0 && s.pages == nil {
 		from := min((page-1)*2, len(records))
 		records = records[from:min(from+2, len(records))]
 	}
@@ -361,6 +369,108 @@ func TestCursorLimits(t *testing.T) {
 	}
 }
 
+// An empty page beyond the limit is not the end of the source unless the config
+// says so: the records of the last value may go on after it.
+func TestCursorLimitEmptyPages(t *testing.T) {
+	const raise = "raise the limit"
+	for _, tc := range []struct {
+		name   string
+		pages  [][]int
+		stored int
+		limit  string
+		want   []int
+		err    string
+		cursor int
+		reqs   int
+	}{
+		{"tie after an empty page", [][]int{{1, 2}, {}, {2, 3}}, 0, `"max_pages":1`, []int{1}, "", 1, 3},
+		{"tie after an empty page, max_records", [][]int{{1, 2}, {}, {2, 3}}, 0, `"max_records":2`, []int{1}, "", 1, 3},
+		{"larger after an empty page", [][]int{{1, 2}, {}, {3}}, 0, `"max_pages":1`, []int{1, 2}, "", 2, 3},
+		{"only empty pages follow", [][]int{{1, 2}, {}, {}, {}, {2}}, 0, `"max_pages":1`, []int{1}, "", 1, 4},
+		{"only empty pages follow one value", [][]int{{2, 2}}, 0, `"max_pages":1`, nil, raise, 0, 4},
+		{"only empty pages follow unsorted", [][]int{{2, 1}}, 0, `"max_pages":1`, nil, "not in ascending order", 0, 4},
+		{"nothing new", [][]int{{1}}, 1, `"max_pages":1`, nil, "", 1, 4},
+		{"empty page is the end", [][]int{{1, 2}, {}, {2, 3}}, 0, `"max_pages":1,"stop_when_empty":true`, []int{1, 2}, "", 2, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src := &source{ids: []int{}, pages: tc.pages}
+			h := newCursorHarness(t, src)
+			if tc.stored != 0 {
+				h.stored = map[string]json.RawMessage{"cursor": json.RawMessage(storedID(tc.stored))}
+			}
+			got := h.runIDs(src, `,"pagination":{"type":"page","param":"page",`+tc.limit+`}`)
+			if (got.exit == 1) != (tc.err != "") || got.exit > 1 || !strings.Contains(got.out, tc.err) || got.cursor != storedID(tc.cursor) ||
+				!slices.Equal(h.table, rowsOf(tc.want...)) || len(got.queries) != tc.reqs {
+				t.Errorf("exit %d, table %s, cursor %s, queries %q\n%s", got.exit, h.table, got.cursor, got.queries, got.out)
+			}
+		})
+	}
+
+	// The next runs fetch the records that the first left.
+	src := &source{pages: [][]int{{1, 2}, {}, {2, 3}}}
+	h := newCursorHarness(t, src)
+	for _, pages := range []string{"1", "3"} {
+		if got := h.runIDs(src, `,"pagination":{"type":"page","param":"page","max_pages":`+pages+`}`); got.exit != 0 {
+			t.Fatal(got.out)
+		}
+	}
+	if !slices.Equal(h.table, rowsOf(1, 2, 2)) || string(h.stored["cursor"]) != storedID(2) {
+		t.Errorf("table %s, cursor %s", h.table, h.stored["cursor"])
+	}
+
+	// A record equal to the stored value, of an inclusive API, cannot be lost.
+	inclusive := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("page") == "1" {
+			fmt.Fprint(w, `[{"id":5}]`)
+		} else {
+			fmt.Fprint(w, `[]`)
+		}
+	})
+	h = newCursorHarness(t, inclusive)
+	h.stored = map[string]json.RawMessage{"cursor": json.RawMessage(`{"field":"id","value":"5"}`)}
+	exit, out := h.run(fmt.Sprintf(`{"url":%q,"table_name":"t","cursor":{"field":"id","param":"since"},"pagination":{"type":"page","param":"page","max_pages":1}}`, h.api))
+	if exit != 0 || !slices.Equal(h.table, []string{"5"}) {
+		t.Errorf("inclusive: exit %d, table %s\n%s", exit, h.table, out)
+	}
+}
+
+// The records of one value that a limited run keeps in memory are bounded.
+func TestCursorTieBounded(t *testing.T) {
+	for name, tc := range map[string]struct {
+		perPage int
+		pad     string
+		pages   int // that fit
+	}{
+		"records": {maxTieRecords / 4, "", 4},
+		"bytes":   {2, strings.Repeat("x", 3<<20), 2},
+	} {
+		t.Run(name, func(t *testing.T) {
+			rec := `{"id":7,"pad":"` + tc.pad + `"}`
+			body := "[" + strings.Repeat(rec+",", tc.perPage-1) + rec + "]"
+			var ties int
+			api := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if page, _ := strconv.Atoi(r.URL.Query().Get("page")); page <= ties {
+					fmt.Fprint(w, body)
+				} else {
+					fmt.Fprint(w, `[{"id":8}]`)
+				}
+			})
+			for _, extra := range []int{0, 1} {
+				ties = tc.pages + extra
+				h := newCursorHarness(t, api)
+				exit, out := h.run(fmt.Sprintf(`{"url":%q,"table_name":"t","cursor":{"field":"id","param":"since"},"pagination":{"type":"page","param":"page","page_size":%d,"max_pages":50}}`, h.api, tc.perPage))
+				if extra == 0 {
+					if exit != 0 || len(h.table) != ties*tc.perPage+1 {
+						t.Errorf("within the bound: exit %d, %d rows\n%s", exit, len(h.table), out)
+					}
+				} else if exit != 1 || h.commits != 0 || !strings.Contains(out, `10000 records or 16 MiB share one value of "id"`) {
+					t.Errorf("beyond the bound: exit %d, %d commits\n%s", exit, h.commits, out)
+				}
+			}
+		})
+	}
+}
+
 // A full refresh fetches everything again. Its rows take the place of the old
 // ones, and the cursor goes on from them.
 func TestCursorFullRefresh(t *testing.T) {
@@ -410,6 +520,9 @@ func TestCursorValueNotShown(t *testing.T) {
 			"object":        {respond(`[{"at":{"x":"` + secret + `"}}]`), sent, "", nil, 1, `cursor field "at": a record has an object`},
 			"other kind":    {respond(`[{"at":5550123}]`), sent, "", nil, 1, "mix of numbers and timestamps"},
 			"bad initial":   {respond(newer), secret, "", nil, 1, "cursor.initial: a value is neither"},
+			"echoed":        {respond(`"` + sent + `"`), sent, "", nil, 1, "unexpected top-level token: a string"},
+			"echoed number": {respond(`5550123`), sent, "", nil, 1, "unexpected top-level token: a number"},
+			"echoed behind": {respond(`[] "` + sent + `"`), sent, "", nil, 1, "unexpected trailing data: a string"},
 			"column type":   {respond(newer), sent, "", []*pb.ColumnConfig{{Name: "at", Type: "long"}}, 1, "not shown"},
 			"renamed":       {respond(newer), sent, `,"fields":[{"path":"at","name":"x"}]`, []*pb.ColumnConfig{{Name: "x", Type: "long"}}, 1, "not shown"},
 		} {

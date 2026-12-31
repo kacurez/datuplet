@@ -37,6 +37,14 @@ type storedCursor struct {
 const (
 	maxNumberLen      = 128  // of a number as text
 	maxNumberExponent = 1000 // so that an exact value stays small
+
+	// Of the records of one value that a run with a limit keeps in memory.
+	maxTieRecords = 10_000
+	maxTieBytes   = 16 << 20 // as recordSize estimates
+
+	// maxLookahead is how many pages a limited run requests beyond its limit,
+	// while they are empty, to see whether the last value continues.
+	maxLookahead = 3
 )
 
 var (
@@ -76,7 +84,7 @@ func parseCursorValue(text string) (cursorValue, error) {
 		return cursorValue{}, fmt.Errorf("a number is longer than %d characters", maxNumberLen)
 	}
 	if m[1] != "" {
-		if exp, err := strconv.Atoi(m[1]); err != nil || max(exp, -exp) > maxNumberExponent {
+		if exp, err := strconv.Atoi(m[1]); err != nil || exp < -maxNumberExponent || exp > maxNumberExponent {
 			return cursorValue{}, fmt.Errorf("the exponent of a number is beyond %d", maxNumberExponent)
 		}
 	}
@@ -119,7 +127,9 @@ type cursor struct {
 	unordered bool // a record came after one with a larger value
 	cut       bool // the source has records that this run does not write
 	split     bool // the first of them has the value of the last one written
+	open      bool // it is not known whether the source has more
 	held      []map[string]any
+	heldBytes int
 	heldValue *cursorValue
 
 	secretParam *regexp.Regexp // the parameter in a URL, up to its value
@@ -254,11 +264,39 @@ func (c *cursor) write(rec map[string]any, add func(map[string]any) error) error
 		}
 	}
 	c.last = &value
+	if c.limited {
+		size := recordSize(rec)
+		if len(c.held) > 0 && (len(c.held) >= maxTieRecords || c.heldBytes+size > maxTieBytes) {
+			return fmt.Errorf("cursor: more than %d records or %d MiB share one value of %q, and with max_records or max_pages they are kept in memory until the next value: "+
+				"remove the limit or use a field with fewer records per value", maxTieRecords, maxTieBytes>>20, c.Field)
+		}
+		c.heldBytes += size
+	}
 	c.held, c.heldValue = append(c.held, rec), &value
 	if !c.limited {
 		return c.flush(add)
 	}
 	return nil
+}
+
+// recordSize estimates the memory a decoded JSON value takes.
+func recordSize(v any) int {
+	size := 64
+	switch v := v.(type) {
+	case string:
+		size += len(v)
+	case json.Number:
+		size += len(v)
+	case []any:
+		for _, el := range v {
+			size += recordSize(el)
+		}
+	case map[string]any:
+		for k, el := range v {
+			size += len(k) + recordSize(el)
+		}
+	}
+	return size
 }
 
 // flush writes the held records.
@@ -271,7 +309,7 @@ func (c *cursor) flush(add func(map[string]any) error) error {
 			return err
 		}
 	}
-	c.held = nil
+	c.held, c.heldBytes = nil, 0
 	if c.max != nil {
 		if order, err := c.heldValue.compare(*c.max); err != nil || order <= 0 {
 			return err
@@ -298,21 +336,40 @@ func (c *cursor) pass(rec map[string]any) error {
 }
 
 // finish writes the held records when the fetch is over, or drops them if the
-// limit cut between records of their value. It returns how many it dropped.
+// limit cut, or may have cut, between records of their value. It returns how many
+// it dropped.
 func (c *cursor) finish(add func(map[string]any) error) (dropped int, err error) {
 	if c == nil {
 		return 0, nil
+	}
+	if c.open && c.last != nil {
+		newer := true
+		if c.max != nil {
+			order, err := c.last.compare(*c.max)
+			if err != nil {
+				return 0, err
+			}
+			newer = order > 0
+		}
+		// Without a newer value the cursor stays, so nothing can be skipped.
+		if c.unordered || newer {
+			c.cut, c.split = true, true
+		}
 	}
 	if c.cut && c.unordered {
 		return 0, fmt.Errorf("cursor: the run stopped at max_records or max_pages, and the records are not in ascending order of %q, so records it did not write would be skipped for good: "+
 			"sort the request ascending or remove the limit", c.Field)
 	}
 	if c.split {
-		dropped, c.held = len(c.held), nil
+		dropped, c.held, c.heldBytes = len(c.held), nil, 0
 	} else {
 		if err := c.flush(add); err != nil {
 			return 0, err
 		}
+	}
+	if c.cut && !c.advanced && c.open {
+		return 0, fmt.Errorf("cursor: only empty pages came after max_records or max_pages, so more records with the same %q may follow, and the cursor could not advance: "+
+			"raise the limit, or set page_size or stop_when_empty if an empty page is the end", c.Field)
 	}
 	if c.cut && !c.advanced {
 		return 0, fmt.Errorf("cursor: the run stopped at max_records or max_pages before the cursor could advance, so the next one would fetch the same records: "+

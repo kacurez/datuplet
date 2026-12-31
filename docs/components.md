@@ -235,8 +235,11 @@ committed run saw.
   ascending order of `field`, else it fails: what it did not write would be
   skipped for good. It never stops between records of the same value: it leaves
   all of them to the next run, and fails if the limit holds no other value. To
-  see the record after the limit it may request one page more. The records of the
-  last value are kept in memory until the next value.
+  see the record after the limit it may request one page more, or up to three if
+  they are empty and neither `page_size` nor `stop_when_empty` makes an empty page
+  the end. If all three are empty, it leaves the last value to the next run too.
+  The records of the last value are kept in memory until the next value; more than
+  10,000 of them, or about 16 MiB, fail the run.
 - `datuplet trigger --full-refresh` ignores the stored value and fetches
   everything again. If there was one, the `append` output is **replaced**.
 - `write.mode: replace` keeps only the latest run's records (none, if nothing is
@@ -584,7 +587,7 @@ and the state advances with it. The state is limited to 64 KiB,
 and every output needs an explicit `write.mode` (`SetState` is refused
 otherwise, see `Config().DefaultedModeOutputs`). It is empty in a full refresh
 (`datuplet trigger --full-refresh`), which replaces the `append` outputs of a
-component that had state, and a preview reads it but stores nothing.
+component that had state and leaves only the state that run sets; a preview reads it but stores nothing.
 
 **Always check `Commit`'s result, not just its error.** A per-table commit
 failure (an Iceberg schema conflict, a 409, a credential problem) comes back

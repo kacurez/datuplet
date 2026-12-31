@@ -3,7 +3,6 @@ package datagateway
 import (
 	"context"
 	"encoding/json"
-	"slices"
 	"strings"
 
 	"google.golang.org/grpc/codes"
@@ -103,15 +102,13 @@ func (s *ServerV2) stateValues() (map[string]json.RawMessage, error) {
 }
 
 // intentState returns the state the commit stores, empty to keep the stored one.
-// Call it after commitIncrements: when a full refresh replaces an output, the
-// old state no longer describes it and goes, even if the component set none. The
-// caller holds s.mu.
+// A full refresh stores exactly what the component set, so the old state goes
+// even if it set none: the outputs were rebuilt without it. The caller holds s.mu.
 func (s *ServerV2) intentState() (json.RawMessage, error) {
 	if err := s.state.refused; err != nil {
 		return nil, status.Errorf(codes.FailedPrecondition, "nothing was committed: SetState was refused: %s", status.Convert(err).Message())
 	}
-	replaced := func(t *outputTable) bool { return t.rebuilt }
-	if !s.state.changed && !(s.refreshesState() && slices.ContainsFunc(s.outputs, replaced)) {
+	if !s.state.changed && !s.refreshesState() {
 		return nil, nil
 	}
 	values, err := s.stateValues()

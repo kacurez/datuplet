@@ -490,8 +490,15 @@ func runPaginatedExtraction(ctx context.Context, client *sdk.Client, cfg *Config
 	// one that follows it, which is on the next page.
 	if pageEnd && cur != nil && cur.limited {
 		client.Log(ctx, "INFO", "Looking for the record after the limit, for the cursor")
-		if _, err := fetchPage(pageCount+1, cur.pass); err != nil {
-			return err
+		cur.open = true
+		for i := 1; cur.open && i <= maxLookahead; i++ {
+			objects, err := fetchPage(pageCount+i, cur.pass)
+			if err != nil {
+				return err
+			}
+			// An empty page is the end only where the loop above stops at one.
+			cur.open = objects == 0 && !pagination.StopWhenEmpty && pagination.PageSize == 0
+			currentValue += increment
 		}
 	}
 	dropped, err := cur.finish(add)
@@ -500,7 +507,7 @@ func runPaginatedExtraction(ctx context.Context, client *sdk.Client, cfg *Config
 	}
 	if dropped > 0 {
 		totalRecords -= dropped
-		client.Log(ctx, "INFO", fmt.Sprintf("Left the last %d records within the limit to the next run: more follow with the same %s", dropped, cur.Field))
+		client.Log(ctx, "INFO", fmt.Sprintf("Left the last %d records within the limit to the next run: more follow, or may follow, with the same %s", dropped, cur.Field))
 	}
 
 	// Flush + close (no writer when zero records, see below).

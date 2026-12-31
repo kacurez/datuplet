@@ -230,14 +230,33 @@ func TestStateFullRefreshReplaces(t *testing.T) {
 		})
 	}
 
-	// Outputs that are not written stay as they are, and so does their state.
+	// The old state goes with the commit, even one that writes no output.
 	store := memproto.New()
 	store.SetState("loader", json.RawMessage(`{"cursor":7}`))
 	if resp, err := commit(refreshAttempt(t, store, run1, &fakeTables{}, "")); err != nil || !resp.Success {
 		t.Fatalf("Commit = %+v, %v", resp, err)
 	}
-	if got := string(store.State("loader")); got != `{"cursor":7}` {
+	if got := string(store.State("loader")); got != `{}` {
 		t.Errorf("stored = %s", got)
+	}
+}
+
+// A full refresh of an empty source empties a replace output. The next run
+// starts from no cursor, or it would skip what the output no longer has.
+func TestStateFullRefreshReplaceOutput(t *testing.T) {
+	store, tables := memproto.New(), &fakeTables{}
+	store.SetState("loader", json.RawMessage(`{"cursor":7}`))
+	s := refreshAttempt(t, store, run1, tables, "")
+	for i := range s.config.Outputs {
+		s.config.Outputs[i].Write = &iospec.Write{Mode: iospec.WriteModeReplace}
+	}
+	writeAndClose(t, s, "replace")
+	if resp, err := commit(s); err != nil || !resp.Success || len(tables.commits) != 1 || tables.commits[0].Mode != icebergjob.WriteModeFullLoad {
+		t.Fatalf("Commit = %+v, %v, commits %+v", resp, err, tables.commits)
+	}
+	store.FinishRun(run1)
+	if got := getState(t, stateAttempt(t, store, run2, tables)); got != `{}` {
+		t.Errorf("state of the next run = %s", got)
 	}
 }
 

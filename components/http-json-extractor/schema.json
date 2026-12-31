@@ -136,7 +136,7 @@
           "minimum": 0,
           "default": 0,
           "description": "Stop after fetching this many pages (0 = unlimited).",
-          "x-datuplet-doc": "With a cursor, a run that is cut here needs records in ascending cursor order, else it fails; it requests one page more to see whether the last cursor value continues there, and if so leaves its records to the next run. Setting this to a non-zero value also disables the implicit stop_when_empty default (see stop_when_empty)."
+          "x-datuplet-doc": "With a cursor, a run that is cut here needs records in ascending cursor order, else it fails; it requests one page more, up to three while they are empty and neither page_size nor stop_when_empty makes an empty page the end, to see whether the last cursor value continues there, and if so, or if that stays unknown, leaves its records to the next run. Setting this to a non-zero value also disables the implicit stop_when_empty default (see stop_when_empty)."
         },
         "max_records": {
           "type": "integer",
