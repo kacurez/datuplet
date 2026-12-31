@@ -43,6 +43,9 @@ type Config struct {
 	// not, buffers rows up to half of it: the other half is for the copies a
 	// sort makes.
 	PartitionBufferBytes int64
+	// DeletedKeyBytes is the memory that the equality deletes of one read can
+	// take; <=0 means defaultDeletedKeyBytes.
+	DeletedKeyBytes int64
 }
 
 // Open partition files per table writer: default and the bounds of

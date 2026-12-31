@@ -202,9 +202,8 @@ func sameNestedIDs(a, b iceberg.Type) bool {
 	return true
 }
 
-// checkEqualityKeys fails a task whose equality deletes iceberg-go cannot match
-// with its rows: it compares the stored forms of the key values, so a file with
-// ints, from before the column became a long or written by an append of ints,
+// checkEqualityKeys fails a task whose equality deletes cannot be matched with
+// its rows: the stored forms of the key values are compared, so a file with ints, from before the column became a long or written by an append of ints,
 // would keep the rows that a delete of longs replaced.
 func (r *reader) checkEqualityKeys(ctx context.Context, task table.FileScanTask) error {
 	for _, d := range task.EqualityDeleteFiles {
@@ -228,14 +227,7 @@ func (r *reader) checkKeyTypes(ctx context.Context, path string, ids []int) erro
 	if err != nil {
 		return err
 	}
-	opts := table.ArrowToIcebergOptions{}
-	if !allFieldIDs(fileSchema.Fields()) {
-		opts.NameMapping = r.nameMapping
-		if opts.NameMapping == nil {
-			opts.NameMapping = r.tableSchema.NameMapping()
-		}
-	}
-	resolved, ok := resolveIDs(fileSchema, opts)
+	resolved, ok := r.resolveFile(fileSchema)
 	if !ok {
 		return fmt.Errorf("goplane: read %s: its columns cannot be matched with the table's, and the table has equality deletes", path)
 	}
@@ -250,6 +242,19 @@ func (r *reader) checkKeyTypes(ctx context.Context, path string, ids []int) erro
 		}
 	}
 	return nil
+}
+
+// resolveFile converts the schema of a file to Iceberg, by its field ids or else
+// by the table's name mapping.
+func (r *reader) resolveFile(fileSchema *arrow.Schema) (*iceberg.Schema, bool) {
+	opts := table.ArrowToIcebergOptions{}
+	if !allFieldIDs(fileSchema.Fields()) {
+		opts.NameMapping = r.nameMapping
+		if opts.NameMapping == nil {
+			opts.NameMapping = r.tableSchema.NameMapping()
+		}
+	}
+	return resolveIDs(fileSchema, opts)
 }
 
 // sameStoredValues reports whether equal values of the types are stored alike.

@@ -40,6 +40,8 @@ type reader struct {
 	schema      *arrow.Schema // current schema, SchemaToArrowSchema(sc, nil, false, false)
 	tableSchema *iceberg.Schema
 	nameMapping iceberg.NameMapping
+	metadata    table.Metadata
+	deletes     *deletedKeys
 	keyFiles    sync.Map   // files that checkEqualityKeys accepted, by path and key
 	window      *rowWindow // nil reads every row
 
@@ -72,6 +74,10 @@ func (p *Plane) openReader(ctx context.Context, spec datagateway.ReaderSpec, t *
 	lctx, cancel := context.WithCancel(p.ctx)
 	r := &reader{spec: spec, loadIO: p.loadIO, ctx: lctx, cancel: cancel, streams: map[*taskStream]struct{}{},
 		bodies: map[*rawBody]struct{}{}, plane: p}
+	r.deletes = &deletedKeys{r: r, budget: p.cfg.DeletedKeyBytes, loaded: map[string]*keyTable{}, tables: map[string]*keyTable{}}
+	if r.deletes.budget <= 0 {
+		r.deletes.budget = defaultDeletedKeyBytes
+	}
 	p.readers[r] = struct{}{}
 	p.mu.Unlock()
 
@@ -117,6 +123,7 @@ func (r *reader) init(ctx context.Context, loader TableLoader, pinned *pinnedTab
 		func(ctx context.Context) (iceio.IO, error) { return r.openIO(ctx, r.location) }, nil)
 	r.tableSchema = tbl.Schema()
 	r.nameMapping = tbl.NameMapping()
+	r.metadata = tbl.Metadata()
 	if r.schema, err = table.SchemaToArrowSchema(r.tableSchema, nil, false, false); err != nil {
 		return fmt.Errorf("goplane: arrow schema of %s.%s: %w", r.spec.Namespace, r.spec.Table, err)
 	}
@@ -411,6 +418,7 @@ type taskStream struct {
 	mu      sync.Mutex
 	i       int          // next task to start
 	started atomic.Int64 // tasks started (mirrors i; readable without mu)
+	filter  *rowFilter   // of the task that is read
 	pull    func() (arrow.RecordBatch, error, bool)
 	stop    func()
 	err     error // sticky: io.EOF, a failure, or errStreamClosed
@@ -449,6 +457,10 @@ func (s *taskStream) Next(ctx context.Context) (arrow.RecordBatch, error) {
 			if err := s.r.checkEqualityKeys(s.ctx, task); err != nil {
 				return nil, s.fail(err, ctx)
 			}
+			var err error
+			if s.filter, err = s.r.deletes.take(s.ctx, &task); err != nil {
+				return nil, s.fail(err, ctx)
+			}
 			_, seq, err := s.r.scan.ReadTasks(s.ctx, []table.FileScanTask{task})
 			if err != nil {
 				return nil, s.fail(fmt.Errorf("goplane: read %s: %w", task.File.FilePath(), err), ctx)
@@ -470,14 +482,19 @@ func (s *taskStream) Next(ctx context.Context) (arrow.RecordBatch, error) {
 		if err != nil {
 			return nil, s.fail(err, ctx)
 		}
+		if s.filter != nil {
+			if out, err = s.filter.apply(s.ctx, out); err != nil {
+				return nil, s.fail(err, ctx)
+			}
+		}
 		if s.r.window != nil {
 			if out, err = s.r.window.apply(s.ctx, out); err != nil {
 				return nil, s.fail(err, ctx)
 			}
-			if out.NumRows() == 0 {
-				out.Release()
-				continue
-			}
+		}
+		if (s.filter != nil || s.r.window != nil) && out.NumRows() == 0 {
+			out.Release()
+			continue
 		}
 		return out, nil
 	}
