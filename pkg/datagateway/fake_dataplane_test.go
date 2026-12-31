@@ -421,6 +421,9 @@ func (w *fakeTableWriter) Close(_ context.Context) ([]WrittenFile, error) {
 			Rows:  w.rows,
 			Bytes: w.bytes,
 		}}
+		if w.spec.OnFile != nil {
+			w.closeErr = w.spec.OnFile(w.files[0])
+		}
 	}
 	w.releaseLocked()
 	return w.files, w.closeErr

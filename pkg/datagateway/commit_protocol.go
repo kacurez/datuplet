@@ -11,10 +11,12 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"reflect"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"google.golang.org/grpc/codes"
 
 	"github.com/datuplet/datuplet/pkg/commitproto"
@@ -69,22 +71,84 @@ func newProtocolClient(jwksURL, token, runID, component string) *protocolClient 
 	}
 }
 
+// String redacts the token, which must not reach a log (RFC 019 §4.10).
+func (c protocolClient) String() string {
+	return fmt.Sprintf("protocolClient{base=%q token=<redacted>}", c.base)
+}
+
+func (c protocolClient) GoString() string { return c.String() }
+
 func (c *protocolClient) Begin(ctx context.Context) (*commitproto.BeginResponse, error) {
 	resp := &commitproto.BeginResponse{}
-	return resp, c.call(ctx, "begin", nil, resp)
+	return resp, c.call(ctx, "begin", nil, resp, func() error { return checkBegin(resp) })
 }
 
 func (c *protocolClient) Prepare(ctx context.Context, req commitproto.PrepareRequest) (*commitproto.PrepareResponse, error) {
 	resp := &commitproto.PrepareResponse{}
-	return resp, c.call(ctx, "prepare", req, resp)
+	return resp, c.call(ctx, "prepare", req, resp, func() error {
+		if resp.Epoch != req.Epoch {
+			return fmt.Errorf("epoch %d, want %d", resp.Epoch, req.Epoch)
+		}
+		return checkCommitKeys(resp.IntentID, resp.CommitKeys, req.Intent)
+	})
 }
 
 func (c *protocolClient) Complete(ctx context.Context, req commitproto.CompleteRequest) error {
-	return c.call(ctx, "complete", req, &commitproto.OKResponse{})
+	return c.acknowledged(ctx, "complete", req)
 }
 
 func (c *protocolClient) Block(ctx context.Context, req commitproto.BlockRequest) error {
-	return c.call(ctx, "block", req, &commitproto.OKResponse{})
+	return c.acknowledged(ctx, "block", req)
+}
+
+func (c *protocolClient) acknowledged(ctx context.Context, op string, req any) error {
+	resp := &commitproto.OKResponse{}
+	return c.call(ctx, op, req, resp, func() error {
+		if !resp.OK {
+			return errors.New("ok is not true")
+		}
+		return nil
+	})
+}
+
+func checkBegin(resp *commitproto.BeginResponse) error {
+	switch {
+	case resp.AlreadyCommitted != nil:
+		if resp.AlreadyCommitted.IntentID == uuid.Nil {
+			return errors.New("already_committed has no intent_id")
+		}
+		return nil
+	case resp.Preview:
+		return nil
+	case resp.Epoch <= 0:
+		return fmt.Errorf("epoch %d", resp.Epoch)
+	case resp.Recover == nil:
+		return nil
+	}
+	p := resp.Recover
+	if p.RunID == uuid.Nil || p.Epoch <= 0 || p.Epoch >= resp.Epoch {
+		return fmt.Errorf("recover: run %s, epoch %d at epoch %d", p.RunID, p.Epoch, resp.Epoch)
+	}
+	if err := checkCommitKeys(p.IntentID, p.CommitKeys, &p.Intent); err != nil {
+		return fmt.Errorf("recover: %w", err)
+	}
+	return nil
+}
+
+// checkCommitKeys checks that keys are the ones of the tables of in under id.
+func checkCommitKeys(id uuid.UUID, keys map[string]string, in *commitproto.Intent) error {
+	if id == uuid.Nil {
+		return errors.New("no intent_id")
+	}
+	if in == nil || len(keys) != len(in.Tables) {
+		return fmt.Errorf("%d commit_keys, which are not of the tables of the intent", len(keys))
+	}
+	for i := range in.Tables {
+		if name := in.Tables[i].Name(); keys[name] != commitproto.CommitKey(id, name) {
+			return fmt.Errorf("commit_keys: the key of %s is not the one of intent %s", name, id)
+		}
+	}
+	return nil
 }
 
 func (c *protocolClient) Unresolved(ctx context.Context, req commitproto.UnresolvedRequest) (*commitproto.UnresolvedResponse, error) {
@@ -92,10 +156,11 @@ func (c *protocolClient) Unresolved(ctx context.Context, req commitproto.Unresol
 	return resp, c.call(ctx, "unresolved", req, resp)
 }
 
-// call posts body and decodes a 200 into dst. It repeats the request, all of
-// which are idempotent, while pipeline-api cannot be reached or answers with a
-// 5xx, and while another run holds the component.
-func (c *protocolClient) call(ctx context.Context, op string, body, dst any) error {
+// call posts body and decodes a 200 into dst, which valid checks. It repeats the
+// request, all of which are idempotent, while pipeline-api cannot be reached or
+// answers with a 5xx, and while another run holds the component. A 200 that is
+// not a valid answer does not say what happened either: it is errNoAnswer too.
+func (c *protocolClient) call(ctx context.Context, op string, body, dst any, valid ...func() error) error {
 	var payload []byte
 	if body != nil {
 		var err error
@@ -109,7 +174,15 @@ func (c *protocolClient) call(ctx context.Context, op string, body, dst any) err
 	}
 	start, backoff := time.Now(), c.minBackoff
 	for {
+		reflect.ValueOf(dst).Elem().SetZero() // of what an answer before left
 		wait, err := c.post(ctx, op, payload, dst)
+		for _, check := range valid {
+			if err == nil {
+				if err = check(); err != nil {
+					err = fmt.Errorf("%w: invalid answer: %s", errNoAnswer, c.clean(err.Error()))
+				}
+			}
+		}
 		if err == nil {
 			return nil
 		}
@@ -148,19 +221,35 @@ func (c *protocolClient) post(ctx context.Context, op string, payload []byte, ds
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusOK {
 		if err := commitproto.Decode(resp.Body, dst); err != nil {
-			return 0, fmt.Errorf("%w: read the answer: %w", errNoAnswer, err)
+			return 0, fmt.Errorf("%w: read the answer: %s", errNoAnswer, c.clean(err.Error()))
 		}
 		return 0, nil
 	}
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 	var refusal commitproto.ErrorResponse
 	_ = json.Unmarshal(raw, &refusal) // not the protocol's answer then
-	message := cmp.Or(refusal.Error, "HTTP "+resp.Status)
+	message := c.clean(cmp.Or(refusal.Error, "HTTP "+resp.Status))
 	if resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests || refusal.Kind == commitproto.KindInternal {
 		return 0, fmt.Errorf("%w: %s", errNoAnswer, message)
 	}
 	seconds, _ := strconv.Atoi(resp.Header.Get("Retry-After"))
 	return time.Duration(seconds) * time.Second, &commitproto.Refusal{Kind: refusal.Kind, Message: message}
+}
+
+const maxRemoteMessage = 2 << 10
+
+// clean returns a text of pipeline-api, or of a proxy before it, for logs and
+// errors: without the run token, which it may echo, and not longer than
+// maxRemoteMessage.
+func (c *protocolClient) clean(msg string) string {
+	msg = redactToken(msg, c.token)
+	if c.token != "" { // also one too short for redactToken
+		msg = strings.ReplaceAll(msg, c.token, "[REDACTED]")
+	}
+	if len(msg) > maxRemoteMessage {
+		msg = strings.ToValidUTF8(msg[:maxRemoteMessage], "") + "…"
+	}
+	return msg
 }
 
 // bootError is a boot failure that the component gets with the gRPC code: it
@@ -251,7 +340,7 @@ func alreadyCommitted(rec *commitproto.CommitRecord) string {
 // A table that has p's commit key is done; the others get their commit.
 func (s *ServerV2) recoverIntent(ctx context.Context, epoch int64, p *commitproto.PreparedIntent) error {
 	log.Printf("commit %s of run %s is not finished: carrying it out (%d tables)", p.IntentID, p.RunID, len(p.Intent.Tables))
-	jobs, err := s.preparedJobs(p, p.RunID.String())
+	jobs, err := s.preparedJobs(p, epoch, p.RunID.String())
 	if err != nil {
 		return fmt.Errorf("commit %s of run %s: %w", p.IntentID, p.RunID, err)
 	}
@@ -266,6 +355,25 @@ func (s *ServerV2) recoverIntent(ctx context.Context, epoch int64, p *commitprot
 	}
 	log.Printf("commit %s of run %s is complete", p.IntentID, p.RunID)
 	return nil
+}
+
+// stillPrepared fails unless pipeline-api still has the intent id unresolved and
+// epoch is current. It is asked before every commit to the catalog: a gateway
+// that was stalled must not carry out what another one has finished, possibly so
+// long ago that the snapshot with the commit key is expired.
+//
+// The question is a complete without results. pipeline-api checks these last,
+// so refusing them as invalid says that everything else holds, and nothing
+// changes: the intent has a table, for which a result is missing.
+func (s *ServerV2) stillPrepared(ctx context.Context, epoch int64, id uuid.UUID) error {
+	err := s.protocol.Complete(ctx, commitproto.CompleteRequest{Epoch: epoch, IntentID: id})
+	switch {
+	case err == nil:
+		return fmt.Errorf("commit %s was carried out by another attempt", id)
+	case commitproto.KindOf(err) == commitproto.KindInvalidRequest:
+		return nil
+	}
+	return err
 }
 
 func (s *ServerV2) abandonHint() string {

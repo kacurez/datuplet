@@ -27,7 +27,6 @@ import (
 	iofs "io/fs"
 	"runtime"
 	"slices"
-	"strings"
 	"sync"
 	"time"
 
@@ -85,15 +84,14 @@ type CommitResult struct {
 	// SnapshotIDAfter is the table's current snapshot ID after the
 	// commit, formatted as a decimal string. Empty when no commit
 	// happened: nothing to append, or an empty FULL_LOAD of an already
-	// empty table.
+	// empty table without an idempotency key.
 	SnapshotIDAfter string
 
 	// DataFilesAdded is the number of parquet paths added by this
 	// commit (manifest.DataPaths len). Zero on success-zero.
 	DataFilesAdded int
 
-	// LayoutChanged is true when the commit changed the table's layout. It
-	// can do so without a snapshot, when the table was and stays empty.
+	// LayoutChanged is true when the commit changed the table's layout.
 	LayoutChanged bool
 
 	// WriteMode echoes the mode the caller selected, preserved for
@@ -200,6 +198,46 @@ var txnAddFiles = func(ctx context.Context, txn *icebergtable.Transaction, paths
 	return txn.AddFiles(ctx, paths, props, false)
 }
 
+// addEmptySnapshot stages a snapshot that changes no file and carries props.
+// Of iceberg-go's operations only AddFiles makes one without files: ReplaceFiles
+// and AddDataFiles return without a snapshot then.
+func addEmptySnapshot(ctx context.Context, txn *icebergtable.Transaction, props iceberg.Properties) error {
+	return txn.AddFiles(ctx, nil, props, true)
+}
+
+// CommitOption is a condition of a CommitTableFiles.
+type CommitOption func(*commitConditions)
+
+type commitConditions struct {
+	schemaID *int
+	before   func(context.Context) error
+}
+
+// WithSchemaID is for files that were written for the table schema id. An
+// attempt that finds the table with another current one, and no snapshot with
+// the key, is not applicable (IsNotApplicable), also without files: an empty
+// FULL_LOAD must not empty a table that was changed for other data. The catalog
+// refuses the commit when the schema changes after the attempt read it.
+func WithSchemaID(id int) CommitOption {
+	return func(c *commitConditions) { c.schemaID = &id }
+}
+
+// BeforeCommit has every attempt call fn right before it sends the commit to the
+// catalog. An error of fn ends CommitTableFiles.
+func BeforeCommit(fn func(context.Context) error) CommitOption {
+	return func(c *commitConditions) { c.before = fn }
+}
+
+func (c *commitConditions) checkSchema(tbl *icebergtable.Table) error {
+	if c.schemaID == nil {
+		return nil
+	}
+	if got := tbl.Metadata().CurrentSchema().ID; got != *c.schemaID {
+		return notApplicable("the schema of table %v changed: its schema id is %d, the commit was prepared for %d", tbl.Identifier(), got, *c.schemaID)
+	}
+	return nil
+}
+
 // assignFirstRowIDs sets each file's first_row_id to next plus the record
 // counts of the files before it, in CommitJob path order (a seam for tests).
 var assignFirstRowIDs = func(builders []*iceberg.DataFileBuilder, files []iceberg.DataFile, next int64) {
@@ -228,8 +266,8 @@ var assignFirstRowIDs = func(builders []*iceberg.DataFileBuilder, files []iceber
 // FULL_LOAD removes the current snapshot's data and delete files. Only
 // ReplaceFiles removes delete files, and it takes DataFiles, so a table that
 // has some commits as a partitioned one does. Without dataPaths FULL_LOAD
-// empties the table; if it is empty already there is no snapshot, and so no
-// stored commit key.
+// empties the table; if it is empty already, the commit makes a snapshot without
+// changes, only for its idempotencyKey, and none without one.
 //
 // With part.Layout FULL_LOAD changes the table's layout to what it declares and
 // replaces the files in one catalog commit. Every attempt plans the change on
@@ -253,7 +291,11 @@ var assignFirstRowIDs = func(builders []*iceberg.DataFileBuilder, files []iceber
 // snapshot summaries (key "datuplet.commit-key") on every attempt — a
 // match short-circuits to success-zero (protects against
 // committed-server-side-but-client-missed-the-response), and (b) written
-// into the new snapshot summary. Callers must NOT also place
+// into the new snapshot summary, atomically with the change: a FULL_LOAD with
+// a key always makes a snapshot. A match is a snapshot the table still has,
+// whether or not it is an ancestor of the current one. Once expiry removed it the
+// key is forgotten, so the caller must know by other means that the commit is
+// still to be made (see BeforeCommit). Callers must NOT also place
 // "datuplet.commit-key" in snapshotProps.
 //
 // IsNotApplicable tells the errors that repeating the commit cannot mend.
@@ -274,7 +316,12 @@ func CommitTableFiles(
 	mode WriteMode,
 	snapshotProps iceberg.Properties,
 	idempotencyKey string,
+	opts ...CommitOption,
 ) (*CommitResult, error) {
+	var conds commitConditions
+	for _, o := range opts {
+		o(&conds)
+	}
 	if len(dataPaths) == 0 && mode != WriteModeFullLoad {
 		return &CommitResult{WriteMode: mode}, nil // success-zero
 	}
@@ -316,6 +363,9 @@ func CommitTableFiles(
 			result.SnapshotIDAfter, result.IdempotencyHit = sid, true
 			return &result, nil
 		}
+	}
+	if err := conds.checkSchema(tbl); err != nil {
+		return nil, err
 	}
 
 	// The spec id of files that are added by path, which part then leaves out.
@@ -365,6 +415,9 @@ func CommitTableFiles(
 				return errIdempotencyHit
 			}
 		}
+		if err := conds.checkSchema(fresh); err != nil {
+			return err
+		}
 		if flatSpecID != nil && (*flatSpecID != fresh.Metadata().DefaultPartitionSpec() || !flatSpec(fresh)) {
 			return specIDChanged(*flatSpecID, fresh)
 		}
@@ -382,10 +435,16 @@ func CommitTableFiles(
 				part = flat
 			}
 		}
+		// Every retry must look for the key and check the table again: iceberg-go
+		// must not replay the commit by itself.
+		var reqs []icebergtable.Requirement
 		if part != nil || flatSpecID != nil {
-			// Every retry must check the layout again.
-			fresh = noReplay(fresh, cat, layout.requirements(fresh)...)
+			reqs = layout.requirements(fresh)
 		}
+		if conds.schemaID != nil {
+			reqs = append(reqs, icebergtable.AssertCurrentSchemaID(*conds.schemaID))
+		}
+		fresh = noReplay(fresh, cat, reqs...)
 		var txn *icebergtable.Transaction
 		layoutChanges := false
 		if layout != nil {
@@ -433,7 +492,8 @@ func CommitTableFiles(
 				assignFirstRowIDs(builders, dataFiles, fresh.Metadata().NextRowID())
 			}
 		}
-		if len(dataPaths)+len(oldData)+len(oldDeletes) == 0 && !layoutChanges {
+		noFiles := len(dataPaths)+len(oldData)+len(oldDeletes) == 0
+		if noFiles && !layoutChanges && idempotencyKey == "" {
 			return nil
 		}
 		if mode == WriteModeReplacePartitions {
@@ -451,11 +511,6 @@ func CommitTableFiles(
 			}
 		}
 		if txn == nil {
-			if unknown != nil && part == nil && flatSpecID == nil {
-				// If the earlier attempt lands now, iceberg-go must not replay
-				// this one on top of it.
-				fresh = noReplay(fresh, cat)
-			}
 			txn = fresh.NewTransaction()
 		}
 		switch mode {
@@ -472,6 +527,14 @@ func CommitTableFiles(
 				return err
 			}
 		case WriteModeFullLoad:
+			if noFiles {
+				if idempotencyKey != "" {
+					if err := addEmptySnapshot(ctx, txn, props); err != nil {
+						return err
+					}
+				}
+				break
+			}
 			if part != nil || len(dataPaths) == 0 {
 				if err := txn.ReplaceFiles(ctx, oldData, dataFiles, oldDeletes, props); err != nil {
 					return err
@@ -484,6 +547,11 @@ func CommitTableFiles(
 			}
 			if err := txn.ReplaceDataFiles(ctx, oldPaths, dataPaths, props); err != nil {
 				return err
+			}
+		}
+		if conds.before != nil {
+			if err := conds.before(ctx); err != nil {
+				return fmt.Errorf("the commit was not sent: %w", err)
 			}
 		}
 		committed, err := txn.Commit(ctx)
@@ -541,40 +609,10 @@ func snapshotByCommitKey(tbl *icebergtable.Table, key string) *icebergtable.Snap
 	return nil
 }
 
-// isNotFoundErr is a best-effort detector for "object not found" errors
-// surfaced by iceberg-go's FS abstraction. The iceberg-go library
-// doesn't expose a sentinel for s3 NoSuchKey or filesystem
-// os.ErrNotExist — both bubble up as wrapped errors with provider-
-// specific messages. We match on substring rather than type because
-// that's what the surface gives us today; if iceberg-go grows a real
-// sentinel in the future this is the one place to switch over.
-//
-// Backends seen in the wild:
-//   - s3:        `NoSuchKey`, `404`, "key does not exist"
-//   - GCS:       "object doesn't exist" (note the contraction — doesn't,
-//     so `strings.Contains(msg, "not exist")` does NOT match),
-//     and a gocloud `(code=NotFound)` suffix on the wrapped error
-//   - localfs:   "no such file or directory"
-//   - iceberg-go's own paths: "not found"
-func isNotFoundErr(err error) bool {
-	if err == nil {
-		return false
-	}
-	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "not exist") ||
-		strings.Contains(msg, "doesn't exist") || // GCS via gocloud.dev
-		strings.Contains(msg, "code=notfound") || // gocloud.dev wrapping
-		strings.Contains(msg, "not found") ||
-		strings.Contains(msg, "nosuchkey") ||
-		strings.Contains(msg, "404") ||
-		strings.Contains(msg, "no such file")
-}
-
 // readManifestFromTableFS reads the per-table files.json blob via the
 // table's iceberg-go FS handle (so the read uses lakekeeper-vended
 // STS creds, mirroring the writer side). Returns ErrManifestMissing
-// when the path is not found (best-effort detection via isNotFoundErr,
-// which matches the legacy commitTable behavior). Returns
+// when the path is not found (isNotFoundErr). Returns
 // ErrManifestEmpty when the manifest's DataPaths slice is empty after
 // v1→v2 migration.
 func readManifestFromTableFS(ctx context.Context, tbl *icebergtable.Table, manifestPath string) (*filesManifest, error) {

@@ -10,10 +10,13 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
 	"github.com/apache/iceberg-go"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/datuplet/datuplet/pkg/commitproto"
 	"github.com/datuplet/datuplet/pkg/icebergjob"
@@ -31,9 +34,7 @@ var intentModes = map[icebergjob.WriteMode]string{
 // files are written for.
 func intentTable(t *outputTable, ws *writerState, layout *icebergjob.Layout) (commitproto.TableIntent, error) {
 	in := commitproto.TableIntent{Namespace: t.bucket, Table: t.table, TableUUID: ws.tableUUID, Mode: intentModes[t.mode]}
-	if ws.tableSchema != nil {
-		in.SchemaID = ws.tableSchema.ID
-	}
+	in.SchemaID = ws.schemaID()
 	if layout == nil {
 		return in, nil
 	}
@@ -72,6 +73,42 @@ func intentFile(f WrittenFile, sc *iceberg.Schema, spec *iceberg.PartitionSpec) 
 	return out, nil
 }
 
+// recordSize adds up what the files written so far take in the session's intent,
+// so that a write which pipeline-api would refuse at the Commit fails early. What
+// else is in the intent is small, and not counted.
+type recordSize struct {
+	mu                   sync.Mutex
+	files, values, bytes int
+}
+
+func (r *recordSize) add(f WrittenFile, sc *iceberg.Schema, spec *iceberg.PartitionSpec) error {
+	file, err := intentFile(f, sc, spec)
+	if err != nil {
+		return err
+	}
+	encoded, err := json.Marshal(file)
+	if err != nil {
+		return err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.files++
+	r.values += len(file.Partition)
+	r.bytes += len(encoded) + 1
+	over := func(what string, limit int) error {
+		return status.Errorf(codes.FailedPrecondition, "the component writes too much for one commit: more than %d %s over all its tables; write fewer files or partitions in one run", limit, what)
+	}
+	switch {
+	case r.files > commitproto.MaxFiles:
+		return over("files", commitproto.MaxFiles)
+	case r.values > commitproto.MaxPartitionValues:
+		return over("partition values", commitproto.MaxPartitionValues)
+	case r.bytes > commitproto.MaxPrepareBytes:
+		return over("bytes of file names and partition values", commitproto.MaxPrepareBytes)
+	}
+	return nil
+}
+
 // commitJobs returns the commit of each table of p. The commit after a prepare
 // and a recovery both make it from the stored intent alone.
 func commitJobs(p *commitproto.PreparedIntent) ([]CommitJob, error) {
@@ -89,7 +126,7 @@ func commitJobs(p *commitproto.PreparedIntent) ([]CommitJob, error) {
 }
 
 func commitJob(t *commitproto.TableIntent) (CommitJob, error) {
-	job := CommitJob{Namespace: t.Namespace, Table: t.Table, TableUUID: t.TableUUID}
+	job := CommitJob{Namespace: t.Namespace, Table: t.Table, TableUUID: t.TableUUID, SchemaID: t.SchemaID}
 	for mode, name := range intentModes {
 		if name == t.Mode {
 			job.Mode = mode

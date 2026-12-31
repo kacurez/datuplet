@@ -63,6 +63,7 @@ var errCommitUnknown = errors.New("the outcome of the commit is unknown")
 type CommitJob struct {
 	Namespace, Table string
 	TableUUID        uuid.UUID
+	SchemaID         int // the table's schema the files were written for
 	Mode             icebergjob.WriteMode
 	DataPaths        []string
 	Rows             int64
@@ -75,6 +76,9 @@ type CommitJob struct {
 	Key string
 	// Props are added to the snapshot summary.
 	Props iceberg.Properties
+	// Before, if set, is asked right before every attempt's commit; an error
+	// keeps it from being made.
+	Before func(context.Context) error
 }
 
 type CommitResult struct {

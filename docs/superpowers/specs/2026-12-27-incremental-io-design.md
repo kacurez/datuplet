@@ -452,10 +452,9 @@ Things that must not undermine recovery:
   unresolved intent is refused, as are deleting the pipeline and resetting
   its state, each with the same pointer: run it once, or abandon.
 - **Snapshot expiry and orphan-file deletion** skip any table named in an
-  unresolved intent. An empty `replace` of an already empty table makes
-  no snapshot and so stores no commit key. Recovery does not guess: it
-  applies the replace to the table as it is then, like any replace that
-  commits late. Files written but not yet prepared are protected by the
+  unresolved intent. An empty `replace` of an already empty table makes a
+  snapshot without files, only to store its commit key: otherwise a stalled
+  gateway that repeats it could remove rows appended since. Files written but not yet prepared are protected by the
   orphan cleanup's age threshold, as today.
 - **The reaper** may delete a run mid-commit. That is the crash case above.
 - **Cancel** after prepare does not stop the data from landing: the grants

@@ -444,6 +444,11 @@ func (s *ServerV2) ensureTableWriter(ctx context.Context, ws *writerState, infer
 		}
 	}
 
+	var onFile func(WrittenFile) error
+	if s.config.Preview == nil { // a preview's commit is not recorded
+		sc, spec := ws.tableSchema, ws.partSpec
+		onFile = func(f WrittenFile) error { return s.recordSize.add(f, sc, spec) }
+	}
 	tw, err := s.plane.OpenTableWriter(ctx, WriterSpec{
 		DataPrefix:      ws.basePath,
 		FilePrefix:      filePrefix(s.config.GetRunID(), s.attempt, ws.writerID),
@@ -457,6 +462,7 @@ func (s *ServerV2) ensureTableWriter(ctx context.Context, ws *writerState, infer
 		TableSchema:     ws.tableSchema,
 		ClusterBy:       ws.clusterBy,
 		SortOrderID:     ws.sortOrderID,
+		OnFile:          onFile,
 	})
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("open table writer %s.%s: %w", ws.bucket, ws.table, err)

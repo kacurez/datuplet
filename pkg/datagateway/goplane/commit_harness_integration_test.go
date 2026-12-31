@@ -48,6 +48,10 @@ type commitHarness struct {
 	signer   *tokens.Signer
 	project  uuid.UUID
 	pipeline uuid.UUID
+
+	// hold, if set, is called for each request to pipeline-api of the gateways
+	// started from then on, after it took effect and before its answer.
+	hold func(op string)
 }
 
 func newCommitHarness(t *testing.T) *commitHarness {
@@ -123,6 +127,7 @@ type stopPoint struct {
 func (h *commitHarness) gateway(run uuid.UUID, stop stopPoint, outputs ...iospec.Output) (*datagateway.ServerV2, error) {
 	h.t.Helper()
 	proxy := httputil.NewSingleHostReverseProxy(h.api)
+	hold := h.hold
 	stopped := false // the gateway makes one request at a time
 	front := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if path.Base(r.URL.Path) == stop.op && !stopped {
@@ -132,6 +137,14 @@ func (h *commitHarness) gateway(run uuid.UUID, stop stopPoint, outputs ...iospec
 		}
 		if stopped {
 			http.Error(w, "the gateway is dead", http.StatusGone) // not retried
+			return
+		}
+		if hold != nil {
+			answer := httptest.NewRecorder()
+			proxy.ServeHTTP(answer, r)
+			hold(path.Base(r.URL.Path))
+			w.WriteHeader(answer.Code)
+			w.Write(answer.Body.Bytes()) //nolint:errcheck
 			return
 		}
 		proxy.ServeHTTP(w, r)

@@ -725,6 +725,9 @@ func (w *writer) finish(f *dataFile) error {
 		written.SortOrderID = w.spec.SortOrderID
 	}
 	w.files = append(w.files, written)
+	if w.spec.OnFile != nil {
+		return w.spec.OnFile(written)
+	}
 	return nil
 }
 

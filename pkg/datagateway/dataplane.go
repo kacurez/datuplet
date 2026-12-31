@@ -37,12 +37,13 @@ type BootInfo struct {
 }
 
 // String redacts Token. Called by every fmt verb that defaults to the Stringer
-// (%v, %+v, %s). %#v still exposes fields; reviewers must catch that one
-// (same convention as catalogwriter.S3Creds / GCSCreds, RFC 019 §4.10).
+// (%v, %+v, %s), RFC 019 §4.10; GoString does the same for %#v.
 func (b BootInfo) String() string {
 	return fmt.Sprintf("BootInfo{run_id=%q lakekeeper_url=%q project_id=%q warehouse=%q token=<redacted>}",
 		b.RunID, b.LakekeeperURL, b.ProjectID, b.Warehouse)
 }
+
+func (b BootInfo) GoString() string { return b.String() }
 
 // DataPlaneFactory builds the DataPlane once boot validation has passed.
 type DataPlaneFactory func(ctx context.Context, boot BootInfo) (DataPlane, error)
@@ -79,6 +80,10 @@ type WriterSpec struct {
 	// ascending with nulls first; empty writes rows as they come.
 	ClusterBy   []string
 	SortOrderID int
+
+	// OnFile, if set, is called with every file once it is uploaded. Its error
+	// fails the writer.
+	OnFile func(WrittenFile) error
 }
 
 // WrittenFile is one Parquet file a TableWriter produced.

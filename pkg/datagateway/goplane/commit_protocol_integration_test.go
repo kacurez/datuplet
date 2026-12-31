@@ -7,9 +7,13 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
+	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/catalog"
+	icebergtable "github.com/apache/iceberg-go/table"
+	"github.com/google/uuid"
 	"github.com/minio/minio-go/v7"
 
 	"github.com/datuplet/datuplet/pkg/commitproto"
@@ -229,5 +233,149 @@ func openCloseEmpty(t *testing.T, srv *datagateway.ServerV2, tbl string) {
 	}
 	if _, err := srv.CloseWriter(context.Background(), &pb.CloseWriterRequest{WriterId: open.WriterId}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// TestIntegrationStaleGatewayKeepsLaterAppend: gateway A prepares a replace
+// without rows of an empty table and stalls. B, a retry of the run, carries the
+// commit out, and the next run appends rows. When A goes on, right after its
+// prepare or right after it asked whether the intent is still its own, the rows
+// stay.
+func TestIntegrationStaleGatewayKeepsLaterAppend(t *testing.T) {
+	ctx := context.Background()
+	h := newCommitHarness(t)
+	const ns = "gw-stale"
+	last := h.newRun()
+	for _, tc := range []struct {
+		op        string // the first answer that A gets late
+		snapshots bool   // the table was emptied, else it never had rows
+		expired   bool   // B's snapshot, and with it the commit key, before A goes on
+	}{{"prepare", false, false}, {"prepare", true, false}, {"complete", false, false}, {"complete", true, false}, {"prepare", true, true}} {
+		t.Run(fmt.Sprintf("%s/snapshots=%v/expired=%v", tc.op, tc.snapshots, tc.expired), func(t *testing.T) {
+			tbl := fmt.Sprintf("t_%s_%v_%v", tc.op, tc.snapshots, tc.expired)
+			replace := iospec.Output{Bucket: ns}
+			session := func(run uuid.UUID, out iospec.Output, write func(*datagateway.ServerV2)) {
+				t.Helper()
+				srv, err := h.gateway(run, stopPoint{}, out)
+				if err != nil {
+					t.Fatal(err)
+				}
+				write(srv)
+				if resp, err := srv.Commit(ctx, &pb.CommitRequest{}); err != nil || !resp.Success {
+					t.Fatalf("Commit = %+v, %v", resp, err)
+				}
+			}
+			next := func() uuid.UUID { last = h.newRun(last); return last }
+			rows := func(srv *datagateway.ServerV2) {
+				uploadThroughServer(t, srv, tbl, partitionBatch([]partitionEvent{{1, "a", 0}, {2, "b", 1}}))
+			}
+			if tc.snapshots {
+				session(next(), replace, rows)
+				session(next(), replace, func(srv *datagateway.ServerV2) { openCloseEmpty(t, srv, tbl) })
+			} else {
+				cat, err := resolver(t, h.fx).Catalog(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if ok, err := cat.CheckNamespaceExists(ctx, icebergtable.Identifier{ns}); err != nil {
+					t.Fatal(err)
+				} else if !ok {
+					if err := cat.CreateNamespace(ctx, icebergtable.Identifier{ns}, nil); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if _, err := cat.CreateTable(ctx, icebergtable.Identifier{ns, tbl}, iceberg.NewSchema(0,
+					iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64},
+					iceberg.NestedField{ID: 2, Name: "name", Type: iceberg.PrimitiveTypes.String},
+					iceberg.NestedField{ID: 3, Name: "ts", Type: iceberg.PrimitiveTypes.TimestampTz})); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			run := next()
+			stalled, resume := make(chan struct{}), make(chan struct{})
+			var once sync.Once
+			release := sync.OnceFunc(func() { close(resume) })
+			defer release()
+			h.hold = func(op string) {
+				if op == tc.op {
+					once.Do(func() { close(stalled); <-resume })
+				}
+			}
+			a, err := h.gateway(run, stopPoint{}, replace)
+			h.hold = nil
+			if err != nil {
+				t.Fatal(err)
+			}
+			openCloseEmpty(t, a, tbl)
+			done := make(chan string, 1)
+			go func() {
+				resp, err := a.Commit(ctx, &pb.CommitRequest{})
+				done <- fmt.Sprintf("%+v, %v", resp, err)
+			}()
+			select {
+			case <-stalled:
+			case got := <-done:
+				t.Fatalf("A did not stall: %s", got)
+			}
+
+			if _, err := h.gateway(run, stopPoint{}, replace); !datagateway.IsAlreadyCommitted(err) {
+				t.Fatalf("B = %v", err)
+			}
+			session(next(), iospec.Output{Bucket: ns, Write: &iospec.Write{Mode: "append"}}, rows)
+			if tc.expired {
+				txn := loadLK(t, resolver(t, h.fx), ns, tbl).NewTransaction()
+				if err := txn.ExpireSnapshots(icebergtable.WithOlderThan(0), icebergtable.WithRetainLast(1)); err != nil {
+					t.Fatal(err)
+				}
+				if tb, err := txn.Commit(ctx); err != nil || len(tb.Metadata().Snapshots()) != 1 {
+					t.Fatalf("expire: %v", err)
+				}
+			}
+
+			release()
+			got := <-done
+			if want := map[bool]string{false: "success:true", true: "was carried out by another attempt"}[tc.expired]; !strings.Contains(got, want) {
+				t.Errorf("A: %s, want %q", got, want)
+			}
+			table := loadLK(t, resolver(t, h.fx), ns, tbl)
+			if _, ids := lkScan(t, table, nil); !slices.Equal(ids, []int64{1, 2}) {
+				t.Errorf("rows = %v, want [1 2]", ids)
+			}
+			if in := h.unresolved(); in != nil {
+				t.Errorf("unresolved %+v", in)
+			}
+		})
+	}
+}
+
+// TestIntegrationRecoveryOtherSchema: the table's schema changed after the
+// files were written for it, so the commit is not made.
+func TestIntegrationRecoveryOtherSchema(t *testing.T) {
+	ctx := context.Background()
+	h := newCommitHarness(t)
+	const ns = "gw-schema"
+	run := h.newRun()
+	out := iospec.Output{Bucket: ns, Write: &iospec.Write{Mode: "append"}}
+	srv, err := h.gateway(run, stopPoint{"prepare", true}, out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	uploadThroughServer(t, srv, "t", partitionBatch([]partitionEvent{{0, "a", 0}}))
+	if resp, err := srv.Commit(ctx, &pb.CommitRequest{}); err == nil {
+		t.Fatalf("Commit = %+v", resp)
+	}
+	txn := loadLK(t, resolver(t, h.fx), ns, "t").NewTransaction()
+	if err := txn.UpdateSchema(true, false).AddColumn([]string{"added"}, iceberg.PrimitiveTypes.String, "", false, nil).Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := txn.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.gateway(run, stopPoint{}, out); err == nil || !strings.Contains(err.Error(), "schema") {
+		t.Errorf("the retry got %v", err)
+	}
+	if in := h.unresolved(); in == nil || !strings.Contains(in.BlockedReason, "schema") {
+		t.Errorf("intent = %+v, want it blocked", in)
 	}
 }

@@ -74,6 +74,13 @@ type Resolver struct {
 	ProjectID string
 }
 
+// String redacts Token (RFC 019 §4.10).
+func (r Resolver) String() string {
+	return fmt.Sprintf("Resolver{url=%q warehouse=%q project_id=%q token=<redacted>}", r.URL, r.Warehouse, r.ProjectID)
+}
+
+func (r Resolver) GoString() string { return r.String() }
+
 // NewResolver constructs a REST-catalog Resolver. URL must be non-empty;
 // token may be empty for dev/Docker paths against an unauthenticated
 // lakekeeper. projectID may be empty for single-project deploys.

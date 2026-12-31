@@ -142,7 +142,7 @@ func (s *ServerV2) commitIntent(ctx context.Context) (*commitproto.Intent, error
 // intent merges the files of the table's writers into one commit. ok is
 // false when there is nothing to commit: no rows, unless a replace empties an
 // existing table. The writers, also those without files, must have written for
-// one table and one layout, which the intent carries.
+// one table, one schema and one layout, which the intent carries.
 func (t *outputTable) intent() (in commitproto.TableIntent, ok bool, err error) {
 	changed := func(what string) (commitproto.TableIntent, bool, error) {
 		return in, false, status.Errorf(codes.FailedPrecondition, "nothing was committed: %s table %s.%s changed while it was written: its writers wrote for different ones; run it again", what, t.bucket, t.table)
@@ -159,6 +159,8 @@ func (t *outputTable) intent() (in commitproto.TableIntent, ok bool, err error) 
 			first, layout = ws, ws.layout
 		} else if ws.tableUUID != first.tableUUID {
 			return changed("the")
+		} else if ws.schemaID() != first.schemaID() {
+			return changed("the schema of")
 		} else if layout, ok = layout.Merge(ws.layout); !ok {
 			return changed("the layout of")
 		}
@@ -208,7 +210,7 @@ func (s *ServerV2) carryOut(ctx context.Context, outputs []*outputTable, intent 
 		prepared.IntentID, prepared.Epoch = stored.IntentID, stored.Epoch
 		log.Printf("commit %s is recorded: %d tables", prepared.IntentID, len(intent.Tables))
 	}
-	jobs, err := s.preparedJobs(prepared, s.config.GetRunID())
+	jobs, err := s.preparedJobs(prepared, prepared.Epoch, s.config.GetRunID())
 	if err != nil { // the intent was just made here: a bug
 		return nil, "", status.Errorf(codes.Internal, "commit %s: %v", prepared.IntentID, err)
 	}
@@ -282,11 +284,15 @@ func (s *ServerV2) resolve(ctx context.Context, epoch int64, p *commitproto.Prep
 	return fmt.Errorf("%s %s", later, p.IntentID)
 }
 
-// preparedJobs returns the commits of p, which runID prepared.
-func (s *ServerV2) preparedJobs(p *commitproto.PreparedIntent, runID string) ([]CommitJob, error) {
+// preparedJobs returns the commits of p, which runID prepared, for this gateway
+// to make under epoch.
+func (s *ServerV2) preparedJobs(p *commitproto.PreparedIntent, epoch int64, runID string) ([]CommitJob, error) {
 	jobs, err := commitJobs(p)
 	for i := range jobs {
 		jobs[i].Props = s.snapshotProps(p, i, runID)
+		if s.config.Preview == nil { // a preview's is not recorded
+			jobs[i].Before = func(ctx context.Context) error { return s.stillPrepared(ctx, epoch, p.IntentID) }
+		}
 	}
 	return jobs, err
 }
@@ -317,13 +323,18 @@ func (s *ServerV2) snapshotProps(p *commitproto.PreparedIntent, i int, runID str
 	return props
 }
 
-// runCommits runs jobs in the pool. Without one (tests) every job succeeds.
+// runCommits runs jobs in the pool. Without one every job fails, except with a
+// LocalDataDir, which only tests can set: there is no catalog to commit to.
 func (s *ServerV2) runCommits(ctx context.Context, jobs []CommitJob) []CommitResult {
 	if s.commitPool != nil {
 		return s.commitPool.Run(ctx, jobs)
 	}
 	results := make([]CommitResult, len(jobs))
 	for i, j := range jobs {
+		if s.config.LocalDataDir == "" {
+			results[i] = CommitResult{Namespace: j.Namespace, Table: j.Table, Err: errors.New("the gateway has no catalog to commit to")}
+			continue
+		}
 		results[i] = CommitResult{Namespace: j.Namespace, Table: j.Table, DataFilesAdded: len(j.DataPaths), SnapshotIDAfter: "1"}
 	}
 	return results

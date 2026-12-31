@@ -271,7 +271,7 @@ next run finishes the commit before it does anything else. Until then the tables
 stay as they are; cancelling the run does not undo the recorded commit.
 
 **A recorded commit can become impossible.** When a table of it was dropped,
-recreated or got another layout before the commit was finished, or a data file is
+recreated or got another layout or schema before the commit was finished, or a data file is
 gone, the component's runs fail with `FailedUser` until an operator drops the
 commit. Tables that were already committed keep their new data.
 
@@ -282,6 +282,12 @@ not committed yet are referenced by no snapshot. So `expire_snapshots` and
 it is finished or abandoned. Only Datuplet's maintenance does this: expiry or
 orphan cleanup by another engine or by the catalog can make the next run commit
 the same data again, or fail for a missing file.
+
+**One commit has a size limit.** Over all tables it writes in a run, a component
+can write 100 000 files with 400 000 partition values (files times partition
+fields), and the record of them, mostly file names and partition values, can have
+16 MiB. The write that passes a limit fails with a user error that names it:
+write fewer files or partitions in one run.
 
 **A component that ends without `Commit` leaves orphan files.** Nothing is
 committed before `Commit`, so a failed or cancelled component changes no table's

@@ -427,13 +427,13 @@ func TestLayoutChangedBeforeCommit(t *testing.T) {
 }
 
 // A replace that finds the declared layout and nothing to remove commits
-// nothing.
+// nothing without a key.
 func TestMatchingLayoutWithoutFiles(t *testing.T) {
 	fx := newCommitSharedFixture(t, icebergtable.Identifier{"ns1", "base"})
 	ident := partTable(t, fx, "match", true, v3Props)
 	cat := &raceCatalog{Catalog: fx.cat}
 	part := &PartitionedFiles{Layout: &Layout{PartitionSpec: iceberg.NewPartitionSpec(layoutByName), DeclaresSpec: true}}
-	res, err := CommitTableFiles(context.Background(), cat, ident, nil, part, WriteModeFullLoad, nil, "k")
+	res, err := CommitTableFiles(context.Background(), cat, ident, nil, part, WriteModeFullLoad, nil, "")
 	if err != nil || cat.commits != 0 || res.LayoutChanged || res.SnapshotIDAfter != "" {
 		t.Fatalf("result %+v, %v after %d commits, want none", res, err, cat.commits)
 	}

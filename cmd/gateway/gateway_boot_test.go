@@ -45,10 +45,17 @@ type gatewayRun struct {
 
 func startGateway(t *testing.T, configPath string, newPlane datagateway.DataPlaneFactory, hold time.Duration) *gatewayRun {
 	t.Helper()
+	return startGatewayWith(t, configPath, newPlane, hold, nil)
+}
+
+func startGatewayWith(t *testing.T, configPath string, newPlane datagateway.DataPlaneFactory, hold time.Duration,
+	newServer func(*datagateway.Config, datagateway.DataPlaneFactory) (*datagateway.ServerV2, error)) *gatewayRun {
+	t.Helper()
 	r := &gatewayRun{signals: make(chan os.Signal, 1), exit: make(chan int, 1)}
 	addrCh := make(chan net.Addr, 1)
 	hooks := gatewayHooks{
 		newPlane:        newPlane,
+		newServer:       newServer,
 		signals:         r.signals,
 		bootFailureHold: hold,
 		httpAddr:        "127.0.0.1:0",

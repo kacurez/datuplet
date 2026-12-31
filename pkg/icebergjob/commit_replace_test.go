@@ -106,8 +106,8 @@ func checkReplace(t *testing.T, cat catalog.Catalog, ident icebergtable.Identifi
 		return res
 	}
 
-	if res := commit(WriteModeFullLoad, "never-written", ""); res.SnapshotIDAfter != "" || mustLoad(t, cat, ident).CurrentSnapshot() != nil {
-		t.Fatalf("empty FULL_LOAD of a table without snapshots = %+v, want no snapshot", res)
+	if res := commit(WriteModeFullLoad, "", ""); res.SnapshotIDAfter != "" || mustLoad(t, cat, ident).CurrentSnapshot() != nil {
+		t.Fatalf("empty FULL_LOAD without a key of a table without snapshots = %+v, want no snapshot", res)
 	}
 
 	commit(WriteModeAppend, "seed", "a", write("name=a/seed.parquet", []int64{1, 2, 3, 4}, "a"))
@@ -150,8 +150,8 @@ func checkReplace(t *testing.T, cat catalog.Catalog, ident icebergtable.Identifi
 
 	commit(WriteModeFullLoad, "empty-2", "")
 	n := len(mustLoad(t, cat, ident).Metadata().Snapshots())
-	if res := commit(WriteModeFullLoad, "empty-3", ""); res.SnapshotIDAfter != "" || res.IdempotencyHit {
-		t.Fatalf("replace of an empty table = %+v, want no snapshot", res)
+	if res := commit(WriteModeFullLoad, "", ""); res.SnapshotIDAfter != "" || res.IdempotencyHit {
+		t.Fatalf("replace of an empty table without a key = %+v, want no snapshot", res)
 	}
 	if got := len(mustLoad(t, cat, ident).Metadata().Snapshots()); got != n {
 		t.Fatalf("%d snapshots after replacing an empty table, want %d", got, n)

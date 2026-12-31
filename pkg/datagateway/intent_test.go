@@ -110,7 +110,7 @@ func TestCommitJobFromStoredIntent(t *testing.T) {
 		t.Fatalf("jobs = %+v, %v", jobs, err)
 	}
 	j := jobs[0]
-	if j.Namespace != "raw" || j.Table != "t" || j.TableUUID != ws.tableUUID || j.Mode != icebergjob.WriteModeFullLoad || j.Rows != 11 ||
+	if j.Namespace != "raw" || j.Table != "t" || j.TableUUID != ws.tableUUID || j.SchemaID != 3 || j.Mode != icebergjob.WriteModeFullLoad || j.Rows != 11 ||
 		j.Key != stored.CommitKeys["raw.t"] || strings.Join(j.DataPaths, " ") != "s3://b/t/data/a.parquet s3://b/t/data/b.parquet" {
 		t.Errorf("job = %+v", j)
 	}
@@ -129,6 +129,28 @@ func TestIntentRefusesRecreatedTable(t *testing.T) {
 	ws := func() *writerState { return &writerState{tableUUID: uuid.New(), basePath: "x"} }
 	_, _, err := (&outputTable{bucket: "raw", table: "t", mode: icebergjob.WriteModeFullLoad, writers: []*writerState{ws(), ws()}}).intent()
 	if err == nil || !strings.Contains(err.Error(), "the table raw.t changed") {
+		t.Errorf("err = %v", err)
+	}
+}
+
+// Neither do writers that found different schemas of one table.
+func TestIntentRefusesMixedSchemas(t *testing.T) {
+	id := uuid.New()
+	ws := func(schema int) *writerState {
+		return &writerState{tableUUID: id, basePath: "x", tableSchema: iceberg.NewSchema(schema, iceberg.NestedField{ID: 1, Name: "a", Type: iceberg.PrimitiveTypes.Int64})}
+	}
+	out := func(schemas ...int) error {
+		o := &outputTable{bucket: "raw", table: "t", mode: icebergjob.WriteModeFullLoad}
+		for _, s := range schemas {
+			o.writers = append(o.writers, ws(s))
+		}
+		_, _, err := o.intent()
+		return err
+	}
+	if err := out(2, 2); err != nil {
+		t.Error(err)
+	}
+	if err := out(2, 3); err == nil || !strings.Contains(err.Error(), "the schema of table raw.t changed") {
 		t.Errorf("err = %v", err)
 	}
 }

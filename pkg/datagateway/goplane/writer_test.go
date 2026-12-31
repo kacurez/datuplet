@@ -881,3 +881,31 @@ func TestWriteCloseHonourDeadlinesUnderBackpressure(t *testing.T) {
 		t.Fatalf("QueuedBytes after Close = %d", w.QueuedBytes())
 	}
 }
+
+// OnFile sees every file as soon as it is uploaded, and its error fails the
+// writer there.
+func TestWriterOnFile(t *testing.T) {
+	p := New(Config{})
+	defer p.Close()
+	tooMany := errors.New("too many files")
+	files := make(chan datagateway.WrittenFile, 10)
+	w := openWriter(t, p, datagateway.WriterSpec{DataPrefix: localPrefix(t), TargetFileBytes: 1, OnFile: func(f datagateway.WrittenFile) error {
+		if files <- f; len(files) == 2 {
+			return tooMany
+		}
+		return nil
+	}})
+	var err error
+	for deadline := time.Now().Add(10 * time.Second); err == nil && time.Now().Before(deadline); {
+		err = w.Write(context.Background(), batch(testSchema, 0, 50))
+	}
+	if !errors.Is(err, tooMany) {
+		t.Errorf("Write = %v", err)
+	}
+	if _, err := w.Close(context.Background()); !errors.Is(err, tooMany) || len(files) != 2 {
+		t.Errorf("Close = %v after %d files", err, len(files))
+	}
+	if f := <-files; f.Rows != 50 || fileSize(t, f.Path) != f.Bytes {
+		t.Errorf("file = %+v", f)
+	}
+}

@@ -4,6 +4,7 @@ package icebergjob
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/apache/iceberg-go"
@@ -83,5 +84,47 @@ func TestIntegrationLayoutRequirements(t *testing.T) {
 		if err := ours.check(mustLoad(t, e.cat, e.ident)); err != nil || cat.commits != 2 {
 			t.Errorf("%s: %v after %d commits, want the declared layout after 2", name, err, cat.commits)
 		}
+	}
+}
+
+// Lakekeeper takes the snapshot that an empty replace of an empty table leaves
+// for its commit key, alone and with a layout change.
+func TestIntegrationEmptyReplaceLeavesItsKey(t *testing.T) {
+	for _, version := range []string{"2", "3"} {
+		t.Run("v"+version, func(t *testing.T) {
+			e := newCmpEnv(t, "marker_v"+version, false, iceberg.Properties{icebergtable.PropertyFormatVersion: version})
+			checkMarkerAppending(t, e.cat, e.ident, e.writeFile)
+		})
+	}
+}
+
+// Lakekeeper refuses a commit when only the table's schema changed since the
+// attempt read it.
+func TestIntegrationCommitForAnotherSchema(t *testing.T) {
+	e := newCmpEnv(t, "other_schema", false, iceberg.Properties{icebergtable.PropertyFormatVersion: "3"})
+	checkSchemaCondition(t, e.cat, e.ident, e.writeFile)
+}
+
+// A namespace dropped with its table is told from one that is hidden.
+func TestIntegrationDroppedNamespace(t *testing.T) {
+	ctx := context.Background()
+	cat := lkCatalog(t, sharedLakekeeper(t))
+	ident := icebergtable.Identifier{"dropped_ns", "t"}
+	if err := cat.CreateNamespace(ctx, ident[:1], nil); err != nil {
+		t.Fatal(err)
+	}
+	tbl, err := cat.CreateTable(ctx, ident, partIceSchema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cat.DropTable(ctx, ident); err != nil {
+		t.Fatal(err)
+	}
+	if err := cat.DropNamespace(ctx, ident[:1]); err != nil {
+		t.Fatal(err)
+	}
+	_, err = CommitTableFiles(ctx, PinTable(cat, tbl.Metadata().TableUUID()), ident, nil, nil, WriteModeFullLoad, nil, "k")
+	if !IsNotApplicable(err) || !strings.Contains(err.Error(), "dropped with its namespace") {
+		t.Errorf("err = %v", err)
 	}
 }

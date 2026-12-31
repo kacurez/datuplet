@@ -117,8 +117,8 @@ type ServerV2 struct {
 	lakekeeperResolver tableResolver
 
 	// commitPool runs the per-table iceberg commits of the session Commit.
-	// nil when lakekeeperResolver is nil (test mode): Commit then reports the
-	// written files as committed.
+	// nil when lakekeeperResolver is nil: with Config.LocalDataDir (tests) Commit
+	// then reports the written files as committed, else it fails.
 	commitPool *CommitPool
 
 	// protocol coordinates the session Commit with pipeline-api; begun is what
@@ -148,7 +148,16 @@ type ServerV2 struct {
 	// (warehouse + project_id) from the JWT payload rather than from
 	// operator-supplied config fields.
 	validatedClaims *runtokenpkg.ValidatedClaims
+
+	recordSize recordSize
 }
+
+// String redacts the run token, which must not reach a log (RFC 019 §4.10).
+func (s *ServerV2) String() string {
+	return fmt.Sprintf("ServerV2{run_id=%q component=%q token=<redacted>}", s.config.RunID, s.config.ComponentName)
+}
+
+func (s *ServerV2) GoString() string { return s.String() }
 
 // tableResolver is the catalog surface the server uses;
 // *lakekeeper.Resolver implements it (an interface so tests can observe
@@ -258,6 +267,15 @@ type writerState struct {
 	err             error
 }
 
+// schemaID is the id of the table's schema the writer writes for, 0 without a
+// catalog.
+func (ws *writerState) schemaID() int {
+	if ws.tableSchema == nil {
+		return 0
+	}
+	return ws.tableSchema.ID
+}
+
 // joinStoragePath joins a base path with a filename in a URL-safe way.
 // It handles both URL schemes (s3://, file://) and plain relative paths.
 // This avoids creating double slashes when basePath has a trailing slash.
@@ -315,6 +333,10 @@ func NewServerV2(cfg *Config, newPlane DataPlaneFactory) (*ServerV2, error) {
 		if err != nil {
 			return nil, fmt.Errorf("data gateway: run-token validation failed: %w", err)
 		}
+		// pipeline-api would take commits as made that no catalog has.
+		if cfg.LakekeeperURL == "" {
+			return nil, errors.New("data gateway: RunTokenPath is set but LakekeeperURL is empty — refusing to boot without a catalog to commit to")
+		}
 		log.Printf("data gateway: run-token validated; routing to warehouse=%q project_id=%q", validatedClaims.Warehouse, validatedClaims.ProjectID)
 	}
 	s := &ServerV2{
@@ -362,8 +384,12 @@ func NewServerV2(cfg *Config, newPlane DataPlaneFactory) (*ServerV2, error) {
 			Timeout:   commitTimeoutFromEnv(),
 			CatalogFn: res.Catalog,
 			CommitFn: func(ctx context.Context, cat catalog.Catalog, j CommitJob) (*icebergjob.CommitResult, error) {
+				opts := []icebergjob.CommitOption{icebergjob.WithSchemaID(j.SchemaID)}
+				if j.Before != nil {
+					opts = append(opts, icebergjob.BeforeCommit(j.Before))
+				}
 				return icebergjob.CommitTableFiles(ctx, icebergjob.PinTable(cat, j.TableUUID), icebergtable.Identifier{j.Namespace, j.Table},
-					j.DataPaths, j.Partition, j.Mode, j.Props, j.Key)
+					j.DataPaths, j.Partition, j.Mode, j.Props, j.Key, opts...)
 			},
 		})
 

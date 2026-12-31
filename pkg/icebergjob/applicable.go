@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
+	"slices"
 
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/catalog"
@@ -50,11 +52,9 @@ func PinTable(cat catalog.Catalog, id uuid.UUID) catalog.Catalog {
 
 func (c *pinnedCatalog) LoadTable(ctx context.Context, ident icebergtable.Identifier) (*icebergtable.Table, error) {
 	tbl, err := c.Catalog.LoadTable(ctx, ident)
-	if errors.Is(err, catalog.ErrNoSuchTable) {
-		// Without grants, as after a cancel, no table can be seen. A namespace
-		// that can says that the table is really gone.
-		if ok, nsErr := c.Catalog.CheckNamespaceExists(ctx, catalog.NamespaceFromIdent(ident)); nsErr == nil && ok {
-			return nil, notApplicable("table %v was dropped: %w", ident, err)
+	if errors.Is(err, catalog.ErrNoSuchTable) || errors.Is(err, catalog.ErrNoSuchNamespace) {
+		if what := c.dropped(ctx, ident); what != "" {
+			return nil, notApplicable("%s: %w", what, err)
 		}
 	}
 	if err != nil {
@@ -64,6 +64,26 @@ func (c *pinnedCatalog) LoadTable(ctx context.Context, ident icebergtable.Identi
 		return nil, notApplicable("table %v was dropped and created again: its UUID is %s, the files were written for %s", ident, got, c.uuid)
 	}
 	return tbl, nil
+}
+
+// dropped says what was dropped when the catalog has no table ident, and "" when
+// that is not certain: without grants, as after a cancel, Lakekeeper answers as
+// if nothing existed. A namespace that can be seen says that only the table is
+// gone, a warehouse that can still be listed that the namespace is too.
+func (c *pinnedCatalog) dropped(ctx context.Context, ident icebergtable.Identifier) string {
+	ns := catalog.NamespaceFromIdent(ident)
+	exists, err := c.Catalog.CheckNamespaceExists(ctx, ns)
+	if err != nil {
+		return ""
+	}
+	if exists {
+		return fmt.Sprintf("table %v was dropped", ident)
+	}
+	namespaces, err := c.Catalog.ListNamespaces(ctx, nil)
+	if err != nil || slices.ContainsFunc(namespaces, func(n icebergtable.Identifier) bool { return slices.Equal(n, ns) }) {
+		return ""
+	}
+	return fmt.Sprintf("table %v was dropped with its namespace", ident)
 }
 
 // missingFile returns an error that names a data file that is gone when err
@@ -85,4 +105,23 @@ func missingFile(ctx context.Context, tbl *icebergtable.Table, paths []string, e
 		}
 	}
 	return err
+}
+
+// isNotFoundErr reports whether err is a storage's typed answer that an object
+// does not exist. iceberg-go's IO returns fs.ErrNotExist for it, datupleticeio's
+// GCS one a gocloud error, the AWS SDK its own. Words in the text of an error do
+// not count.
+func isNotFoundErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if isNotFound(err) {
+		return true
+	}
+	var api interface{ ErrorCode() string }
+	if errors.As(err, &api) {
+		return api.ErrorCode() == "NoSuchKey" || api.ErrorCode() == "NotFound"
+	}
+	var answer interface{ HTTPStatusCode() int }
+	return errors.As(err, &answer) && answer.HTTPStatusCode() == http.StatusNotFound
 }
