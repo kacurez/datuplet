@@ -9,9 +9,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"reflect"
 	"strings"
 
-	"sigs.k8s.io/yaml"
+	"gopkg.in/yaml.v3"
 )
 
 // Read modes.
@@ -150,25 +151,93 @@ func effectiveName(alias, ref string) string {
 	return t
 }
 
-// ParseYAML decodes a YAML list of entries, rejecting unknown fields.
+// ParseYAML decodes a YAML list of entries, rejecting unknown fields. String
+// fields keep their spelling (yes, off), and field names are case-sensitive.
 func ParseYAML[T Input | Output](data []byte) ([]T, error) {
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
 	var entries []T
-	if err := yaml.UnmarshalStrict(data, &entries); err != nil {
-		return nil, fmt.Errorf("parse entries: %w", err)
+	if err := dec.Decode(&entries); errors.Is(err, io.EOF) {
+		return nil, nil
+	} else if err != nil {
+		return nil, parseError(err)
+	}
+	var extra yaml.Node
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		return nil, errors.New("parse entries: unexpected data after the list")
 	}
 	return entries, nil
 }
 
 // ParseJSON decodes a JSON list of entries, rejecting unknown fields.
 func ParseJSON[T Input | Output](data []byte) ([]T, error) {
-	dec := json.NewDecoder(bytes.NewReader(data))
-	dec.DisallowUnknownFields()
 	var entries []T
-	if err := dec.Decode(&entries); err != nil {
-		return nil, fmt.Errorf("parse entries: %w", err)
+	if err := json.Unmarshal(data, &entries); err != nil {
+		return nil, parseError(err)
 	}
-	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
-		return nil, errors.New("parse entries: unexpected data after the list")
+	if err := checkKeys(json.NewDecoder(bytes.NewReader(data)), reflect.TypeOf(entries)); err != nil {
+		return nil, parseError(err)
 	}
 	return entries, nil
+}
+
+// checkKeys rejects the object keys encoding/json lets through: repeated ones,
+// and ones that are not the exact name of a field of t.
+func checkKeys(dec *json.Decoder, t reflect.Type) error {
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	for t != nil && t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	switch tok {
+	case json.Delim('['):
+		var elem reflect.Type
+		if t != nil && t.Kind() == reflect.Slice {
+			elem = t.Elem()
+		}
+		for dec.More() {
+			if err := checkKeys(dec, elem); err != nil {
+				return err
+			}
+		}
+	case json.Delim('{'):
+		seen := make(map[string]bool)
+		for dec.More() {
+			tok, err := dec.Token()
+			if err != nil {
+				return err
+			}
+			key, _ := tok.(string)
+			if seen[key] {
+				return fmt.Errorf("duplicate key %q", key)
+			}
+			seen[key] = true
+			field, ok := jsonField(t, key)
+			if !ok {
+				return fmt.Errorf("unknown field %q", key)
+			}
+			if err := checkKeys(dec, field); err != nil {
+				return err
+			}
+		}
+	default:
+		return nil
+	}
+	_, err = dec.Token() // the closing delimiter
+	return err
+}
+
+func jsonField(t reflect.Type, key string) (reflect.Type, bool) {
+	if t == nil || t.Kind() != reflect.Struct {
+		return nil, false
+	}
+	for i := range t.NumField() {
+		f := t.Field(i)
+		if name, _, _ := strings.Cut(f.Tag.Get("json"), ","); name == key {
+			return f.Type, true
+		}
+	}
+	return nil, false
 }

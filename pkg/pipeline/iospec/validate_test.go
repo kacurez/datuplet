@@ -48,7 +48,8 @@ func TestValidateInputs(t *testing.T) {
 		{"bad alias", []Input{{Table: "raw.a", Alias: "A-b"}}, []want{{"[0].alias", `alias "A-b" is invalid`}}},
 
 		{"alias on bucket", []Input{{Bucket: "raw", Alias: "a"}}, []want{{"[0].alias", "belongs to table entries"}}},
-		{"default read on bucket", []Input{{Bucket: "raw", Read: read("all")}}, nil},
+		{"default read on bucket", []Input{{Bucket: "raw", Read: read("all")}}, []want{{"[0].read", "belongs to table entries"}}},
+		{"empty read on bucket", []Input{{Bucket: "raw", Read: &Read{}}}, []want{{"[0].read", "belongs to table entries"}}},
 		{"other read on bucket", []Input{{Bucket: "raw", Read: read("window")}}, []want{
 			{"[0].read.mode", "not available yet"},
 			{"[0].read", "belongs to table entries"},
@@ -131,13 +132,13 @@ func TestValidateOutputs(t *testing.T) {
 			[]Output{{
 				Table:       "raw.a",
 				PartitionBy: []PartitionField{{Transform: "week"}},
-				Columns:     []Column{{Type: "int"}, {Name: "c", Type: "date"}, {Name: "c", Type: "variant"}},
+				Columns:     []Column{{Type: "int"}, {Name: "c", Type: "decimal"}, {Name: "c", Type: "variant"}},
 			}},
 			[]want{
 				{"[0].partitionBy[0].column", "column is required"},
 				{"[0].partitionBy[0].transform", `invalid transform "week"`},
 				{"[0].columns[0].name", "name is required"},
-				{"[0].columns[1].type", `invalid type "date"`},
+				{"[0].columns[1].type", `invalid type "decimal"`},
 				{"[0].columns[2].name", `duplicate column name "c"`},
 			}},
 	} {
@@ -150,6 +151,10 @@ func TestValidateOutputs(t *testing.T) {
 func TestValidateColumnTypes(t *testing.T) {
 	for _, typ := range []string{"int", "long", "float", "double", "boolean", "string", "variant"} {
 		checkFindings(t, validateColumns("io", []Column{{Name: "c", Type: typ}}), nil)
+	}
+	for _, typ := range []string{"date", "timestamp", "timestamptz"} {
+		checkFindings(t, validateColumns("io", []Column{{Name: "c", Type: typ}}),
+			[]want{{"[0].type", `type "` + typ + `" is not available yet`}})
 	}
 	checkFindings(t, validateColumns("io", []Column{{Name: "c"}}), []want{{"[0].type", `invalid type ""`}})
 }

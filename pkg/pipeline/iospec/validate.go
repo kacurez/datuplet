@@ -76,7 +76,7 @@ func ValidateInputs(path string, inputs []Input) []Finding {
 		refs[i] = ref{path: p, table: in.Table, bucket: in.Bucket, alias: in.Alias}
 		findings = append(findings, validateRef(refs[i])...)
 		findings = append(findings, validateMode(p, "read.mode", in.ReadMode(), readModes)...)
-		if in.IsBucket() && in.ReadMode() != DefaultReadMode {
+		if in.IsBucket() && in.Read != nil {
 			findings = append(findings, errorf(p+".read", "read belongs to table entries, not to bucket entries"))
 		}
 	}
@@ -297,7 +297,9 @@ func validateColumns(path string, cols []Column) []Finding {
 			findings = append(findings, errorf(p+".name", "duplicate column name %q", col.Name))
 		}
 		seen[col.Name] = true
-		if !validColumnTypes[col.Type] {
+		if reservedColumnTypes[col.Type] {
+			findings = append(findings, errorf(p+".type", "type %q is not available yet", col.Type))
+		} else if !validColumnTypes[col.Type] {
 			findings = append(findings, errorf(p+".type", "invalid type %q (supported: int, long, float, double, boolean, string, variant)", col.Type))
 		}
 	}

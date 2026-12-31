@@ -102,6 +102,8 @@ func TestParseRejectsUnknownFields(t *testing.T) {
 		doc   string // JSON, which is also YAML
 	}{
 		{"as", parseIn, `[{"table": "raw.a", "as": "x"}]`},
+		{"Alias", parseIn, `[{"table": "raw.a", "Alias": "x"}]`},
+		{"Mode", parseOut, `[{"table": "raw.a", "write": {"Mode": "append"}}]`},
 		{"logicalName", parseIn, `[{"table": "raw.a", "logicalName": "x"}]`},
 		{"sinceDays", parseIn, `[{"table": "raw.a", "sinceDays": 7}]`},
 		{"timestampColumn", parseIn, `[{"table": "raw.a", "timestampColumn": "ts"}]`},
@@ -120,12 +122,16 @@ func TestParseRejectsUnknownFields(t *testing.T) {
 		{"strategy", parseOut, `[{"table": "raw.a", "write": {"mode": "upsert", "strategy": "copy_on_write"}}]`},
 	} {
 		yamlErr, jsonErr := tc.parse(tc.doc)
-		want := `unknown field "` + tc.field + `"`
-		if yamlErr == nil || !strings.Contains(yamlErr.Error(), want) {
-			t.Errorf("ParseYAML(%s) error = %v, want %q", tc.doc, yamlErr, want)
+		wantYAML, wantJSON := "field "+tc.field+" not found", `unknown field "`+tc.field+`"`
+		if reservedFields[tc.field] {
+			wantYAML = `"` + tc.field + `" is not available yet`
+			wantJSON = wantYAML
 		}
-		if jsonErr == nil || !strings.Contains(jsonErr.Error(), want) {
-			t.Errorf("ParseJSON(%s) error = %v, want %q", tc.doc, jsonErr, want)
+		if yamlErr == nil || !strings.Contains(yamlErr.Error(), wantYAML) {
+			t.Errorf("ParseYAML(%s) error = %v, want %q", tc.doc, yamlErr, wantYAML)
+		}
+		if jsonErr == nil || !strings.Contains(jsonErr.Error(), wantJSON) {
+			t.Errorf("ParseJSON(%s) error = %v, want %q", tc.doc, jsonErr, wantJSON)
 		}
 	}
 }
@@ -144,6 +150,45 @@ func TestParseRejectsMalformed(t *testing.T) {
 		if _, err := ParseJSON[Input]([]byte(doc)); err == nil {
 			t.Errorf("ParseJSON accepted trailing data in %q", doc)
 		}
+	}
+}
+
+func TestParseYAMLKeepsSpelling(t *testing.T) {
+	for _, s := range []string{"yes", "no", "off", "on"} {
+		in, err := ParseYAML[Input]([]byte("- bucket: " + s + "\n- {table: raw.a, alias: " + s + "}\n"))
+		if err != nil || len(in) != 2 || in[0].Bucket != s || in[1].Alias != s {
+			t.Errorf("%s: inputs = %+v, %v", s, in, err)
+		}
+		out, err := ParseYAML[Output]([]byte("- table: raw.a\n  columns: [{name: " + s + ", type: string}]\n"))
+		if err != nil || len(out) != 1 || len(out[0].Columns) != 1 || out[0].Columns[0].Name != s {
+			t.Errorf("%s: outputs = %+v, %v", s, out, err)
+		}
+	}
+}
+
+func TestParseRejectsDuplicateKeys(t *testing.T) {
+	for _, doc := range []string{
+		`[{"table": "raw.a", "table": "raw.b"}]`,
+		`[{"table": "raw.a", "write": {"mode": "append", "mode": "replace"}}]`,
+		`[{"table": "raw.a", "columns": [{"name": "a", "name": "b", "type": "int"}]}]`,
+	} {
+		if _, err := ParseYAML[Output]([]byte(doc)); err == nil {
+			t.Errorf("ParseYAML accepted %s", doc)
+		}
+		if _, err := ParseJSON[Output]([]byte(doc)); err == nil || !strings.Contains(err.Error(), "duplicate key") {
+			t.Errorf("ParseJSON(%s) error = %v", doc, err)
+		}
+	}
+}
+
+func TestParseYAMLRejectsSecondDocument(t *testing.T) {
+	for _, doc := range []string{"- table: raw.a\n---\n- table: raw.b\n", "- table: raw.a\n---\n: [\n"} {
+		if _, err := ParseYAML[Input]([]byte(doc)); err == nil {
+			t.Errorf("ParseYAML accepted %q", doc)
+		}
+	}
+	if got, err := ParseYAML[Input](nil); err != nil || got != nil {
+		t.Errorf("ParseYAML(empty) = %+v, %v", got, err)
 	}
 }
 
