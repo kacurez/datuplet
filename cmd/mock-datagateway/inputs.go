@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -213,11 +214,13 @@ func (g *mockGateway) handleHTTPRead(w http.ResponseWriter, r *http.Request) {
 	fail := func(code int, err error) { http.Error(w, fmt.Sprintf(`{"error":%q}`, err.Error()), code) }
 	if isAck {
 		var ack struct {
-			Rows int64 `json:"rows"`
+			Rows *int64 `json:"rows"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&ack); err != nil {
-			fail(http.StatusBadRequest, err)
-		} else if _, err := g.AckReader(r.Context(), &pb.AckReaderRequest{ReaderId: id, Rows: ack.Rows}); err != nil {
+		if r.Method != http.MethodPost {
+			fail(http.StatusMethodNotAllowed, errors.New("method not allowed"))
+		} else if err := json.NewDecoder(r.Body).Decode(&ack); err != nil || ack.Rows == nil {
+			fail(http.StatusBadRequest, errors.New("the body must be {rows: <number of rows received>}"))
+		} else if _, err := g.AckReader(r.Context(), &pb.AckReaderRequest{ReaderId: id, Rows: *ack.Rows}); err != nil {
 			fail(http.StatusConflict, err)
 		} else {
 			w.WriteHeader(http.StatusNoContent)

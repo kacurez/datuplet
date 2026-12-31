@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/apache/iceberg-go"
 	iceio "github.com/apache/iceberg-go/io"
@@ -152,6 +153,85 @@ func TestCheckIncrementWithoutCounters(t *testing.T) {
 			}
 			if unusable, err := checkIncrement(parent, self, lookup, open); unusable != nil || err == nil {
 				t.Errorf("without the manifest list: %v, %v", unusable, err)
+			}
+		})
+	}
+}
+
+// longRange returns a pinned table with n appends without counters after
+// snapshot 1. The manifest list of each names all manifests so far.
+func longRange(tb testing.TB, p *Plane, n int) *pinnedTable {
+	tb.Helper()
+	dir := tb.TempDir()
+	b, err := table.NewMetadataBuilder(2)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	must := func(err error) {
+		tb.Helper()
+		if err != nil {
+			tb.Fatal(err)
+		}
+	}
+	must(b.AddSchema(readSchema))
+	must(b.SetCurrentSchemaID(-1))
+	must(b.AddPartitionSpec(iceberg.UnpartitionedSpec, true))
+	must(b.SetDefaultSpecID(-1))
+	must(b.AddSortOrder(&table.UnsortedSortOrder))
+	must(b.SetDefaultSortOrderID(-1))
+	must(b.SetLoc(dir))
+	var manifests []iceberg.ManifestFile
+	start := time.Now().UnixMilli()
+	for id := int64(1); id <= int64(n)+1; id++ {
+		manifests = append(manifests, iceberg.NewManifestFile(2, fmt.Sprintf("%s/m%d.avro", dir, id), 1, 0, id).
+			Content(iceberg.ManifestContentData).AddedFiles(1).ExistingFiles(0).DeletedFiles(0).SequenceNum(id, id).Build())
+		s := &table.Snapshot{SnapshotID: id, SequenceNumber: id, TimestampMs: start + id, ManifestList: fmt.Sprintf("%s/l%d.avro", dir, id),
+			Summary: &table.Summary{Operation: table.OpAppend}}
+		if id > 1 {
+			parent := id - 1
+			s.ParentSnapshotID = &parent
+		}
+		var buf bytes.Buffer
+		must(iceberg.WriteManifestList(2, &buf, id, s.ParentSnapshotID, &id, 0, manifests))
+		must(os.WriteFile(s.ManifestList, buf.Bytes(), 0o600))
+		must(b.AddSnapshot(s))
+		must(b.SetSnapshotRef(table.MainBranch, id, table.BranchRef))
+	}
+	meta, err := b.Build()
+	must(err)
+	return &pinnedTable{p: p, t: table.New(table.Identifier{"ns", "long"}, meta, dir+"/meta.json", nil, nil)}
+}
+
+// A long range of appends without counters is read with one IO, and the walk
+// ends with its context.
+func TestCheckIncrementLongRange(t *testing.T) {
+	p := New(Config{})
+	t.Cleanup(func() { _ = p.Close() })
+	calls := recordIO(p)
+	pt := longRange(t, p, 300)
+	if unusable, err := pt.CheckIncrement(context.Background(), 1); unusable != nil || err != nil {
+		t.Fatalf("CheckIncrement = %v, %v", unusable, err)
+	}
+	if n := len(calls()); n != 1 {
+		t.Errorf("%d IOs opened, want 1", n)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if unusable, err := pt.CheckIncrement(ctx, 1); unusable != nil || !errors.Is(err, context.Canceled) {
+		t.Errorf("cancelled: %v, %v", unusable, err)
+	}
+}
+
+func BenchmarkCheckIncrementLongRange(b *testing.B) {
+	for _, n := range []int{100, 1000} {
+		b.Run(fmt.Sprint(n), func(b *testing.B) {
+			p := New(Config{})
+			defer p.Close()
+			pt := longRange(b, p, n)
+			for b.Loop() {
+				if unusable, err := pt.CheckIncrement(context.Background(), 1); unusable != nil || err != nil {
+					b.Fatal(unusable, err)
+				}
 			}
 		})
 	}

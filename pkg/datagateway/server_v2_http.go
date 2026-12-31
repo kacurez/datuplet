@@ -495,8 +495,8 @@ func (s *ServerV2) ensureTableWriter(ctx context.Context, ws *writerState, infer
 // bound producing the chunk: a client that goes away mid-request does not
 // cancel the read. A write of the chunk that fails while the handler runs
 // fails the reader for good (a sticky error, so a retry never skips the
-// chunk). Bytes net/http still buffers after the handler returns are not
-// observed: a failure to deliver them is not seen here.
+// chunk). The body is flushed to the connection before the handler counts it as
+// delivered; what the kernel then fails to transmit is not seen here.
 func (s *ServerV2) handleRead(w http.ResponseWriter, r *http.Request) {
 	if id, ok := strings.CutSuffix(strings.TrimPrefix(r.URL.Path, "/data/read/"), "/ack"); ok {
 		s.handleAck(w, r, id)
@@ -551,6 +551,9 @@ func (s *ServerV2) handleRead(w http.ResponseWriter, r *http.Request) {
 		if err == nil && n != len(chunk.data) {
 			err = io.ErrShortWrite
 		}
+		if err == nil {
+			err = flushBody(w)
+		}
 		if err != nil {
 			err = fmt.Errorf("write chunk: %w", err)
 			log.Printf("Warning: reader %s: %v", readerID, err)
@@ -570,6 +573,9 @@ func (s *ServerV2) handleRead(w http.ResponseWriter, r *http.Request) {
 	if err == nil && n != size {
 		err = fmt.Errorf("data file ended after %d of %d bytes", n, size)
 	}
+	if err == nil {
+		err = flushBody(w)
+	}
 	if err != nil {
 		err = fmt.Errorf("stream data file: %w", err)
 		log.Printf("Warning: reader %s: %v", readerID, err)
@@ -581,8 +587,18 @@ func (s *ServerV2) handleRead(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// flushBody sends what net/http still buffers of a response, whose failure it
+// would otherwise not report.
+func flushBody(w http.ResponseWriter) error {
+	if err := http.NewResponseController(w).Flush(); !errors.Is(err, http.ErrNotSupported) {
+		return err
+	}
+	return nil
+}
+
 // handleAck is AckReader over HTTP: POST /data/read/{readerID}/ack with the body
-// {"rows": N}. It answers 204, or 409 when the read is not complete.
+// {"rows": N}. It answers 204, or 409 when the read is not complete
+// or Commit was called.
 func (s *ServerV2) handleAck(w http.ResponseWriter, r *http.Request, readerID string) {
 	if r.Method != http.MethodPost {
 		s.httpError(w, http.StatusMethodNotAllowed, "method not allowed", "METHOD_NOT_ALLOWED")
@@ -595,16 +611,15 @@ func (s *ServerV2) handleAck(w http.ResponseWriter, r *http.Request, readerID st
 		s.httpError(w, http.StatusBadRequest, `the body must be {"rows": <number of rows received>}`, "INVALID_ACK")
 		return
 	}
-	rs, ok := s.lookupReader(readerID)
-	if !ok {
-		s.httpError(w, http.StatusNotFound, fmt.Sprintf("unknown reader: %s", readerID), "READER_NOT_FOUND")
-		return
+	_, err := s.AckReader(r.Context(), &pb.AckReaderRequest{ReaderId: readerID, Rows: *ack.Rows})
+	switch msg := status.Convert(err).Message(); status.Code(err) {
+	case codes.OK:
+		w.WriteHeader(http.StatusNoContent)
+	case codes.NotFound:
+		s.httpError(w, http.StatusNotFound, msg, "READER_NOT_FOUND")
+	default:
+		s.httpError(w, http.StatusConflict, msg, "READ_INCOMPLETE")
 	}
-	if err := rs.acknowledge(*ack.Rows); err != nil {
-		s.httpError(w, http.StatusConflict, err.Error(), "READ_INCOMPLETE")
-		return
-	}
-	w.WriteHeader(http.StatusNoContent)
 }
 
 // httpError sends an HTTP error response.

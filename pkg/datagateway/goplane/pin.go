@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/apache/iceberg-go"
 	iceio "github.com/apache/iceberg-go/io"
@@ -47,12 +48,34 @@ func (pt *pinnedTable) SnapshotID() int64 {
 func (pt *pinnedTable) CheckIncrement(ctx context.Context, from int64) (unusable, err error) {
 	cctx, stop := callContext(ctx, pt.p.ctx)
 	defer stop()
-	return checkIncrement(from, pt.SnapshotID(), pt.t.SnapshotByID, func() (iceio.IO, error) {
-		if err := cctx.Err(); err != nil {
+	return checkIncrement(from, pt.SnapshotID(), pt.t.SnapshotByID, reuseIO(cctx, func() (iceio.IO, error) {
+		return openIO(cctx, pt.p.loadIO, pt.creds, pt.t.Location())
+	}))
+}
+
+// ioReuse is how long an IO is reused. Its credentials are valid for at least
+// minCredsValidity when it is opened.
+const ioReuse = minCredsValidity / 2
+
+// reuseIO returns a func that opens an IO when it is first called, and again only
+// when that has become old. It fails once ctx is done.
+func reuseIO(ctx context.Context, open func() (iceio.IO, error)) func() (iceio.IO, error) {
+	var fsys iceio.IO
+	var opened time.Time
+	return func() (iceio.IO, error) {
+		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		return openIO(cctx, pt.p.loadIO, pt.creds, pt.t.Location())
-	})
+		if fsys == nil || time.Since(opened) > ioReuse {
+			now := time.Now()
+			f, err := open()
+			if err != nil {
+				return nil, err
+			}
+			fsys, opened = f, now
+		}
+		return fsys, nil
+	}
 }
 
 func (pt *pinnedTable) OtherWriter(pipeline, component string) string {
@@ -70,6 +93,12 @@ func (pt *pinnedTable) OpenReader(ctx context.Context, spec datagateway.ReaderSp
 // checkIncrement walks the snapshots after from up to to. The incremental scan
 // does not replace it: that skips a snapshot which changes rows, and accepts an
 // expired from in one case.
+//
+// The length of the range is not limited: iceberg-go leaves out counters that are
+// 0, so every append of a gateway needs its manifest list read, and a consumer
+// that runs once a day after a producer that runs every minute has over a
+// thousand of them. To take that for a rewrite would fail the input. The caller's
+// context ends the walk between two snapshots.
 func checkIncrement(from, to int64, lookup table.SnapshotLookup, openFS func() (iceio.IO, error)) (unusable, err error) {
 	if to == 0 {
 		return fmt.Errorf("it was read up to snapshot %d, and now has no snapshot", from), nil

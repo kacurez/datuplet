@@ -2,12 +2,13 @@ package datagateway
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"log"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/apache/arrow-go/v18/arrow"
@@ -48,12 +49,14 @@ type readerState struct {
 
 	// serveMu serializes whole chunk deliveries (including streaming a raw
 	// body after nextChunk returned), so chunks reach the client in order.
-	// close does not take it.
+	// close does not take it. An acknowledgement does, so it waits for the
+	// delivery in progress. It is taken before ServerV2.mu, and that before mu.
 	serveMu sync.Mutex
 
-	// acked is set when the component said that it processed every row the
-	// reader has. That a chunk was sent does not say that it was received.
-	acked atomic.Bool
+	// acked is set, under ServerV2.mu, when the component said that it processed
+	// every row the reader has. That a chunk was sent does not say that it was
+	// received.
+	acked bool
 
 	// mu guards the fields below.
 	mu      sync.Mutex
@@ -70,9 +73,10 @@ type readerState struct {
 	// err is the reader's first failure (a Next while filling a chunk, a raw
 	// open or stream, an encode, or pendingErr once returned); every later
 	// chunk returns it, so a retried read never skips the failed chunk's rows.
-	err    error
-	done   bool // the last chunk was served
-	closed bool
+	err       error
+	done      bool // the last chunk was produced
+	delivered bool // and sent whole, without an error
+	closed    bool
 
 	closeOnce sync.Once
 }
@@ -174,15 +178,22 @@ func (s *ServerV2) OpenReader(ctx context.Context, req *pb.OpenReaderRequest) (*
 
 	// Publish under s.mu, the lock the cancel watcher sets s.cancelled and
 	// snapshots open readers under: either the watcher sees this reader and
-	// closes it, or this sees the cancel and closes it here.
+	// closes it, or this sees the cancel and closes it here. Commit checks the
+	// readers of increments under it too, so none is added after that.
 	s.mu.Lock()
 	if s.cancelled {
 		s.mu.Unlock()
 		rs.close()
 		return nil, errRunCancelled
 	}
-	s.readerCounter++
-	readerID := fmt.Sprintf("r-%d", s.readerCounter)
+	if inc != nil {
+		if err := s.readRefusal(rs.inputName); err != nil {
+			s.mu.Unlock()
+			rs.close()
+			return nil, err
+		}
+	}
+	readerID := newReaderID()
 	s.readers[readerID] = rs
 	if inc != nil {
 		inc.readers = append(inc.readers, rs)
@@ -201,6 +212,24 @@ func (s *ServerV2) OpenReader(ctx context.Context, req *pb.OpenReaderRequest) (*
 		resp.FullRefresh = plan.refresh
 	}
 	return resp, nil
+}
+
+// newReaderID returns a random id: one that a client got from another gateway,
+// or guessed, names no reader of this one.
+func newReaderID() string {
+	var id [16]byte
+	_, _ = rand.Read(id[:]) // never fails
+	return hex.EncodeToString(id[:])
+}
+
+// readRefusal returns why the session takes no more reader of an increment and
+// no acknowledgement, nil while it is open: Commit has checked them. The caller
+// holds s.mu.
+func (s *ServerV2) readRefusal(input string) error {
+	if s.session == sessionOpen {
+		return nil
+	}
+	return status.Errorf(codes.FailedPrecondition, "Commit was already called; read %s to the end before it", input)
 }
 
 // readWindow returns the window of an input entry, or nil if it reads every
@@ -424,7 +453,7 @@ func (rs *readerState) closeCur() {
 // fail records err as the reader's sticky failure and drops the lookahead;
 // the caller holds rs.mu.
 func (rs *readerState) fail(err error) error {
-	rs.err = err
+	rs.err, rs.delivered = err, false
 	rs.stats.finishLocked(rs.failOutcome())
 	if rs.pending != nil {
 		rs.pending.Release()
@@ -444,27 +473,30 @@ func (rs *readerState) failOutcome() string {
 	return "error"
 }
 
-// finishOK ends the summary after the last chunk was delivered whole.
+// finishOK ends the read after the last chunk was delivered whole. The caller
+// holds rs.serveMu.
 func (rs *readerState) finishOK() {
 	rs.mu.Lock()
 	defer rs.mu.Unlock()
+	rs.delivered = rs.err == nil
 	rs.stats.finishLocked("ok")
 }
 
 // acknowledge records that the component processed the whole read, in which it
-// counted rows rows.
+// counted rows rows. The caller holds rs.serveMu and ServerV2.mu. The error does
+// not tell the right count, which would only help to send it without the rows.
 func (rs *readerState) acknowledge(rows int64) error {
 	rs.mu.Lock()
 	defer rs.mu.Unlock()
 	switch {
 	case rs.err != nil:
 		return fmt.Errorf("the read of %s failed: %w", rs.inputName, rs.err)
-	case !rs.done:
+	case !rs.delivered:
 		return fmt.Errorf("%s was not read to the end", rs.inputName)
 	case rows != rs.stats.rows:
-		return fmt.Errorf("of the %d rows of %s the component received %d", rs.stats.rows, rs.inputName, rows)
+		return fmt.Errorf("the component received %d rows of %s, which is not what was sent", rows, rs.inputName)
 	}
-	rs.acked.Store(true)
+	rs.acked = true
 	return nil
 }
 
@@ -570,11 +602,23 @@ func (s *ServerV2) sendNextChunk(rs *readerState, stream pb.DataGateway_ReadChun
 	return chunk.last, nil
 }
 
-// AckReader records that the component processed everything a reader has.
+// AckReader records that the component processed everything a reader has. It
+// waits for a chunk that is being delivered: the client may have all of it
+// before the gateway knows. Like a write call it is admitted only until Commit.
 func (s *ServerV2) AckReader(_ context.Context, req *pb.AckReaderRequest) (*pb.AckReaderResponse, error) {
 	rs, ok := s.lookupReader(req.ReaderId)
 	if !ok {
 		return nil, status.Errorf(codes.NotFound, "unknown reader: %s", req.ReaderId)
+	}
+	rs.serveMu.Lock()
+	defer rs.serveMu.Unlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.readers[req.ReaderId] != rs {
+		return nil, status.Errorf(codes.NotFound, "reader %s was closed", req.ReaderId)
+	}
+	if err := s.readRefusal(rs.inputName); err != nil {
+		return nil, err
 	}
 	if err := rs.acknowledge(req.Rows); err != nil {
 		return nil, status.Error(codes.FailedPrecondition, err.Error())

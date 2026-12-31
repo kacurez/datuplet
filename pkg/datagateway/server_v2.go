@@ -66,7 +66,6 @@ type ServerV2 struct {
 	readers map[string]*readerState
 
 	writerCounter int
-	readerCounter int
 
 	increments incrementPlanner
 

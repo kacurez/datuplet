@@ -2,12 +2,14 @@ package datagateway
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"google.golang.org/grpc/codes"
@@ -303,6 +305,212 @@ func TestIncrementNeedsAcknowledgement(t *testing.T) {
 				f.commit()
 				f.checkpoints(map[string]int64{"orders": 10})
 			})
+		}
+	}
+}
+
+// stalledWriter is an HTTP response and a gRPC stream whose delivery hangs until
+// release, and then returns what release sent. With flush set the write is
+// buffered and it is the flush that hangs.
+type stalledWriter struct {
+	*httptest.ResponseRecorder
+	mockReadChunkStream
+	flush            bool
+	entered, release chan error
+}
+
+func (w *stalledWriter) stall() error {
+	w.entered <- nil
+	return <-w.release
+}
+
+func (w *stalledWriter) Write(b []byte) (int, error) {
+	if !w.flush {
+		if err := w.stall(); err != nil {
+			return 0, err
+		}
+	}
+	return w.ResponseRecorder.Write(b)
+}
+
+func (w *stalledWriter) FlushError() error {
+	if w.flush {
+		return w.stall()
+	}
+	return nil
+}
+
+func (w *stalledWriter) Send(*pb.DataChunk) error { return w.stall() }
+
+// An acknowledgement made while the last chunk is still being delivered waits
+// for that, and is refused if it fails.
+func TestAcknowledgementWaitsForDelivery(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		grpc, raw, flush bool
+	}{
+		{name: "http"}, {name: "http flush", flush: true}, {name: "http raw", raw: true}, {name: "grpc", grpc: true},
+	} {
+		for _, failure := range []error{errors.New("connection reset"), nil} {
+			t.Run(fmt.Sprintf("%s, %v", tc.name, failure), func(t *testing.T) {
+				f := newIncrementFixture(t)
+				f.begin()
+				req := &pb.OpenReaderRequest{Table: "orders", OutputFormat: pb.DataFormat_FORMAT_CSV}
+				if tc.raw {
+					req.OutputFormat = pb.DataFormat_FORMAT_PARQUET
+					f.plane.setTableParts("raw", "orders", f.plane.tables["raw.orders"].schema, rawFakePart([]byte("PAR1"), 2))
+				}
+				resp, err := f.s.OpenReader(context.Background(), req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				w := &stalledWriter{ResponseRecorder: httptest.NewRecorder(), mockReadChunkStream: mockReadChunkStream{ctx: context.Background()},
+					flush: tc.flush, entered: make(chan error, 1), release: make(chan error)}
+				served := make(chan struct{})
+				go func() {
+					defer close(served)
+					if tc.grpc {
+						_ = f.s.ReadChunk(&pb.ReadChunkRequest{ReaderId: resp.ReaderId}, w)
+					} else {
+						f.s.handleRead(w, httptest.NewRequest("GET", "/data/read/"+resp.ReaderId, nil))
+					}
+				}()
+				<-w.entered
+				acked := make(chan error, 1)
+				go func() {
+					_, err := f.s.AckReader(context.Background(), &pb.AckReaderRequest{ReaderId: resp.ReaderId, Rows: 2})
+					acked <- err
+				}()
+				select {
+				case err := <-acked:
+					t.Errorf("acknowledged during the delivery: %v", err)
+					acked <- err
+				case <-time.After(50 * time.Millisecond):
+				}
+				w.release <- failure
+				<-served
+				if err := <-acked; (err == nil) != (failure == nil) {
+					t.Errorf("ack = %v after the delivery ended with %v", err, failure)
+				}
+				if failure == nil {
+					f.commit()
+					return
+				}
+				f.refused(`input "orders"`)
+			})
+		}
+	}
+}
+
+// Reader ids are not guessable: an acknowledgement made for one gateway does not
+// count in another, and a refused one does not tell the row count.
+func TestReaderIDsAreUnique(t *testing.T) {
+	ids := map[string]bool{}
+	var earlier string
+	for range 2 {
+		f := newIncrementFixture(t)
+		f.begin()
+		resp, err := f.open("orders")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if raw, err := hex.DecodeString(resp.ReaderId); err != nil || len(raw) != 16 || ids[resp.ReaderId] {
+			t.Errorf("reader id %q, want 128 new bits in hex", resp.ReaderId)
+		}
+		ids[resp.ReaderId] = true
+		drainHTTP(t, f.s, resp.ReaderId)
+		if earlier == "" {
+			earlier = resp.ReaderId
+			continue
+		}
+		if _, err := f.s.AckReader(context.Background(), &pb.AckReaderRequest{ReaderId: earlier, Rows: 2}); status.Code(err) != codes.NotFound {
+			t.Errorf("replayed ack = %v, want NotFound", err)
+		}
+		if _, err := f.s.AckReader(context.Background(), &pb.AckReaderRequest{ReaderId: resp.ReaderId, Rows: 77}); status.Code(err) != codes.FailedPrecondition || strings.Contains(err.Error(), "2") {
+			t.Errorf("ack of a wrong count = %v", err)
+		}
+		f.refused(`input "orders"`)
+	}
+}
+
+// A reader of an input in mode new whose open ends after Commit began is
+// refused, and closed: Commit did not check it.
+func TestCommitFreezesReaders(t *testing.T) {
+	f := newIncrementFixture(t)
+	f.begin()
+	f.read("orders", 0, 10, false)
+	writeAndClose(t, f.s, "append")
+	committing, finish := make(chan struct{}), make(chan struct{})
+	f.s.setCommitPoolForTest(testPool(t, 1, func(context.Context, string) error {
+		close(committing)
+		<-finish
+		return nil
+	}))
+	opening, resume := make(chan struct{}), make(chan struct{})
+	f.plane.beforeOpenReader = func() { close(opening); <-resume }
+	opened := make(chan error, 1)
+	go func() {
+		_, err := f.open("orders")
+		opened <- err
+	}()
+	<-opening
+	committed := make(chan error, 1)
+	go func() {
+		resp, err := commit(f.s)
+		if err == nil && !resp.Success {
+			err = errors.New(resp.Error)
+		}
+		committed <- err
+	}()
+	<-committing
+	close(resume)
+	if err := <-opened; status.Code(err) != codes.FailedPrecondition {
+		t.Errorf("open during Commit = %v, want FailedPrecondition", err)
+	}
+	close(finish)
+	if err := <-committed; err != nil {
+		t.Errorf("Commit: %v", err)
+	}
+	f.plane.beforeOpenReader = nil
+	if _, err := f.open("orders"); status.Code(err) != codes.FailedPrecondition {
+		t.Errorf("open after Commit = %v, want FailedPrecondition", err)
+	}
+	if readers, closed, _, _ := f.plane.readerStats(); closed != readers-1 {
+		t.Errorf("%d of %d readers closed, want the refused ones", closed, readers)
+	}
+}
+
+// An acknowledgement that found its reader before Commit, but is recorded after
+// it, is refused.
+func TestCommitFreezesAcknowledgements(t *testing.T) {
+	for _, opened := range []bool{false, true} { // an input in mode new was left unacknowledged
+		f := newIncrementFixture(t)
+		f.inputs = append(f.inputs, iospec.Input{Table: "raw.orders", Alias: "every", Read: &iospec.Read{Mode: "all"}})
+		f.begin()
+		resp, err := f.open(map[bool]string{false: "every", true: "orders"}[opened])
+		if err != nil {
+			t.Fatal(err)
+		}
+		drainHTTP(t, f.s, resp.ReaderId)
+		rs, _ := f.s.lookupReader(resp.ReaderId)
+		rs.serveMu.Lock() // holds the acknowledgement up
+		ack := func() error {
+			_, err := f.s.AckReader(context.Background(), &pb.AckReaderRequest{ReaderId: resp.ReaderId, Rows: 2})
+			return err
+		}
+		acked := make(chan error, 1)
+		go func() { acked <- ack() }()
+		time.Sleep(10 * time.Millisecond) // most likely it found the reader
+		if opened {
+			f.refused(`input "orders"`)
+		} else {
+			f.commit()
+		}
+		rs.serveMu.Unlock()
+		for _, err := range []error{<-acked, ack()} {
+			if status.Code(err) != codes.FailedPrecondition {
+				t.Errorf("ack after Commit = %v, want FailedPrecondition", err)
+			}
 		}
 	}
 }

@@ -232,7 +232,7 @@ func (s *ServerV2) commitIncrements() ([]commitproto.InputRange, error) {
 			continue
 		}
 		for _, rs := range inc.readers {
-			if !rs.acked.Load() {
+			if !rs.acked {
 				return nil, refused("input %q (read.mode new) was opened but not read to the end: every reader of it must be read until the end of data, which the SDK then acknowledges", in.Name())
 			}
 		}
