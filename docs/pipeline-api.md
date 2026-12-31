@@ -112,9 +112,16 @@ stages:
 
 **Names.** Table names and aliases match `^[a-z_][a-z0-9_]{0,127}$`. Bucket
 names are 3-63 lowercase letters, digits or hyphens, starting and ending with a
-letter or digit. An alias must not be the name of another listed table, and
-names must not repeat: an input table may be listed twice under different
-aliases, an output table only once.
+letter or digit. A bucket is listed at most once per list, and an alias must
+not be the name of another listed table.
+
+- **Inputs:** each table entry's name (its alias, else its table name) must be
+  unique. `raw.orders` and `mart.orders` need an alias on at least one; one
+  table may be listed twice under different aliases.
+- **Outputs:** each `<bucket>.<table>` is listed only once, and aliases are
+  unique. `raw.orders` and `mart.orders` without aliases are valid; the bare
+  name `orders` is then ambiguous, so the component must use the qualified
+  name.
 
 **Name resolution.** A component opens a reader by a name checked against
 `inputs`, and a writer by a name checked against `outputs`.

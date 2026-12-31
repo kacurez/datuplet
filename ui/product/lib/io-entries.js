@@ -112,6 +112,21 @@ export function setWriteMode(e, mode) {
   }
 }
 
+// expandAliases copies a parsed YAML value so that no two places in it share an
+// object: js-yaml returns the same object for an anchor and its aliases, and
+// editing one entry would silently edit the others. (structuredClone would keep
+// the sharing.) A self-referencing document has no expansion and throws.
+export function expandAliases(v, open = new Set()) {
+  if (v === null || typeof v !== 'object' || v instanceof Date || ArrayBuffer.isView(v)) return v;
+  if (open.has(v)) throw new Error('an alias refers to its own anchor');
+  open.add(v);
+  const out = Array.isArray(v)
+    ? v.map((x) => expandAliases(x, open))
+    : Object.fromEntries(Object.entries(v).map(([k, x]) => [k, expandAliases(x, open)]));
+  open.delete(v);
+  return out;
+}
+
 // ---- partitionBy / columns rows ----
 
 export function addRow(e, key, row) {

@@ -74,9 +74,10 @@ export function renderIOEditor(host, comp, list, opts) {
     const e = entries[Number(card.dataset.i)];
     const value = el.value.trim();
     if (f === 'bucket' || f === 'table') {
-      const v = entryView(e);
-      v[f] = value;
-      setRef(e, v.bucket, v.table);
+      // From the controls, not the stored ref: a dot typed into the bucket
+      // would otherwise move text into the table name.
+      const control = (name) => card.querySelector(`[data-f="${name}"]`)?.value.trim() ?? '';
+      setRef(e, control('bucket'), control('table'));
     } else if (f === 'alias') {
       setAlias(e, value);
     } else {

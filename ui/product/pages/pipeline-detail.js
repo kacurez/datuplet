@@ -33,7 +33,7 @@ import { renderFindings } from '/ui/lib/findings.js';
 import { buildSchemaForm } from '/ui/lib/schema-form.js';
 import { resolveProduces } from '/ui/lib/produces.js';
 import { renderIOEditor } from '/ui/lib/io-editor.js';
-import { placeFindings, splitRef } from '/ui/lib/io-entries.js';
+import { expandAliases, placeFindings, splitRef } from '/ui/lib/io-entries.js';
 import { load as yamlLoad, dump as yamlDump } from '/ui/vendor/js-yaml.mjs';
 
 // ---- Module-level builder state (state contract for U4–U6) ----------------
@@ -829,7 +829,7 @@ export function setMode(m) {
   const err = document.getElementById('yaml-err');
   let parsed;
   try {
-    parsed = yamlLoad(ta ? ta.value : '');
+    parsed = expandAliases(yamlLoad(ta ? ta.value : ''));
   } catch (e) {
     if (err) err.innerHTML = `<div class="callout callout--warn">YAML parse error: ${esc(String(e && e.message || e))}</div>`;
     return; // stay in YAML mode; textarea text is left exactly as-is
