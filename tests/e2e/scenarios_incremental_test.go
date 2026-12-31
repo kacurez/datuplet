@@ -238,29 +238,58 @@ func TestWrite_ReplaceWithZeroRowsEmptiesTable(t *testing.T) {
 	framework.AssertRowCount(t, target, ns, "appended", 3)
 }
 
+// checkUpserted compares upsert_t in ns with want, each "<id>=<val>", and its
+// pending equality deletes.
+func checkUpserted(t *testing.T, target framework.QueryTarget, ns, step string, deletes bool, want ...string) {
+	t.Helper()
+	var got []string
+	for _, r := range framework.QueryRows(t, target, ns, "upsert_t", "SELECT id::VARCHAR AS id, val FROM {{TABLE}} ORDER BY id::BIGINT, val") {
+		got = append(got, r["id"].(string)+"="+r["val"].(string))
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("%s: upsert_t = %v, want %v", step, got, want)
+	}
+	framework.AssertRowCount(t, target, ns, "upsert_t", len(want))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	tbl, err := target.Resolver.LoadTable(ctx, ns, "upsert_t")
+	if err != nil {
+		t.Fatalf("%s: load upsert_t: %v", step, err)
+	}
+	if n := tbl.CurrentSnapshot().Summary.Properties["total-equality-deletes"]; (n != "" && n != "0") != deletes {
+		t.Errorf("%s: upsert_t has %q pending equality deletes, want some: %v", step, n, deletes)
+	}
+}
+
 // TestWrite_UpsertKeepsLatestPerKey upserts ids 1-5 into a new table and then
 // ids 3-7 with another value: the table has one row per id, with the latest
-// value. The second run commits equality deletes, which DuckDB has to apply.
+// value. The second run commits equality deletes, which DuckDB has to apply. A
+// compaction removes them and changes no row.
 func TestWrite_UpsertKeepsLatestPerKey(t *testing.T) {
 	run, target := ioSuite(t)
 	ns := runPrefix + "-upsert"
-
-	check := func(step string, want []string) {
-		t.Helper()
-		var got []string
-		for _, r := range framework.QueryRows(t, target, ns, "upsert_t", "SELECT id::VARCHAR AS id, val FROM {{TABLE}} ORDER BY id::BIGINT, val") {
-			got = append(got, r["id"].(string)+"="+r["val"].(string))
-		}
-		if !reflect.DeepEqual(got, want) {
-			t.Fatalf("%s: upsert_t = %v, want %v", step, got, want)
-		}
-		framework.AssertRowCount(t, target, ns, "upsert_t", len(want))
-	}
+	want := []string{"1=a", "2=a", "3=b", "4=b", "5=b", "6=b", "7=b"}
 
 	mustSucceed(t, "upsert-first.yaml", run("upsert-first.yaml"))
-	check("first run", []string{"1=a", "2=a", "3=a", "4=a", "5=a"})
+	checkUpserted(t, target, ns, "first run", false, "1=a", "2=a", "3=a", "4=a", "5=a")
 	mustSucceed(t, "upsert-second.yaml", run("upsert-second.yaml"))
-	check("second run", []string{"1=a", "2=a", "3=b", "4=b", "5=b", "6=b", "7=b"})
+	checkUpserted(t, target, ns, "second run", true, want...)
+	mustSucceed(t, "upsert-compact.yaml", run("upsert-compact.yaml"))
+	checkUpserted(t, target, ns, "compaction", false, want...)
+	framework.AssertLatestSnapshotReplaceWithCommitKey(t, target, ns, "upsert_t")
+}
+
+// TestWrite_UpsertCopyOnWriteKeepsLatestPerKey is the same by copy_on_write: the
+// second run rewrites the file of the first and leaves no deletes.
+func TestWrite_UpsertCopyOnWriteKeepsLatestPerKey(t *testing.T) {
+	run, target := ioSuite(t)
+	ns := runPrefix + "-upsert-cow"
+
+	mustSucceed(t, "upsert-cow-first.yaml", run("upsert-cow-first.yaml"))
+	checkUpserted(t, target, ns, "first run", false, "1=a", "2=a", "3=a", "4=a", "5=a")
+	mustSucceed(t, "upsert-cow-second.yaml", run("upsert-cow-second.yaml"))
+	checkUpserted(t, target, ns, "second run", false, "1=a", "2=a", "3=b", "4=b", "5=b", "6=b", "7=b")
 }
 
 // TestGateway_UndeclaredTableRefused checks that a component writing a table
