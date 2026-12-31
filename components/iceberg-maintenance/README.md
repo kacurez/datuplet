@@ -13,8 +13,8 @@ Gateway. Config is nested per task and tasks run per table in a fixed order:
 
 `dry_run` makes every enabled task report without changing anything. A failed
 task skips the remaining tasks for that table only. `io: {inputs: none,
-outputs: required}`; outputs must be declared as explicit `outputs.tables`
-(`defaultBucket`-only is rejected). The three destructive RPCs are served only
+outputs: required}`; list each table in `outputs` as
+`- table: <bucket>.<table>` (`bucket` entries alone are rejected). The three destructive RPCs are served only
 to this component.
 
 Exit codes: `0` success (including `NOTHING_TO_DO`, `DRY_RUN`, `SUPERSEDED`),

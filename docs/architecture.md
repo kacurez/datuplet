@@ -155,7 +155,7 @@ Responsibilities at boot:
 Responsibilities per write:
 - Calls Lakekeeper `LoadOrCreate` to get (or create) the table and STS credentials.
   A new table is created with an Iceberg partition spec built from the
-  output's `partition_fields`; an existing table keeps its own spec.
+  output's `partitionBy`; an existing table keeps its own spec.
 - Encodes incoming Arrow records to Parquet (ZSTD) with arrow-go `pqarrow` and
   streams each file to the table's data prefix as a multipart upload through
   iceberg-go IO, using STS-vended credentials (`pkg/datagateway/goplane`). A
@@ -173,12 +173,12 @@ Responsibilities per commit (RFC 021 — inline, no separate Job):
 - On `CloseWriter`, dispatches the writer's parquet paths to an in-process
   commit worker pool (`pkg/datagateway/commit_pool.go`).
 - Each commit opens an Iceberg transaction at Lakekeeper via the
-  `pkg/icebergjob` library: `txn.AddFiles` (APPEND) or `txn.ReplaceDataFiles`
-  (FULL_LOAD), retried on 409 conflict with exponential backoff, with an
+  `pkg/icebergjob` library: `txn.AddFiles` (`append`) or
+  `txn.ReplaceDataFiles` (`replace`, the default), retried on 409 conflict with exponential backoff, with an
   idempotency key stamped into the snapshot summary. A partitioned table's
   files are committed with their explicit tuples through `txn.AddDataFiles` /
   `txn.ReplaceDataFilesWithDataFiles`, after checking that the table's spec
-  did not change since the write. FULL_LOAD replaces data files only.
+  did not change since the write. `replace` replaces data files only.
 - New tables are created as Iceberg format-version 3 (existing tables keep
   their version). On v3, partitioned commits assign each file's `first_row_id`
   per attempt and require `commit.retry.num-retries` of 0, so iceberg-go's
@@ -187,6 +187,10 @@ Responsibilities per commit (RFC 021 — inline, no separate Job):
   [known-limitations.md](known-limitations.md)).
 - The session `Commit` RPC is the barrier: it drains the pool and reconciles
   per-writer results.
+
+The gateway only opens readers and writers for tables the component's `inputs`
+and `outputs` cover. Entry types, validation and name resolution live in
+`pkg/pipeline/iospec`; see [pipeline-api.md](pipeline-api.md#inputs-and-outputs).
 
 Responsibilities per read:
 - Loads the table through Lakekeeper and plans the current snapshot with
@@ -343,6 +347,4 @@ Gateway passes these verbatim. Only Lakekeeper interprets them.
 - Non-Kubernetes deployments. The four-chart Helm install is the only supported
   surface.
 - EKS or AKS deployments. Only GKE is validated for v0.1.
-- High-frequency incremental reads. The `sinceDays` / column-predicate filter is
-  wired through the CRD but not yet honoured by the Lakekeeper read path; DG
-  falls back to a full snapshot read.
+- Incremental processing. Every read returns the whole table.

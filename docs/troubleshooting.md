@@ -266,12 +266,12 @@ kubectl logs -n datuplet <component-pod-name> -c gateway
   (another client evolved it). The files were written for spec X and are not
   committed; re-run the pipeline. This error is not retried.
 - `OpenWriter` or the first chunk fails with InvalidArgument (HTTP 400) and an
-  `invalid partitioning` message. An output's `partition_fields` names a column
+  `invalid partitioning` message. An output's `partitionBy` names a column
   the table does not have, uses an unknown transform (`days`, `bucket[-1]`), a
   transform the column type does not allow, two time transforms on one column,
   or a partition name that collides with another column; or the existing table
   is a partitioned format-version 3 table with `commit.retry.num-retries` above
-  0, or its spec partitions by a nested (struct) field. Fix `partition_fields` (see
+  0, or its spec partitions by a nested (struct) field. Fix `partitionBy` (see
   [known-limitations.md](known-limitations.md)).
 - The first chunk fails with InvalidArgument (HTTP 400): `column "<c>" has Arrow
   type <X>, which cannot be converted to the table type <Y>`. The existing
@@ -297,7 +297,7 @@ kubectl logs -n datuplet <component-pod-name> -c gateway
   The budget is a flush trigger on encoded pages, not a hard bound (without it
   each open file held ~82 MiB: `bucket[8]` peaked at 1 174 MiB against 517 MiB
   unpartitioned).
-- The gateway log shows `partition_fields [...] differ from the existing
+- The gateway log shows `partitionBy [...] differ from the existing
   table's partition spec [...]`. The table already existed with another spec,
   which is used; drop the table to repartition it.
 
@@ -335,3 +335,57 @@ kubectl logs -n datuplet <component-pod-name> -c gateway
 - The Pipeline's output bucket does not match a registered Lakekeeper namespace.
   Check that the namespace exists in Lakekeeper: open the Storage tab in the UI
   and verify the namespace is listed.
+
+---
+
+## 11. `table "..." is not declared` or `is ambiguous`
+
+**Symptom.** A run fails and the component or gateway log shows one of:
+
+```
+table "orders" is not declared in outputs (declared: curated.summary); add `- table: <bucket>.orders` to outputs, or use a declared name
+table "orders" is ambiguous: inputs list raw.orders, staging.orders; use <bucket>.<table>
+```
+
+The same messages occur for `inputs` and `outputs`.
+
+**Fix.** For "not declared", add the entry to the component's `inputs` or
+`outputs` (a `- bucket: <name>` entry covers every table in the bucket), or use
+a name that is already listed. An entry with an `alias` is not matched by its
+bare table name: pass the alias or `<bucket>.<table>`. For "ambiguous", pass
+`<bucket>.<table>`, or set an `alias` on the entries and use it. A name that is
+not a valid table name fails with `table name "..." is invalid`. See
+[pipeline-api.md](pipeline-api.md#inputs-and-outputs).
+
+---
+
+## 12. Validation says `outputs is a list of entries`
+
+**Symptom.** `PUT`, `validate` or a preview rejects the document with a message
+such as:
+
+```
+outputs is a list of entries: `- table: <bucket>.<table>` or `- bucket: <name>`; outputs.tables, outputs.buckets and outputs.defaultBucket were replaced by it, outputs.processors was removed
+```
+
+or names a removed field, for example `"writeMode" was replaced by write.mode`.
+
+**Cause.** The document uses the old `inputs`/`outputs` shape.
+
+**Fix.** Rewrite it as entry lists:
+
+| Old | New |
+|---|---|
+| `inputs.tables: [{bucket: raw, table: events}]` | `inputs: [{table: raw.events}]` |
+| `inputs.buckets: [raw]` | `inputs: [{bucket: raw}]` |
+| `outputs.defaultBucket: raw` | `outputs: [{bucket: raw}]` |
+| `outputs.tables: [{name: t, bucket: b}]` | `outputs: [{table: b.t}]` |
+| `writeMode: APPEND` / `FULL_LOAD` | `write: {mode: append}` / `replace` |
+| `logicalName`, `as` | `alias` |
+| `partitionSpec: [{source_column, transform}]` | `partitionBy: [{column, transform}]` |
+
+`outputs.processors`, `since*`, `timestampColumn`, `gateway.bufferSize` and
+`gateway.rowGroupSize` have no replacement; delete them. To drop columns, use
+`sql-transform`. An entry without `write.mode` now replaces the table, so set
+`append` where you relied on appending. On an existing cluster, run
+`make k8s-reload-crds` (helm does not upgrade CRDs).

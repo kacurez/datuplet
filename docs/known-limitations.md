@@ -164,10 +164,13 @@ environment in CI; prove it on GKE before relying on it.
 PermissionDenied and the run fails. An entry covers its `table`, or every table
 of its `bucket`.
 
+**The default write mode is `replace`.** An output without `write.mode` replaces
+the table's data on every run. Set `write: {mode: append}` to accumulate.
+
 **Partitioned tables: no spec evolution.** A table the gateway creates gets an
-Iceberg partition spec from the output's `partition_fields`; an existing table
-is always written with its own current spec. Changing `partition_fields` on an
-existing table only logs a warning naming both specs (FULL_LOAD replaces files,
+Iceberg partition spec from the output's `partitionBy`; an existing table
+is always written with its own current spec. Changing `partitionBy` on an
+existing table only logs a warning naming both specs (`replace` replaces files,
 not the table); drop the table to change its partitioning.
 
 **Iceberg v3 is the default for new tables.** The gateway creates every new
@@ -246,7 +249,7 @@ write with an error naming the partition field; it is never truncated.
 the audit properties in the snapshot summary. Tooling that listed them must read
 the snapshot instead.
 
-**`FULL_LOAD` with zero rows does not truncate.** A writer that closes with no
+**`replace` with zero rows does not truncate.** A writer that closes with no
 rows writes no file and commits nothing (SKIPPED), so the table keeps its data.
 
 **Raw passthrough falls back to decode for non-canonical types.** A data file is
@@ -357,6 +360,16 @@ longer returned.
 ---
 
 ## Pipeline config (schema-first, RFC 027)
+
+**No incremental processing yet.** Every input is read in full (`read.mode: all`
+is the only mode), the write modes are `replace` and `append`, and there is no
+clustering, date or timestamp column type, or stored component state. These are
+planned: see the
+[design](superpowers/specs/2026-12-27-incremental-io-design.md).
+
+**The old `inputs`/`outputs` shape is rejected, with no migration shim.** Stored
+pipelines in the old shape have to be rewritten as entry lists
+([pipeline-api.md](pipeline-api.md#inputs-and-outputs)).
 
 **PUT is last-write-wins.** There is no optimistic concurrency control (no
 ETag / version check) on `PUT /api/v1/projects/{pid}/pipelines/{name}`. Two
@@ -498,8 +511,8 @@ named future work in the design spec (§10), not oversights.
   written Parquet files unreferenced; they are kept rather than risk deleting
   committed data. The `delete_orphan_files` task of `iceberg-maintenance`
   removes them (see [Table maintenance](#table-maintenance)).
-- **Duplicate work.** A concurrent non-append commit (FULL_LOAD, delete,
-  another compaction) makes it end `SUPERSEDED`; concurrent APPENDs are
+- **Duplicate work.** A concurrent non-append commit (`replace`, delete,
+  another compaction) makes it end `SUPERSEDED`; concurrent appends are
   tolerated and the compaction re-stages on top of them. The `409 compaction_running` gate covers
   on-demand runs only; a pipeline-stage compactor is not serialised against
   other runs of the same table.
@@ -556,7 +569,7 @@ deletes data permanently, so its safety rests on these assumptions.
 - **Input reads are not capped.** `row_limit` caps what components write per
   output table; inputs read from real tables are read in full, so a preview over
   a large table still costs a full read.
-- **`APPEND` vs `FULL_LOAD` is not observable** in a preview: scratch tables
+- **`append` vs `replace` is not observable** in a preview: scratch tables
   start empty.
 - **Log tails are short-lived.** A failed component's `log_tail` /
   `gateway_log_tail` exist only while the stage's Job pods exist, up to 1 h after it finishes;
@@ -583,7 +596,7 @@ deletes data permanently, so its safety rests on these assumptions.
 column mapping is set (Arrow-IPC output).** Still true in both schema-typing
 modes (`schema_inference: typed`, the default, and `schema_inference:
 strings`): without an explicit `fields` projection or an
-`outputs.tables[].columns` mapping, the output schema is the sorted union of
+`columns` mapping on the output entry, the output schema is the sorted union of
 top-level keys seen across the first 8192 records, fixed for the rest of the
 run — the component never buffers the whole HTTP response. A field that
 first appears in a later record is outside that fixed schema, so its value
@@ -595,19 +608,19 @@ Mitigation: the run logs one `WARN` naming the dropped field(s) — capped at
 64 distinct names, though the affected-record count is always exact — via
 the sink's `UnknownKeys()`. If the response's shape is not uniform within its
 first 8192 records (e.g. optional fields that only start appearing later),
-set `fields` explicitly (or declare `outputs.tables[].columns`) so every
+set `fields` explicitly (or declare `columns`) so every
 column you need is guaranteed from record one, instead of relying on schema
 inference. See [docs/components.md](components.md#http-json-extractor).
 
 **A later type violation fails the run (typed inference and declared
 columns only).** Once a column's Arrow type is fixed — by first-batch
 inference under the default `schema_inference: typed`, or by an
-`outputs.tables[].columns` declaration — a later value that no longer fits
+`columns` declaration — a later value that no longer fits
 it (e.g. a numeric column followed later by a non-numeric string) fails the
 run with exit code 1, naming the offending column; it is not coerced,
 truncated, or silently dropped, and it is not the `strings` mode's escape
 hatch working — this is a distinct failure mode. Mitigation: declare
-`outputs.tables[].columns` with `string` for any column whose values are not
+`columns` with `string` for any column whose values are not
 reliably one JSON kind, or set `schema_inference: strings` so every column
 is a string unconditionally and no value can ever violate a numeric/boolean
 type. See [docs/components.md](components.md#http-json-extractor).
@@ -629,14 +642,14 @@ produced. Check with `datuplet storage schema <ns>.<table>`:
 - **Any `timestamptz`/`date` column, any `required` column, or a numeric
   column fed from JSON strings** → not reproducible. `schema_inference:
   strings` reproduces the component's old *wire* output but not the coerced
-  *table* schema, and the `outputs.tables[].columns` vocabulary has no
+  *table* schema, and the `columns` vocabulary has no
   timestamp/date type and no way to mark a column `required`. **Mitigation:
   write to a new table name, or delete the table
   (`datuplet storage delete <ns>.<table> --confirm <ns>.<table>`, or the UI's
   table page) and let the next run recreate it.**
 
-The failure surfaces as an Iceberg schema error under both `APPEND` and
-`FULL_LOAD`, in the component's status message and the gateway sidecar log.
+The failure surfaces as an Iceberg schema error under both `append` and
+`replace`, in the component's status message and the gateway sidecar log.
 
 ---
 

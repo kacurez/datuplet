@@ -38,27 +38,24 @@ stages:                   # sequential; components within a stage run in paralle
                 schema: { id: uuid, created: timestamp, amount: double, country: string }
                 limit: { rowsCount: 100000 }
         outputs:
-          defaultBucket: raw          # dynamic mode: component names tables at runtime
-          defaultWriteMode: APPEND
+          - bucket: raw               # any table in this bucket; the component names it
   - name: transform
     components:
       - name: daily-summary
         component: sql-transform
         inputs:
-          tables:
-            - { bucket: raw, table: events }
+          - table: raw.events
         config:
           sql: |
             CREATE TABLE daily_summary AS
             SELECT country, count(*) AS events, sum(amount) AS revenue
             FROM events GROUP BY country;
         outputs:
-          tables:                     # explicit mode: one mapping per table
-            - { name: daily_summary, bucket: curated, writeMode: FULL_LOAD }
+          - table: curated.daily_summary
+            write: {mode: replace}    # the default
 ```
 
-`stages`, `inputs`, `outputs`, and `resources` (superadmin diff-gate, RFC 026 §4.4)
-keep their existing shapes and semantics. Parsing is **strict**: unknown fields
+`resources` changes are gated to superadmins (RFC 026 §4.4). Parsing is **strict**: unknown fields
 are findings (error), and a top-level `apiVersion`, `kind`, or `metadata` key
 yields a single pointed finding — **the legacy Kubernetes CR envelope is
 rejected outright, with no conversion shim.** The CRD types (`Pipeline`,
@@ -66,25 +63,92 @@ rejected outright, with no conversion shim.** The CRD types (`Pipeline`,
 being a user-facing format — `kubectl apply` is no longer how you author a
 pipeline (see the [PUT example](#upload-a-pipeline) below).
 
-### Output column mapping (`outputs.tables[].columns`)
+### Inputs and outputs
 
-An explicit output table entry (`outputs.tables[]`, as opposed to
-`defaultBucket` dynamic mode) can optionally declare its column set up
-front instead of leaving the producing component to infer one:
+`inputs` and `outputs` are flat lists. Each entry names one table or one whole
+bucket.
+
+```yaml
+name: io-example
+stages:
+  - name: transform
+    components:
+      - name: join
+        component: sql-transform
+        inputs:
+          - table: raw.orders         # <bucket>.<table>
+          - table: raw.products
+            alias: prod               # the name the component sees
+          - bucket: reference         # may read any table in this bucket
+        outputs:
+          - table: curated.order_details
+            alias: details
+          - table: curated.order_log
+            write: {mode: append}
+            partitionBy:
+              - {column: order_ts, transform: day}
+          - bucket: scratch           # may write any table in this bucket
+        config:
+          sql: |
+            CREATE TABLE details AS
+              SELECT o.*, prod.name AS product_name
+              FROM orders o JOIN prod ON o.product_id = prod.id;
+            CREATE TABLE order_log AS SELECT * FROM orders;
+```
+
+| Field | In | Entry | Meaning |
+|---|---|---|---|
+| `table` | inputs, outputs | table | `<bucket>.<table>`. |
+| `bucket` | inputs, outputs | bucket | Any table in the bucket. Set `table` or `bucket`, not both. |
+| `alias` | inputs, outputs | table | Name the component sees. Default: the table name. |
+| `read.mode` | inputs | table | Only `all` (the default): the whole table is read. |
+| `write.mode` | outputs | both | `replace` (the default) or `append`. |
+| `partitionBy` | outputs | table | Partition spec, see [Output partitioning](#output-partitioning-partitionby). |
+| `columns` | outputs | table | Column mapping, see [Output column mapping](#output-column-mapping-columns). |
+
+**Write modes.** `replace` replaces the table's data with what this run writes.
+`append` adds to it. **Appending is an explicit choice:** an entry without
+`write.mode` replaces.
+
+**Names.** Table names and aliases match `^[a-z_][a-z0-9_]{0,127}$`. Bucket
+names are 3-63 lowercase letters, digits or hyphens, starting and ending with a
+letter or digit. An alias must not be the name of another listed table, and
+names must not repeat: an input table may be listed twice under different
+aliases, an output table only once.
+
+**Name resolution.** A component opens a reader by a name checked against
+`inputs`, and a writer by a name checked against `outputs`.
+
+A qualified name (`<bucket>.<table>`) names the table entry of that table, else
+a table of that bucket's entry. A table listed under several aliases is
+ambiguous, unless one of those entries has no alias.
+
+A bare name resolves in this order:
+
+1. An alias names its entry.
+2. A table name names the table entry of that name that has no alias. An entry
+   with an alias never matches by its bare table name. Several such entries
+   are ambiguous.
+3. Otherwise it is a table of the only bucket entry.
+
+The Data Gateway refuses a table that no entry covers (PermissionDenied), and
+an ambiguous or invalid name (InvalidArgument). The run fails.
+
+### Output column mapping (`columns`)
+
+A table entry under `outputs` can optionally declare its column set up front
+instead of leaving the producing component to infer one:
 
 ```yaml
 outputs:
-  tables:
-    - name: nyc_311_requests
-      bucket: raw
-      writeMode: FULL_LOAD
-      columns:                        # optional; omit to let the producer infer columns from the data
-        - { name: request_id, type: string }
-        - { name: latitude, type: double }
-        - { name: longitude, type: double }
+  - table: raw.nyc_311_requests
+    columns:                          # optional; omit to let the producer infer columns from the data
+      - { name: request_id, type: string }
+      - { name: latitude, type: double }
+      - { name: longitude, type: double }
 ```
 
-`columns` is `[]{name, type}` (`pkg/pipeline/config.ColumnSpec`, carried
+`columns` is `[]{name, type}` (`pkg/pipeline/iospec.Column`, carried
 through the CRD and the Data Gateway's `ComponentConfig.OutputConfig` to the
 SDK as `sdk.OutputTableRef.Columns`); `type` is one of `int`, `long`,
 `float`, `double`, `boolean`, `string`, `variant` — the vocabulary
@@ -112,7 +176,7 @@ component's docs, e.g.
 [http-json-extractor](components.md#http-json-extractor).
 
 `columns`' **shape** is validated at `PUT`/`validate` time by the pipeline-doc
-layer (`validateColumnSpec` in `pkg/pipeline/validate/validate.go`): an empty
+layer (`pkg/pipeline/iospec/validate.go`): an empty
 or duplicate `name`, or a `type` outside the seven-value vocabulary, is a
 `severity: "error"` finding — the same 400-blocks-the-save contract as any
 other PUT-time validation failure (see [API contract](#api-contract) above).
@@ -137,17 +201,15 @@ written.
 
 ```yaml
 outputs:
-  tables:
-    - name: events
-      bucket: raw
-      writeMode: APPEND
-      partitionSpec:
-        - { source_column: category, transform: identity }
-        - { source_column: id, transform: "bucket[4]" }
-      columns:
-        - { name: category, type: string }
-        - { name: id, type: long }
-        - { name: payload, type: variant }   # nested objects/arrays stored as VARIANT
+  - table: raw.events
+    write: {mode: append}
+    partitionBy:
+      - { column: category }                 # transform defaults to identity
+      - { column: id, transform: "bucket[4]" }
+    columns:
+      - { name: category, type: string }
+      - { name: id, type: long }
+      - { name: payload, type: variant }     # nested objects/arrays stored as VARIANT
 ```
 
 **Scalar payloads.** A component that is told the column is `string` (for
@@ -164,10 +226,10 @@ affected.
 CRDs are hand-maintained: on a running cluster, `make k8s-reload-crds` is
 needed for the CRD's `variant` enum value.
 
-### Output partitioning (`outputs.tables[].partitionSpec`)
+### Output partitioning (`partitionBy`)
 
-An explicit output table can declare an Iceberg partition spec: a list of
-`{source_column, transform}` entries. `transform` is one of `identity`,
+A table entry under `outputs` can declare an Iceberg partition spec: a list of
+`{column, transform}` entries. `transform` (default `identity`) is one of `identity`,
 `year`, `month`, `day`, `hour`, `void`, `bucket[N]` or `truncate[W]` (N and W
 integers 1-2147483647, written exactly so). One column may appear in several
 entries (e.g. `bucket[16]` and `truncate[4]`), but not twice with the same
@@ -291,7 +353,7 @@ earlier in the doc is read from scratch in a preview. Inputs that read
 buckets no earlier stage produces read the real tables, and those reads are not
 capped. Table names are never rewritten. The synthesized pipeline name is
 `preview-<id8>`. Because every preview starts from empty scratch tables,
-`APPEND` and `FULL_LOAD` write modes are indistinguishable in a preview.
+`append` and `replace` write modes are indistinguishable in a preview.
 Separately from previews, the gateway fails a component that reads a table
 its `inputs` do not cover, or writes one its `outputs` do not cover.
 
@@ -620,18 +682,14 @@ The catalog and the pipeline builder are driven by the component registry
   write-only secrets API (`GET /api/v1/projects/{pid}/secrets`); a **manage
   secrets** link points to `/ui/settings/secrets`. A plaintext secret cannot be
   entered.
-- **Inputs section** (hidden entirely when the component declares `io.inputs:
-  none`, e.g. extractors) — current inputs show as chips; "+ Add input
-  table…" opens a modal picker with two groups: tables **produced upstream**
-  (earlier stages' `outputs.tables`, plus names resolved via the
+- **Inputs and Outputs sections** (each hidden when the component declares
+  `io.inputs` / `io.outputs: none`) — list editors over the entries: table or
+  bucket, alias, write mode, `partitionBy` and `columns`. **+ Add input
+  table…** opens a modal picker with two groups: tables **produced upstream**
+  (earlier stages' `outputs` entries, plus names resolved via the
   `x-datuplet-produces` schema-root annotation) and tables **in storage**
   (`GET /api/v1/storage/projects/{pid}/tables`), searchable and multi-select.
-- **Outputs section** (hidden when `io.outputs: none`) —
-  a segmented toggle between **Dynamic** (`defaultBucket` +
-  `defaultWriteMode` — the component names tables at runtime) and
-  **Explicit** (`tables[]` mapping rows: bucket + table name + per-table
-  write mode, with "+ New table" / "Select existing…"). Switching modes
-  carries the bucket over.
+  Validation findings are shown on the row they are about.
 - The **`resources` field is YAML-only** — the builder never renders a control
   for it and never emits a change to it via the form. Changing any component's
   `resources` requires superadmin: on save, the diff-gate rejects (403) a

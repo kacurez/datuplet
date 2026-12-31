@@ -88,7 +88,7 @@ CI via `pkg/pipeline/schemalint/schemalint_test.go`) and fails on:
 
 - `description` is the always-visible one-line hint and is lint-mandatory.
 - `default` is **display metadata only** — rendered as placeholder text or an
-  empty-option label (e.g. `— default (FULL_LOAD) —`). An untouched field
+  empty-option label (e.g. `— default (1GB) —`). An untouched field
   stores nothing in the saved doc; the component applies its own default at
   runtime. This is also why `required` + `default` on the same property is a
   lint error: a required field can never be left unfilled, so a display-only
@@ -225,8 +225,8 @@ typed inference to fit reliably.
 
 **Declared output columns.** A pipeline doc can declare, for this
 component's output table, an explicit `{name, type}` column mapping under
-`outputs.tables[].columns` (`int`/`long`/`float`/`double`/`boolean`/`string`/`variant`
-— see [docs/pipeline-api.md](pipeline-api.md#output-column-mapping-outputstablescolumns); for `variant`, including how scalar values behave, see [Raw JSON into VARIANT](pipeline-api.md#raw-json-into-variant)). When
+the `columns` of its `outputs` entry (`int`/`long`/`float`/`double`/`boolean`/`string`/`variant`
+— see [docs/pipeline-api.md](pipeline-api.md#output-column-mapping-columns); for `variant`, including how scalar values behave, see [Raw JSON into VARIANT](pipeline-api.md#raw-json-into-variant)). When
 present it overrides `schema_inference` and column inference entirely: only
 the mapped columns are written, with the mapped types, from every record —
 no sampling, no inference for that table. `fields` still composes with a
@@ -241,7 +241,7 @@ always chooses Int64 for integers: it cannot know from the first batch that a
 later value will still fit 32 bits, so narrowing there would turn a
 late large value into a failed run.
 
-**Schema:** with a declared `outputs.tables[].columns` mapping, the output
+**Schema:** with a declared `columns` mapping, the output
 columns are exactly the mapped names, in mapped order and type — regardless
 of `fields`/`schema_inference`. Otherwise, with `fields` set, the output
 columns are the projected names, in declared order (typed per
@@ -258,7 +258,7 @@ records while it infers columns. Mitigation: the run logs one `WARN` naming
 the dropped field(s) (capped at 64 distinct names — the affected-record
 count itself is always exact) and the number of affected records. If the
 response's shape is not uniform within its first 8192 records, set `fields`
-explicitly (or declare `outputs.tables[].columns`) so every column you need
+explicitly (or declare `columns` on the output entry) so every column you need
 is guaranteed from record one. See
 [docs/known-limitations.md](known-limitations.md).
 
@@ -267,16 +267,16 @@ only).** A later value that no longer fits its column's already-fixed Arrow
 type — e.g. a column of `1, 2, 3` followed later by `"n/a"` — fails the run
 (exit code 1) naming the offending column, rather than being coerced or
 silently dropped. Mitigation: declare that column as `string` in
-`outputs.tables[].columns`, or set `schema_inference: strings` to sidestep
+the output entry's `columns`, or set `schema_inference: strings` to sidestep
 type-fit failures entirely. See [docs/known-limitations.md](known-limitations.md).
 
 **Compatibility caveat.** Writing into a **pre-existing table whose emitted
 schema does not match it** — a different column set, or the same column
 name now inferred/declared with a different Arrow type than the table
-already has — fails Iceberg's schema check, for both `APPEND` and
-`FULL_LOAD` — `ReplaceDataFiles` (used by `FULL_LOAD`) replaces the table's
+already has — fails Iceberg's schema check, for both `append` and
+`replace` — `ReplaceDataFiles` (used by `replace`) replaces the table's
 data files, not its catalog schema. Use a fresh table name, declare
-`outputs.tables[].columns` to pin a stable schema across runs, or drop the
+`columns` to pin a stable schema across runs, or drop the
 old table first.
 
 **Tables created before 0.12.0 may carry a schema this component can no
@@ -356,16 +356,17 @@ component.
   endpoint, are staged on the component's ephemeral disk and exposed to the user
   SQL as `read_parquet` views (bounded RAM; a one-shot stream cannot be scanned
   twice, so nothing is materialized in memory).
-- The SQL `CREATE TABLE <name>` must match the `outputs.tables[].name` (or its
-  `logicalName` if set); `logicalName` on inputs overrides the view name used in SQL.
-- `writeMode: FULL_LOAD` replaces the entire Iceberg table; `APPEND` adds rows.
+- Each input table entry is a view named after its `alias`, else its table name.
+  A bucket entry in `inputs` creates no view.
+- The SQL `CREATE TABLE <name>` must match the output entry's `alias`, else its
+  table name. Only table entries in `outputs` are written.
+- `write.mode: replace` (the default) replaces the table's data; `append` adds rows.
 - The component is credentials-clean: it holds no S3 or Lakekeeper credentials.
 
 **Limitations:**
 
 - No UPSERT (delete support deferred).
-- `sinceDays` time-filter is wired through the CRD but the column-predicate push
-  is not yet honoured by the Lakekeeper read path; full-snapshot reads are used.
+- Every input is read in full.
 - Schema evolution: if your SQL creates an output table with a different schema than
   the existing Iceberg target, the commit fails with `FailedUser`.
 
@@ -417,13 +418,14 @@ default of 10 applies only when the field is omitted.
     rewrite_manifests: { enabled: true }
     expire_snapshots: { enabled: true, older_than_hours: 168, retain_last: 10 }
     delete_orphan_files: { enabled: true, older_than_hours: 72 }
-  outputs: { tables: [ { name: events, bucket: raw } ] }
+  outputs:
+    - table: raw.events
 ```
 
 **Key points:**
 
-- Outputs must be explicit `outputs.tables`; `defaultBucket`/`buckets`-only
-  outputs exit 1. `writeMode` is ignored.
+- List each table as `- table: <bucket>.<table>`; outputs with only `bucket`
+  entries exit 1. `write` is ignored.
 - With every task disabled (`compact.enabled: false` and nothing else on) the
   run exits 1 with `no maintenance task enabled`.
 - Statuses, per task: `compact` `COMPACTED`, `ALREADY_COMMITTED`,

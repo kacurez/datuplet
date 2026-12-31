@@ -39,8 +39,8 @@ stages:
         component: http-json-extractor   # required — registry reference (a catalog name)
         version: v0.9.1            # optional — omit for the registry default version
         config: { … }             # component config — MUST match `components get <c> --schema`
-        inputs: { … }             # optional — tables this component reads
-        outputs: { … }            # optional — tables/buckets this component writes
+        inputs: [ … ]             # optional — tables this component reads
+        outputs: [ … ]            # optional — tables/buckets this component writes
         resources: { … }          # optional — cpu/memory limits (usually omit; registry defaults apply)
 ```
 
@@ -51,51 +51,41 @@ stages:
 - `version` omitted → the registry's default (highest stable) version. Pin it
   only when you need a specific one.
 
-## inputs
+## inputs and outputs
 
-What a component reads. Tables are addressed by `bucket` + `table`:
+Both are flat lists. Each entry names one `table` (`<bucket>.<table>`) or one
+whole `bucket`.
 
 ```yaml
 inputs:
-  tables:
-    - bucket: raw
-      table: posts
-    - bucket: raw
-      table: users
+  - table: raw.posts
+  - table: raw.users
+    alias: authors          # optional — the name the component sees
 ```
 
 An input table must already exist — either produced by an earlier stage in the
 same pipeline, or a pre-existing table in storage.
 
-## outputs
-
-What a component writes. Two forms:
-
-**Explicit tables** (use this for transforms and when you name output tables):
-
 ```yaml
 outputs:
-  tables:
-    - name: user_summary       # table name written
-      bucket: etl              # destination bucket
-      writeMode: FULL_LOAD     # APPEND | FULL_LOAD
-      # logicalName: …         # optional — output table's logical name
-      # partitionSpec: …       # optional — partitioning
+  - table: etl.user_summary   # one table
+    write: {mode: replace}    # replace (default) | append
+  - bucket: raw               # any table in this bucket (the component names it)
+    write: {mode: append}
 ```
 
-**Extractor convenience defaults** (common for extractors that emit one table):
+`alias`, `partitionBy` and `columns` belong to `table` entries only. The only
+read mode is `all` (the whole table). Table names and aliases match
+`^[a-z_][a-z0-9_]{0,127}$`.
 
-```yaml
-outputs:
-  defaultBucket: raw
-  defaultWriteMode: APPEND
-```
+The gateway refuses a table no entry covers. A component may use an alias or
+`<bucket>.<table>`, or a bare table name when it is unambiguous and the entry
+has no alias (see `docs/pipeline-api.md`).
 
 ### Write modes
 
-- `APPEND` — add rows to the table (incremental ingestion).
-- `FULL_LOAD` — replace the table's data (idempotent rebuilds; typical for
-  transforms and for re-runnable extracts).
+- `replace` — **the default**. Replaces the table's data (idempotent rebuilds).
+- `append` — adds rows. Set it explicitly when runs should accumulate.
 
 ## Secret references
 
@@ -111,31 +101,23 @@ config:
 that isn't set surfaces as a `warning` at validate time and a `FailedUser` at
 run time — set the secret (project secrets API/UI) before triggering.
 
-## Partitioning and output field names
+## Partitioning
 
-An output table may declare partitioning under `partitionSpec` — a list where
-each entry has `source_column` (the data column to partition on) and `transform`
-(`identity` | `year` | `month` | `day` | `hour` | `void` | `bucket[N]` |
-`truncate[W]`, N and W positive integers). One column may appear in several
-fields (e.g. `bucket[16]` and `truncate[4]`), but not twice with the same
-transform, and with at most one of `year`/`month`/`day`/`hour`. The spec applies
-when the gateway creates the table; an existing table keeps its own spec:
+A table entry under `outputs` may declare `partitionBy`: a list of
+`{column, transform}`. `transform` is `identity` (default) | `year` | `month` |
+`day` | `hour` | `void` | `bucket[N]` | `truncate[W]`, N and W positive
+integers. One column may appear in several fields (e.g. `bucket[16]` and
+`truncate[4]`), but not twice with the same transform, and with at most one of
+`year`/`month`/`day`/`hour`. The spec applies when the gateway creates the
+table; an existing table keeps its own spec:
 
 ```yaml
 outputs:
-  tables:
-    - name: events
-      bucket: curated
-      writeMode: APPEND
-      logicalName: events          # optional SDK identifier (defaults to name)
-      partitionSpec:
-        - source_column: created_at
-          transform: day
+  - table: curated.events
+    write: {mode: append}
+    partitionBy:
+      - {column: created_at, transform: day}
 ```
-
-Use these exact doc field names — `logicalName`, `partitionSpec`,
-`source_column`, `transform`. They are the normative names `datuplet pipeline
-validate` accepts.
 
 ## The definitive check
 

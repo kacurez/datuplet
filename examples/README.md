@@ -12,6 +12,11 @@ This directory contains runnable pipeline examples demonstrating Datuplet's core
 | `pipelines/drop-columns.yaml` | Generate data, then drop columns in a SQL transform | `data-generator`, `sql-transform` |
 | `pipelines/secrets-http-auth.yaml` | HTTP extraction authenticated with a secret-backed header | `http-json-extractor` |
 
+`inputs` and `outputs` are lists of entries (`table: <bucket>.<table>` or
+`bucket: <name>`). The default write mode is `replace`; examples that accumulate
+set `write: {mode: append}`. See
+[`docs/pipeline-api.md`](../docs/pipeline-api.md#inputs-and-outputs).
+
 ## How to Run
 
 Every file in this directory is envelope-free (RFC 027 §3 — no `apiVersion`/`kind`/`metadata`,

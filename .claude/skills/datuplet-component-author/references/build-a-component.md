@@ -26,6 +26,14 @@ tables, write output tables, log, and signal status.
 - `client.ParseConfig(&myStruct)` — decode the pipeline's `config` block into a
   typed struct (this is what your `schema.json` validates). A decode failure is a
   user error.
+- **Declared tables only.** The gateway refuses a table that the pipeline's
+  `inputs` / `outputs` do not cover. Pass an alias, `<bucket>.<table>`, or an
+  unambiguous table name (not the bare table name of an aliased entry).
+  `cfg.InputTables` entries are `{Bucket, Table,
+  Alias}`; `cfg.OutputTables` entries have `Name` (alias, else table), `Bucket`,
+  `Table`, `WriteMode` (`replace` or `append`) and `Columns`. Bucket entries
+  appear in neither; `cfg.DefaultBucket` is set when `outputs` has exactly one.
+  The write mode is applied by the gateway.
 - **Write an output table:**
   `w, err := client.OpenWriter(ctx, "<table>")` (or
   `OpenWriterToBucket(ctx, bucket, table, opts...)`); `w.Write(ctx, chunkBytes)`
@@ -46,7 +54,8 @@ tables, write output tables, log, and signal status.
 
 ## Minimal skeletons
 
-**Source** (no inputs → one output table), modeled on `http-json-extractor`:
+**Source** (no inputs → one output table, here `data`, which the pipeline's
+`outputs` must cover), modeled on `http-json-extractor`:
 
 ```go
 func main() {

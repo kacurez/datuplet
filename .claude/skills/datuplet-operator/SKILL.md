@@ -129,7 +129,7 @@ Read the result document: `phase`, per-stage `message` and (for failed
 components) `log_tail` / `gateway_log_tail` tell you what broke; `outputs[]`
 gives `rows`, `at_cap` (true = truncated by `--rows`, default 1000, so counts
 are partial), `schema` and a `sample`. Copy `outputs[].columns_hint` into
-`outputs.tables[].columns` to pin the output types. Iterate stage by stage with
+the output entry's `columns` to pin the output types. Iterate stage by stage with
 `--until-stage <stage>`. Dig deeper with SQL on the scratch table:
 
 ```bash
@@ -138,7 +138,7 @@ datuplet query --sql 'SELECT count(*) FROM "<scratch namespace>"."<table>"'   # 
 
 Exit codes: `0` Succeeded, `1` your doc/data (FailedUser, Cancelled, Expired,
 timed out, validation, over the preview cap), `20` platform. Caveats:
-`APPEND` vs `FULL_LOAD` is not observable; inputs from real tables are read in
+`append` vs `replace` is not observable; inputs from real tables are read in
 full (not capped); an input reading a bucket produced by an earlier stage reads
 the scratch copy. When done, tear down:
 

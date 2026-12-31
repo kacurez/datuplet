@@ -6,6 +6,30 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed (breaking)
+
+- **New shape for `inputs` and `outputs` in the pipeline document.** Both are
+  flat lists of entries: `table: <bucket>.<table>` or `bucket: <name>`, with
+  `alias`, `write.mode`, `partitionBy` (`column`, `transform`) and `columns`.
+  The CRD, gateway config and SDK use the same shape and names. The old shape
+  is rejected with no migration; rewrite stored pipelines (see
+  `docs/troubleshooting.md`).
+- **The default write mode is now `replace`.** Appending needs
+  `write: {mode: append}`.
+- **The Data Gateway refuses reads and writes of tables no entry covers.**
+- Existing clusters need `make k8s-reload-crds` (or the equivalent
+  `kubectl apply` of the chart CRDs): helm does not upgrade CRDs.
+
+### Removed
+
+- `outputs.defaultBucket`/`defaultWriteMode`, `inputs.tables`/`buckets`,
+  `outputs.tables`/`buckets`, `logicalName`, `as`, `partitionSpec`, `since*`,
+  `timestampColumn`, the `APPEND`/`FULL_LOAD` spellings,
+  `outputs.processors` (the `drop` processor; use `sql-transform`),
+  `gateway.bufferSize`/`rowGroupSize`, the gateway RPCs `GetSchema` and
+  `GetSample`, the SDK options `WithIncrementalSince*` and
+  `WithReadTransforms`, `DeltaInfo`, and the proto `TransformSpec`.
+
 ### Fixed
 
 - **Large table metadata no longer breaks gateway reads/writes (0.20.2,

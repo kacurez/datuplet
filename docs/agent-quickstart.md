@@ -188,23 +188,21 @@ stages:                   # sequential; components within a stage run in paralle
                 schema: { id: uuid, created: timestamp, amount: double, country: string }
                 limit: { rowsCount: 100000 }
         outputs:
-          defaultBucket: raw          # dynamic mode: component names tables at runtime
-          defaultWriteMode: APPEND
+          - bucket: raw               # any table in this bucket; the component names it
   - name: transform
     components:
       - name: daily-summary
         component: sql-transform
         inputs:
-          tables:
-            - { bucket: raw, table: events }
+          - table: raw.events
         config:
           sql: |
             CREATE TABLE daily_summary AS
             SELECT country, count(*) AS events, sum(amount) AS revenue
             FROM events GROUP BY country;
         outputs:
-          tables:                     # explicit mode: one mapping per table
-            - { name: daily_summary, bucket: curated, writeMode: FULL_LOAD }
+          - table: curated.daily_summary
+            write: {mode: replace}    # the default; use append to accumulate
 ```
 
 ## Step 3 — Validate before persisting
@@ -326,7 +324,7 @@ How to read it:
 - `outputs[]` has one entry per table the preview wrote. `rows` is the row
   count in the scratch table; `at_cap: true` means the `--rows` cap truncated
   it, so counts and aggregates are partial. `columns_hint` is the schema in
-  the PipelineDoc `columns:` vocabulary: paste it into `outputs.tables[].columns`
+  the PipelineDoc `columns:` vocabulary: paste it into the output entry's `columns`
   to pin the output types.
 - `warnings` carries non-fatal notes (a column type with no `columns:`
   equivalent hinted as `string`, a log tail or sample that could not be
@@ -365,7 +363,7 @@ Behaviour that differs from a real run:
   stage* of the same doc reads the scratch copy, even if a real table of that
   name already exists. Inputs from buckets no stage produces read the real
   tables, uncapped.
-- **`APPEND` vs `FULL_LOAD` is not observable.** Each preview starts from
+- **`append` vs `replace` is not observable.** Each preview starts from
   empty scratch tables, so both write modes produce the same result.
 - **Undeclared tables fail.** The gateway rejects a component that reads a
   table its `inputs` do not cover or writes one its `outputs` do not cover

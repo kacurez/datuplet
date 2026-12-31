@@ -221,10 +221,10 @@ These are conventions a new contributor wouldn't infer from the code:
   removed with the Go data plane. `CloseWriter` closes the goplane writer
   and dispatches the writer's parquet paths to the commit pool
   (`pkg/datagateway/commit_pool.go`), which calls
-  `icebergjob.CommitTableFiles` — `txn.AddFiles` (APPEND) or
-  `txn.ReplaceDataFiles` (FULL_LOAD), 409-conflict retry, idempotency key
+  `icebergjob.CommitTableFiles` — `txn.AddFiles` (document mode `append`) or
+  `txn.ReplaceDataFiles` (`replace`, the default), 409-conflict retry, idempotency key
   in the snapshot summary. Partitioned tables (spec from
-  `partition_fields` on create; an existing table's spec wins) get one
+  `partitionBy` on create; an existing table's spec wins) get one
   file per partition tuple and commit with explicit tuples via
   `txn.AddDataFiles` / `txn.ReplaceDataFilesWithDataFiles`. The session Commit RPC is the barrier that
   drains the pool and reconciles per-writer results. Zero paths =
@@ -257,6 +257,11 @@ These are conventions a new contributor wouldn't infer from the code:
   `Pipeline`/`PipelineRun` CRDs and operator contract are unchanged — only the
   user-facing authoring format changed. `docs/pipeline-api.md` documents the
   format and the `PUT`/`GET`/`validate` API contracts.
+- **One I/O model.** `inputs` and `outputs` are flat lists of entries
+  (`table: <bucket>.<table>` or `bucket:`), defined once in
+  `pkg/pipeline/iospec` and used by the document, the CRD and the gateway
+  config. All three parse strictly. The Data Gateway refuses tables no entry
+  covers, and the default write mode is `replace`.
 - **Component config schemas are authored files, not chart blobs
   (RFC 027).** Each component's config shape lives at
   `components/<name>/schema.json` (JSON Schema draft 2020-12), next to the
@@ -358,8 +363,9 @@ These are conventions a new contributor wouldn't infer from the code:
 | Directory | Purpose |
 |-----------|---------|
 | `pkg/pipeline/config/` | Envelope-free PipelineDoc parser (shared by operator + pipeline-api; RFC 027). |
+| `pkg/pipeline/iospec/` | Input/output entry types, validation and name resolution (document, CRD, gateway config). |
 | `pkg/pipeline/schemalint/` | Form-Subset linter for `components/*/schema.json` (RFC 027). |
-| `pkg/datagateway/` | Data Gateway service (format conversion, processors, commit pool, `DataPlane` interface). |
+| `pkg/datagateway/` | Data Gateway service (format conversion, commit pool, `DataPlane` interface). |
 | `pkg/datagateway/goplane/` | Pure-Go data plane: pqarrow writer with streamed upload, iceberg-go read planning (raw / decoded). |
 | `pkg/datagateway/lakekeeper/` | Data Gateway's lakekeeper resolver. |
 | `pkg/datupleticeio/` | iceberg-go `gs://` IO factory override (vended OAuth tokens). |
