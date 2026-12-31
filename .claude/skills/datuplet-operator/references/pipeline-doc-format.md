@@ -90,7 +90,10 @@ every table input and `write.mode` on every output of the component; normally
 replaced, updated, recreated or its snapshot expired, the run fails, or with
 `onRewrite: rebuild` reads everything again and replaces the `append` outputs. A
 table that this pipeline writes with `replace` needs `rebuild`. To process
-everything again: `docs/incremental.md`, "Only new rows".
+everything again and replace the `append` outputs: `datuplet trigger <name>
+--full-refresh` (`docs/incremental.md`, "Full refresh"). `sql-transform` SQL can
+read `getvariable('datuplet_refresh')` and, per `new` input,
+`datuplet_from_snapshot_<name>` / `datuplet_to_snapshot_<name>`.
 
 Table names and aliases match
 `^[a-z_][a-z0-9_]{0,127}$`.

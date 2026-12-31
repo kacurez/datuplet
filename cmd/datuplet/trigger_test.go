@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"flag"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -111,12 +113,42 @@ func TestTriggerRunDecodesCreateResponseShape(t *testing.T) {
 		},
 	})
 	defer srv.Close()
-	id, err := triggerRun(context.Background(), srv.URL, "proj-1", "gen-big-pipeline", "tok")
+	created, err := triggerRun(context.Background(), srv.URL, "proj-1", "gen-big-pipeline", "tok", false)
 	if err != nil {
 		t.Fatalf("triggerRun: %v", err)
 	}
-	if id != "00000000-0000-0000-0000-00000000abcd" {
-		t.Errorf("id = %q, want fixture", id)
+	if created.ID != "00000000-0000-0000-0000-00000000abcd" {
+		t.Errorf("id = %q, want fixture", created.ID)
+	}
+}
+
+func TestTriggerRunBody(t *testing.T) {
+	for want, full := range map[string]bool{`{}`: false, `{"fullRefresh":true}`: true} {
+		var got string
+		srv := newFakeServer(t, fakeBehaviour{
+			onTrigger: func(w http.ResponseWriter, r *http.Request) {
+				b, _ := io.ReadAll(r.Body)
+				got = string(b)
+				w.WriteHeader(http.StatusCreated)
+				_, _ = io.WriteString(w, `{"id":"r1","warning":"changes nothing"}`)
+			},
+		})
+		created, err := triggerRun(context.Background(), srv.URL, "proj-1", "p", "tok", full)
+		srv.Close()
+		if err != nil || got != want || created.Warning != "changes nothing" {
+			t.Errorf("full=%v: body %q, want %q; resp %+v, %v", full, got, want, created, err)
+		}
+	}
+}
+
+func TestParseInterspersed(t *testing.T) {
+	for _, args := range [][]string{{"--full-refresh", "p", "--wait"}, {"p", "--full-refresh", "--wait"}} {
+		fs := flag.NewFlagSet("trigger", flag.ContinueOnError)
+		full, wait := fs.Bool("full-refresh", false, ""), fs.Bool("wait", false, "")
+		got := parseInterspersed(fs, args)
+		if !*full || !*wait || len(got) != 1 || got[0] != "p" {
+			t.Errorf("%v: full=%v wait=%v positional=%v", args, *full, *wait, got)
+		}
 	}
 }
 

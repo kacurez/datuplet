@@ -201,7 +201,7 @@ func (k *K8sBackend) RunPipeline(ctx context.Context, pipelinePath string, opts 
 	}
 	k.trackPipeline(name)
 
-	runID, err := apiTriggerRun(ctx, base, session, projectID, name)
+	runID, err := apiTriggerRun(ctx, base, session, projectID, name, opts.FullRefresh)
 	if err != nil {
 		return nil, fmt.Errorf("trigger run: %w", err)
 	}

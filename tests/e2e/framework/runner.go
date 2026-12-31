@@ -19,6 +19,9 @@ type RunOpts struct {
 	// is still in flight, without waiting for RunResult.RunID at completion.
 	// Called at most once per RunPipeline invocation.
 	OnRunID func(runID uuid.UUID)
+
+	// FullRefresh triggers the run as `datuplet trigger --full-refresh` does.
+	FullRefresh bool
 }
 
 // RunResult captures pipeline execution results.

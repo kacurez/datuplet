@@ -33,6 +33,8 @@ type TriggerRequest struct {
 	// Warehouse is set by a caller that already resolved it, so the run uses
 	// the one the caller validated against. Zero means the backend resolves it.
 	Warehouse lakekeeper.Warehouse
+	// FullRefresh makes the run read every input in read.mode new in full.
+	FullRefresh bool
 }
 
 // TriggerResponse is what the backend returns to the handler.

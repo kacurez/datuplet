@@ -424,8 +424,8 @@ longer returned.
 not an increment: it is a rewrite, which fails the run or, with `onRewrite:
 rebuild`, makes it read everything again
 ([incremental.md](incremental.md#only-new-rows-readmode-new)). So does the expiry
-of the snapshot the component last read. There is no `upsert`, no stored
-component state and no way to start a run as a full refresh yet: see the
+of the snapshot the component last read. There is no `upsert` and no stored
+component state yet: see the
 [design](superpowers/specs/2026-12-27-incremental-io-design.md).
 
 **`window` with `append` writes the whole window again on every run.** A 7-day

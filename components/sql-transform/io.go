@@ -20,8 +20,8 @@ import (
 // registerInput opens a parquet byte-passthrough stream from DG over the
 // given input table, drains each source parquet file 1:1 to local
 // ephemeral disk, then exposes the file list to user SQL as a DuckDB
-// view via `read_parquet([...])`. Returns a release func that the
-// caller MUST defer.
+// view via `read_parquet([...])`. Returns what the gateway said it reads and
+// a release func that the caller MUST defer.
 //
 // Wire shape: DG's gcsReader.readParquetFile emits each source parquet
 // file as ONE DataChunk{Format: parquet, Data: <whole file bytes>}.
@@ -39,18 +39,17 @@ import (
 // and feed the list to DuckDB's read_parquet(['…','…']) — which
 // natively scans across multiple files and is multi-pass-safe.
 //
-// Empty input (lakekeeper returned no data files): the gRPC stream
-// closes immediately with no chunks. We still create the DuckDB view
-// over an empty file list so the user SQL sees an empty relation
-// without erroring.
-func registerInput(ctx context.Context, conn *sql.Conn, client *sdk.Client, workdir string, in sdk.TableRef) (release func(), err error) {
+// An input with no rows, such as an increment with nothing new, is a view with
+// the input's columns and no rows: the gateway sends it as one Parquet file
+// without rows, and if it sends none the view is built from the reader's schema.
+func registerInput(ctx context.Context, conn *sql.Conn, client *sdk.Client, workdir string, in sdk.TableRef) (info inputInfo, release func(), err error) {
 	viewIdent := in.Alias
 	if viewIdent == "" {
 		viewIdent = in.Table
 	}
 	userName, err := sanitizeIdent(viewIdent)
 	if err != nil {
-		return nil, err
+		return info, nil, err
 	}
 
 	// A table can be listed under several aliases; only the alias names the
@@ -63,7 +62,7 @@ func registerInput(ctx context.Context, conn *sql.Conn, client *sdk.Client, work
 		sdk.WithOutputFormat(pb.DataFormat_FORMAT_PARQUET),
 	)
 	if err != nil {
-		return nil, fmt.Errorf("OpenReader: %w", err)
+		return info, nil, fmt.Errorf("OpenReader: %w", err)
 	}
 	// HTTP, not gRPC. The gateway's gRPC ReadChunk caps at 64 MiB
 	// (SDK's MaxCallRecvMsgSize); large source parquet files in iceberg
@@ -74,9 +73,11 @@ func registerInput(ctx context.Context, conn *sql.Conn, client *sdk.Client, work
 	endpoint := sdkReader.HTTPEndpoint()
 	if endpoint == "" {
 		sdkReader.Close(ctx) //nolint:errcheck
-		return nil, fmt.Errorf("OpenReader: gateway returned empty HTTP endpoint (required for parquet passthrough — large source files exceed gRPC 64 MiB cap)")
+		return info, nil, fmt.Errorf("OpenReader: gateway returned empty HTTP endpoint (required for parquet passthrough — large source files exceed gRPC 64 MiB cap)")
 	}
 	httpClient := &http.Client{}
+	info = inputInfo{name: userName, refresh: sdkReader.Refresh()}
+	info.from, info.to, info.increment = sdkReader.Range()
 
 	// Drain chunks → one local parquet file per chunk. Track everything
 	// we wrote so a partial-failure cleanup unlinks all stages, and so
@@ -96,7 +97,7 @@ func registerInput(ctx context.Context, conn *sql.Conn, client *sdk.Client, work
 	for {
 		isLast, n, err := readNextChunkToFile(ctx, httpClient, endpoint, workdir, userName, len(stagedFiles))
 		if err != nil {
-			return nil, failStage(err, "parquet stream")
+			return info, nil, failStage(err, "parquet stream")
 		}
 		if n > 0 {
 			stagedFiles = append(stagedFiles, filepath.Join(workdir, fmt.Sprintf("in_%s_%04d.parquet", userName, len(stagedFiles))))
@@ -119,13 +120,9 @@ func registerInput(ctx context.Context, conn *sql.Conn, client *sdk.Client, work
 	// belt-and-braces — should never contain a quote).
 	var viewSQL string
 	if len(stagedFiles) == 0 {
-		// No data files: emit a SELECT NULL-shaped view that satisfies
-		// user-SQL FROM lookups but resolves to zero rows. Use the
-		// gateway-reported schema if available; otherwise an empty
-		// SELECT will do — DuckDB will surface a column-not-found error
-		// from user SQL, which is the same behaviour as a real
-		// zero-row table when columns are referenced.
-		viewSQL = fmt.Sprintf("CREATE VIEW %s AS SELECT * FROM (SELECT 1) WHERE 1=0", userName)
+		if viewSQL, err = emptyViewSQL(userName, sdkReader.Schema()); err != nil {
+			return info, nil, err
+		}
 	} else {
 		quoted := make([]string, len(stagedFiles))
 		for i, p := range stagedFiles {
@@ -136,16 +133,71 @@ func registerInput(ctx context.Context, conn *sql.Conn, client *sdk.Client, work
 	}
 	if _, err := conn.ExecContext(ctx, viewSQL); err != nil {
 		cleanupStaged()
-		return nil, fmt.Errorf("CREATE VIEW %s: %w", userName, err)
+		return info, nil, fmt.Errorf("CREATE VIEW %s: %w", userName, err)
 	}
 
-	return func() {
+	return info, func() {
 		// Drop the view first so DuckDB releases its handles on the
 		// staged files before we unlink them. Background ctx so
 		// cleanup still runs if the parent ctx was cancelled.
 		_, _ = conn.ExecContext(context.Background(), "DROP VIEW IF EXISTS "+userName)
 		cleanupStaged()
 	}, nil
+}
+
+// inputInfo is what the gateway said about one input: of an input in read.mode
+// new, the snapshots it reads and whether the component starts over.
+type inputInfo struct {
+	name               string // of the view
+	increment, refresh bool
+	from, to           int64
+}
+
+// duckTypes maps the gateway's column types to DuckDB's.
+var duckTypes = map[string]string{
+	"int64": "BIGINT", "int32": "INTEGER", "float64": "DOUBLE", "float32": "FLOAT",
+	"string": "VARCHAR", "bool": "BOOLEAN", "timestamp": "TIMESTAMP",
+	"timestamptz": "TIMESTAMPTZ", "date": "DATE", "binary": "BLOB",
+}
+
+// emptyViewSQL creates a view named name with the columns of schema and no rows.
+func emptyViewSQL(name string, schema *pb.Schema) (string, error) {
+	cols := schema.GetColumns()
+	if len(cols) == 0 {
+		return "", fmt.Errorf("input %s has no rows and the gateway sent no columns for it", name)
+	}
+	exprs := make([]string, len(cols))
+	for i, c := range cols {
+		typ, ok := duckTypes[c.Type]
+		if !ok {
+			typ = "VARCHAR"
+		}
+		exprs[i] = fmt.Sprintf("CAST(NULL AS %s) AS %s", typ, quoteIdent(c.Name))
+	}
+	return fmt.Sprintf("CREATE VIEW %s AS SELECT %s WHERE false", name, strings.Join(exprs, ", ")), nil
+}
+
+// setInputVariables tells the user's SQL what the run reads, as variables for
+// getvariable(): datuplet_refresh, whether the component starts over, and for
+// each input in read.mode new datuplet_from_snapshot_<name> (0 for the whole
+// table) and datuplet_to_snapshot_<name>.
+func setInputVariables(ctx context.Context, conn *sql.Conn, inputs []inputInfo) error {
+	refresh := false
+	var stmts []string
+	for _, in := range inputs {
+		refresh = refresh || in.refresh
+		if in.increment {
+			stmts = append(stmts,
+				fmt.Sprintf("SET VARIABLE datuplet_from_snapshot_%s = %d::BIGINT", in.name, in.from),
+				fmt.Sprintf("SET VARIABLE datuplet_to_snapshot_%s = %d::BIGINT", in.name, in.to))
+		}
+	}
+	for _, s := range append(stmts, fmt.Sprintf("SET VARIABLE datuplet_refresh = %t", refresh)) {
+		if _, err := conn.ExecContext(ctx, s); err != nil {
+			return fmt.Errorf("%s: %w", s, err)
+		}
+	}
+	return nil
 }
 
 // readNextChunkToFile GETs one chunk from the gateway's HTTP read

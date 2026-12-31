@@ -124,6 +124,7 @@ export async function renderRunDetail(ctx) {
         <h1>Run <code class="mono">${esc(shortID)}</code></h1>
         <div class="actions">
           <span class="pill ${pill}">${esc(run.phase)}</span>
+          ${run.full_refresh ? '<span class="chip">full refresh</span>' : ''}
           ${terminal ? '' : `<button type="button" id="cancel-btn" class="btn btn--secondary">Cancel</button>`}
         </div>
       `;

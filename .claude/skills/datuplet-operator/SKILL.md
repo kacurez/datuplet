@@ -163,14 +163,16 @@ replace (last write wins).
 datuplet trigger --wait --json --timeout 15m <pipeline-name>
 ```
 
-Flags MUST come before the positional pipeline name — the CLI's flag parser
-stops at the first non-flag argument, so `trigger <name> --wait` would silently
-ignore `--wait` and return before the run finishes. `--wait` blocks until the
+`--wait` blocks until the
 run is terminal and exits non-zero if it didn't
 succeed; `--json` gives you `{"id","phase","message",...}`. Terminal phases:
 `Succeeded`, `FailedUser` (your config/data — e.g. a missing secret, bad SQL),
 `FailedApplication` (platform/infra), `Cancelled`, `Expired`. On `FailedUser`,
 the `message` usually tells you what to fix; go back to step 2.
+
+`--full-refresh` reads every `read.mode: new` input in full again and replaces
+the `append` outputs of those components. It replaces data: use it only when the
+user asks.
 
 ### 6. Observe the run
 

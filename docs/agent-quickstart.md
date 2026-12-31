@@ -484,6 +484,14 @@ until its pods are gone. Abandon does not roll committed tables back, so read th
 `tables` and `warning`, and ask the user before abandoning or using `--reset`.
 See [incremental.md](incremental.md#state-and-recovery).
 
+To read every `read.mode: new` input in full again and replace the `append`
+outputs built from them, trigger with `--full-refresh` (ask the user first: it
+replaces data):
+
+```bash
+datuplet trigger events-etl --full-refresh --wait --json
+```
+
 ## Full loop, back to back
 
 ```bash

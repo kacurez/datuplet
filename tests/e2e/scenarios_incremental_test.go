@@ -16,7 +16,7 @@ import (
 )
 
 // ioSuite is the backend and query target of one scenario below.
-func ioSuite(t *testing.T) (run func(fixture string) *framework.RunResult, target framework.QueryTarget) {
+func ioSuite(t *testing.T) (run func(fixture string, opts ...func(*framework.RunOpts)) *framework.RunResult, target framework.QueryTarget) {
 	t.Helper()
 	h := framework.SharedHarness()
 	if h == nil {
@@ -33,14 +33,18 @@ func ioSuite(t *testing.T) (run func(fixture string) *framework.RunResult, targe
 	}
 	t.Cleanup(func() { kb.Cleanup(context.Background()) })
 	target = framework.NewK8sQueryTarget(ctx, t, h)
-	run = func(fixture string) *framework.RunResult {
+	run = func(fixture string, opts ...func(*framework.RunOpts)) *framework.RunResult {
 		t.Helper()
 		rendered, err := framework.RenderPipeline(filepath.Join("pipelines", "k8s", fixture), framework.TemplateVars{RunPrefix: runPrefix})
 		if err != nil {
 			t.Fatalf("render %s: %v", fixture, err)
 		}
 		defer os.Remove(rendered)
-		res, err := kb.RunPipeline(ctx, rendered, framework.RunOpts{StorageType: "s3", Timeout: 5 * time.Minute})
+		runOpts := framework.RunOpts{StorageType: "s3", Timeout: 5 * time.Minute}
+		for _, o := range opts {
+			o(&runOpts)
+		}
+		res, err := kb.RunPipeline(ctx, rendered, runOpts)
 		if err != nil {
 			t.Fatalf("run %s: %v", fixture, err)
 		}
@@ -96,6 +100,58 @@ func TestIncremental_WindowReplacePartitionsIsIdempotent(t *testing.T) {
 	if n := framework.SnapshotCount(t, target, ns, "events_daily"); n <= snapshots {
 		t.Errorf("events_daily has %d snapshots after the rerun, had %d: the rerun did not commit", n, snapshots)
 	}
+}
+
+// TestIncremental_NewReadsOnlyNewRows runs a transform with a read.mode new
+// input and an append output after each of two seeds, then with nothing new,
+// then as a full refresh. Every id is in the output exactly once after each
+// run; refreshed records getvariable('datuplet_refresh') of the run that wrote
+// the row.
+func TestIncremental_NewReadsOnlyNewRows(t *testing.T) {
+	run, target := ioSuite(t)
+	ns := runPrefix + "-new"
+
+	// ids and the refreshed values of events_copy.
+	copied := func() (ids []string, refreshed map[string]int) {
+		t.Helper()
+		refreshed = map[string]int{}
+		for _, r := range framework.QueryRows(t, target, ns, "events_copy", "SELECT id::VARCHAR AS id, refreshed::VARCHAR AS refreshed FROM {{TABLE}} ORDER BY id::BIGINT") {
+			ids = append(ids, r["id"].(string))
+			refreshed[r["refreshed"].(string)]++
+		}
+		return ids, refreshed
+	}
+	check := func(step string, wantIDs []string, wantRefreshed map[string]int) {
+		t.Helper()
+		ids, refreshed := copied()
+		if !reflect.DeepEqual(ids, wantIDs) || !reflect.DeepEqual(refreshed, wantRefreshed) {
+			t.Fatalf("%s: events_copy ids %v (refreshed %v), want %v (%v)", step, ids, refreshed, wantIDs, wantRefreshed)
+		}
+	}
+	transform := func(opts ...func(*framework.RunOpts)) {
+		t.Helper()
+		mustSucceed(t, "incremental-new.yaml", run("incremental-new.yaml", opts...))
+	}
+	first := []string{"1", "2", "3", "4", "5"}
+	all := []string{"1", "2", "3", "4", "5", "6", "7", "8"}
+
+	mustSucceed(t, "incremental-new-seed.yaml", run("incremental-new-seed.yaml"))
+	transform()
+	check("first run", first, map[string]int{"false": 5})
+
+	mustSucceed(t, "incremental-new-seed-more.yaml", run("incremental-new-seed-more.yaml"))
+	transform()
+	check("second run", all, map[string]int{"false": 8})
+
+	snapshots := framework.SnapshotCount(t, target, ns, "events_copy")
+	transform()
+	check("run with nothing new", all, map[string]int{"false": 8})
+	if n := framework.SnapshotCount(t, target, ns, "events_copy"); n != snapshots {
+		t.Errorf("events_copy has %d snapshots after a run with nothing new, had %d", n, snapshots)
+	}
+
+	transform(func(o *framework.RunOpts) { o.FullRefresh = true })
+	check("full refresh", all, map[string]int{"true": 8})
 }
 
 // TestWrite_ReplaceWithZeroRowsEmptiesTable fills two tables, then writes zero

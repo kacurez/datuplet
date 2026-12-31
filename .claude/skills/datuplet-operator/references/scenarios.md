@@ -12,7 +12,7 @@ All three assume auth is set (see SKILL.md → Prerequisites). Save each doc as
 ```bash
 datuplet pipeline validate -f pipeline.yaml --json    # fix findings until exit 0
 datuplet pipeline put -f pipeline.yaml
-datuplet trigger --wait --json --timeout 15m <name>   # flags BEFORE the name; expect phase Succeeded
+datuplet trigger --wait --json --timeout 15m <name>   # expect phase Succeeded
 ```
 
 (Flags must precede the positional pipeline name — the parser stops at the first

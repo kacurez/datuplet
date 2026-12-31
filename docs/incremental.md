@@ -78,7 +78,8 @@ outputs:
   appended. The first open of a `new` input fixes the end of the range for
   the whole attempt: every reader of that table then sees the same rows, and rows
   that arrive later are for the next run.
-- **Nothing new** gives an input with the table's columns and no rows.
+- **Nothing new** gives an input with the table's columns and no rows (see
+  [Empty increments](#empty-increments)).
 - **Every mode is explicit.** A component with a `new` input must set `read.mode`
   on every table it reads and `write.mode` on every output. If all its inputs are
   `new`, `replace_partitions` is rejected: a partition would keep only the new
@@ -116,10 +117,52 @@ outputs:
   runs of the component (`expire_snapshots` of `iceberg-maintenance`), or the
   checkpoint expires.
 
-**To process everything again**, reset the component:
-`datuplet pipeline state <pipeline> --component <c> --reset`. The next run reads
-its `new` inputs in full as a first run, so `append` outputs get the old rows a
-second time: empty or drop them first. Checkpoints are kept by component name and
+### Empty increments
+
+A run with nothing new succeeds. In `sql-transform` the input is a view with its
+columns and no rows, so the same SQL runs; an `append` output then commits
+nothing. A `replace` output whose writer is opened empties its table, so join a
+`new` input only into outputs written with `append`.
+
+### Full refresh
+
+```bash
+datuplet trigger daily-orders --full-refresh
+```
+
+The run does for every component what `onRewrite: rebuild` does after a rewrite:
+all its `new` inputs are read in full, it is told so, and its `append` outputs
+are **replaced**. Components without a `new` input run as usual, so on a
+pipeline without any the flag changes nothing (the trigger says so). The
+checkpoints then advance as in any run. Previews are never a full refresh. The
+run shows as a full refresh in the UI, as `full_refresh: true` in
+[the API](pipeline-api.md#trigger-a-run), and its inputs have no
+`from_snapshot_id` in `…/runs/{id}/commits`.
+
+### What the SQL is told
+
+`sql-transform` sets these variables before it runs your SQL; read them with
+`getvariable()`:
+
+| Variable | Type | Value |
+|---|---|---|
+| `datuplet_refresh` | `BOOLEAN` | The component starts over (full refresh or `rebuild`). `false` otherwise, also on the first run. |
+| `datuplet_from_snapshot_<name>` | `BIGINT` | The rows read were added after this snapshot; `0` for the whole table. |
+| `datuplet_to_snapshot_<name>` | `BIGINT` | The last snapshot read; `0` while the table has none. |
+
+`<name>` is the input's alias, else its table name. The snapshot variables exist
+for `new` inputs only; `getvariable()` of any other is `NULL`. Other components
+get the same from the SDK's `Reader.Range()` and `Reader.Refresh()`.
+
+```sql
+CREATE TABLE orders_enriched AS
+SELECT *, getvariable('datuplet_to_snapshot_orders') AS source_snapshot FROM orders;
+```
+
+**Resetting** a component
+(`datuplet pipeline state <pipeline> --component <c> --reset`) also makes the
+next run read its `new` inputs in full, but as a first run: `append` outputs get
+the old rows a second time. Use `--full-refresh` to replace them. Checkpoints are kept by component name and
 input name (the alias, else the table name), so renaming either has the same
 effect.
 
@@ -177,7 +220,6 @@ so it reads as `committed` too.
 ## Not available yet
 
 - `write.mode: upsert`.
-- Starting a run as a full refresh.
 
 See [known-limitations.md](known-limitations.md) and the
 [design](superpowers/specs/2026-12-27-incremental-io-design.md).

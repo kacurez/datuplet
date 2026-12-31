@@ -274,6 +274,7 @@ func (b *K8sBackend) TriggerRun(ctx context.Context, req TriggerRequest) (Trigge
 		ProjectID:   req.ProjectID,
 		PipelineID:  req.PipelineID,
 		TriggeredBy: req.UserID,
+		FullRefresh: req.FullRefresh,
 	}); err != nil {
 		// FGA tuples + run_tuples row remain; the reaper sweeps them as an
 		// orphan (no runs row, older than 30 min).

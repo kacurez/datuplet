@@ -65,6 +65,9 @@ func (s *Server) handleCommitBegin(w http.ResponseWriter, r *http.Request, runID
 	if errors.Is(err, store.ErrRunNotFound) {
 		resp, err = store.BeginPreviewComponent(r.Context(), s.db, runID, component)
 	}
+	if err == nil {
+		err = s.setFullRefresh(r.Context(), runID, resp)
+	}
 	if err != nil {
 		s.writeCommitFailure(w, r, err)
 		return

@@ -119,9 +119,13 @@ func apiPutPipelineDoc(ctx context.Context, baseURL, cookie, projectID, name str
 
 // apiTriggerRun POSTs /api/v1/projects/{pid}/pipelines/{name}/runs and returns
 // the minted run id. pipeline-api answers 201 with {"id": "<uuid>", ...}.
-func apiTriggerRun(ctx context.Context, baseURL, cookie, projectID, name string) (uuid.UUID, error) {
+func apiTriggerRun(ctx context.Context, baseURL, cookie, projectID, name string, fullRefresh bool) (uuid.UUID, error) {
 	u := fmt.Sprintf("%s/api/v1/projects/%s/pipelines/%s/runs", strings.TrimRight(baseURL, "/"), projectID, name)
-	status, body, err := apiDo(ctx, http.MethodPost, u, cookie, "application/json", []byte("{}"))
+	payload := "{}"
+	if fullRefresh {
+		payload = `{"fullRefresh":true}`
+	}
+	status, body, err := apiDo(ctx, http.MethodPost, u, cookie, "application/json", []byte(payload))
 	if err != nil {
 		return uuid.Nil, err
 	}

@@ -73,7 +73,7 @@ func (s *Server) handleGetRunCommits(w http.ResponseWriter, r *http.Request) {
 	if raw, err := s.pipelines.GetDocByID(r.Context(), run.PipelineID.String()); err == nil {
 		doc, _ = config.Parse(raw)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"components": runComponents(doc, commits)})
+	writeJSON(w, http.StatusOK, map[string]any{"full_refresh": run.FullRefresh, "components": runComponents(doc, commits)})
 }
 
 // runComponents joins the components of the current document with what a run

@@ -81,6 +81,15 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   everything again and replaces the `append` outputs. Such a component must set
   every `read.mode` and `write.mode`. The SDK's `Reader` has `Range()` and
   `Refresh()`; see `docs/incremental.md`. Reload the CRDs.
+- **`datuplet trigger --full-refresh`** (`{"fullRefresh": true}` on the trigger
+  API) reads every `read.mode: new` input of the run in full again and replaces
+  the `append` outputs of those components. Run JSON and `…/runs/{id}/commits`
+  report `full_refresh`, and the run page shows it. Migration 019. The trigger
+  API now rejects a body with unknown fields, and `datuplet trigger` accepts
+  flags after the pipeline name.
+- **`sql-transform`** keeps an input's columns when it has no rows, and sets the
+  `datuplet_refresh`, `datuplet_from_snapshot_<name>` and
+  `datuplet_to_snapshot_<name>` variables for `getvariable()`.
 - **`write.mode: replace_partitions`.** Replaces the partitions a run writes to
   and leaves the others alone. The component must write each of them whole. With
   a `window` input it gives pipelines that recompute the last days and can be

@@ -9,8 +9,9 @@
 //   2. GETs the stream chunk by chunk, streaming each response body to its own
 //      parquet file on local ephemeral disk (one HTTP read buffer resident), and
 //      exposes the chunk set to user SQL as a DuckDB view over
-//      `read_parquet(...)`. An input with no data files gets a zero-row
-//      placeholder view. The disk-stage replaces an earlier in-memory
+//      `read_parquet(...)`. An input with no rows is a view with its columns.
+//      What the run reads is in the getvariable() variables of
+//      setInputVariables. The disk-stage replaces an earlier in-memory
 //      `CREATE TABLE AS SELECT * FROM <arrow_view>` that OOM'd on multi-GB
 //      inputs and needed a multi-scan workaround for duckdb/duckdb#19040.
 //   3. Executes the user-supplied SQL inside DuckDB.
@@ -130,12 +131,17 @@ func run(ctx context.Context) error {
 		db.Close()   //nolint:errcheck
 	}()
 
+	inputs := make([]inputInfo, 0, len(cfg.InputTables))
 	for _, in := range cfg.InputTables {
-		rel, err := registerInput(ctx, conn, client, workdir, in)
+		info, rel, err := registerInput(ctx, conn, client, workdir, in)
 		if err != nil {
 			return fmt.Errorf("register input %s.%s: %w", in.Bucket, in.Table, err)
 		}
 		releases = append(releases, rel)
+		inputs = append(inputs, info)
+	}
+	if err := setInputVariables(ctx, conn, inputs); err != nil {
+		return err
 	}
 
 	// Run the user's SQL on the held conn. DuckDB resolves `FROM <logical>`

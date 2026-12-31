@@ -113,7 +113,7 @@ Iceberg-side: each entry's `table` is the **physical** target (lakekeeper namesp
 
 **What if I create extra DuckDB tables that aren't declared as outputs?** They're discarded when the component exits — DuckDB is in-memory (with optional spill to `/tmp/duckdb-spill`). Use them freely as intermediates.
 
-**What if an input has zero rows?** The view is a zero-row placeholder that does not carry the input's columns; naming one of them fails at bind time. See [Empty-input semantics](#empty-input-semantics).
+**What if an input has zero rows?** The view has the input's columns and no rows, so the same SQL runs. See [Empty-input semantics](#empty-input-semantics).
 
 ## Inputs
 
@@ -125,7 +125,17 @@ Each table entry in `inputs` is a DuckDB view registered before the SQL runs. A
 | `table` | yes | `<bucket>.<table>`. |
 | `alias` | no | Name of the view. Defaults to the table name. Needed when two inputs have the same table name in different buckets. |
 
-Every input is read in full.
+An input is read in full unless its entry sets `read.mode: window` or `new`
+([incremental.md](../../docs/incremental.md)).
+
+## What the SQL is told
+
+`getvariable('datuplet_refresh')` is `true` when the component starts over (a
+full refresh): its `new` inputs are read in full and its `append` outputs are
+replaced. For each input in `read.mode: new`,
+`getvariable('datuplet_from_snapshot_<view_name>')` (`0` for the whole table)
+and `getvariable('datuplet_to_snapshot_<view_name>')` give the snapshots read.
+See [incremental.md](../../docs/incremental.md#what-the-sql-is-told).
 
 ## Outputs
 
@@ -142,7 +152,11 @@ See [pipeline-api.md](../../docs/pipeline-api.md#inputs-and-outputs) for the ful
 
 ## Empty-input semantics
 
-When a declared input has no data files for the current run (for example, an upstream extractor produced nothing), the gateway closes the stream with no chunks and the component registers a zero-row placeholder view (`CREATE VIEW <view_name> AS SELECT * FROM (SELECT 1) WHERE 1=0`). The placeholder does **not** carry the input's columns: `SELECT count(*) FROM <view_name>` works and yields 0, but SQL that names a column of the empty input fails at bind time with a column-not-found error — the same outcome as referencing a missing column on a real table. If a pipeline can legitimately see an empty input, make the producing stage always emit its schema; a `UNION ALL` with a typed empty `SELECT` does not help, because the first branch still fails to bind the missing column.
+An input with no rows for the current run (an empty table, a window without
+rows, or a `new` input with nothing new) is a view with the input's columns and
+no rows. The gateway sends it as a Parquet file without rows; if it sends no
+file, the component builds the view from the columns the reader reports, where a
+type it does not know is `VARCHAR`.
 
 ## Architecture (for the curious)
 
@@ -177,6 +191,5 @@ config:
 ## Limitations (POC)
 
 - No upsert.
-- No incremental reads other than a time window (`read.mode: window` on the input).
 - Schema evolution: an output `CREATE TABLE` whose schema diverges from the existing iceberg target's schema fails the commit. No auto-evolve.
 - Memory: input parquet chunks are staged on the component's ephemeral disk (not held in RAM), and DuckDB's spill (configurable via `temp_directory`) shares that disk; only one HTTP read buffer is resident for input data. Each output, however, is read back whole (`os.ReadFile`) before its single `WriteChunk`, so budget RAM for the largest compressed output on top of `memory`. POC posture; size pod resource requests and ephemeral storage accordingly.
