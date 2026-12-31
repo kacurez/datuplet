@@ -242,13 +242,12 @@ kubectl logs -n datuplet <component-pod-name> -c gateway
   committed independently; the error of each failed table follows. With `the next
   attempt or run of this component carries out commit <id>` run the pipeline
   again: it finishes that commit first.
-- `gateway boot failed: … another run of the pipeline is not finished`. Two runs of
-  a pipeline cannot run the same component at once. Wait for the other run, or
-  cancel it.
+- `gateway boot failed: … another run of the pipeline is not finished`. See
+  [14](#14-a-component-is-held-by-another-run).
 - `commit <id> cannot be carried out` or `gateway boot failed: … an earlier commit
   cannot be carried out`. A table of an unfinished commit was dropped, recreated or
-  got another layout, or a data file is gone. The component cannot run until an
-  operator drops that commit.
+  got another schema or layout, or a data file is gone. See
+  [13](#13-a-component-fails-with-an-earlier-commit-cannot-be-carried-out).
 - The gateway logs `commit protocol …: pipeline-api did not answer`. Component Pods
   must reach pipeline-api at the URL the operator has as `PIPELINE_API_URL`.
 - No rows were produced for a table. This is expected when an upstream stage
@@ -430,7 +429,8 @@ deleting the pipeline answers `409` with `a commit is unresolved`.
 
 **Cause.** A run stopped between recording its commit and finishing it. The next
 run normally carries it out. A *blocked* commit cannot be: a table in it was
-dropped, recreated or changed its layout.
+dropped, recreated or got another schema, partitioning or sort order, or a data
+file is gone ([blocked commits](incremental.md#how-a-commit-works)).
 
 **Fix.** Look at it, then drop it:
 
@@ -446,3 +446,40 @@ Abandon rolls nothing back. Check the tables it reports as `committed`: an
 `append` table will get the same rows again on the next run. A commit that is
 only `prepared` needs no action but another run. See
 [incremental.md](incremental.md#state-and-recovery).
+
+## 14. A component is held by another run
+
+**Symptom.** A component waits at start and fails after 5 minutes with `another
+run of the pipeline is not finished: run <id> holds component "<c>"`.
+
+**Cause.** Two runs of a pipeline cannot run the same component at once. The
+holder counts as unfinished until its status reaches pipeline-api.
+
+**Fix.** Wait for that run, or cancel it (from its page in the UI), then
+trigger again. If the run is over but still shows as running, check the
+`pipeline-observer` Deployment.
+
+## 15. A component exits 0 with `already committed`
+
+**Symptom.** A run succeeds, and a retried component Pod logs `already committed:
+an earlier attempt of this run already committed this component`.
+
+**Cause and fix.** The first Pod committed and then died, for example by
+eviction. The retry does no work, so nothing is written twice. Nothing to fix.
+`datuplet pipeline state <pipeline>` shows what was committed.
+
+## 16. Rewrite detected (`read.mode: new`, `onRewrite`)
+
+**Symptom.** A run fails with `FailedUser`:
+
+- `input "<name>": the new rows of table <t> cannot be told from those already
+  read: …`: the table was rewritten since the last run. With `onRewrite: fail`
+  (default) set `read.onRewrite: rebuild`, or run once with
+  `datuplet trigger <pipeline> --full-refresh`; both replace the component's
+  `append` outputs. `datuplet pipeline state <pipeline> --component <c> --reset`
+  also reads everything again, but `append` outputs get the old rows twice.
+- `the component starts over, which replaces its append output <t>, but the table
+  also has rows of …`: another writer's rows would be lost. Give each producer its
+  own table; if those rows may go, run once with `write.mode: replace` on it.
+
+What counts as a rewrite: [incremental.md](incremental.md#only-new-rows-readmode-new).

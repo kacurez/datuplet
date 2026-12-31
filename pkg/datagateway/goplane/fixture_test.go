@@ -15,6 +15,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"os/exec"
 	"strings"
 	"testing"
@@ -37,7 +38,17 @@ const (
 	siloImage = "docker.io/pgsty/silo:RELEASE.2026-10-26T00-00-00Z@sha256:7bb2aff6b89efe1cb1303c10fc21d579447434ed06649ac9ec05a5e2dbf30ad7"
 )
 
-var fixtureContainers = []string{"gw-it-lk", "gw-it-lk-migrate", "gw-it-silo", "gw-it-pg"}
+// The container names are of this process: two runs of the package on one
+// Docker daemon do not remove each other's containers.
+var (
+	containerSuffix = fmt.Sprintf("-%d", os.Getpid())
+	lkContainer     = "gw-it-lk" + containerSuffix
+	migrateName     = "gw-it-lk-migrate" + containerSuffix
+	siloContainer   = "gw-it-silo" + containerSuffix
+	pgContainer     = "gw-it-pg" + containerSuffix
+
+	fixtureContainers = []string{lkContainer, migrateName, siloContainer, pgContainer}
+)
 
 type fixture struct {
 	pgPort, siloPort, lkPort, metricsPort int
@@ -71,11 +82,11 @@ func provision(ctx context.Context, t *testing.T) *fixture {
 	}
 	t.Logf("ports: pg=%d silo=%d lakekeeper=%d", f.pgPort, f.siloPort, f.lkPort)
 
-	runDetached(t, "gw-it-pg", []string{"POSTGRES_PASSWORD=" + pgPassword, "POSTGRES_DB=lakekeeper"},
+	runDetached(t, pgContainer, []string{"POSTGRES_PASSWORD=" + pgPassword, "POSTGRES_DB=lakekeeper"},
 		"postgres:16", "-c", fmt.Sprintf("port=%d", f.pgPort))
 	waitPostgres(ctx, t, f.pgPort)
 
-	runDetached(t, "gw-it-silo", []string{"MINIO_ROOT_USER=" + siloRootUser, "MINIO_ROOT_PASSWORD=" + siloRootPassword},
+	runDetached(t, siloContainer, []string{"MINIO_ROOT_USER=" + siloRootUser, "MINIO_ROOT_PASSWORD=" + siloRootPassword},
 		siloImage, "server", "/data", "--address", fmt.Sprintf(":%d", f.siloPort))
 	waitHTTP(ctx, t, f.siloEndpoint()+"/minio/health/live")
 	if err := f.siloCore(t).MakeBucket(ctx, siloBucket, minio.MakeBucketOptions{Region: "local-01"}); err != nil {
@@ -90,8 +101,8 @@ func provision(ctx context.Context, t *testing.T) *fixture {
 		fmt.Sprintf("LAKEKEEPER__LISTEN_PORT=%d", f.lkPort),
 		fmt.Sprintf("LAKEKEEPER__METRICS_PORT=%d", f.metricsPort),
 	}
-	runOneShot(ctx, t, "gw-it-lk-migrate", lkEnv, lakekeeperImage, "migrate")
-	runDetached(t, "gw-it-lk", lkEnv, lakekeeperImage, "serve")
+	runOneShot(ctx, t, migrateName, lkEnv, lakekeeperImage, "migrate")
+	runDetached(t, lkContainer, lkEnv, lakekeeperImage, "serve")
 	waitHTTP(ctx, t, f.lakekeeperBase()+"/health")
 
 	postJSON(ctx, t, f.lakekeeperBase()+"/management/v1/bootstrap", map[string]any{"accept-terms-of-use": true}, http.StatusNoContent)
@@ -151,7 +162,7 @@ func waitPostgres(ctx context.Context, t *testing.T, port int) {
 	t.Helper()
 	deadline := time.Now().Add(90 * time.Second)
 	for time.Now().Before(deadline) {
-		out, err := exec.CommandContext(ctx, "docker", "exec", "gw-it-pg",
+		out, err := exec.CommandContext(ctx, "docker", "exec", pgContainer,
 			"pg_isready", "-h", "127.0.0.1", "-p", fmt.Sprint(port)).CombinedOutput()
 		if err == nil && strings.Contains(string(out), "accepting connections") {
 			return

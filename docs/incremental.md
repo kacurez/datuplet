@@ -184,6 +184,56 @@ the old rows a second time. Use `--full-refresh` to replace them. Checkpoints ar
 input name (the alias, else the table name), so renaming either has the same
 effect.
 
+## How a commit works
+
+Each component of a run commits once, in four steps:
+
+1. **Begin**, when the Data Gateway starts. It claims the component for the run
+   and gets its checkpoints. While another unfinished run holds the component,
+   the gateway waits up to 5 minutes and then fails.
+2. **Prepare**, in the component's `Commit`. The gateway records at pipeline-api
+   what it is about to commit: every table, its data files, the input ranges and
+   the component's state.
+   This is the point of no return.
+3. **Commit**, one table after the other or in parallel. Each snapshot carries a
+   key of the record, so no table gets the same commit twice.
+4. **Complete.** pipeline-api advances the checkpoints, stores the state, keeps
+   the result and drops the record, in one transaction.
+
+The retry of the Pod, or else the component's next run, goes on from where a run
+stopped:
+
+| The run dies | What happens next |
+|---|---|
+| before prepare | No table changed and nothing advanced; the input is read again. Uploaded files are orphans. |
+| after prepare, at any table | The recorded commit is carried out first: tables that have it are skipped, the others get it. Then the component runs normally. |
+| after the last table, before complete | The same; every table is skipped and the record is completed. |
+| after complete | A retry of the Pod is told the component already committed and exits 0 without doing the work again. |
+
+The recovery works from the record alone, not from the pipeline as saved now,
+with the recovering run's credentials. A catalog or storage that does not answer
+leaves the record as it is, and a later attempt tries again.
+
+**Blocked commits.** A recorded commit that can never be made is marked blocked,
+and the component cannot start until an operator abandons it. Causes, for any
+table of the commit:
+
+- it was dropped, or dropped and created again;
+- its schema changed;
+- its partitioning changed. A `replace` output with `partitionBy` changes it back
+  instead;
+- its sort order changed, for an output with `clusterBy` in `append` or
+  `replace_partitions`;
+- a data file of the commit is gone.
+
+Tables committed before the block keep their data; nothing else advances.
+
+**Cancel after prepare does not undo the commit.** Cancel stops the run's gateway
+and revokes its access, so commits it has not made yet normally fail. The record
+stays, and the component's next run, however much later, commits those tables
+before it does anything else. Tables already committed stay committed. To keep
+the data from landing, abandon the commit before the next run starts.
+
 ## State and recovery
 
 Datuplet stores, per pipeline and component, what a run leaves behind:
@@ -198,8 +248,8 @@ Datuplet stores, per pipeline and component, what a run leaves behind:
 
 A **prepared** commit of a running run is a commit in progress. If the run is
 over, the next run of the component carries the commit out first, table by
-table, and skips tables that already have it. If that cannot work, because a
-table was dropped, recreated or changed its layout, the commit is **blocked**:
+table, and skips tables that already have it. If that cannot work
+([blocked commits](#how-a-commit-works)), the commit is **blocked**:
 the component cannot run until an operator drops it. While a commit is
 unresolved the pipeline cannot be deleted, the component cannot be removed or
 renamed, and its state cannot be reset.

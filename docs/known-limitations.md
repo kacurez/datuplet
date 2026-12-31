@@ -283,11 +283,13 @@ it is finished or abandoned. Only Datuplet's maintenance does this: expiry or
 orphan cleanup by another engine or by the catalog can make the next run commit
 the same data again, or fail for a missing file.
 
-**One commit has a size limit.** Over all tables it writes in a run, a component
+**One commit has a size limit.** One component can commit 1 000 tables in a run.
+Over all of them it
 can write 100 000 files with 400 000 partition values (files times partition
 fields), and the record of them, mostly file names and partition values, can have
-16 MiB. The write that passes a limit fails with a user error that names it:
-write fewer files or partitions in one run.
+16 MiB. The write that passes a limit on files or bytes fails with a user error
+that names it (too many tables fails the `Commit`): write fewer tables, files or
+partitions in one run.
 
 **A component that ends without `Commit` leaves orphan files.** Nothing is
 committed before `Commit`, so a failed or cancelled component changes no table's
@@ -341,6 +343,12 @@ single last chunk, with the SDK wire schema.
 ---
 
 ## JWT handling
+
+**The commit protocol accepts the same token as Lakekeeper.** pipeline-api's
+`/internal/v1` routes and Lakekeeper both take the run token
+(`aud=datuplet-catalog`); those routes have no audience of their own. Whatever
+sees the token, Lakekeeper included, can drive the commit protocol for that run,
+for example advance a checkpoint or block a commit.
 
 **pipeline-api key rotation drops in-flight run tokens.** Run tokens carry a 24 h
 `exp`. On a pipeline-api Deployment rollout, the signing key changes; any run token
@@ -424,8 +432,7 @@ longer returned.
 not an increment: it is a rewrite, which fails the run or, with `onRewrite:
 rebuild`, makes it read everything again
 ([incremental.md](incremental.md#only-new-rows-readmode-new)). So does the expiry
-of the snapshot the component last read. There is no `upsert` and no stored
-component state yet: see the
+of the snapshot the component last read. There is no `upsert` yet: see the
 [design](superpowers/specs/2026-12-27-incremental-io-design.md).
 
 **A component with a `read.mode: new` input must own its `append` outputs.** A

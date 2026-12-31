@@ -119,7 +119,7 @@ Responsibilities:
   minted as for a run; a sweeper in pipeline-api purges scratch tables and
   namespaces after the TTL. See [pipeline-api.md](pipeline-api.md#previews).
 - Commit protocol for the Data Gateway:
-  `POST /internal/v1/runs/{run_id}/components/{component}/{begin,prepare,check,complete,block}`,
+  `POST /internal/v1/runs/{run_id}/components/{component}/{begin,prepare,check,complete,block,unresolved}`,
   authenticated with the run token of that run. `begin` returns the component's input
   checkpoints, its state and a new epoch, and refuses while another unfinished run holds
   the component (409 `component_held` with `Retry-After`: the observer may not have
@@ -127,7 +127,9 @@ Responsibilities:
   a stored intent is carried out by this gateway or a later one, also after a cancel.
   `check` says, without changing anything, whether a prepared intent is still this
   gateway's to carry out. `complete` advances the checkpoints and records the commit in one transaction. `block`
-  marks an intent that cannot be carried out. A preview can only `begin`, which changes
+  marks an intent that cannot be carried out. `unresolved` says whether an
+  unfinished intent of the project names a table, which maintenance then leaves alone.
+  A preview can only `begin`, which changes
   nothing. The shapes are in `pkg/commitproto`, the tables in Postgres
   (`component_state`, `commit_intents`, `component_commits`).
 
@@ -222,7 +224,7 @@ Responsibilities per commit (RFC 021 — inline, no separate Job):
 
 **Commit protocol.** A gateway coordinates its component's commit with
 pipeline-api (`pkg/commitproto`, `POST
-/internal/v1/runs/{run}/components/{component}/{begin,prepare,check,complete,block}`,
+/internal/v1/runs/{run}/components/{component}/{begin,prepare,check,complete,block,unresolved}`,
 authenticated with the run token; the URL is that of the JWKS endpoint):
 
 1. **begin**, before the gateway serves anything. It claims the component for the
@@ -243,8 +245,10 @@ authenticated with the run token; the URL is that of the JWKS endpoint):
    succeed.
 
 When a table can no longer take its files (it was dropped or recreated, its
-layout changed, a file is gone), the gateway **blocks** the intent, and an
-operator has to drop it. After any other failure the intent stays prepared.
+schema or layout changed, a file is gone), the gateway **blocks** the intent, and
+an operator has to drop it. After any other failure the intent stays prepared.
+Before maintenance deletes from a table, the gateway asks **unresolved**.
+See [incremental.md](incremental.md#how-a-commit-works).
 
 *Recovery.* When begin returns a prepared intent, of an earlier attempt or of an
 earlier run, the gateway carries it out before anything else, from the intent

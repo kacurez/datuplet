@@ -67,6 +67,11 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Component checkpoints and `datuplet pipeline state`** (show, `--reset`,
+  `--abandon`), with `…/pipelines/{name}/state` API routes and a read-only view
+  in the UI. A commit that can no longer be made, such as after a table was
+  dropped, is blocked until abandoned; cancelling a run does not undo a recorded
+  commit. See `docs/incremental.md`.
 - **`clusterBy` on table outputs** sets the table's sort order, and the gateway
   sorts each write buffer by it. `gateway.bufferSize` (bytes) and
   `gateway.rowGroupSize` now take effect; `rowGroupSize` counts rows, it was
