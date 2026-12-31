@@ -22,11 +22,8 @@ var fieldHints = map[string]map[string]string{
 		"logicalName":     "was replaced by alias",
 		"since":           windowHint,
 		"sinceDays":       windowHint,
-		"sinceSnapshot":   notAvailable,
+		"sinceSnapshot":   "was replaced by read: {mode: new}",
 		"timestampColumn": windowHint,
-	},
-	"Read": {
-		"onRewrite": notAvailable,
 	},
 	"Output": {
 		"as":              "was replaced by alias",

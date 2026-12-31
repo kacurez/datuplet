@@ -420,11 +420,12 @@ longer returned.
 
 ## Pipeline config (schema-first, RFC 027)
 
-**Incremental processing is limited to time windows.** An input is read in full
-(`read.mode: all`) or by a window over a time column (`read.mode: window`). The
-write modes are `replace`, `append` and `replace_partitions`, and there are no
-checkpoints ("only rows added since the last run") and no stored component state.
-These are planned: see the
+**`read.mode: new` sees appended rows only.** An update or delete in the input is
+not an increment: it is a rewrite, which fails the run or, with `onRewrite:
+rebuild`, makes it read everything again
+([incremental.md](incremental.md#only-new-rows-readmode-new)). So does the expiry
+of the snapshot the component last read. There is no `upsert`, no stored
+component state and no way to start a run as a full refresh yet: see the
 [design](superpowers/specs/2026-12-27-incremental-io-design.md).
 
 **`window` with `append` writes the whole window again on every run.** A 7-day

@@ -34,6 +34,7 @@ import (
 // success a repeated Commit returns the same response; after a failure it is
 // refused.
 func (s *ServerV2) Commit(ctx context.Context, _ *pb.CommitRequest) (*pb.CommitResponse, error) {
+	s.awaitDeliveries(ctx)
 	s.mu.Lock()
 	if s.session == sessionCommitted {
 		defer s.mu.Unlock()
@@ -121,7 +122,11 @@ func (s *ServerV2) commitIntent(ctx context.Context) (*commitproto.Intent, error
 		return nil, status.Errorf(codes.FailedPrecondition, "nothing was committed: %s", strings.Join(refused, "; "))
 	}
 
-	intent := &commitproto.Intent{}
+	inputs, err := s.commitIncrements()
+	if err != nil {
+		return nil, err
+	}
+	intent := &commitproto.Intent{Inputs: inputs}
 	for _, t := range s.outputs {
 		table, ok, err := t.intent()
 		if err != nil {
@@ -208,7 +213,7 @@ func (s *ServerV2) carryOut(ctx context.Context, outputs []*outputTable, intent 
 			return nil, "", prepareFailure(ctx, err)
 		}
 		prepared.IntentID, prepared.Epoch = stored.IntentID, stored.Epoch
-		log.Printf("commit %s is recorded: %d tables", prepared.IntentID, len(intent.Tables))
+		log.Printf("commit %s is recorded: %d tables, %d inputs", prepared.IntentID, len(intent.Tables), len(intent.Inputs))
 	}
 	jobs, err := s.preparedJobs(prepared, prepared.Epoch, s.config.GetRunID())
 	if err != nil { // the intent was just made here: a bug

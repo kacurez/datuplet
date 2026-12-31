@@ -52,7 +52,7 @@ var (
 	readModes = []mode{
 		{ReadModeAll, true},
 		{ReadModeWindow, true},
-		{"new", false},
+		{ReadModeNew, true},
 	}
 	writeModes = []mode{
 		{WriteModeAppend, true},
@@ -110,6 +110,7 @@ func ValidateInputs(path string, inputs []Input) []Finding {
 		findings = append(findings, validateMode(p, "read.mode", in.ReadMode(), readModes)...)
 		if !in.IsBucket() {
 			findings = append(findings, validateWindow(p+".read", in.Read, in.ReadMode())...)
+			findings = append(findings, validateOnRewrite(p+".read", in.Read, in.ReadMode())...)
 		} else if in.Read != nil {
 			findings = append(findings, errorf(p+".read", "read belongs to table entries, not to bucket entries"))
 		}
@@ -153,6 +154,41 @@ func ValidateOutputs(path string, outputs []Output) []Finding {
 
 // ValidateComponent checks a component's input entries against its output
 // entries. path is the path of the component.
+func ValidateComponent(path string, inputs []Input, outputs []Output) []Finding {
+	return append(validateIncrement(path, inputs, outputs), validateWindowOutputs(path, inputs, outputs)...)
+}
+
+// validateIncrement checks a component that has an input in mode new. It must
+// spell out every mode: a defaulted replace would wipe what earlier increments
+// wrote, and a defaulted read all would read a table again in every run.
+func validateIncrement(path string, inputs []Input, outputs []Output) []Finding {
+	isNew := func(in Input) bool { return in.ReadMode() == ReadModeNew }
+	if !slices.ContainsFunc(inputs, isNew) {
+		return nil
+	}
+	allNew := !slices.ContainsFunc(inputs, func(in Input) bool { return !isNew(in) })
+	var findings []Finding
+	for i := range inputs {
+		if in := &inputs[i]; !in.IsBucket() && !in.ModeExplicit() {
+			findings = append(findings, errorf(fmt.Sprintf("%s.inputs[%d].read.mode", path, i),
+				"read.mode is required: a component with an input in read.mode new must set the mode of every table it reads"))
+		}
+	}
+	for i := range outputs {
+		p := fmt.Sprintf("%s.outputs[%d].write.mode", path, i)
+		switch out := &outputs[i]; {
+		case !out.ModeExplicit():
+			findings = append(findings, errorf(p,
+				"write.mode is required: a component with an input in read.mode new must set the mode of every output"))
+		case allNew && out.WriteMode() == WriteModeReplacePartitions:
+			findings = append(findings, errorf(p,
+				"write.mode replace_partitions needs an input that reads whole partitions: with read.mode new on every input, a partition would keep only the new rows"))
+		}
+	}
+	return findings
+}
+
+// validateWindowOutputs checks the outputs of a component that reads windows.
 //
 // replace_partitions replaces whole partitions, so the window that feeds it
 // must cover every partition it touches: the start of the window is rounded to
@@ -160,7 +196,7 @@ func ValidateOutputs(path string, outputs []Output) []Finding {
 // without a time field (bucket[4](id)) has rows of every age. That the time
 // field is the window column cannot be checked, because the component may
 // rename columns; different names are a warning.
-func ValidateComponent(path string, inputs []Input, outputs []Output) []Finding {
+func validateWindowOutputs(path string, inputs []Input, outputs []Output) []Finding {
 	unit := "" // the finest one: h if any window is in hours
 	var columns []string
 	for i := range inputs {

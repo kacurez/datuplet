@@ -227,6 +227,13 @@ func TestIntegrationServerPartitionedWrite(t *testing.T) {
 // how often each id was read.
 func serverReadIDs(t *testing.T, srv *datagateway.ServerV2, ns, tbl string) map[int64]int {
 	t.Helper()
+	read, _ := serverRead(t, srv, ns, tbl)
+	return read
+}
+
+// serverRead is serverReadIDs that also returns what OpenReader answered.
+func serverRead(t *testing.T, srv *datagateway.ServerV2, ns, tbl string) (map[int64]int, *pb.OpenReaderResponse) {
+	t.Helper()
 	ctx := context.Background()
 	open, err := srv.OpenReader(ctx, &pb.OpenReaderRequest{Bucket: ns, Table: tbl, OutputFormat: pb.DataFormat_FORMAT_PARQUET})
 	if err != nil {
@@ -260,7 +267,7 @@ func serverReadIDs(t *testing.T, srv *datagateway.ServerV2, ns, tbl string) map[
 			break
 		}
 	}
-	return read
+	return read, open
 }
 
 // TestIntegrationServerPartitionTypePairError: an existing long column

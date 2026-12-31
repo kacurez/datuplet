@@ -172,6 +172,7 @@ func ValidateTyped(p *datupletv1.Pipeline, reg RegistryView, pol *Policy) []Find
 	// run, so duplicate names (same stage or across stages) are ambiguous.
 	// Structural check — runs independent of registry wiring.
 	findings = append(findings, checkUniqueComponentNames(p)...)
+	findings = append(findings, checkIncrementSources(p)...)
 
 	// Secret-reference syntax validation (pkg/lib/secrets). $[name] markers are
 	// restricted to component.config — we walk only that subtree per component
@@ -192,6 +193,59 @@ func ValidateTyped(p *datupletv1.Pipeline, reg RegistryView, pol *Policy) []Find
 
 	return findings
 }
+
+// checkIncrementSources checks the inputs in read.mode new against what the
+// pipeline itself writes: a table written with replace or replace_partitions is
+// rewritten in every run, so its new rows can never be told. An error if an
+// output entry names the table, a warning if one covers only its bucket: that
+// the component writes the table is then not known.
+func checkIncrementSources(p *datupletv1.Pipeline) []Finding {
+	type output struct{ component, mode string }
+	tables, buckets := map[string]output{}, map[string]output{}
+	for _, stage := range p.Spec.Stages {
+		for _, c := range stage.Components {
+			if c.Component == maintenanceComponent { // its outputs are not written to
+				continue
+			}
+			for i := range c.Outputs {
+				out := &c.Outputs[i]
+				switch mode := out.WriteMode(); {
+				case mode != iospec.WriteModeReplace && mode != iospec.WriteModeReplacePartitions:
+				case out.IsBucket():
+					buckets[out.Bucket] = output{c.Name, mode}
+				default:
+					tables[out.Table] = output{c.Name, mode}
+				}
+			}
+		}
+	}
+	var findings []Finding
+	for i, stage := range p.Spec.Stages {
+		for j, c := range stage.Components {
+			for k := range c.Inputs {
+				in := &c.Inputs[k]
+				if in.ReadMode() != iospec.ReadModeNew || in.OnRewrite() == iospec.OnRewriteRebuild {
+					continue
+				}
+				path := fmt.Sprintf("stages[%d].components[%d].inputs[%d].read.mode", i, j, k)
+				bucket, _ := in.BucketAndTable()
+				if out, ok := tables[in.Table]; ok {
+					findings = append(findings, Finding{Path: path, Severity: severityError, Message: fmt.Sprintf(
+						"component %s: read.mode new cannot read table %q, which component %s writes with write.mode %s: every run rewrites it, so its new rows cannot be told; write it with append, read it with all or window, or set read.onRewrite: rebuild",
+						c.Name, in.Table, out.component, out.mode)})
+				} else if out, ok := buckets[bucket]; ok {
+					findings = append(findings, Finding{Path: path, Severity: severityWarning, Message: fmt.Sprintf(
+						"component %s: read.mode new fails if component %s writes table %q, because its output bucket %q has write.mode %s: a table that is rewritten has no new rows that can be told",
+						c.Name, out.component, in.Table, bucket, out.mode)})
+				}
+			}
+		}
+	}
+	return findings
+}
+
+// maintenanceComponent lists tables as outputs to maintain them.
+const maintenanceComponent = "iceberg-maintenance"
 
 // checkUniqueComponentNames flags every component instance whose name has
 // already appeared earlier in the pipeline. Iteration is stage-then-component

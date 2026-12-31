@@ -58,7 +58,8 @@ type reader struct {
 	bodies  map[*rawBody]struct{} // raw bodies opened and not yet closed
 }
 
-func (p *Plane) openReader(ctx context.Context, spec datagateway.ReaderSpec) (*reader, error) {
+// openReader opens a reader of t, which it loads if it is nil.
+func (p *Plane) openReader(ctx context.Context, spec datagateway.ReaderSpec, t *pinnedTable) (*reader, error) {
 	if p.cfg.Tables == nil {
 		return nil, errors.New("goplane: no table loader configured for reads")
 	}
@@ -77,7 +78,7 @@ func (p *Plane) openReader(ctx context.Context, spec datagateway.ReaderSpec) (*r
 	// *os.File ignores cancellation) are closed here too. Plane Close and
 	// reader Close also close them synchronously.
 	context.AfterFunc(lctx, func() { r.closeBodies(true) })
-	if err := r.init(ctx, p.cfg.Tables); err != nil {
+	if err := r.init(ctx, p.cfg.Tables, t); err != nil {
 		p.forget(r)
 		cancel()
 		if r.scan != nil {
@@ -88,13 +89,17 @@ func (p *Plane) openReader(ctx context.Context, spec datagateway.ReaderSpec) (*r
 	return r, nil
 }
 
-// init loads the table, rebuilds it on the reader's own IO factory, plans
-// once and coalesces split tasks.
-func (r *reader) init(ctx context.Context, loader TableLoader) error {
+// init rebuilds the table, loaded unless pinned, on the reader's own IO
+// factory, plans once and coalesces split tasks.
+func (r *reader) init(ctx context.Context, loader TableLoader, pinned *pinnedTable) error {
 	cctx, stop := callContext(ctx, r.ctx)
 	defer stop()
-	t, creds, err := loader.LoadTable(cctx, r.spec.Namespace, r.spec.Table)
-	if err != nil {
+	var t *table.Table
+	var creds datagateway.CredsSource
+	var err error
+	if pinned != nil {
+		t, creds = pinned.t, pinned.creds
+	} else if t, creds, err = loader.LoadTable(cctx, r.spec.Namespace, r.spec.Table); err != nil {
 		return fmt.Errorf("goplane: load %s.%s: %w", r.spec.Namespace, r.spec.Table, err)
 	}
 	r.creds, r.location = creds, t.Location()
@@ -123,7 +128,16 @@ func (r *reader) init(ctx context.Context, loader TableLoader) error {
 		plan = tbl.Scan(table.WithMaxConcurrency(1), table.WithRowFilter(r.window.filter()))
 		defer plan.Close()
 	}
-	planned, err := plan.PlanFiles(cctx)
+	var planned []table.FileScanTask
+	switch from := r.spec.FromSnapshotID; {
+	case from == 0:
+		planned, err = plan.PlanFiles(cctx)
+	case pinned == nil || r.window != nil:
+		err = errors.New("an increment is read of a pinned table, without a window")
+	case from != pinned.SnapshotID(): // the scan refuses equal ends, which add nothing
+		planned, err = tbl.NewIncrementalAppendScan(table.WithMaxConcurrency(1)).
+			FromSnapshotExclusive(from).ToSnapshot(pinned.SnapshotID()).PlanFiles(cctx)
+	}
 	if err != nil {
 		return fmt.Errorf("goplane: plan %s.%s: %w", r.spec.Namespace, r.spec.Table, err)
 	}

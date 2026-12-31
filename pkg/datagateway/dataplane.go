@@ -9,6 +9,7 @@ import (
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/iceberg-go"
+	"github.com/google/uuid"
 
 	"github.com/datuplet/datuplet/pkg/catalogwriter"
 	dglakekeeper "github.com/datuplet/datuplet/pkg/datagateway/lakekeeper"
@@ -119,6 +120,22 @@ type ReaderSpec struct {
 	Namespace, Table string
 	RawParquet       bool        // request format is FORMAT_PARQUET: raw-eligible data files may come back as RawFile parts
 	Window           *ReadWindow // nil reads every row
+	// FromSnapshotID, for a PinnedTable only, reads just the rows appended after
+	// that snapshot, which CheckIncrement accepts. 0 reads all rows.
+	FromSnapshotID int64
+}
+
+// PinnedTable is a table as it was when PinTable loaded it: all its readers see
+// the same snapshot and columns.
+type PinnedTable interface {
+	UUID() uuid.UUID
+	SnapshotID() int64 // 0 while the table has no snapshot
+	// CheckIncrement returns why the rows added after the snapshot from cannot
+	// be read on their own, nil if they can: every later snapshot must only
+	// append rows, or rewrite files without changing rows as compaction does.
+	CheckIncrement(from int64) error
+	// OpenReader is as DataPlane.OpenTableReader.
+	OpenReader(ctx context.Context, spec ReaderSpec) (TableReader, error)
 }
 
 // ReadWindow limits a read to the rows whose Column is at or after From; a
@@ -173,6 +190,7 @@ type TableReader interface {
 type DataPlane interface {
 	OpenTableWriter(ctx context.Context, spec WriterSpec) (TableWriter, error)
 	OpenTableReader(ctx context.Context, spec ReaderSpec) (TableReader, error)
+	PinTable(ctx context.Context, namespace, table string) (PinnedTable, error)
 	// Interrupt aborts every in-flight statement (cancel annotation).
 	Interrupt()
 	Close() error

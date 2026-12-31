@@ -14,6 +14,7 @@ import (
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/memory"
+	"github.com/google/uuid"
 )
 
 // fakeDataPlane is an in-memory DataPlane for tests of everything above the
@@ -62,6 +63,36 @@ type fakeDataPlane struct {
 	beforeOpenReader func()
 	// readerSpecs records the ReaderSpec of every OpenTableReader call.
 	readerSpecs []ReaderSpec
+	// pins are the tables PinTable knows; pinned counts its calls.
+	pins   map[string]fakePin
+	pinned int
+}
+
+// fakePin is a table with one snapshot.
+type fakePin struct {
+	plane    *fakeDataPlane
+	uuid     uuid.UUID
+	snapshot int64
+	rewrite  error // of CheckIncrement
+}
+
+func (p *fakeDataPlane) PinTable(_ context.Context, ns, table string) (PinnedTable, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.pinned++
+	pin, ok := p.pins[ns+"."+table]
+	if !ok {
+		return nil, fmt.Errorf("fake: unknown table %s.%s", ns, table)
+	}
+	pin.plane = p
+	return pin, nil
+}
+
+func (f fakePin) UUID() uuid.UUID            { return f.uuid }
+func (f fakePin) SnapshotID() int64          { return f.snapshot }
+func (f fakePin) CheckIncrement(int64) error { return f.rewrite }
+func (f fakePin) OpenReader(ctx context.Context, spec ReaderSpec) (TableReader, error) {
+	return f.plane.OpenTableReader(ctx, spec)
 }
 
 type fakeTable struct {

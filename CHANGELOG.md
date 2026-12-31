@@ -71,10 +71,16 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   sorts each write buffer by it. `gateway.bufferSize` (bytes) and
   `gateway.rowGroupSize` now take effect; `rowGroupSize` counts rows, it was
   documented as bytes.
-- **Pipeline builder fields** for `read.mode: window`, `clusterBy`,
+- **Pipeline builder fields** for `read.mode: window` and `new`, `clusterBy`,
   `gateway.bufferSize` and `gateway.rowGroupSize`.
 - **`read.mode: window`** reads only the rows whose `column` is within `last`
   (`7d`, `36h`) of the run's trigger time.
+- **`read.mode: new`** reads only the rows added to the input since the
+  component's last successful run. `read.onRewrite` says what happens when the
+  table was rewritten in between: `fail` (default), or `rebuild`, which reads
+  everything again and replaces the `append` outputs. Such a component must set
+  every `read.mode` and `write.mode`. The SDK's `Reader` has `Range()` and
+  `Refresh()`; see `docs/incremental.md`. Reload the CRDs.
 - **`write.mode: replace_partitions`.** Replaces the partitions a run writes to
   and leaves the others alone. The component must write each of them whole. With
   a `window` input it gives pipelines that recompute the last days and can be

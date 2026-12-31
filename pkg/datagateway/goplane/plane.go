@@ -232,7 +232,7 @@ func (p *Plane) OpenTableWriter(_ context.Context, spec datagateway.WriterSpec) 
 // scan once. The reader's lifetime context derives from the plane's, never
 // from ctx; Close, Interrupt and plane Close stop its in-flight reads.
 func (p *Plane) OpenTableReader(ctx context.Context, spec datagateway.ReaderSpec) (datagateway.TableReader, error) {
-	return p.openReader(ctx, spec)
+	return p.openReader(ctx, spec, nil)
 }
 
 // Interrupt aborts every in-flight writer and read and returns at once;

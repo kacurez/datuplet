@@ -121,8 +121,7 @@ func TestParseRejectsUnknownFields(t *testing.T) {
 		{parseOut, `[{"table": "raw.a", "partitionBy": [{"sourceColumn": "c"}]}]`, `"sourceColumn" was replaced by column`},
 
 		// Reserved names are "not available yet" only where they will belong.
-		{parseIn, `[{"table": "raw.a", "sinceSnapshot": 1}]`, `"sinceSnapshot" is not available yet`},
-		{parseIn, `[{"table": "raw.a", "read": {"onRewrite": "fail"}}]`, `"onRewrite" is not available yet`},
+		{parseIn, `[{"table": "raw.a", "sinceSnapshot": 1}]`, `"sinceSnapshot" was replaced by read: {mode: new}`},
 		{parseOut, `[{"table": "raw.a", "write": {"key": ["id"]}}]`, `"key" is not available yet`},
 		{parseOut, `[{"table": "raw.a", "write": {"strategy": "copy_on_write"}}]`, `"strategy" is not available yet`},
 		{parseIn, `[{"table": "raw.a", "column": "ts"}]`, `unknown field "column"`},

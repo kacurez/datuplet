@@ -61,6 +61,19 @@ func validateWindow(path string, r *Read, mode string) []Finding {
 	return findings
 }
 
+// validateOnRewrite checks read.onRewrite, which belongs to mode new.
+func validateOnRewrite(path string, r *Read, mode string) []Finding {
+	switch {
+	case r == nil || r.OnRewrite == "":
+		return nil
+	case mode != ReadModeNew:
+		return []Finding{errorf(path+".onRewrite", "read.onRewrite belongs to read.mode new")}
+	case r.OnRewrite != OnRewriteFail && r.OnRewrite != OnRewriteRebuild:
+		return []Finding{errorf(path+".onRewrite", "invalid read.onRewrite %q (supported: %s, %s)", r.OnRewrite, OnRewriteFail, OnRewriteRebuild)}
+	}
+	return nil
+}
+
 // topLevelColumnRegex applies to read.column and clusterBy, which the gateway
 // looks up among the top-level columns only.
 var topLevelColumnRegex = regexp.MustCompile(`^[^.]+$`)

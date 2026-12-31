@@ -52,6 +52,11 @@ type commitHarness struct {
 	// hold, if set, is called for each request to pipeline-api of the gateways
 	// started from then on, after it took effect and before its answer.
 	hold func(op string)
+
+	// inputs, and the preview if one is set, are of the gateways started from
+	// then on.
+	inputs  []iospec.Input
+	preview *datagateway.PreviewConfig
 }
 
 func newCommitHarness(t *testing.T) *commitHarness {
@@ -160,6 +165,7 @@ func (h *commitHarness) gateway(run uuid.UUID, stop stopPoint, outputs ...iospec
 	httpAddr := fmt.Sprintf("127.0.0.1:%d", freePort(h.t))
 	srv, err := datagateway.NewServerV2(&datagateway.Config{
 		RunID: run.String(), PipelineName: "daily", ComponentName: harnessComponent, Outputs: outputs,
+		Inputs: h.inputs, Preview: h.preview,
 		LakekeeperURL: h.fx.catalogURL(), PipelineAPIJWKSURL: front.URL + jwksPath, RunTokenPath: tokenPath, HTTPAddr: httpAddr,
 	}, Factory)
 	if err != nil {

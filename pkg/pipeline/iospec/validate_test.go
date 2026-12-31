@@ -67,8 +67,15 @@ func TestValidateInputs(t *testing.T) {
 			{"[0].read.last", "read.last belongs to read.mode window"},
 		}},
 		{"window fields with the default mode", []Input{{Table: "raw.a", Read: &Read{Last: "7d"}}}, []want{{"[0].read.last", "read.last belongs to read.mode window"}}},
-		{"new", []Input{{Table: "raw.a", Read: read("new")}}, []want{{"[0].read.mode", `read.mode "new" is not available yet`}}},
-		{"unknown mode", []Input{{Table: "raw.a", Read: read("ALL")}}, []want{{"[0].read.mode", `invalid read.mode "ALL" (supported: all, window)`}}},
+		{"new", []Input{{Table: "raw.a", Read: read("new")}, {Table: "raw.b", Read: &Read{Mode: "new", OnRewrite: "fail"}}, {Table: "raw.c", Read: &Read{Mode: "new", OnRewrite: "rebuild"}}}, nil},
+		{"new with window fields", []Input{{Table: "raw.a", Read: &Read{Mode: "new", Column: "ts", Last: "7d"}}}, []want{
+			{"[0].read.column", "read.column belongs to read.mode window"},
+			{"[0].read.last", "read.last belongs to read.mode window"},
+		}},
+		{"unknown onRewrite", []Input{{Table: "raw.a", Read: &Read{Mode: "new", OnRewrite: "skip"}}}, []want{{"[0].read.onRewrite", `invalid read.onRewrite "skip" (supported: fail, rebuild)`}}},
+		{"onRewrite with the default mode", []Input{{Table: "raw.a", Read: &Read{OnRewrite: "fail"}}}, []want{{"[0].read.onRewrite", "read.onRewrite belongs to read.mode new"}}},
+		{"onRewrite with window", []Input{{Table: "raw.a", Read: &Read{Mode: "window", Column: "ts", Last: "7d", OnRewrite: "fail"}}}, []want{{"[0].read.onRewrite", "read.onRewrite belongs to read.mode new"}}},
+		{"unknown mode", []Input{{Table: "raw.a", Read: read("ALL")}}, []want{{"[0].read.mode", `invalid read.mode "ALL" (supported: all, window, new)`}}},
 
 		{"duplicate alias", []Input{{Table: "raw.a", Alias: "x"}, {Table: "raw.b", Alias: "x"}},
 			[]want{{"[1].alias", `name "x" is already used at io[0]`}}},
@@ -246,6 +253,35 @@ func TestValidateComponentWindowColumn(t *testing.T) {
 					t.Errorf("finding = %+v, want a warning with %q", f, tc.want[i])
 				}
 			}
+		})
+	}
+}
+
+// A component with an input in mode new sets every mode explicitly.
+func TestValidateComponentIncrement(t *testing.T) {
+	read := func(mode string) Input { return Input{Table: "raw.t" + mode, Read: &Read{Mode: mode}} }
+	partitions := Output{Table: "mart.p", Write: &Write{Mode: WriteModeReplacePartitions}, PartitionBy: []PartitionField{{Column: "id"}}}
+	appended := Output{Table: "mart.a", Write: &Write{Mode: WriteModeAppend}}
+	for _, tc := range []struct {
+		name  string
+		in    []Input
+		out   []Output
+		wants []want
+	}{
+		{"explicit", []Input{read("new"), read("all"), {Bucket: "raw"}}, []Output{appended, {Bucket: "mart", Write: &Write{Mode: "replace"}}}, nil},
+		{"no outputs", []Input{read("new")}, nil, nil},
+		{"defaulted input", []Input{read("new"), {Table: "raw.b"}, {Table: "raw.c", Read: &Read{}}}, []Output{appended}, []want{
+			{".inputs[1].read.mode", "read.mode is required"}, {".inputs[2].read.mode", "read.mode is required"}}},
+		{"defaulted outputs", []Input{read("new")}, []Output{{Table: "mart.a"}, {Bucket: "mart"}}, []want{
+			{".outputs[0].write.mode", "write.mode is required"}, {".outputs[1].write.mode", "write.mode is required"}}},
+		{"defaults without new", []Input{{Table: "raw.b"}}, []Output{{Table: "mart.a"}}, nil},
+		{"replace_partitions, all new", []Input{read("new")}, []Output{partitions}, []want{
+			{".outputs[0].write.mode", "write.mode replace_partitions needs an input that reads whole partitions"}}},
+		{"replace_partitions, new and all", []Input{read("new"), read("all")}, []Output{partitions}, nil},
+		{"replace_partitions, new and bucket", []Input{read("new"), {Bucket: "raw"}}, []Output{partitions}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checkFindings(t, ValidateComponent("io", tc.in, tc.out), tc.wants)
 		})
 	}
 }

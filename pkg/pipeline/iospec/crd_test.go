@@ -147,6 +147,7 @@ func TestCRDEnumsMatchValidator(t *testing.T) {
 		got, want []string
 	}{
 		{"read.mode", sortedEnum(prop(t, in, "read", "mode")), available(readModes)},
+		{"read.onRewrite", sortedEnum(prop(t, in, "read", "onRewrite")), []string{OnRewriteFail, OnRewriteRebuild}},
 		{"write.mode", sortedEnum(prop(t, out, "write", "mode")), available(writeModes)},
 		{"columns.type", sortedEnum(prop(t, out, "columns", "type")), types},
 	} {
@@ -276,6 +277,14 @@ func TestCRDEntryRulesMatchValidator(t *testing.T) {
 			entries[`{table: raw.a, read: {column: ts, last: 7d}}`] = false
 			entries[`{table: raw.a, read: {mode: all, column: ts}}`] = false
 			entries[`{table: raw.a, read: {mode: all, last: 7d}}`] = false
+			entries[`{table: raw.a, read: {mode: new}}`] = true
+			entries[`{table: raw.a, read: {mode: new, onRewrite: rebuild}}`] = true
+			entries[`{table: raw.a, read: {mode: new, onRewrite: skip}}`] = false
+			entries[`{table: raw.a, read: {mode: new, column: ts}}`] = false
+			entries[`{table: raw.a, read: {mode: new, last: 7d}}`] = false
+			entries[`{table: raw.a, read: {onRewrite: fail}}`] = false
+			entries[`{table: raw.a, read: {mode: all, onRewrite: fail}}`] = false
+			entries[`{table: raw.a, read: {mode: window, column: ts, last: 7d, onRewrite: fail}}`] = false
 			for last, ok := range lastSpellings {
 				entries[`{table: raw.a, read: {mode: window, column: ts, last: "`+last+`"}}`] = ok
 			}

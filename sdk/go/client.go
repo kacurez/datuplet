@@ -772,6 +772,8 @@ type Reader struct {
 	table        string // Table name
 	stream       pb.DataGateway_ReadChunkClient
 	schema       *pb.Schema
+	snapshots    *pb.SnapshotRange // read.mode new only
+	refresh      bool
 	isLast       bool // Track if last chunk received via HTTP
 }
 
@@ -807,6 +809,8 @@ func (c *Client) OpenReader(ctx context.Context, bucket, table string, opts ...R
 		bucket:       resp.Bucket,
 		table:        resp.Table,
 		schema:       resp.Schema,
+		snapshots:    resp.Range,
+		refresh:      resp.FullRefresh,
 	}
 
 	// Only start gRPC stream if no HTTP endpoint available
@@ -830,6 +834,21 @@ func (r *Reader) Bucket() string {
 func (r *Reader) Table() string {
 	return r.table
 }
+
+// Range returns which of the table's snapshots an input in read.mode new reads:
+// the rows added after from, which is 0 for the whole table, up to and with to.
+// ok is false for an input in another mode.
+func (r *Reader) Range() (from, to int64, ok bool) {
+	return r.snapshots.GetFromSnapshotId(), r.snapshots.GetToSnapshotId(), r.snapshots != nil
+}
+
+// Refresh reports that the component starts over: its inputs in read.mode new
+// are read in full again and its append outputs are replaced. Drop whatever was
+// kept from earlier runs. It is false on the first run.
+//
+// Read every input in read.mode new that is opened to its end: Commit fails
+// otherwise.
+func (r *Reader) Refresh() bool { return r.refresh }
 
 // HTTPEndpoint returns the reader's HTTP read endpoint, or empty string
 // when only gRPC is available. Note: each GET to the endpoint returns

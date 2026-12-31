@@ -7,6 +7,7 @@ import (
 	"io"
 	"log"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/apache/arrow-go/v18/arrow"
@@ -49,6 +50,10 @@ type readerState struct {
 	// body after nextChunk returned), so chunks reach the client in order.
 	// close does not take it.
 	serveMu sync.Mutex
+
+	// consumed is set when the last chunk was delivered whole: every row the
+	// reader has was read.
+	consumed atomic.Bool
 
 	// mu guards the fields below.
 	mu      sync.Mutex
@@ -111,12 +116,23 @@ func (s *ServerV2) OpenReader(ctx context.Context, req *pb.OpenReaderRequest) (*
 	if s.isCancelled() {
 		return nil, errRunCancelled
 	}
-	tr, err := s.plane.OpenTableReader(ctx, ReaderSpec{
+	spec := ReaderSpec{
 		Namespace:  bucket,
 		Table:      table,
 		RawParquet: outputFormat == format.FormatParquet,
 		Window:     window,
-	})
+	}
+	var tr TableReader
+	var inc *increment
+	var plan *incrementPlan
+	if s.readsIncrement(bucket, table) {
+		tr, inc, plan, err = s.openPinned(ctx, in, spec)
+	} else {
+		tr, err = s.plane.OpenTableReader(ctx, spec)
+	}
+	if status.Code(err) == codes.FailedPrecondition {
+		return nil, err
+	}
 	if errors.Is(err, ErrInvalidWindow) {
 		return nil, status.Errorf(codes.InvalidArgument, "table %s.%s: %v", bucket, table, err)
 	}
@@ -168,15 +184,23 @@ func (s *ServerV2) OpenReader(ctx context.Context, req *pb.OpenReaderRequest) (*
 	s.readerCounter++
 	readerID := fmt.Sprintf("r-%d", s.readerCounter)
 	s.readers[readerID] = rs
+	if inc != nil {
+		inc.readers = append(inc.readers, rs)
+	}
 	s.mu.Unlock()
 
-	return &pb.OpenReaderResponse{
+	resp := &pb.OpenReaderResponse{
 		ReaderId:     readerID,
 		Schema:       protoSchema,
 		HttpEndpoint: s.getHTTPEndpoint(fmt.Sprintf("/data/read/%s", readerID)),
 		Bucket:       bucket,
 		Table:        table,
-	}, nil
+	}
+	if inc != nil {
+		resp.Range = &pb.SnapshotRange{FromSnapshotId: inc.from, ToSnapshotId: inc.pin.SnapshotID()}
+		resp.FullRefresh = plan.refresh
+	}
+	return resp, nil
 }
 
 // readWindow returns the window of an input entry, or nil if it reads every
@@ -425,6 +449,7 @@ func (rs *readerState) finishOK() {
 	rs.mu.Lock()
 	defer rs.mu.Unlock()
 	rs.stats.finishLocked("ok")
+	rs.consumed.Store(true)
 }
 
 // failServed records a failure met while delivering an already produced

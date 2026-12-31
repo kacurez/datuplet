@@ -46,7 +46,9 @@ tables, write output tables, log, and signal status.
 - **Read an input table:**
   `r, err := client.OpenReader(ctx, bucket, table, opts...)`; loop
   `chunk, err := r.NextChunk()` until EOF; `r.Schema()` / `r.ColumnNames()`
-  describe it.
+  describe it. Read an input in `read.mode: new` to the end once opened, or
+  `Commit` fails. `r.Range()` tells its snapshots; when `r.Refresh()` is true drop
+  whatever the component kept from earlier runs.
 - `client.Log(ctx, "INFO", "...")` — structured logs.
 - **Status / exit (critical):**
   - success → return normally / `os.Exit(0)`.

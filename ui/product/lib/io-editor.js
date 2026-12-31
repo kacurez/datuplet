@@ -7,7 +7,7 @@ import { esc } from '/ui/api.js';
 import {
   WRITE_MODES, TRANSFORMS, COLUMN_TYPES, isObject, entryKind, entryView, invalidFields,
   dropInvalidFields, setRef, setAlias, setKind, fieldsLostBy, setWriteMode, addRow, removeRow,
-  setRowField, entryHints, transformHint, READ_MODES, setReadMode, setReadField, setClusterBy,
+  setRowField, entryHints, transformHint, READ_MODES, ON_REWRITE, setReadMode, setReadField, setClusterBy,
 } from '/ui/lib/io-entries.js';
 
 const CUSTOM = '__custom';
@@ -111,6 +111,9 @@ export function renderIOEditor(host, comp, list, opts) {
       return;
     } else if (f === 'readMode') {
       setReadMode(e, el.value);
+    } else if (f === 'onRewrite') {
+      setReadField(e, f, el.value);
+      return;
     } else {
       const row = e[el.dataset.list][Number(el.dataset.j)];
       if (f === 'transform' && el.value === CUSTOM) {
@@ -182,7 +185,10 @@ function readHTML(v) {
     <select class="input" data-f="readMode">${optionsHTML([['', 'default (all)'], ...READ_MODES.map((m) => [m, m])], v.readMode)}</select>
   </label>
   ${v.readMode === 'window' ? textField('column', 'readColumn', v.readColumn, 'placeholder="timestamp column"')
-    + textField('last', 'readLast', v.readLast, 'placeholder="7d or 12h"') : ''}`;
+    + textField('last', 'readLast', v.readLast, 'placeholder="7d or 12h"') : ''}
+  ${v.readMode === 'new' ? `<label class="field">if the table was rewritten
+    <select class="input" data-f="onRewrite">${optionsHTML([['', 'default (fail)'], ...ON_REWRITE.map((m) => [m, m])], v.onRewrite)}</select>
+  </label>` : ''}`;
 }
 
 function clusterHTML(v) {

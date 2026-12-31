@@ -81,7 +81,18 @@ outputs:
 input table is read whole unless its entry sets a time window, e.g.
 `read: {mode: window, column: order_ts, last: 7d}` (whole days `d` or hours `h`;
 a `date`, `timestamp` or `timestamptz` column). The cutoff is the run's trigger
-time rounded down to the UTC day or hour, minus `last`. Table names and aliases match
+time rounded down to the UTC day or hour, minus `last`.
+
+`read: {mode: new}` reads only the rows added since the component's last
+successful run (the first run reads everything). Then `read.mode` is required on
+every table input and `write.mode` on every output of the component; normally
+`append`, never `replace_partitions` when all inputs are `new`. If the input was
+replaced, updated, recreated or its snapshot expired, the run fails, or with
+`onRewrite: rebuild` reads everything again and replaces the `append` outputs. A
+table that this pipeline writes with `replace` needs `rebuild`. To process
+everything again: `docs/incremental.md`, "Only new rows".
+
+Table names and aliases match
 `^[a-z_][a-z0-9_]{0,127}$`.
 
 The gateway refuses a table no entry covers. A component may use an alias or
@@ -101,8 +112,7 @@ has no alias (see `docs/pipeline-api.md`).
   no coarser time field; put it on the window column
   (`examples/pipelines/incremental-window.yaml`, `docs/incremental.md`).
 
-Nothing is visible before the component's `Commit`. `read.mode: new`,
-checkpoints and `upsert` are not available.
+Nothing is visible before the component's `Commit`. `upsert` is not available.
 
 ## Secret references
 

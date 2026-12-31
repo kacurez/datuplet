@@ -273,6 +273,10 @@ Responsibilities per read:
   filter, so files outside the window are skipped by partition and by column
   statistics. The cutoff comes from the run's trigger time (`run_time_ms` in the
   gateway config).
+- For `read.mode: new` loads each such table once per attempt, checks that every
+  snapshot since the checkpoint from `begin` only appended rows or compacted
+  files, and plans the files those snapshots added. The commit's intent carries
+  the ranges that were read to the end.
 - Serves each data file either **raw** or **decoded**. A file is raw (its bytes
   are the `FORMAT_PARQUET` chunk, streamed straight from storage over HTTP)
   only when Iceberg semantics would not change it: whole file, no delete files

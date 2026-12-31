@@ -313,7 +313,7 @@ spec:
 			msgContains: "name is required",
 		},
 		{
-			name: "input read mode that is not available yet",
+			name: "read.mode new with a defaulted write mode",
 			yaml: `apiVersion: datuplet.io/v1
 kind: Pipeline
 metadata:
@@ -328,8 +328,10 @@ spec:
             - table: raw.orders
               read:
                 mode: new
+          outputs:
+            - table: mart.orders
 `,
-			msgContains: `component extractor: read.mode "new" is not available yet`,
+			msgContains: `component extractor: write.mode is required`,
 		},
 		{
 			name: "duplicate component name in same stage",
@@ -691,4 +693,47 @@ func TestValidateComponentName_DNSLabel(t *testing.T) {
 			t.Fatalf("want only the required finding, got %+v", got)
 		}
 	})
+}
+
+func TestValidateIncrementSources(t *testing.T) {
+	input := func(onRewrite string) iospec.Input {
+		return iospec.Input{Table: "raw.orders", Read: &iospec.Read{Mode: "new", OnRewrite: onRewrite}}
+	}
+	output := func(table, bucket, mode string) iospec.Output {
+		return iospec.Output{Table: table, Bucket: bucket, Write: &iospec.Write{Mode: mode}}
+	}
+	for _, tc := range []struct {
+		name      string
+		component string
+		in        iospec.Input
+		outs      []iospec.Output
+		want      string // severity, "" for none
+	}{
+		{"append", "load", input(""), []iospec.Output{output("raw.orders", "", "append")}, ""},
+		{"replace", "load", input(""), []iospec.Output{output("raw.orders", "", "replace")}, "error"},
+		{"replace, rebuild", "load", input("rebuild"), []iospec.Output{output("raw.orders", "", "replace")}, ""},
+		{"replace of another table", "load", input(""), []iospec.Output{output("raw.users", "", "replace")}, ""},
+		{"replace of the bucket", "load", input(""), []iospec.Output{output("", "raw", "replace")}, "warning"},
+		{"append of the bucket", "load", input(""), []iospec.Output{output("", "raw", "append")}, ""},
+		{"maintenance", "iceberg-maintenance", input(""), []iospec.Output{{Table: "raw.orders"}}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &datupletv1.Pipeline{}
+			p.Name = "p"
+			p.Spec.Stages = []datupletv1.StageSpec{
+				{Name: "a", Components: []datupletv1.ComponentSpec{{Name: "load", Component: tc.component, Outputs: tc.outs}}},
+				{Name: "b", Components: []datupletv1.ComponentSpec{{Name: "sum", Component: "sql", Inputs: []iospec.Input{tc.in},
+					Outputs: []iospec.Output{output("mart.sums", "", "append")}}}},
+			}
+			got := ""
+			for _, f := range ValidateTyped(p, nil, nil) {
+				if strings.Contains(f.Path, "read.mode") {
+					got += f.Severity
+				}
+			}
+			if got != tc.want {
+				t.Errorf("findings %q, want %q", got, tc.want)
+			}
+		})
+	}
 }

@@ -20,8 +20,17 @@ import (
 const (
 	ReadModeAll    = "all"
 	ReadModeWindow = "window"
+	ReadModeNew    = "new"
 
 	DefaultReadMode = ReadModeAll
+)
+
+// Values of read.onRewrite.
+const (
+	OnRewriteFail    = "fail"
+	OnRewriteRebuild = "rebuild"
+
+	DefaultOnRewrite = OnRewriteFail
 )
 
 // Write modes.
@@ -53,6 +62,10 @@ type Read struct {
 	// after a cutoff are read. See Cutoff.
 	Column string `yaml:"column,omitempty" json:"column,omitempty"`
 	Last   string `yaml:"last,omitempty" json:"last,omitempty"` // whole days or hours: 7d, 36h
+
+	// OnRewrite belongs to mode new: what happens when the rows added since the
+	// last successful run cannot be told, because the table was rewritten.
+	OnRewrite string `yaml:"onRewrite,omitempty" json:"onRewrite,omitempty"` // fail (default), rebuild
 }
 
 // Output is one entry of a component's outputs. It names either a table or a
@@ -103,10 +116,21 @@ func (in *Input) Name() string { return effectiveName(in.Alias, in.Table) }
 
 // ReadMode returns the read mode with the default applied.
 func (in *Input) ReadMode() string {
-	if in.Read == nil || in.Read.Mode == "" {
+	if !in.ModeExplicit() {
 		return DefaultReadMode
 	}
 	return in.Read.Mode
+}
+
+// ModeExplicit reports whether the document set read.mode.
+func (in *Input) ModeExplicit() bool { return in.Read != nil && in.Read.Mode != "" }
+
+// OnRewrite returns read.onRewrite with the default applied.
+func (in *Input) OnRewrite() string {
+	if in.Read == nil || in.Read.OnRewrite == "" {
+		return DefaultOnRewrite
+	}
+	return in.Read.OnRewrite
 }
 
 // IsBucket reports whether the entry names a whole bucket.

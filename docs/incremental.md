@@ -1,6 +1,8 @@
 # Incremental pipelines
 
-Recompute only recent data: read a time window, replace the partitions it covers.
+Two ways to avoid reading everything in every run: recompute only recent data (read
+a time window, replace the partitions it covers), or process only the
+[new rows](#only-new-rows-readmode-new).
 The field reference and name rules are in
 [pipeline-api.md](pipeline-api.md#inputs-and-outputs).
 
@@ -55,13 +57,78 @@ groups inside each day. See
   transaction across tables.
 - **`window` with `append`** appends the whole window again on every run.
 
+## Only new rows: `read.mode: new`
+
+A `new` input reads the rows added to the table since the component's last
+successful run. The first run reads the whole table.
+
+```yaml
+inputs:
+  - table: raw.orders
+    read: {mode: new}               # onRewrite: fail (default) | rebuild
+  - table: raw.customers
+    read: {mode: all}
+outputs:
+  - table: curated.orders_enriched
+    write: {mode: append}
+```
+
+- **What is new.** The gateway remembers the snapshot of the table that the
+  component consumed, its *checkpoint*, and reads the files that later snapshots
+  appended. The first open of a `new` input fixes the end of the range for
+  the whole attempt: every reader of that table then sees the same rows, and rows
+  that arrive later are for the next run.
+- **Nothing new** gives an input with the table's columns and no rows.
+- **Every mode is explicit.** A component with a `new` input must set `read.mode`
+  on every table it reads and `write.mode` on every output. If all its inputs are
+  `new`, `replace_partitions` is rejected: a partition would keep only the new
+  rows.
+- **A rewritten table has no new rows that can be told.** Reading only appended
+  files is right only if nothing already read was changed. Any of these since the
+  checkpoint is a *rewrite*: a commit that replaced or deleted rows (`replace`,
+  `replace_partitions`, an update or delete by another engine), an expired
+  checkpoint snapshot or one no longer in the table's history (rollback), and a
+  table that was dropped and created again. Compaction and manifest rewrites
+  change no rows and are not.
+- **`onRewrite`** says what happens then:
+  - `fail`, the default: the run fails with a user error that names the input, the
+    table and the snapshot.
+  - `rebuild`: the component starts over. **All** its `new` inputs are read in
+    full, the component is told so (`Reader.Refresh()` in the SDK), and its
+    `append` outputs are **replaced** in this run, since appending would
+    duplicate every row. With an `append` output it must read all its `new`
+    inputs, or the commit fails.
+    `replace_partitions` outputs keep the partitions that are gone from the
+    input.
+- **A table the pipeline itself writes with `replace` or `replace_partitions`**
+  is rewritten by every run. Validation rejects it as a `new` input without
+  `onRewrite: rebuild`, and warns if only an output entry for its bucket could
+  write it. Use `window` on a column with the time of the update instead.
+- **What advances a checkpoint.** The component's `Commit`, together with its
+  tables, and only for inputs read to the end. An input the component did not
+  open keeps its checkpoint. One that was opened but not read to the end makes
+  `Commit` fail. A run that fails before `Commit` advances nothing, so the next
+  one reads the same rows and more. `Commit` advances checkpoints also when no
+  output was written.
+- **Previews** read what the next run would read, and advance nothing. An input
+  that an earlier stage of the preview wrote is read in full.
+- **Snapshot expiry.** Keep snapshots longer than the longest pause between two
+  runs of the component (`expire_snapshots` of `iceberg-maintenance`), or the
+  checkpoint expires.
+
+**To process everything again**, reset the component:
+`datuplet pipeline state <pipeline> --component <c> --reset`. The next run reads
+its `new` inputs in full as a first run, so `append` outputs get the old rows a
+second time: empty or drop them first. Checkpoints are kept by component name and
+input name (the alias, else the table name), so renaming either has the same
+effect.
+
 ## State and recovery
 
 Datuplet stores, per pipeline and component, what a run leaves behind:
 
 - **Checkpoints**: per input, the table and the snapshot the component last
-  consumed. Only `read.mode: new` inputs have them, so there are none until that
-  mode is available.
+  consumed. Only `read.mode: new` inputs have them.
 - **State**: the component's own key-value data.
 - **The last commit**: the run, the time and the snapshot written per table.
 - **An unresolved commit**, if a run stopped in the middle of one. Before it
@@ -109,9 +176,8 @@ so it reads as `committed` too.
 
 ## Not available yet
 
-- `read.mode: new` (only rows added since the last run) and the checkpoints it
-  needs.
 - `write.mode: upsert`.
+- Starting a run as a full refresh.
 
 See [known-limitations.md](known-limitations.md) and the
 [design](superpowers/specs/2026-12-27-incremental-io-design.md).

@@ -107,7 +107,8 @@ Rules:
   `columns`, `alias` and `read` belong to table entries only.
 - `write.mode` defaults to `replace`, everywhere (decided, section 11).
   One exception to the default, not to the mode: a component with a `new`
-  input must set `write.mode` on every output, and a component that stores
+  input must set `write.mode` on every output (and `read.mode` on every table
+  input), and a component that stores
   state fails at `Commit` if an output's mode was left to the default. A
   defaulted `replace` would wipe what earlier increments wrote.
   `read.mode` defaults to `all`.
@@ -222,6 +223,9 @@ and one pinned snapshot, using iceberg-go's incremental append scan.
     every row already written.
 - `datuplet trigger --full-refresh` forces the `rebuild` behaviour for every
   `new` input of the run.
+- **All `new` inputs start over together.** If one input needs a rebuild, the
+  others are read in full too, because the replaced `append` outputs would lose
+  what their earlier increments wrote.
 - **The component is told** the snapshot range and whether it is a full
   refresh. sql-transform exposes it as a variable.
 - **When a checkpoint advances.** Only for an input that was opened and read
@@ -235,8 +239,8 @@ and one pinned snapshot, using iceberg-go's incremental append scan.
   scan) is out of scope; use `window` on an update-time column instead.
 
 Checkpoints are stored per project, pipeline, component and input, together
-with the table's Iceberg UUID. A recreated table has a new UUID and resets
-the checkpoint. Renaming a component resets its checkpoints.
+with the table's Iceberg UUID. A recreated table has a new UUID, which is a
+rewrite: `onRewrite` decides. Renaming a component resets its checkpoints.
 
 ## 5. Write modes
 

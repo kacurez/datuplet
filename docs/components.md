@@ -509,6 +509,12 @@ wait for another run or finish the commit of an earlier one.
 it, and a writer that was not closed, or lost a chunk, fails it with no table
 changed. On any earlier failure exit without `Commit`.
 
+**Read every `read.mode: new` input you open to the end**, or `Commit` fails: it
+records the input as consumed. `Reader.Range()` returns the table snapshots such an
+input covers, and `Reader.Refresh()` whether the component starts over and has to
+drop what it kept from earlier runs. See
+[incremental.md](incremental.md#only-new-rows-readmode-new).
+
 **Always check `Commit`'s result, not just its error.** A per-table commit
 failure (an Iceberg schema conflict, a 409, a credential problem) comes back
 as a *successful* RPC carrying `Success: false` — so `if _, err :=

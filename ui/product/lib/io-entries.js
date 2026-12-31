@@ -11,7 +11,8 @@ export const BUCKET_PATTERN = /^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/;
 export const WRITE_MODES = { table: ['replace', 'append', 'replace_partitions'], bucket: ['replace', 'append'] };
 export const TRANSFORMS = ['identity', 'year', 'month', 'day', 'hour', 'void'];
 export const COLUMN_TYPES = ['int', 'long', 'float', 'double', 'boolean', 'string', 'variant', 'date', 'timestamp', 'timestamptz'];
-export const READ_MODES = ['all', 'window'];
+export const READ_MODES = ['all', 'window', 'new'];
+export const ON_REWRITE = ['fail', 'rebuild'];
 export const LAST_PATTERN = /^[1-9][0-9]{0,4}[dh]$/;
 export const PARAM_TRANSFORM_PATTERN = /^(bucket|truncate)\[([1-9]\d*)\]$/;
 
@@ -53,6 +54,7 @@ export function entryView(e) {
     readMode: text(isObject(e.read) ? e.read.mode : ''),
     readColumn: text(isObject(e.read) ? e.read.column : ''),
     readLast: text(isObject(e.read) ? e.read.last : ''),
+    onRewrite: text(isObject(e.read) ? e.read.onRewrite : ''),
     clusterBy: Array.isArray(e.clusterBy) ? e.clusterBy.map(text).join(', ') : text(e.clusterBy),
   };
 }
@@ -119,20 +121,22 @@ export function setWriteMode(e, mode) {
 }
 
 // setReadMode stores no `read.mode` for the unset state. `column` and `last`
-// belong to window only, so they go with it.
+// belong to window only and `onRewrite` to new, so they go with it.
 export function setReadMode(e, mode) {
   const read = isObject(e.read) ? { ...e.read } : {};
   if (mode !== 'window') {
     delete read.column;
     delete read.last;
   }
+  if (mode !== 'new') delete read.onRewrite;
   if (mode) read.mode = mode;
   else delete read.mode;
   if (Object.keys(read).length) e.read = read;
   else delete e.read;
 }
 
-// setReadField writes `read.column` or `read.last` of a window input.
+// setReadField writes `read.column` or `read.last` of a window input, or
+// `read.onRewrite` of a new one.
 export function setReadField(e, key, value) {
   const read = isObject(e.read) ? { ...e.read } : {};
   if (value) read[key] = value;

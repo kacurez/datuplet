@@ -228,6 +228,20 @@ message OpenReaderResponse {
   string table = 7;                       // Table name
 
   reserved 8;
+
+  // Set for an input in read.mode new only.
+  SnapshotRange range = 9;                // What of the table is read
+  // The component starts over: every input in read.mode new is read in full,
+  // because the new rows of one of them cannot be told or a full refresh was
+  // asked for, and append outputs are committed as replace. A component that
+  // keeps something from earlier runs has to drop it. false on the first run.
+  bool full_refresh = 10;
+}
+
+// SnapshotRange is a range of a table's Iceberg snapshots.
+message SnapshotRange {
+  int64 from_snapshot_id = 1;             // Exclusive; 0 = the whole table
+  int64 to_snapshot_id = 2;               // Inclusive; 0 = the table has no snapshot yet
 }
 
 message ReadChunkRequest {

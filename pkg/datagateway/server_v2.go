@@ -68,6 +68,8 @@ type ServerV2 struct {
 	writerCounter int
 	readerCounter int
 
+	increments incrementPlanner
+
 	mu sync.RWMutex
 
 	// session is the state of the component's one write session. The write

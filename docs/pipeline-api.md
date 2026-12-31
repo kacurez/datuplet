@@ -101,8 +101,9 @@ stages:
 | `table` | inputs, outputs | table | `<bucket>.<table>`. |
 | `bucket` | inputs, outputs | bucket | Any table in the bucket. Set `table` or `bucket`, not both. |
 | `alias` | inputs, outputs | table | Name the component sees. Default: the table name. |
-| `read.mode` | inputs | table | `all` (the default) reads the whole table; `window` reads the rows of a time window. |
-| `read.column`, `read.last` | inputs | table | The window, see below. Required with `window`, not allowed with `all`. |
+| `read.mode` | inputs | table | `all` (the default) reads the whole table; `window` reads the rows of a time window; `new` reads the rows added since the component's last successful run. |
+| `read.column`, `read.last` | inputs | table | The window, see below. Required with `window`, not allowed otherwise. |
+| `read.onRewrite` | inputs | table | With `new` only: `fail` (the default) or `rebuild`, see below. |
 | `write.mode` | outputs | both | `replace` (the default), `append`, or `replace_partitions` (table entries only). |
 | `partitionBy` | outputs | table | Partition spec, see [Output partitioning](#output-partitioning-partitionby). |
 | `clusterBy` | outputs | table | Sort order, see [Output clustering](#output-clustering-clusterby). |
@@ -172,6 +173,31 @@ inputs:
   `replace_partitions` to replace the days it covers.
 
 A worked example is in [incremental.md](incremental.md).
+
+`new` reads only the rows added since the component's last successful run, and the
+whole table the first time:
+
+```yaml
+inputs:
+  - table: raw.orders
+    read: {mode: new, onRewrite: rebuild}
+outputs:
+  - table: curated.orders_enriched
+    write: {mode: append}
+```
+
+- A component with a `new` input must set `read.mode` on every table it reads and
+  `write.mode` on every output. `replace_partitions` is rejected if all its inputs
+  are `new`.
+- When rows that were already read may have changed (the table was replaced,
+  updated, recreated, or its history expired; not compaction), `onRewrite: fail`
+  fails the run and `rebuild` reads everything again and replaces the `append`
+  outputs in that run.
+- A table that a component of the same pipeline writes with `replace` or
+  `replace_partitions` needs `onRewrite: rebuild`.
+
+What advances the position, and how to go back:
+[incremental.md](incremental.md#only-new-rows-readmode-new).
 
 **Names.** Table names and aliases match `^[a-z_][a-z0-9_]{0,127}$`. Bucket
 names are 3-63 lowercase letters, digits or hyphens, starting and ending with a

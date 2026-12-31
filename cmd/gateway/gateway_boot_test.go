@@ -33,6 +33,9 @@ func (p *nopPlane) OpenTableWriter(context.Context, datagateway.WriterSpec) (dat
 func (p *nopPlane) OpenTableReader(context.Context, datagateway.ReaderSpec) (datagateway.TableReader, error) {
 	return nil, errors.New("nopPlane")
 }
+func (p *nopPlane) PinTable(context.Context, string, string) (datagateway.PinnedTable, error) {
+	return nil, errors.New("nopPlane")
+}
 func (p *nopPlane) Interrupt()   {}
 func (p *nopPlane) Close() error { p.closed.Store(true); return nil }
 

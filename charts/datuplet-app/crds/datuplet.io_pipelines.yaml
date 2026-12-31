@@ -140,11 +140,16 @@ spec:
                                         - column
                                       - required:
                                         - last
+                                      - required:
+                                        - onRewrite
                                     properties:
                                       mode:
                                         enum:
                                         - all
-                                  - properties:
+                                  - not:
+                                      required:
+                                      - onRewrite
+                                    properties:
                                       mode:
                                         enum:
                                         - window
@@ -152,6 +157,18 @@ spec:
                                     - mode
                                     - column
                                     - last
+                                  - not:
+                                      anyOf:
+                                      - required:
+                                        - column
+                                      - required:
+                                        - last
+                                    properties:
+                                      mode:
+                                        enum:
+                                        - new
+                                    required:
+                                    - mode
                                   description: Read says how the table is read
                                   properties:
                                     column:
@@ -163,10 +180,17 @@ spec:
                                       pattern: ^[1-9][0-9]{0,4}[dh]$
                                       type: string
                                     mode:
-                                      description: Mode is all (the default), every row; or window, the rows whose column is at or after the run's trigger time (rounded down to the UTC day or hour) minus last
+                                      description: Mode is all (the default), every row; window, the rows whose column is at or after the run's trigger time (rounded down to the UTC day or hour) minus last; or new, the rows added since the component's last successful run
                                       enum:
                                       - all
                                       - window
+                                      - new
+                                      type: string
+                                    onRewrite:
+                                      description: OnRewrite is for mode new. It says what happens when the table was rewritten since the last successful run, so that its new rows cannot be told; fail (the default) fails the run, rebuild reads the whole table again
+                                      enum:
+                                      - fail
+                                      - rebuild
                                       type: string
                                   type: object
                                 table:
