@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -39,7 +40,8 @@ func TestHTTPWriteUserError(t *testing.T) {
 	}{
 		{http.StatusBadRequest, `{"error":"column \"id\": want int64","code":"INVALID_ARGUMENT"}`, true},
 		{http.StatusBadRequest, `{"error":"layout","code":"FAILED_PRECONDITION"}`, true},
-		{http.StatusBadRequest, "bad", true},
+		{http.StatusBadRequest, "bad", false},
+		{http.StatusBadRequest, `{"error":"x"}`, false},
 		{http.StatusBadRequest, `{"error":"failed to read body","code":"READ_ERROR"}`, false},
 		{http.StatusInternalServerError, `{"error":"x","code":"PROCESS_ERROR"}`, false},
 		{http.StatusNotFound, `{"error":"x","code":"WRITER_NOT_FOUND"}`, false},
@@ -55,6 +57,22 @@ func TestHTTPWriteUserError(t *testing.T) {
 		}
 		if !strings.Contains(fmt.Sprint(err), tc.body) {
 			t.Errorf("error %v does not have the answer %s", err, tc.body)
+		}
+	}
+}
+
+// An answer cut off before its end is a transport failure, not the user's.
+func TestTruncatedRefusalIsNotUserError(t *testing.T) {
+	for _, body := range []string{`{"error":"x","co`, `{"error":"x","code":"INVALID_ARGUMENT"}`} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Length", "1000")
+			w.WriteHeader(http.StatusBadRequest)
+			fmt.Fprint(w, body)
+		}))
+		_, err := newTestWriter(srv, 0).WriteChunk(context.Background(), []byte("x"))
+		srv.Close()
+		if !errors.Is(err, io.ErrUnexpectedEOF) || IsUserError(err) {
+			t.Errorf("%s: error %v, user error %v", body, err, IsUserError(err))
 		}
 	}
 }

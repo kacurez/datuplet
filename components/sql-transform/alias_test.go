@@ -88,7 +88,7 @@ func (g *aliasGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if g.refuse != 0 {
-		http.Error(w, "refused", g.refuse)
+		http.Error(w, `{"error":"refused","code":"INVALID_ARGUMENT"}`, g.refuse)
 		return
 	}
 	body, err := io.ReadAll(r.Body)

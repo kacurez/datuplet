@@ -515,7 +515,11 @@ func (w *Writer) writeChunkHTTP(ctx context.Context, data []byte) (*WriteResult,
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
+		body, err := io.ReadAll(resp.Body)
+		if err != nil {
+			// A cut-off answer says nothing about the data: retry.
+			return nil, fmt.Errorf("HTTP write failed: %s, reading the answer: %w", resp.Status, err)
+		}
 		return nil, fmt.Errorf("HTTP write failed: %w", &refusedChunk{status: resp.StatusCode, text: resp.Status, body: body})
 	}
 

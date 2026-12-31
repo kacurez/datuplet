@@ -19,8 +19,8 @@ type refusedChunk struct {
 func (e *refusedChunk) Error() string { return fmt.Sprintf("%s - %s", e.text, e.body) }
 
 // GRPCStatus gives a chunk refused with HTTP 400 the status that the gRPC
-// endpoint refuses it with. READ_ERROR is an upload that was cut off, which is
-// not about the data.
+// endpoint refuses it with. READ_ERROR is an upload that was cut off, and a
+// body without a code is not the gateway's answer: neither is about the data.
 func (e *refusedChunk) GRPCStatus() *status.Status {
 	var answer struct {
 		Code string `json:"code"`
@@ -28,7 +28,7 @@ func (e *refusedChunk) GRPCStatus() *status.Status {
 	json.Unmarshal(e.body, &answer) //nolint:errcheck // no code then
 	code := codes.Unknown
 	switch {
-	case e.status != http.StatusBadRequest || answer.Code == "READ_ERROR":
+	case e.status != http.StatusBadRequest || answer.Code == "" || answer.Code == "READ_ERROR":
 	case answer.Code == "FAILED_PRECONDITION":
 		code = codes.FailedPrecondition
 	default:

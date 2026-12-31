@@ -253,15 +253,24 @@ func TestEmptyThenTypedRun(t *testing.T) {
 	}
 }
 
-// A CSV header without rows must name columns the existing table has, and those
-// it requires.
+// A CSV header must name columns the existing table has, and those it requires,
+// whether the writer's schema is inferred from it or supplied.
 func TestCSVHeaderAgainstExistingTable(t *testing.T) {
 	ctx := context.Background()
 	for header, words := range map[string][]string{
 		"id,name\n": nil, "name,id\n": nil, "id\n": nil,
 		"id,nme\n": {"unknown", "nme"}, "name\n": {"missing", "id"}, "ID,name\n": {"unknown", "ID"},
 	} {
-		for _, endpoint := range []string{"grpc", "http"} {
+		names := strings.Split(strings.TrimSpace(header), ",")
+		row := strings.Repeat("1,", len(names)-1) + "1\n"
+		for _, tc := range []struct {
+			endpoint, data string
+			supplied       bool
+		}{
+			{"grpc", header, false}, {"http", header, false},
+			{"grpc", header, true}, {"http", header, true},
+			{"grpc", header + row, true}, {"http", header + row, true},
+		} {
 			s, p, cat := partitionedServer(t)
 			sc := iceberg.NewSchema(0, iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
 				iceberg.NestedField{ID: 2, Name: "name", Type: iceberg.PrimitiveTypes.String})
@@ -271,26 +280,46 @@ func TestCSVHeaderAgainstExistingTable(t *testing.T) {
 			if _, err := cat.CreateTable(ctx, icebergtable.Identifier{"raw", "t"}, sc); err != nil {
 				t.Fatal(err)
 			}
-			id := openFormat(t, s, "t", pb.DataFormat_FORMAT_CSV, nil)
-			var msg string
-			var bad bool
-			if endpoint == "http" {
-				w := httpWrite(s, id, []byte(header))
-				msg, bad = w.Body.String(), w.Code == http.StatusBadRequest
-			} else {
-				_, err := s.WriteChunk(ctx, &pb.WriteChunkRequest{WriterId: id, Data: []byte(header)})
-				msg, bad = fmt.Sprint(err), status.Code(err) == codes.InvalidArgument
+			var sch *pb.Schema
+			if tc.supplied {
+				sch = pbSchema("string", names...)
+				for _, c := range sch.Columns {
+					if c.Name == "id" {
+						c.Type, c.Nullable = "int64", false
+					}
+				}
 			}
-			if bad != (words != nil) {
-				t.Errorf("%s: header %q: %s", endpoint, header, msg)
+			id := openFormat(t, s, "t", pb.DataFormat_FORMAT_CSV, sch)
+			name := fmt.Sprintf("%s: %q supplied=%v", tc.endpoint, tc.data, tc.supplied)
+			var msg string
+			if tc.endpoint == "http" {
+				w := httpWrite(s, id, []byte(tc.data))
+				msg = w.Body.String()
+				want := http.StatusOK
+				if words != nil {
+					want = http.StatusBadRequest
+				}
+				if w.Code != want {
+					t.Errorf("%s: status %d (%s), want %d", name, w.Code, msg, want)
+				}
+			} else {
+				_, err := s.WriteChunk(ctx, &pb.WriteChunkRequest{WriterId: id, Data: []byte(tc.data)})
+				msg = fmt.Sprint(err)
+				want := codes.OK
+				if words != nil {
+					want = codes.InvalidArgument
+				}
+				if status.Code(err) != want {
+					t.Errorf("%s: %v, want %v", name, err, want)
+				}
 			}
 			for _, word := range words {
 				if !strings.Contains(msg, word) {
-					t.Errorf("%s: header %q: error %q does not have %q", endpoint, header, msg, word)
+					t.Errorf("%s: error %q does not have %q", name, msg, word)
 				}
 			}
-			if len(p.writers) != 0 {
-				t.Errorf("%s: header %q opened a plane writer", endpoint, header)
+			if words != nil && len(p.writers) != 0 {
+				t.Errorf("%s: opened a plane writer", name)
 			}
 		}
 	}
@@ -309,9 +338,18 @@ func (b *countedBody) Read(p []byte) (int, error) {
 }
 
 var (
-	jsonlRow = []byte("{\"id\":1}\n")
-	bigJSONL = bytes.Repeat(jsonlRow, 30_000) // 270 kB
+	jsonlRow = []byte("{\"id\":0}\n")
+	bigJSONL = sequentialJSONL(30_000) // 390 kB
 )
+
+// sequentialJSONL returns n rows with the ids 0 to n-1.
+func sequentialJSONL(n int) []byte {
+	var b bytes.Buffer
+	for i := range n {
+		fmt.Fprintf(&b, "{\"id\":%d}\n", i)
+	}
+	return b.Bytes()
+}
 
 // While the first chunk is read for its schema, the bodies of the others stay
 // unread but for a prefix. Any chunk that gives the schema lets them go on.
@@ -378,6 +416,12 @@ func TestChunksWaitForSchemaWithoutTheirBodies(t *testing.T) {
 			rows := int64(0)
 			for _, rec := range p.writers[0].recorded() {
 				rows += rec.NumRows()
+				ids := rec.Column(0).(*array.Int64)
+				for i := range ids.Len() {
+					if ids.Value(i) != int64(i) {
+						t.Fatalf("row %d of %d has id %d", i, ids.Len(), ids.Value(i))
+					}
+				}
 			}
 			want := int64((waiters + 1) * 30_000)
 			if tc.small {

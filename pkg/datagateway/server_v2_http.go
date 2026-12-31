@@ -345,8 +345,8 @@ func acceptFirstRecord(recSchema *arrow.Schema, dest *schema.Schema) error {
 	return acceptRecordTypes(norm, dest.ArrowSchema())
 }
 
-// checkHeader checks the columns of a chunk without rows against those of the
-// existing table (nil: not known). Only optional ones may be missing.
+// checkHeader checks the columns of a chunk or writer schema against those of
+// the existing table (nil: not known). Only optional ones may be missing.
 func checkHeader(chunk *schema.Schema, table *iceberg.Schema) error {
 	if table == nil {
 		return nil
@@ -400,6 +400,9 @@ func (s *ServerV2) ensureTableWriter(ctx context.Context, ws *writerState, infer
 	if err := checkUndeclaredVariant(ws, inSchema, dest); err != nil {
 		return nil, nil, nil, err
 	}
+	if err := checkHeader(inSchema, ws.tableSchema); err != nil {
+		return nil, nil, nil, err
+	}
 	if err := acceptFirstRecord(recSchema, dest); err != nil {
 		return nil, nil, nil, err
 	}
@@ -431,6 +434,9 @@ func (s *ServerV2) ensureTableWriter(ctx context.Context, ws *writerState, infer
 			return nil, nil, nil, err
 		}
 		if err := checkUndeclaredVariant(ws, inSchema, dest); err != nil {
+			return nil, nil, nil, err
+		}
+		if err := checkHeader(inSchema, ws.tableSchema); err != nil {
 			return nil, nil, nil, err
 		}
 		if err := acceptFirstRecord(recSchema, dest); err != nil {
