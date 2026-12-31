@@ -2,7 +2,8 @@
 
 Two ways to avoid reading everything in every run: recompute only recent data (read
 a time window, replace the partitions it covers), or process only the
-[new rows](#only-new-rows-readmode-new).
+[new rows](#only-new-rows-readmode-new). To keep one row per key instead of
+rewriting a table, write it with [`upsert`](#upsert).
 The field reference and name rules are in
 [pipeline-api.md](pipeline-api.md#inputs-and-outputs).
 
@@ -57,6 +58,90 @@ groups inside each day. See
   transaction across tables.
 - **`window` with `append`** appends the whole window again on every run.
 
+## Write modes
+
+| `write.mode` | What the run's rows do | A run without rows |
+|---|---|---|
+| `replace` (default) | become the table's data | empties the table |
+| `append` | are added | changes nothing |
+| `replace_partitions` | replace the partitions they fall in | changes nothing |
+| `upsert` | replace the rows with the same key; the rest stay | changes nothing |
+
+`replace` and `replace_partitions` also remove the delete files that upserts left
+in what they replace. `append` after upserts adds rows without looking at keys;
+a later upsert of such a key removes every old copy.
+
+## Upsert
+
+```yaml
+outputs:
+  - table: curated.orders
+    write: {mode: upsert, key: [order_id]}   # strategy: equality_delete (default)
+```
+
+A row replaces the whole row of the table that has the same values in the `key`
+columns; a row with a new key is added. There is no partial update of columns.
+[`examples/pipelines/upsert.yaml`](../examples/pipelines/upsert.yaml) also
+compacts the table.
+
+- **Table entries only.** A `bucket` entry cannot upsert.
+- **Key columns** are top-level columns of type `int`, `long`, `string`,
+  `boolean`, `date`, `timestamp` or `timestamptz`, without null values.
+- **One row per key in a run.** The gateway refuses a key written twice, also by
+  two writers of the table. Deduplicate in the component, for example keep the
+  latest row per key in SQL.
+- **Partitioned tables** need every `partitionBy` source column (except `void`
+  fields) in `key`: a row that moved to another partition would otherwise exist
+  twice. This also holds for the partitioning an existing table has.
+- **An existing table** must be of format version 2 or later (tables the gateway
+  creates are), and all its data files must be under its current partition spec if
+  it is partitioned. After a change of partitioning, run a `replace` first.
+- **`strategy: equality_delete`** commits, in one snapshot, the new rows and
+  delete files with their keys. Nothing is rewritten, so a small upsert into a
+  large table is cheap to write. `copy_on_write` is coming; validation rejects it
+  for now.
+
+### Limits
+
+| Limit | Default |
+|---|---|
+| Keys one run writes to a table (`gateway.upsertMaxKeys`) | `maxPendingDeleteKeys` |
+| Pending equality deletes of a table after the commit (`gateway.maxPendingDeleteKeys`) | 2 000 000 |
+| Encoded keys a table's writers hold in memory | 512 MiB, fixed |
+
+The keys of a run are held in gateway memory. The pending limit counts the delete
+records the table has plus the keys of the run, also when the table is still
+empty, so **an upsert of more than 2 million rows is refused** by default. For a
+first load that large use `write.mode: replace`, then switch to `upsert`. Two
+concurrent upserts may overshoot the pending limit together.
+
+### What readers see, and compaction
+
+After the commit a reader sees one row per upserted key. The gateway and the
+query engine (DuckDB) apply the delete files; another engine must support Iceberg
+equality deletes. Every read loads the pending deletes and can no longer pass the
+affected files through unchanged, so reads get slower with each upsert. Row
+counts taken from snapshot metadata (the table page of the UI) still include the
+replaced rows.
+
+**Compact upserted tables.** `iceberg-maintenance` compaction rewrites the files
+that have deleted rows and removes the delete files nothing needs any more. Run
+it in the pipeline or on a schedule; validation warns when a pipeline upserts
+into a table that none of its components compacts. A compaction that runs while
+an upsert commits to the same rows ends `SUPERSEDED`; the next one does the work.
+
+### With `read.mode: new`
+
+An upsert into a table that has rows is a [rewrite](#only-new-rows-readmode-new):
+a `new` consumer of that table fails, or with `onRewrite: rebuild` reads it all
+again. Read an upserted table with `all` or `window` instead. Validation warns
+about it within a pipeline. Compaction is not a rewrite.
+
+Upserting the *output* of a `new` input works well: the component processes only
+new rows and merges them by key. When it starts over (rebuild, full refresh) its
+`upsert` outputs are upserted again, not replaced, so rows whose source is gone
+stay.
+
 ## Only new rows: `read.mode: new`
 
 A `new` input reads the rows added to the table since the component's last
@@ -103,7 +188,7 @@ outputs:
 - **A rewritten table has no new rows that can be told.** Reading only appended
   files is right only if nothing already read was changed. Any of these since the
   checkpoint is a *rewrite*: a commit that replaced or deleted rows (`replace`,
-  `replace_partitions`, an update or delete by another engine), an expired
+  `replace_partitions`, `upsert`, an update or delete by another engine), an expired
   checkpoint snapshot or one no longer in the table's history (rollback), and a
   table that was dropped and created again. Compaction and manifest rewrites
   change no rows and are not.
@@ -306,13 +391,13 @@ is rolled back: the answer lists each table as `committed`, `not_committed` or
 `unknown` (the table is gone or could not be loaded; check `datuplet storage
 history <bucket>.<table>` for the run's id). Because the next run processes the
 same input again, a committed `append` table gets those rows twice: repair it
-before running again. `replace` and `replace_partitions` tables are just written
+before running again. `replace`, `replace_partitions` and `upsert` tables are just written
 again. A replace with no rows still leaves a snapshot carrying the commit key,
 so it reads as `committed` too.
 
 ## Not available yet
 
-- `write.mode: upsert`.
+- `write.strategy: copy_on_write` for `upsert`.
 
 See [known-limitations.md](known-limitations.md) and the
 [design](superpowers/specs/2026-12-27-incremental-io-design.md).

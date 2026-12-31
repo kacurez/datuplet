@@ -67,6 +67,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **`write.mode: upsert`** with `write.key`: a row replaces the row with the same
+  key, by Iceberg equality deletes. New `gateway.upsertMaxKeys` and
+  `gateway.maxPendingDeleteKeys` settings (default 2 million). The pipeline
+  builder edits the key and strategy. `copy_on_write` is not available yet.
 - **Component state**: a JSON object of at most 64 KiB per pipeline and
   component, stored together with the commit. The SDK has `State` and
   `SetState`; `SetState` needs an explicit `write.mode` on every output. A full

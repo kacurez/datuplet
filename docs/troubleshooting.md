@@ -329,6 +329,25 @@ kubectl logs -n datuplet <component-pod-name> -c gateway
   cannot change a table's layout: declare the table's, or run
   once with `write.mode: replace`, which changes it and replaces all data.
 
+- An `upsert` output fails. Nothing was committed:
+  - `the key (...) was written twice in this run`: the rows have two with the
+    same `write.key`. Keep one per key in the component.
+  - `a row has no value in column ..., which is in the key`: filter out or fill
+    null keys.
+  - `the rows have no column ..., which is in write.key`, or `column ... has type
+    ..., which cannot be in write.key`: fix `write.key`.
+  - `table ... is partitioned by ..., which write.key does not have`: add the
+    partition columns to the key.
+  - `more than N keys in one run (gateway.upsertMaxKeys)` or `the keys of one run
+    take more than 512 MiB`: write in smaller runs, or use a shorter key. Raising
+    `upsertMaxKeys` above `maxPendingDeleteKeys` does not help.
+  - `has N pending equality deletes, and this run would add M: the limit is L`:
+    compact the table with `iceberg-maintenance` and run again. If `M` alone is
+    over the limit, split the rows into smaller runs, or load with `replace`.
+  - `table has files under an older partition spec`: run once with
+    `write.mode: replace`, then upsert again. A commit already recorded is marked
+    blocked and has to be abandoned (section 13).
+
 ---
 
 ## 10. Run completes but no data appears in storage

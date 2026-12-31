@@ -72,7 +72,7 @@ same pipeline, or a pre-existing table in storage.
 ```yaml
 outputs:
   - table: etl.user_summary   # one table
-    write: {mode: replace}    # replace (default) | append | replace_partitions
+    write: {mode: replace}    # replace (default) | append | replace_partitions | upsert
   - bucket: raw               # any table in this bucket (the component names it)
     write: {mode: append}
 ```
@@ -89,7 +89,8 @@ every table input and `write.mode` on every output of the component; normally
 `append`, never `replace_partitions` when all inputs are `new`. If the input was
 replaced, updated, recreated or its snapshot expired, the run fails, or with
 `onRewrite: rebuild` reads everything again and replaces the `append` outputs. A
-table that this pipeline writes with `replace` needs `rebuild`. No other component
+table that this pipeline writes with `replace` needs `rebuild`, and an upsert into
+a table with rows is a rewrite as well. No other component
 or pipeline may write the `append` outputs of such a component: they are lost when
 it starts over. To process
 everything again and replace the `append` outputs: `datuplet trigger <name>
@@ -117,7 +118,15 @@ has no alias (see `docs/pipeline-api.md`).
   no coarser time field; put it on the window column
   (`examples/pipelines/incremental-window.yaml`, `docs/incremental.md`).
 
-Nothing is visible before the component's `Commit`. `upsert` is not available.
+- `upsert` — `write: {mode: upsert, key: [id]}`, table entries only. A row
+  replaces the one with the same key. Key columns: top-level, non-null, int,
+  long, string, boolean, date or timestamp; one row per key per run; the
+  `partitionBy` columns must be in the key. Add an `iceberg-maintenance`
+  component for the table (`examples/pipelines/upsert.yaml`), or deletes pile
+  up. A run takes at most 2 million keys by default; load more with `replace`.
+  `strategy` defaults to `equality_delete`; `copy_on_write` is not available yet.
+
+Nothing is visible before the component's `Commit`.
 
 ## Secret references
 

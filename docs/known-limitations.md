@@ -432,8 +432,22 @@ longer returned.
 not an increment: it is a rewrite, which fails the run or, with `onRewrite:
 rebuild`, makes it read everything again
 ([incremental.md](incremental.md#only-new-rows-readmode-new)). So does the expiry
-of the snapshot the component last read. There is no `upsert` yet: see the
-[design](superpowers/specs/2026-12-27-incremental-io-design.md).
+of the snapshot the component last read. An `upsert` into the input is a rewrite
+too.
+
+**`upsert` has limits** ([incremental.md](incremental.md#upsert)):
+
+- Only `strategy: equality_delete`; `copy_on_write` is not available yet.
+- The keys of a run are held in gateway memory (512 MiB at most), and a run is
+  refused when the table's pending deletes plus its keys would pass
+  `gateway.maxPendingDeleteKeys` (2 million), even into an empty table. Load more
+  than that with `replace`.
+- Without compaction deletes pile up: reads get slower, then upserts are refused.
+  The validator only sees the pipeline being validated.
+- Row counts from snapshot metadata include replaced rows until compaction.
+- A key column cannot be a float, decimal, binary or nested type.
+- Other engines must support Iceberg equality deletes to read the table
+  correctly.
 
 **A component with a `read.mode: new` input must own its `append` outputs.** A
 rebuild or a full refresh replaces them, which loses rows of any other writer.

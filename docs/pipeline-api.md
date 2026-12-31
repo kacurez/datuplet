@@ -22,7 +22,8 @@ hoisted to the top level. The validated example from the RFC 027 design spec, §
 ```yaml
 name: events-etl          # optional in body; must equal the URL/CLI name when present
 description: Generate demo events and aggregate revenue per country.  # optional
-gateway:                  # optional: chunkSize, targetFileSize, bufferSize (bytes), rowGroupSize (rows)
+gateway:                  # optional: chunkSize, targetFileSize, bufferSize (bytes), rowGroupSize (rows),
+                          # upsertMaxKeys, maxPendingDeleteKeys (keys, see incremental.md)
   chunkSize: 33554432
 stages:                   # sequential; components within a stage run in parallel
   - name: generate
@@ -104,7 +105,9 @@ stages:
 | `read.mode` | inputs | table | `all` (the default) reads the whole table; `window` reads the rows of a time window; `new` reads the rows added since the component's last successful run. |
 | `read.column`, `read.last` | inputs | table | The window, see below. Required with `window`, not allowed otherwise. |
 | `read.onRewrite` | inputs | table | With `new` only: `fail` (the default) or `rebuild`, see below. |
-| `write.mode` | outputs | both | `replace` (the default), `append`, or `replace_partitions` (table entries only). |
+| `write.mode` | outputs | both | `replace` (the default), `append`, `replace_partitions` or `upsert` (the last two: table entries only). |
+| `write.key` | outputs | table | With `upsert` only, and required there: the columns that identify a row, see [incremental.md](incremental.md#upsert). |
+| `write.strategy` | outputs | table | With `upsert` only: `equality_delete` (the default). `copy_on_write` is not available yet. |
 | `partitionBy` | outputs | table | Partition spec, see [Output partitioning](#output-partitioning-partitionby). |
 | `clusterBy` | outputs | table | Sort order, see [Output clustering](#output-clustering-clusterby). |
 | `columns` | outputs | table | Column mapping, see [Output column mapping](#output-column-mapping-columns). |
@@ -113,6 +116,19 @@ stages:
 `append` adds to it. **Appending is an explicit choice:** an entry without
 `write.mode` replaces. A `replace` with no rows empties the table. A declared
 table the component did not write is untouched.
+
+`upsert` replaces the rows that have the same `key` values and adds the others:
+
+```yaml
+outputs:
+  - table: curated.orders
+    write: {mode: upsert, key: [order_id]}
+```
+
+The key columns are top-level, non-null, of an integer, string, boolean, date or
+timestamp type, unique within a run, and include the `partitionBy` source columns.
+An upserted table needs compaction. Rules and limits:
+[incremental.md](incremental.md#upsert).
 
 `replace_partitions` replaces, in a partitioned table, every partition this run
 writes at least one row to. Other partitions keep their data. It replaces
@@ -194,7 +210,8 @@ outputs:
   fails the run and `rebuild` reads everything again and replaces the `append`
   outputs in that run.
 - A table that a component of the same pipeline writes with `replace` or
-  `replace_partitions` needs `onRewrite: rebuild`.
+  `replace_partitions` needs `onRewrite: rebuild`. An `upsert` into a table with
+  rows is a rewrite too; validation warns about it.
 - The component must be the only writer of its `append` outputs, because starting
   over replaces them. An output of another component for the same table is an
   error; one for the bucket is a warning.
@@ -395,6 +412,8 @@ The two settings are under the pipeline's top-level `gateway`:
 |---|---|---|---|
 | `bufferSize` | uncompressed bytes | 1048576 - 1073741824 (1 MiB - 1 GiB) | 67108864 (64 MiB) when the writer sorts; otherwise unset, and row groups end by rows only |
 | `rowGroupSize` | rows | 1024 - 1048576 | 229376 |
+| `upsertMaxKeys` | keys per run and table | 1 - 100000000 | `maxPendingDeleteKeys` |
+| `maxPendingDeleteKeys` | delete records per table | 1 - 100000000 | 2000000 |
 
 Both also cut the row groups of outputs without `clusterBy`.
 

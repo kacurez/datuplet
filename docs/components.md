@@ -427,12 +427,13 @@ component.
   table name. Only table entries in `outputs` are written.
 - `write.mode: replace` (the default) replaces the table's data; `append` adds rows;
   `replace_partitions` replaces the partitions the SQL writes rows to, so the SQL
-  must write each of them whole.
+  must write each of them whole; `upsert` replaces the rows with the same
+  `write.key`, so the SQL must return one row per key
+  ([incremental.md](incremental.md#upsert)).
 - The component is credentials-clean: it holds no S3 or Lakekeeper credentials.
 
 **Limitations:**
 
-- No UPSERT (delete support deferred).
 - Every input is read in full, unless its entry sets `read: {mode: window, ...}`;
   the SQL then sees only the rows of the window.
 - Schema evolution: if your SQL creates an output table with a different schema than
