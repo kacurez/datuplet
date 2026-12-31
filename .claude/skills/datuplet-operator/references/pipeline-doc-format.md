@@ -123,7 +123,8 @@ A table entry under `outputs` may declare `partitionBy`: a list of
 integers. One column may appear in several fields (e.g. `bucket[16]` and
 `truncate[4]`), but not twice with the same transform, and with at most one of
 `year`/`month`/`day`/`hour`. The spec applies when the gateway creates the
-table; an existing table keeps its own spec:
+table and when `replace` rewrites it; under the other modes it must match an
+existing table's:
 
 ```yaml
 outputs:

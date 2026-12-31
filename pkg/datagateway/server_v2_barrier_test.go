@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/catalog"
 	icebergtable "github.com/apache/iceberg-go/table"
 	"google.golang.org/grpc/codes"
@@ -405,6 +406,16 @@ func TestCommitJobMergesPartitions(t *testing.T) {
 		if _, _, err := table(file("a", 2, a), second).commitJob(); status.Code(err) != codes.FailedPrecondition {
 			t.Errorf("mixed specs: %v, want FailedPrecondition", err)
 		}
+	}
+
+	// A change of the layout is part of the job, also without rows.
+	layout := &icebergjob.Layout{PartitionSpec: iceberg.NewPartitionSpecID(2)}
+	job, ok, err = table(&writerState{basePath: "x", layout: layout}).commitJob()
+	if err != nil || !ok || job.Partition == nil || job.Partition.Layout != layout || job.Partition.SpecID != 2 {
+		t.Errorf("empty job with a layout = %+v, %v, %v", job, ok, err)
+	}
+	if _, _, err := table(&writerState{basePath: "x", layout: layout}, &writerState{basePath: "x"}).commitJob(); status.Code(err) != codes.FailedPrecondition {
+		t.Errorf("mixed layouts: %v, want FailedPrecondition", err)
 	}
 }
 

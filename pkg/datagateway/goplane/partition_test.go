@@ -53,7 +53,7 @@ type ptab struct {
 	sch   *arrow.Schema
 	p     *Plane
 	tbl   *table.Table
-	warn  string
+	diff  lakekeeper.LayoutDiff
 	n     int
 }
 
@@ -77,8 +77,8 @@ func (pt *ptab) resolve(fields ...lakekeeper.PartitionField) {
 	if err != nil {
 		pt.t.Fatal(err)
 	}
-	pt.tbl, pt.warn, err = lakekeeper.LoadOrCreateTable(context.Background(), pt.cat, "ns", "tbl",
-		func(context.Context) (*dgschema.Schema, error) { return gw, nil }, fields)
+	pt.tbl, pt.diff, err = lakekeeper.LoadOrCreateTable(context.Background(), pt.cat, "ns", "tbl",
+		func(context.Context) (*dgschema.Schema, error) { return gw, nil }, lakekeeper.Layout{PartitionBy: fields})
 	if err != nil {
 		pt.t.Fatalf("LoadOrCreateTable: %v", err)
 	}
@@ -586,8 +586,8 @@ func TestExistingTableSpecWins(t *testing.T) {
 	t.Cleanup(func() { _ = pt.p.Close() })
 	pt.resolve(lakekeeper.PartitionField{SourceColumn: "id", Transform: "bucket[4]"})
 
-	if !strings.Contains(pt.warn, "[bucket[4](id)]") || !strings.Contains(pt.warn, "[identity(name)]") {
-		t.Fatalf("warning = %q, want both the configured and the table spec", pt.warn)
+	if !strings.Contains(pt.diff.Mismatch, "[bucket[4](id)]") || !strings.Contains(pt.diff.Mismatch, "[identity(name)]") || pt.diff.Change != nil {
+		t.Fatalf("diff = %+v, want both the configured and the table spec", pt.diff)
 	}
 	tspec := pt.tbl.Spec()
 	if tspec.NumFields() != 1 {
@@ -608,10 +608,10 @@ func TestExistingTableSpecWins(t *testing.T) {
 		t.Fatalf("scan name=row-1-x ids %v", ids)
 	}
 
-	// Configured fields equal to the table's: no warning.
+	// Configured fields equal to the table's: no difference.
 	pt.resolve(lakekeeper.PartitionField{SourceColumn: "name", Transform: "identity"})
-	if pt.warn != "" {
-		t.Fatalf("warning for matching fields: %q", pt.warn)
+	if pt.diff != (lakekeeper.LayoutDiff{}) {
+		t.Fatalf("diff for matching fields: %+v", pt.diff)
 	}
 }
 

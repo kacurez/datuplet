@@ -427,14 +427,14 @@ func TestVariantConcurrentCreateRaceDeclared(t *testing.T) {
 // raceResolver is catalogResolver over any catalog.
 type raceResolver struct{ cat catalog.Catalog }
 
-func (r *raceResolver) LoadOrCreateForWrite(ctx context.Context, ns, tbl string, sp dglakekeeper.SchemaProvider, fields []dglakekeeper.PartitionField) (*dglakekeeper.WriterTarget, error) {
-	t, warning, err := dglakekeeper.LoadOrCreateTable(ctx, r.cat, ns, tbl, sp, fields)
+func (r *raceResolver) LoadOrCreateForWrite(ctx context.Context, ns, tbl string, sp dglakekeeper.SchemaProvider, layout dglakekeeper.Layout) (*dglakekeeper.WriterTarget, error) {
+	t, diff, err := dglakekeeper.LoadOrCreateTable(ctx, r.cat, ns, tbl, sp, layout)
 	if err != nil {
 		return nil, err
 	}
 	return &dglakekeeper.WriterTarget{
 		BasePath: strings.TrimRight(t.Location(), "/") + "/data/", Spec: t.Spec(), Schema: t.Schema(),
-		FormatVersion: t.Metadata().Version(), SpecWarning: warning,
+		FormatVersion: t.Metadata().Version(), Diff: diff,
 	}, nil
 }
 

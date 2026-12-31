@@ -27,6 +27,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   chunk. After `Commit` the gateway refuses further writes; all writers of a
   table need the same write mode. `TableCommitResult.snapshot_id` is now filled.
 - **The Data Gateway refuses reads and writes of tables no entry covers.**
+- **`replace` changes an existing table's partitioning to the declared
+  `partitionBy`**, in the same commit as the data. Under `append` a different
+  `partitionBy` now fails the write; it was ignored with a warning.
 - Existing clusters need `make k8s-reload-crds` (or the equivalent
   `kubectl apply` of the chart CRDs): helm does not upgrade CRDs.
 

@@ -22,14 +22,14 @@ import (
 // load-or-create against a local Hadoop catalog.
 type catalogResolver struct{ cat *hadoop.Catalog }
 
-func (r *catalogResolver) LoadOrCreateForWrite(ctx context.Context, ns, tbl string, sp dglakekeeper.SchemaProvider, fields []dglakekeeper.PartitionField) (*dglakekeeper.WriterTarget, error) {
-	t, warning, err := dglakekeeper.LoadOrCreateTable(ctx, r.cat, ns, tbl, sp, fields)
+func (r *catalogResolver) LoadOrCreateForWrite(ctx context.Context, ns, tbl string, sp dglakekeeper.SchemaProvider, layout dglakekeeper.Layout) (*dglakekeeper.WriterTarget, error) {
+	t, diff, err := dglakekeeper.LoadOrCreateTable(ctx, r.cat, ns, tbl, sp, layout)
 	if err != nil {
 		return nil, err
 	}
 	return &dglakekeeper.WriterTarget{
 		BasePath: strings.TrimRight(t.Location(), "/") + "/data/", Spec: t.Spec(), Schema: t.Schema(),
-		FormatVersion: t.Metadata().Version(), SpecWarning: warning,
+		FormatVersion: t.Metadata().Version(), Diff: diff,
 	}, nil
 }
 
@@ -130,7 +130,7 @@ func TestPartitionFieldsMatchBucketAndTable(t *testing.T) {
 }
 
 // A valid spec reaches the plane writer: the writer spec carries the
-// catalog's spec and schema, and no "ignored" warning remains.
+// catalog's spec and schema.
 func TestPartitionSpecReachesWriter(t *testing.T) {
 	s, p, _ := partitionedServer(t, iospec.PartitionField{Column: "name", Transform: "identity"})
 	ctx := context.Background()

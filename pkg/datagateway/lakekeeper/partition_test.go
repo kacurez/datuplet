@@ -54,7 +54,7 @@ func TestPartitionValidationErrors(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			_, _, err = LoadOrCreateTable(context.Background(), cat, "ns", "tbl", sp, tc.fields)
+			_, _, err = LoadOrCreateTable(context.Background(), cat, "ns", "tbl", sp, Layout{PartitionBy: tc.fields})
 			if !errors.Is(err, ErrInvalidPartition) || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("err = %v, want ErrInvalidPartition containing %q", err, tc.want)
 			}
@@ -112,11 +112,11 @@ func createdTables(t *testing.T) (part, flat *icebergtable.Table, cfgs []catalog
 		t.Fatal(err)
 	}
 	cat := &createCapture{Catalog: hc}
-	part, _, err = LoadOrCreateTable(context.Background(), cat, "ns", "part", sp, []PartitionField{{SourceColumn: "id", Transform: "bucket[4]"}})
+	part, _, err = LoadOrCreateTable(context.Background(), cat, "ns", "part", sp, Layout{PartitionBy: []PartitionField{{SourceColumn: "id", Transform: "bucket[4]"}}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	flat, _, err = LoadOrCreateTable(context.Background(), cat, "ns", "flat", sp, nil)
+	flat, _, err = LoadOrCreateTable(context.Background(), cat, "ns", "flat", sp, Layout{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -190,7 +190,7 @@ func TestPartitionedV3RejectsInternalRetriesAtResolve(t *testing.T) {
 			if _, err := cat.CreateTable(ctx, catalog.ToIdentifier("ns", tc.name), sc, opts...); err != nil {
 				t.Fatal(err)
 			}
-			_, _, err := LoadOrCreateTable(ctx, cat, "ns", tc.name, nil, nil)
+			_, _, err := LoadOrCreateTable(ctx, cat, "ns", tc.name, nil, Layout{})
 			if !tc.wantErr {
 				if err != nil {
 					t.Fatalf("err = %v, want writable", err)
@@ -229,7 +229,7 @@ func TestPartitionNestedSourceRejected(t *testing.T) {
 	if _, err := cat.CreateTable(ctx, catalog.ToIdentifier("ns", "tbl"), sc, catalog.WithPartitionSpec(&spec)); err != nil {
 		t.Fatal(err)
 	}
-	_, _, err = LoadOrCreateTable(ctx, cat, "ns", "tbl", nil, nil)
+	_, _, err = LoadOrCreateTable(ctx, cat, "ns", "tbl", nil, Layout{})
 	if !errors.Is(err, ErrInvalidPartition) || !strings.Contains(err.Error(), `"meta.id" is a nested field`) {
 		t.Fatalf("existing table: err = %v, want the nested-field rejection", err)
 	}

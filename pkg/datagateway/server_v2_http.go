@@ -296,11 +296,11 @@ func (s *ServerV2) ensureTableWriter(ctx context.Context, ws *writerState, infer
 		}
 		createSchema := dest
 		sp := func(context.Context) (*schema.Schema, error) { return createSchema, nil }
-		target, lkErr := s.lakekeeperResolver.LoadOrCreateForWrite(ctx, ws.bucket, ws.table, sp, partitionFields(ws.output))
+		target, lkErr := s.lakekeeperResolver.LoadOrCreateForWrite(ctx, ws.bucket, ws.table, sp, declaredLayout(ws.output))
 		if lkErr != nil {
 			return nil, nil, nil, fmt.Errorf("lakekeeper deferred create %s.%s: %w", ws.bucket, ws.table, lkErr)
 		}
-		if err := checkReplacePartitions(ws.output, ws.bucket, ws.table, target); err != nil {
+		if err := checkLayout(ws.output, ws.bucket, ws.table, target); err != nil {
 			return nil, nil, nil, err
 		}
 		adoptTarget(ws, target)

@@ -62,7 +62,8 @@ type CommitJob struct {
 	Namespace, Table, RunID, Component string
 	DataPaths                          []string
 	// Partition carries the files' spec id and per-file tuples (parallel
-	// to DataPaths) for a partitioned table; nil for an unpartitioned one.
+	// to DataPaths) for a partitioned table, and a change of the table's
+	// layout; nil for an unpartitioned table that keeps its layout.
 	// It is not part of the idempotency key.
 	Partition *icebergjob.PartitionedFiles
 	Mode      icebergjob.WriteMode
@@ -73,6 +74,7 @@ type CommitResult struct {
 	Err                               error
 	SnapshotIDBefore, SnapshotIDAfter string
 	DataFilesAdded                    int
+	LayoutChanged                     bool
 	IdempotencyKey                    string
 	IdempotencyHit                    bool
 	Duration                          time.Duration
@@ -219,6 +221,7 @@ func (p *CommitPool) commit(ctx context.Context, j CommitJob) CommitResult {
 		cr.SnapshotIDBefore = res.SnapshotIDBefore
 		cr.SnapshotIDAfter = res.SnapshotIDAfter
 		cr.DataFilesAdded = res.DataFilesAdded
+		cr.LayoutChanged = res.LayoutChanged
 		cr.IdempotencyHit = res.IdempotencyHit
 	}
 	mode := string(j.Mode)

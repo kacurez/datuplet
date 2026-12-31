@@ -42,3 +42,15 @@ func TestIntegrationReplacePartitions(t *testing.T) {
 		})
 	}
 }
+
+// Lakekeeper takes the spec change and the replaced files in one commit.
+func TestIntegrationLayoutChange(t *testing.T) {
+	for name, check := range map[string]func(*testing.T, catalog.Catalog, icebergtable.Identifier, func(string, []int64, string) string){
+		"chain": checkLayoutChange, "race": checkLayoutRace,
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newCmpEnv(t, "layout_"+name, false, iceberg.Properties{icebergtable.PropertyFormatVersion: "3"})
+			check(t, e.cat, e.ident, e.writeFile)
+		})
+	}
+}

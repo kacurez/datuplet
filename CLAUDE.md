@@ -229,8 +229,9 @@ These are conventions a new contributor wouldn't infer from the code:
   snapshot summary. `append` uses `txn.AddFiles`; `replace` (the default)
   `txn.ReplaceDataFiles`, or `txn.ReplaceFiles` when the table has delete
   files; `replace_partitions` `txn.ReplaceFiles` on the partitions of the new
-  files. Partitioned tables (spec from `partitionBy` on create; an existing
-  table's spec wins) get one file per partition tuple and commit with explicit
+  files. Partitioned tables (spec from `partitionBy` on create; `replace` changes
+  an existing table's in its commit, `icebergjob.Layout`; other modes refuse a
+  mismatch) get one file per partition tuple and commit with explicit
   tuples via `txn.AddDataFiles` / `txn.ReplaceFiles`. Zero rows: `replace`
   empties the table, the other modes commit nothing. There is no atomicity
   across tables.

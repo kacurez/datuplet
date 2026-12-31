@@ -157,7 +157,7 @@ func createTable(t *testing.T, r *lakekeeper.Resolver, ns, tbl string, sch *arro
 		t.Fatalf("gateway schema: %v", err)
 	}
 	target, err := r.LoadOrCreateForWrite(context.Background(), ns, tbl,
-		func(context.Context) (*dgschema.Schema, error) { return gw, nil }, nil)
+		func(context.Context) (*dgschema.Schema, error) { return gw, nil }, lakekeeper.Layout{})
 	if err != nil {
 		t.Fatalf("LoadOrCreateForWrite: %v", err)
 	}

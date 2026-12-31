@@ -167,13 +167,13 @@ of its `bucket`.
 **The default write mode is `replace`.** An output without `write.mode` replaces
 the table's data on every run. Set `write: {mode: append}` to accumulate.
 
-**Partitioned tables: no spec evolution.** A table the gateway creates gets an
-Iceberg partition spec from the output's `partitionBy`; an existing table
-is always written with its own current spec. Changing `partitionBy` on an
-existing table only logs a warning naming both specs (`replace` replaces files,
-not the table); drop the table to change its partitioning. With
-`replace_partitions` the mismatch fails the write, because the commit replaces
-the partitions the table has: with days declared over months, whole months.
+**Only `replace` changes the partitioning of an existing table.** Its commit
+changes the partition spec and replaces the files in one step. Under `append`
+and `replace_partitions` a `partitionBy` that differs from the table's fails the
+write with an error naming both. An output without `partitionBy` takes the
+table's, so removing `partitionBy` does not unpartition a table; drop it, or
+declare only a `void` field. A format version 1 table keeps its old fields, so
+`replace` refuses to change it too.
 
 **Iceberg v3 is the default for new tables.** The gateway creates every new
 table as format-version 3, and Lakekeeper warehouses default to v3. Existing v2
@@ -269,7 +269,7 @@ mode fails with a user error.
 no rows to keeps its data, so rows deleted upstream stay until a `replace`.
 
 **`replace_partitions` refuses a table with files under an older partition
-spec.** Only another engine can change a table's spec. The commit fails with
+spec.** Only another engine leaves such files. The commit fails with
 `table has files under an older partition spec`; run a `replace` first.
 
 **Replacing a v3 table with delete files needs `commit.retry.num-retries` 0.**

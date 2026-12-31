@@ -92,8 +92,11 @@ func partitionFields(out *iospec.Output) []dglakekeeper.PartitionField {
 	return fields
 }
 
-// adoptTarget records a resolved write target on ws and logs, once per
-// writer, a configured partitioning the existing table does not have.
+func declaredLayout(out *iospec.Output) dglakekeeper.Layout {
+	return dglakekeeper.Layout{PartitionBy: partitionFields(out), Replace: out.WriteMode() == iospec.WriteModeReplace}
+}
+
+// adoptTarget records a resolved write target on ws.
 func adoptTarget(ws *writerState, target *dglakekeeper.WriterTarget) {
 	ws.basePath = target.BasePath
 	ws.creds = credsSource(target.VendedCreds)
@@ -101,35 +104,31 @@ func adoptTarget(ws *writerState, target *dglakekeeper.WriterTarget) {
 	ws.partSpec = &spec
 	ws.tableSchema = target.Schema
 	ws.formatVersion = target.FormatVersion
-	if target.SpecWarning != "" {
-		log.Printf("warning: writer=%s table=%s.%s: %s", ws.writerID, ws.bucket, ws.table, target.SpecWarning)
-	}
+	ws.layout = target.Diff.Change
 }
 
-// checkReplacePartitions fails a write.mode replace_partitions output on an
-// unpartitioned table, and on one whose spec is not the declared partitionBy:
-// the commit replaces the partitions the table has, so with days declared over
-// months it would replace whole months. target is nil while the table does not
-// exist and waits for the first chunk's schema: it will get the declared
-// partitionBy.
-func checkReplacePartitions(out *iospec.Output, bucket, table string, target *dglakekeeper.WriterTarget) error {
-	if out.WriteMode() != iospec.WriteModeReplacePartitions {
-		return nil
-	}
-	partitioned := out.DeclaresPartitions()
-	if target != nil {
-		partitioned = !target.Spec.IsUnpartitioned()
-	}
-	if partitioned {
-		if target == nil || len(out.PartitionBy) == 0 {
-			return nil
+// checkLayout fails an output whose layout its table does not have and its
+// write mode cannot change: only replace rewrites every file. Files under
+// another spec than the declared one would be misplaced, and with days declared
+// over months replace_partitions would replace whole months. An output without a
+// declared layout takes the table's, but replace_partitions needs a partitioned
+// table. target is nil while the table does not exist and waits for the first
+// chunk's schema: it will get the declared layout.
+func checkLayout(out *iospec.Output, bucket, table string, target *dglakekeeper.WriterTarget) error {
+	mode := out.WriteMode()
+	if mode == iospec.WriteModeReplacePartitions {
+		partitioned := out.DeclaresPartitions()
+		if target != nil {
+			partitioned = !target.Spec.IsUnpartitioned()
 		}
-		if diff := dglakekeeper.SpecDiffers(target.Spec, target.Schema, partitionFields(out)); diff != "" {
-			return status.Errorf(codes.FailedPrecondition, "table %s.%s: %s, and write.mode replace_partitions would replace the partitions the table has; declare the table's spec, or drop the table to change it", bucket, table, diff)
+		if !partitioned {
+			return fmt.Errorf("%w: table %s.%s is not partitioned, and write.mode replace_partitions needs a partitioned table; use write.mode replace, or write to a new table with partitionBy", ErrInvalidPartition, bucket, table)
 		}
-		return nil
 	}
-	return fmt.Errorf("%w: table %s.%s is not partitioned, and write.mode replace_partitions needs a partitioned table; use write.mode replace, or write to a new table with partitionBy", ErrInvalidPartition, bucket, table)
+	if target != nil && target.Diff.Mismatch != "" {
+		return status.Errorf(codes.FailedPrecondition, "table %s.%s: %s; write.mode %s cannot change a table's layout: declare the one it has, or change it with write.mode replace", bucket, table, target.Diff.Mismatch, mode)
+	}
+	return nil
 }
 
 // resolveStatus maps a name resolution failure to its gRPC status.
@@ -208,7 +207,7 @@ func (s *ServerV2) openWriter(ctx context.Context, req *pb.OpenWriterRequest) (*
 			sp = func(context.Context) (*schema.Schema, error) { return createSchema, nil }
 		}
 		var lkErr error
-		target, lkErr = s.lakekeeperResolver.LoadOrCreateForWrite(ctx, bucket, table, sp, partitionFields(out))
+		target, lkErr = s.lakekeeperResolver.LoadOrCreateForWrite(ctx, bucket, table, sp, declaredLayout(out))
 		if lkErr != nil {
 			if sp != nil || !isSchemaDeferred(lkErr) {
 				return nil, fmt.Errorf("lakekeeper open writer: %w", lkErr)
@@ -223,7 +222,7 @@ func (s *ServerV2) openWriter(ctx context.Context, req *pb.OpenWriterRequest) (*
 		return nil, fmt.Errorf("no storage backend configured (need lakekeeper resolver or local data dir)")
 	}
 
-	if err := checkReplacePartitions(out, bucket, table, target); err != nil {
+	if err := checkLayout(out, bucket, table, target); err != nil {
 		return nil, err
 	}
 

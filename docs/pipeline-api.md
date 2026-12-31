@@ -331,8 +331,10 @@ transform, and with at most one of `year`/`month`/`day`/`hour`. These rules are
 checked at `PUT`/`validate` time; the CRD carries the same transform pattern.
 The Data Gateway creates a new table with this spec and writes one file per
 partition tuple. Whether the column exists and the transform suits its type is
-checked when the table is created (an InvalidArgument from the writer). An
-existing table keeps its own spec; see
+checked when the writer opens (an InvalidArgument from the writer). When an
+existing table is partitioned differently, `replace` changes its partitioning
+together with its data, and the other modes fail. An entry without
+`partitionBy` takes the table's; see
 [known-limitations.md](known-limitations.md).
 
 ### API contract

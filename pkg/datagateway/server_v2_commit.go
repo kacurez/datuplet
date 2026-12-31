@@ -122,14 +122,24 @@ func (s *ServerV2) commitJobs(ctx context.Context) ([]CommitJob, error) {
 
 // commitJob merges the files of the table's writers into one commit. ok is
 // false when there is nothing to commit: no rows, unless a replace empties an
-// existing table.
+// existing table. The job carries the change of the table's layout, if any.
 func (t *outputTable) commitJob() (job CommitJob, ok bool, err error) {
 	job = CommitJob{Namespace: t.bucket, Table: t.table, Mode: t.mode}
 	exists := false
 	var files []WrittenFile
+	var layout *icebergjob.Layout
 	for _, ws := range t.writers {
-		exists = exists || ws.basePath != ""
+		if ws.basePath == "" && len(ws.files) == 0 { // the table does not exist for it
+			continue
+		}
+		if exists && (ws.layout == nil) != (layout == nil) {
+			return job, false, status.Errorf(codes.FailedPrecondition, "nothing was committed: two writers of table %s.%s wrote different layouts", t.bucket, t.table)
+		}
+		exists, layout = exists || ws.basePath != "", ws.layout
 		files = append(files, ws.files...)
+	}
+	if layout != nil {
+		job.Partition = &icebergjob.PartitionedFiles{SpecID: layout.PartitionSpec.ID(), Layout: layout}
 	}
 	if len(files) == 0 {
 		if !exists {
@@ -138,7 +148,7 @@ func (t *outputTable) commitJob() (job CommitJob, ok bool, err error) {
 		return job, exists && t.mode == icebergjob.WriteModeFullLoad, nil
 	}
 	first := files[0]
-	if first.Partition != nil {
+	if first.Partition != nil && job.Partition == nil {
 		job.Partition = &icebergjob.PartitionedFiles{SpecID: first.SpecID}
 	}
 	for _, f := range files {
@@ -224,7 +234,7 @@ func tableResult(t *outputTable, r CommitResult) *pb.TableCommitResult {
 		tcr.Status = pb.TableCommitResult_STATUS_FAILED
 		tcr.Error = r.Err.Error()
 		log.Printf("ERROR: commit failed for %s.%s: %v", t.bucket, t.table, r.Err)
-	case r.DataFilesAdded == 0 && r.SnapshotIDAfter == "":
+	case r.DataFilesAdded == 0 && r.SnapshotIDAfter == "" && !r.LayoutChanged:
 		tcr.Status = pb.TableCommitResult_STATUS_SKIPPED
 		log.Printf("commit skipped for %s.%s (mode=%s): no rows were written and there is nothing to empty", t.bucket, t.table, t.mode)
 	default:
@@ -236,13 +246,16 @@ func tableResult(t *outputTable, r CommitResult) *pb.TableCommitResult {
 				tcr.RowsAdded += f.Rows
 			}
 		}
-		idem := ""
+		note := ""
 		if r.IdempotencyHit {
-			idem = " (idempotency hit — already committed)"
+			note = " (idempotency hit — already committed)"
+		}
+		if r.LayoutChanged {
+			note += " (layout changed)"
 		}
 		log.Printf("commit ok for %s.%s: mode=%s writers=%d files=%d rows=%d snapshot=%s→%s duration=%s%s",
 			t.bucket, t.table, t.mode, len(t.writers), r.DataFilesAdded, tcr.RowsAdded,
-			snapshotOrNone(r.SnapshotIDBefore), snapshotOrNone(r.SnapshotIDAfter), r.Duration.Round(time.Millisecond), idem)
+			snapshotOrNone(r.SnapshotIDBefore), snapshotOrNone(r.SnapshotIDAfter), r.Duration.Round(time.Millisecond), note)
 	}
 	return tcr
 }

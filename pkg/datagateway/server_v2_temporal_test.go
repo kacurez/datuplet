@@ -113,7 +113,7 @@ type fixedSchemaResolver struct {
 	table *iceberg.Schema
 }
 
-func (r *fixedSchemaResolver) LoadOrCreateForWrite(_ context.Context, ns, tbl string, _ dglakekeeper.SchemaProvider, _ []dglakekeeper.PartitionField) (*dglakekeeper.WriterTarget, error) {
+func (r *fixedSchemaResolver) LoadOrCreateForWrite(_ context.Context, ns, tbl string, _ dglakekeeper.SchemaProvider, _ dglakekeeper.Layout) (*dglakekeeper.WriterTarget, error) {
 	return &dglakekeeper.WriterTarget{BasePath: "s3://warehouse/" + ns + "/" + tbl + "/data/", Schema: r.table}, nil
 }
 

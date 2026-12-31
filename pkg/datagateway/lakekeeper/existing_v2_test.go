@@ -88,7 +88,7 @@ func TestExistingV2TableStaysV2(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			tb, _, err := LoadOrCreateTable(ctx, cat, "ns", name, idSchemaProvider(t), nil)
+			tb, _, err := LoadOrCreateTable(ctx, cat, "ns", name, idSchemaProvider(t), Layout{})
 			if err != nil {
 				t.Fatalf("resolve: %v", err)
 			}

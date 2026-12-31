@@ -35,7 +35,7 @@ func lkWrite(t *testing.T, r *lakekeeper.Resolver, p *Plane, ns, tbl string, mod
 	ctx := context.Background()
 	target, err := r.LoadOrCreateForWrite(ctx, ns, tbl, func(context.Context) (*dgschema.Schema, error) {
 		return dgschema.NewSchemaFromArrow(windowSchema)
-	}, fields)
+	}, lakekeeper.Layout{PartitionBy: fields})
 	if err != nil {
 		t.Fatal(err)
 	}

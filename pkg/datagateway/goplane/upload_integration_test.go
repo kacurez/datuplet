@@ -41,7 +41,7 @@ func TestIntegrationPartitionedUploadSmallParts(t *testing.T) {
 	}
 	target, err := r.LoadOrCreateForWrite(context.Background(), ns, tbl,
 		func(context.Context) (*dgschema.Schema, error) { return gw, nil },
-		[]lakekeeper.PartitionField{{SourceColumn: "k", Transform: "identity"}})
+		lakekeeper.Layout{PartitionBy: []lakekeeper.PartitionField{{SourceColumn: "k", Transform: "identity"}}})
 	if err != nil {
 		t.Fatalf("LoadOrCreateForWrite: %v", err)
 	}

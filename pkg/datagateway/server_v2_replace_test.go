@@ -145,10 +145,10 @@ func TestReplacePartitionsNeedsPartitionedTable(t *testing.T) {
 	})
 }
 
-// replace_partitions replaces the partitions the table has, so a declared
-// partitionBy that is not the table's is rejected. Other modes write with the
-// table's spec.
-func TestReplacePartitionsNeedsDeclaredSpec(t *testing.T) {
+// Only replace changes the layout of a table: under the other modes a declared
+// partitionBy that is not the table's is rejected, and one that is not declared
+// is the table's.
+func TestDeclaredPartitionByMustMatchTable(t *testing.T) {
 	ctx := context.Background()
 	schema := iceberg.NewSchema(0,
 		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64},
@@ -182,30 +182,52 @@ func TestReplacePartitionsNeedsDeclaredSpec(t *testing.T) {
 		{"column", fields{id}, fields{{Column: "ts"}}, "partitionBy [identity(ts)] differs from the existing table's partition spec [identity(id)]"},
 		{"order", fields{month, bucket}, fields{bucket, month}, "partitionBy [bucket[4](id), month(ts)] differs"},
 		{"fewer fields", fields{day, bucket}, fields{day}, "partition spec [day(ts), bucket[4](id)]"},
+		{"not declared", fields{day}, nil, ""},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			s, _, cat := partitionedServer(t)
-			s.config.Outputs = replacePartitionsOutput(tc.declared...)
-			create(t, cat, tc.table...)
-			_, err := open(s)
-			if tc.want == "" {
+		for _, mode := range []string{"append", "replace_partitions", "replace"} {
+			t.Run(tc.name+"/"+mode, func(t *testing.T) {
+				s, _, cat := partitionedServer(t)
+				s.config.Outputs = []iospec.Output{{Table: "raw.orders", Write: &iospec.Write{Mode: mode}, PartitionBy: tc.declared}}
+				create(t, cat, tc.table...)
+				w, err := open(s)
+				if tc.want != "" && mode != "replace" {
+					if status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), tc.want) || !strings.Contains(err.Error(), "raw.orders") {
+						t.Fatalf("err = %v, want FailedPrecondition with %q", err, tc.want)
+					}
+					return
+				}
 				if err != nil {
 					t.Fatal(err)
 				}
-				return
-			}
-			if status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), tc.want) || !strings.Contains(err.Error(), "raw.orders") {
-				t.Fatalf("err = %v, want FailedPrecondition with %q", err, tc.want)
-			}
-		})
+				want := tc.declared
+				if want == nil {
+					want = tc.table
+				}
+				ws := s.writers[w.WriterId]
+				if diff := dglakekeeper.SpecDiffers(*ws.partSpec, ws.tableSchema, partitionFields(&iospec.Output{PartitionBy: want})); diff != "" {
+					t.Fatalf("writer spec: %s", diff)
+				}
+				if (ws.layout != nil) != (tc.want != "") {
+					t.Fatalf("layout change = %+v", ws.layout)
+				}
+			})
+		}
 	}
 
-	t.Run("append keeps the table's spec", func(t *testing.T) {
+	t.Run("append to an unpartitioned table", func(t *testing.T) {
 		s, _, cat := partitionedServer(t)
 		s.config.Outputs = []iospec.Output{{Table: "raw.orders", Write: &iospec.Write{Mode: "append"}, PartitionBy: fields{day}}}
+		create(t, cat)
+		if _, err := open(s); status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), "partitionBy [day(ts)] differs from the existing table's partition spec []") {
+			t.Fatalf("err = %v, want FailedPrecondition", err)
+		}
+	})
+	t.Run("replace by a column the table does not have", func(t *testing.T) {
+		s, _, cat := partitionedServer(t)
+		s.config.Outputs = []iospec.Output{{Table: "raw.orders", PartitionBy: fields{{Column: "missing"}}}}
 		create(t, cat, month)
-		if _, err := open(s); err != nil {
-			t.Fatal(err)
+		if _, err := open(s); status.Code(err) != codes.InvalidArgument || !strings.Contains(err.Error(), `source column "missing" is not in the table schema`) {
+			t.Fatalf("err = %v, want InvalidArgument", err)
 		}
 	})
 	t.Run("table created after OpenWriter", func(t *testing.T) {

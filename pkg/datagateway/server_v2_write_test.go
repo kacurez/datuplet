@@ -70,7 +70,7 @@ type fakeResolver struct {
 	entered, release chan struct{}
 }
 
-func (r *fakeResolver) LoadOrCreateForWrite(ctx context.Context, ns, tbl string, sp dglakekeeper.SchemaProvider, _ []dglakekeeper.PartitionField) (*dglakekeeper.WriterTarget, error) {
+func (r *fakeResolver) LoadOrCreateForWrite(ctx context.Context, ns, tbl string, sp dglakekeeper.SchemaProvider, _ dglakekeeper.Layout) (*dglakekeeper.WriterTarget, error) {
 	r.mu.Lock()
 	r.calls++
 	r.mu.Unlock()

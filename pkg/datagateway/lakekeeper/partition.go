@@ -11,6 +11,7 @@ import (
 	icebergtable "github.com/apache/iceberg-go/table"
 
 	"github.com/datuplet/datuplet/pkg/datagateway/manifest"
+	"github.com/datuplet/datuplet/pkg/icebergjob"
 )
 
 // ErrInvalidPartition marks a partitionBy or table partition spec the
@@ -19,7 +20,7 @@ import (
 var ErrInvalidPartition = errors.New("invalid partitioning")
 
 // PartitionField is one configured partition field
-// (OutputTableConfig.PartitionFields).
+// (iospec.PartitionField).
 type PartitionField struct {
 	SourceColumn string
 	Transform    string
@@ -31,40 +32,58 @@ func invalidPartition(format string, args ...any) error {
 	return fmt.Errorf("%w: "+format, append([]any{ErrInvalidPartition}, args...)...)
 }
 
+// Layout is the table layout an output entry declares.
+type Layout struct {
+	PartitionBy []PartitionField // empty: whatever the table has
+	// Replace: the commit replaces the table's files (write.mode replace), so
+	// it can change the layout of an existing table.
+	Replace bool
+}
+
+// LayoutDiff is how a declared layout differs from an existing table's; the
+// zero value says that it does not.
+type LayoutDiff struct {
+	// Mismatch names both layouts. It is set when the write mode cannot change
+	// the table's.
+	Mismatch string
+	// Change is what the commit must change the table's layout to.
+	Change *icebergjob.Layout
+}
+
 // LoadOrCreateTable loads (ns, tbl) from cat or, when it is missing, creates
-// it from the schema provider's schema partitioned by fields. It
+// it from the schema provider's schema with the declared layout. It
 // returns the table as the catalog has it (the catalog may reassign field
-// ids) and checks that table's current spec for writing. warning is non-empty
-// when fields differ from an existing table's spec (the table's spec wins).
-// Spec decisions 3–5.
-func LoadOrCreateTable(ctx context.Context, cat catalog.Catalog, ns, tbl string, sp SchemaProvider, fields []PartitionField) (t *icebergtable.Table, warning string, err error) {
+// ids) and checks that table's current spec for writing. With a diff.Change
+// the table is returned as the change will leave it: files are written under
+// that spec. Spec decisions 3–5.
+func LoadOrCreateTable(ctx context.Context, cat catalog.Catalog, ns, tbl string, sp SchemaProvider, layout Layout) (t *icebergtable.Table, diff LayoutDiff, err error) {
 	ident := catalog.ToIdentifier(ns, tbl)
 	t, err = cat.LoadTable(ctx, ident)
 	created := false
 	if err != nil {
 		if !errors.Is(err, catalog.ErrNoSuchTable) {
-			return nil, "", fmt.Errorf("lakekeeper: load %s.%s: %w", ns, tbl, err)
+			return nil, diff, fmt.Errorf("lakekeeper: load %s.%s: %w", ns, tbl, err)
 		}
 		if sp == nil {
-			return nil, "", fmt.Errorf("lakekeeper: table %s.%s missing and no schema available to create it", ns, tbl)
+			return nil, diff, fmt.Errorf("lakekeeper: table %s.%s missing and no schema available to create it", ns, tbl)
 		}
 		gwSchema, schErr := sp(ctx)
 		if schErr != nil {
-			return nil, "", fmt.Errorf("lakekeeper: schema provider for %s.%s: %w", ns, tbl, schErr)
+			return nil, diff, fmt.Errorf("lakekeeper: schema provider for %s.%s: %w", ns, tbl, schErr)
 		}
 		if gwSchema == nil {
-			return nil, "", fmt.Errorf("lakekeeper: schema provider returned nil for %s.%s", ns, tbl)
+			return nil, diff, fmt.Errorf("lakekeeper: schema provider returned nil for %s.%s", ns, tbl)
 		}
 		icSchema, convErr := manifest.SchemaToIceberg(gwSchema)
 		if convErr != nil {
-			return nil, "", fmt.Errorf("lakekeeper: cannot convert gateway schema for %s.%s: %w", ns, tbl, convErr)
+			return nil, diff, fmt.Errorf("lakekeeper: cannot convert gateway schema for %s.%s: %w", ns, tbl, convErr)
 		}
-		spec, specErr := BuildPartitionSpec(fields, icSchema)
+		spec, specErr := BuildPartitionSpec(layout.PartitionBy, icSchema)
 		if specErr != nil {
-			return nil, "", fmt.Errorf("table %s.%s: %w", ns, tbl, specErr)
+			return nil, diff, fmt.Errorf("table %s.%s: %w", ns, tbl, specErr)
 		}
 		if err := ensureNamespace(ctx, cat, ns); err != nil {
-			return nil, "", err
+			return nil, diff, err
 		}
 		// No iceberg-go internal commit retry: it re-bases the snapshot's
 		// first-row-id but not the explicit per-file row ids of a
@@ -77,23 +96,56 @@ func LoadOrCreateTable(ctx context.Context, cat catalog.Catalog, ns, tbl string,
 		case err == nil:
 			created = true
 		case errors.Is(err, catalog.ErrTableAlreadyExists):
-			// Concurrent committer race: the existing table's spec wins.
+			// Concurrent committer race: the table exists after all.
 			if t, err = cat.LoadTable(ctx, ident); err != nil {
-				return nil, "", fmt.Errorf("lakekeeper: load %s.%s after race: %w", ns, tbl, err)
+				return nil, diff, fmt.Errorf("lakekeeper: load %s.%s after race: %w", ns, tbl, err)
 			}
 		default:
-			return nil, "", fmt.Errorf("lakekeeper: create %s.%s: %w", ns, tbl, err)
+			return nil, diff, fmt.Errorf("lakekeeper: create %s.%s: %w", ns, tbl, err)
 		}
-	}
-	if err := CheckWriteSpec(t); err != nil {
-		return nil, "", fmt.Errorf("table %s.%s: %w", ns, tbl, err)
 	}
 	if !created {
-		if diff := SpecDiffers(t.Spec(), t.Schema(), fields); diff != "" {
-			warning = diff + "; the table's spec is used (drop the table to change it)"
-		}
+		diff.Mismatch = layoutDiffers(t, layout)
 	}
-	return t, warning, nil
+	if diff.Mismatch != "" && layout.Replace {
+		if t, diff.Change, err = changeLayout(t, layout); err != nil {
+			return nil, LayoutDiff{}, fmt.Errorf("table %s.%s: %w", ns, tbl, err)
+		}
+		diff.Mismatch = ""
+	}
+	if err := CheckWriteSpec(t); err != nil {
+		return nil, LayoutDiff{}, fmt.Errorf("table %s.%s: %w", ns, tbl, err)
+	}
+	return t, diff, nil
+}
+
+// layoutDiffers names the declared and the table's layout, or returns "" when
+// the table has everything layout declares.
+func layoutDiffers(t *icebergtable.Table, layout Layout) string {
+	if len(layout.PartitionBy) == 0 {
+		return ""
+	}
+	return SpecDiffers(t.Spec(), t.Schema(), layout.PartitionBy)
+}
+
+// changeLayout returns the change that gives t the declared layout, and t as
+// the change will leave it.
+func changeLayout(t *icebergtable.Table, layout Layout) (*icebergtable.Table, *icebergjob.Layout, error) {
+	spec, err := BuildPartitionSpec(layout.PartitionBy, t.Schema())
+	if err != nil {
+		return nil, nil, err
+	}
+	change := &icebergjob.Layout{PartitionSpec: spec}
+	_, staged, err := change.Stage(t)
+	if err != nil {
+		return nil, nil, fmt.Errorf("%w: %w", ErrInvalidPartition, err)
+	}
+	// A format version 1 table keeps the removed fields as void ones.
+	if diff := layoutDiffers(staged, layout); diff != "" {
+		return nil, nil, invalidPartition("%s, and a format version %d table cannot change to it; drop the table", diff, t.Metadata().Version())
+	}
+	change.PartitionSpec = staged.Spec()
+	return staged, change, nil
 }
 
 // BuildPartitionSpec builds the spec a new table is created with from the

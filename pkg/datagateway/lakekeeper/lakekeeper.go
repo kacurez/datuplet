@@ -110,14 +110,14 @@ type WriterTarget struct {
 	// Spec and Schema are the table's current default partition spec and
 	// schema as the catalog returned them (field ids may be reassigned on
 	// create); FormatVersion is its format version. Writers partition by
-	// Spec (spec decisions 4-5).
+	// Spec (spec decisions 4-5). With a Diff.Change, Spec is the one the
+	// table will have.
 	Spec          iceberg.PartitionSpec
 	Schema        *iceberg.Schema
 	FormatVersion int
 
-	// SpecWarning is non-empty when the configured partition fields differ
-	// from an existing table's spec (the table's spec is used).
-	SpecWarning string
+	// Diff is how the declared layout differs from an existing table's.
+	Diff LayoutDiff
 }
 
 // SchemaProvider returns the gateway-side schema for a table. The
@@ -133,10 +133,11 @@ type SchemaProvider func(ctx context.Context) (*dgschema.Schema, error)
 //
 // Behaviour matrix (LoadOrCreateTable):
 //
-//   - Table exists -> LoadTable; reuse existing schema and partition spec;
-//     build WriterTarget at the loaded data path.
+//   - Table exists -> LoadTable; reuse existing schema and layout, and
+//     report how the declared one differs; build WriterTarget at the loaded
+//     data path.
 //   - Table missing + schemaProvider returns a schema -> ensure
-//     namespace, CreateTable with that schema partitioned by fields,
+//     namespace, CreateTable with that schema and the declared layout,
 //     build WriterTarget at the new table's data path.
 //   - Table missing + schemaProvider is nil OR returns nil -> return
 //     an error. Callers must defer the call until they have a schema
@@ -145,12 +146,12 @@ type SchemaProvider func(ctx context.Context) (*dgschema.Schema, error)
 //     load-bearing input.
 //
 // Partitioning errors wrap ErrInvalidPartition.
-func (r *Resolver) LoadOrCreateForWrite(ctx context.Context, ns, tbl string, schemaProvider SchemaProvider, fields []PartitionField) (*WriterTarget, error) {
+func (r *Resolver) LoadOrCreateForWrite(ctx context.Context, ns, tbl string, schemaProvider SchemaProvider, layout Layout) (*WriterTarget, error) {
 	cli, err := r.newClient(ctx, r.Token)
 	if err != nil {
 		return nil, fmt.Errorf("lakekeeper: new client: %w", err)
 	}
-	t, warning, err := LoadOrCreateTable(ctx, cli.Catalog, ns, tbl, schemaProvider, fields)
+	t, diff, err := LoadOrCreateTable(ctx, cli.Catalog, ns, tbl, schemaProvider, layout)
 	if err != nil {
 		return nil, err
 	}
@@ -174,7 +175,7 @@ func (r *Resolver) LoadOrCreateForWrite(ctx context.Context, ns, tbl string, sch
 		Spec:          t.Spec(),
 		Schema:        t.Schema(),
 		FormatVersion: t.Metadata().Version(),
-		SpecWarning:   warning,
+		Diff:          diff,
 	}, nil
 }
 

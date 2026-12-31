@@ -155,7 +155,9 @@ Responsibilities at boot:
 Responsibilities per write:
 - Calls Lakekeeper `LoadOrCreate` to get (or create) the table and STS credentials.
   A new table is created with an Iceberg partition spec built from the
-  output's `partitionBy`; an existing table keeps its own spec.
+  output's `partitionBy`. When that differs from an existing table's spec,
+  `replace` writes for the declared one and changes the table in its commit; the
+  other modes fail.
 - Encodes incoming Arrow records to Parquet (ZSTD) with arrow-go `pqarrow` and
   streams each file to the table's data prefix as a multipart upload through
   iceberg-go IO, using STS-vended credentials (`pkg/datagateway/goplane`). A
@@ -188,7 +190,8 @@ Responsibilities per commit (RFC 021 — inline, no separate Job):
   `txn.ReplaceFiles`, after checking that the table's spec did not change
   since the write. `replace` also removes the table's delete files (through
   `txn.ReplaceFiles` when there are any), and empties the table when its
-  writers had no rows.
+  writers had no rows. When the declared `partitionBy` differs from the
+  table's, the same transaction changes the table's spec.
   `replace_partitions` uses `txn.ReplaceFiles` with the data and delete files
   of the partitions the new files are in, selected again on every attempt.
 - New tables are created as Iceberg format-version 3 (existing tables keep

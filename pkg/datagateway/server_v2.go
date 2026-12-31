@@ -134,7 +134,7 @@ type ServerV2 struct {
 // *lakekeeper.Resolver implements it (an interface so tests can observe
 // table creates).
 type tableResolver interface {
-	LoadOrCreateForWrite(ctx context.Context, ns, tbl string, sp dglakekeeper.SchemaProvider, fields []dglakekeeper.PartitionField) (*dglakekeeper.WriterTarget, error)
+	LoadOrCreateForWrite(ctx context.Context, ns, tbl string, sp dglakekeeper.SchemaProvider, layout dglakekeeper.Layout) (*dglakekeeper.WriterTarget, error)
 	Catalog(ctx context.Context) (catalog.Catalog, error)
 	Close() error
 }
@@ -168,8 +168,11 @@ type writerState struct {
 	basePath   string         // Data prefix from lakekeeper (opaque, passed as-is to the plane); "" until the table exists
 	creds      CredsSource
 	// partSpec and tableSchema are the table's current partition spec and
-	// schema once it exists (nil without a catalog: unpartitioned).
+	// schema once it exists (nil without a catalog: unpartitioned). layout is
+	// the change the commit makes to the table's layout, nil for none; then
+	// partSpec is the spec the table will have.
 	partSpec    *iceberg.PartitionSpec
+	layout      *icebergjob.Layout
 	tableSchema *iceberg.Schema
 	// formatVersion is the table's format version once it exists (0 =
 	// unknown).
