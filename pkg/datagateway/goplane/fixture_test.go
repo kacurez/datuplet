@@ -18,6 +18,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -240,12 +241,22 @@ func postJSON(ctx context.Context, t *testing.T, url string, body any, want int)
 
 // freePort returns a currently unused TCP port (small TOCTOU window accepted
 // for an opt-in local fixture).
+// nextPort walks 20000-29999, below the kernel's range for outgoing
+// connections: a port taken from that range can be claimed by a client
+// socket before the server under test binds it.
+var nextPort atomic.Uint32
+
 func freePort(t *testing.T) int {
 	t.Helper()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+	for range 10000 {
+		port := 20000 + int((uint32(os.Getpid())*7+nextPort.Add(1))%10000)
+		l, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+		if err != nil {
+			continue
+		}
+		l.Close()
+		return port
 	}
-	defer l.Close()
-	return l.Addr().(*net.TCPAddr).Port
+	t.Fatal("no free port in 20000-29999")
+	return 0
 }
