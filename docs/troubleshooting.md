@@ -236,7 +236,7 @@ kubectl logs -n datuplet <component-pod-name> -c gateway
 **Causes and fixes.**
 
 - No rows were produced for a table. This is expected when an upstream stage
-  produced zero rows: an `append` skips the commit, and a `replace` empties the
+  produced zero rows: an `append` or `replace_partitions` skips the commit, and a `replace` empties the
   table (or skips when it is empty already or does not exist). If you see this
   as a failure, check that the component actually produced output.
 - Lakekeeper returned a 409 conflict and the retry budget

@@ -181,6 +181,8 @@ Responsibilities per commit (RFC 021 — inline, no separate Job):
   since the write. `replace` also removes the table's delete files (through
   `txn.ReplaceFiles` when there are any), and empties the table when the writer
   had no rows; that commit is dispatched by the session `Commit`.
+  `replace_partitions` uses `txn.ReplaceFiles` with the data and delete files
+  of the partitions the new files are in, selected again on every attempt.
 - New tables are created as Iceberg format-version 3 (existing tables keep
   their version). On v3, partitioned commits assign each file's `first_row_id`
   per attempt and require `commit.retry.num-retries` of 0, so iceberg-go's

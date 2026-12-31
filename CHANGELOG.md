@@ -48,6 +48,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **`write.mode: replace_partitions`.** Replaces the partitions a run writes to
+  and leaves the others alone. The component must write each of them whole. With
+  a `window` input it gives pipelines that recompute the last days and can be
+  rerun; see `examples/pipelines/incremental-window.yaml`.
 - **Iceberg maintenance (0.21.0).** A new `iceberg-maintenance` component (new image)
   runs up to four tasks per declared output table as a pipeline stage:
   compaction (on by default), manifest rewrite, snapshot expiry

@@ -159,7 +159,7 @@ function entryHTML(e, i, list, findings) {
         ${table ? textField('table', 'table', v.table) : ''}
         ${table ? textField('alias', 'alias', v.alias, `placeholder="${esc(v.table || 'optional')}"`) : ''}
         ${output ? `<label class="field">write mode
-          <select class="input" data-f="mode">${optionsHTML([['', 'default (replace)'], ...WRITE_MODES.map((m) => [m, m])], v.mode)}</select>
+          <select class="input" data-f="mode">${optionsHTML([['', 'default (replace)'], ...WRITE_MODES[v.kind].map((m) => [m, m])], v.mode)}</select>
         </label>` : ''}
       </div>
       <div class="hint io-hint io-hints">${esc(entryHints(e).join(' '))}</div>

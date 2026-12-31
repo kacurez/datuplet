@@ -1,0 +1,60 @@
+# Incremental window — every run recomputes the last 7 days and replaces those
+# days in the output; older days are neither read nor rewritten. Running it
+# twice on the same input gives the same curated.orders_taxed.
+#
+# The output is partitioned by day on the window column, so the window always
+# covers whole partitions. replace_partitions needs that: it replaces every
+# partition the SQL writes a row to, so the SQL must write all rows of that day.
+#
+# Components: data-generator, sql-transform
+# Prerequisites: running Datuplet install (lakekeeper + pipeline-api), see docs/install.md
+#
+# Run it:
+#   CLI:   datuplet pipeline put -f examples/pipelines/incremental-window.yaml
+#          datuplet trigger incremental-window
+#   UI:    Pipelines → New → paste this YAML → Save → Trigger
+#   REST:  PUT /api/v1/projects/{pid}/pipelines/incremental-window (see docs/pipeline-api.md)
+name: incremental-window
+
+stages:
+  # Stage 1: Add new orders, dated within the last 30 days
+  - name: extract
+    components:
+      - name: data-generator
+        component: data-generator
+        config:
+          tables:
+            - name: orders
+              random:
+                schema:
+                  id: uuid
+                  created_at: timestamp
+                  amount: double
+                limit:
+                  rowsCount: 1000
+        outputs:
+          - table: raw.orders
+            write: {mode: append}
+            columns:
+              - {name: id, type: string}
+              - {name: created_at, type: timestamp}
+              - {name: amount, type: double}
+
+  # Stage 2: Recompute the last 7 days
+  - name: transform
+    components:
+      - name: recent-orders
+        component: sql-transform
+        inputs:
+          - table: raw.orders
+            read: {mode: window, column: created_at, last: 7d}
+        outputs:
+          - table: curated.orders_taxed
+            write: {mode: replace_partitions}
+            partitionBy:
+              - {column: created_at, transform: day}
+        config:
+          sql: |
+            CREATE TABLE orders_taxed AS
+            SELECT id, created_at, amount, round(amount * 0.21, 2) AS tax
+            FROM orders;

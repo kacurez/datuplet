@@ -1,7 +1,7 @@
 // Run: node --test ui/product/lib/io-entries.test.mjs
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { expandAliases, entryView, setRef, setWriteMode } from './io-entries.js';
+import { WRITE_MODES, expandAliases, entryView, setRef, setWriteMode } from './io-entries.js';
 import { load, dump } from '../vendor/js-yaml.mjs';
 
 test('editing one anchored entry leaves the other unchanged', () => {
@@ -41,4 +41,9 @@ test('default write mode stores no write key; unknown keys survive', () => {
   e.write = { mode: 'append', other: 1 };
   setWriteMode(e, '');
   assert.deepEqual(e.write, { other: 1 });
+});
+
+test('only table entries offer replace_partitions', () => {
+  assert.ok(WRITE_MODES[entryView({ table: 'raw.a' }).kind].includes('replace_partitions'));
+  assert.ok(!WRITE_MODES[entryView({ bucket: 'raw' }).kind].includes('replace_partitions'));
 });

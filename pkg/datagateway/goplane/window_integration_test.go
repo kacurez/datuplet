@@ -26,6 +26,12 @@ import (
 // append: one file per partition tuple.
 func lkAppend(t *testing.T, r *lakekeeper.Resolver, p *Plane, ns, tbl string, fields []lakekeeper.PartitionField, rows ...windowRow) []datagateway.WrittenFile {
 	t.Helper()
+	return lkWrite(t, r, p, ns, tbl, icebergjob.WriteModeAppend, fields, rows...)
+}
+
+// lkWrite is lkAppend with a write mode.
+func lkWrite(t *testing.T, r *lakekeeper.Resolver, p *Plane, ns, tbl string, mode icebergjob.WriteMode, fields []lakekeeper.PartitionField, rows ...windowRow) []datagateway.WrittenFile {
+	t.Helper()
 	ctx := context.Background()
 	target, err := r.LoadOrCreateForWrite(ctx, ns, tbl, func(context.Context) (*dgschema.Schema, error) {
 		return dgschema.NewSchemaFromArrow(windowSchema)
@@ -60,7 +66,7 @@ func lkAppend(t *testing.T, r *lakekeeper.Resolver, p *Plane, ns, tbl string, fi
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := icebergjob.CommitTableFiles(ctx, cat, catalog.ToIdentifier(ns, tbl), paths(files), part, icebergjob.WriteModeAppend, nil, key); err != nil {
+	if _, err := icebergjob.CommitTableFiles(ctx, cat, catalog.ToIdentifier(ns, tbl), paths(files), part, mode, nil, key); err != nil {
 		t.Fatal(err)
 	}
 	return files

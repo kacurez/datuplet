@@ -80,8 +80,7 @@ func idsRecords(ids []int64, name string) array.RecordReader {
 	b := array.NewRecordBuilder(memory.DefaultAllocator, partArrowSchema)
 	defer b.Release()
 	for _, id := range ids {
-		b.Field(0).(*array.Int64Builder).Append(id)
-		b.Field(1).(*array.StringBuilder).Append(name)
+		appendRow(b, id, name)
 	}
 	rec := b.NewRecordBatch()
 	defer rec.Release()

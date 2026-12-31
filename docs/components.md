@@ -367,7 +367,9 @@ component.
   A bucket entry in `inputs` creates no view.
 - The SQL `CREATE TABLE <name>` must match the output entry's `alias`, else its
   table name. Only table entries in `outputs` are written.
-- `write.mode: replace` (the default) replaces the table's data; `append` adds rows.
+- `write.mode: replace` (the default) replaces the table's data; `append` adds rows;
+  `replace_partitions` replaces the partitions the SQL writes rows to, so the SQL
+  must write each of them whole.
 - The component is credentials-clean: it holds no S3 or Lakekeeper credentials.
 
 **Limitations:**

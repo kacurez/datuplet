@@ -69,7 +69,7 @@ same pipeline, or a pre-existing table in storage.
 ```yaml
 outputs:
   - table: etl.user_summary   # one table
-    write: {mode: replace}    # replace (default) | append
+    write: {mode: replace}    # replace (default) | append | replace_partitions
   - bucket: raw               # any table in this bucket (the component names it)
     write: {mode: append}
 ```
@@ -88,6 +88,10 @@ has no alias (see `docs/pipeline-api.md`).
 
 - `replace` — **the default**. Replaces the table's data (idempotent rebuilds).
 - `append` — adds rows. Set it explicitly when runs should accumulate.
+- `replace_partitions` — replaces the partitions the run writes rows to; table
+  entries with `partitionBy` only. The component must write **every** row of
+  those partitions. Pair it with a `window` input on the partition column and
+  `day` partitions (`examples/pipelines/incremental-window.yaml`).
 
 ## Secret references
 

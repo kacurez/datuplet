@@ -251,10 +251,12 @@ spec:
                                   properties:
                                     mode:
                                       description: 'Mode is replace (the default), new contents for
-                                        the table, or append'
+                                        the table, append, or replace_partitions, new contents for
+                                        the partitions the run writes'
                                       enum:
                                       - append
                                       - replace
+                                      - replace_partitions
                                       type: string
                                   type: object
                                 table:

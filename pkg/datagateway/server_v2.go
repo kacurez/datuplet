@@ -57,8 +57,8 @@ type ServerV2 struct {
 	rowCap *rowCap
 
 	writers map[string]*writerState
-	// replaced holds every bucket.table a writer with write mode replace was
-	// opened for.
+	// replaced holds every bucket.table a writer with write mode replace or
+	// replace_partitions was opened for.
 	replaced map[string]bool
 	readers  map[string]*readerState
 

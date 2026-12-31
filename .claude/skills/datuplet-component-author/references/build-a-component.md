@@ -31,7 +31,7 @@ tables, write output tables, log, and signal status.
   unambiguous table name (not the bare table name of an aliased entry).
   `cfg.InputTables` entries are `{Bucket, Table,
   Alias}`; `cfg.OutputTables` entries have `Name` (alias, else table), `Bucket`,
-  `Table`, `WriteMode` (`replace` or `append`) and `Columns`. Bucket entries
+  `Table`, `WriteMode` (`replace`, `append` or `replace_partitions`) and `Columns`. Bucket entries
   appear in neither; `cfg.DefaultBucket` is set when `outputs` has exactly one.
   The write mode is applied by the gateway.
 - **Write an output table:**

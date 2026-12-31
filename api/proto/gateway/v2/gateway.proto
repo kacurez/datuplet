@@ -133,14 +133,14 @@ message OutputConfig {
 // BucketOutputConfig defines a bucket output with dynamic table creation.
 message BucketOutputConfig {
   string name = 1;                        // Bucket name
-  string write_mode = 2;                  // append or replace
+  string write_mode = 2;                  // append, replace or replace_partitions
 }
 
 // TableOutputConfig defines a fixed table output.
 message TableOutputConfig {
   string name = 1;                        // Iceberg target table name
   string bucket = 2;                      // Bucket name
-  string write_mode = 3;                  // append or replace
+  string write_mode = 3;                  // append, replace or replace_partitions
   string alias = 4;                       // Name the component uses for the table (defaults to name when empty)
   repeated ColumnConfig columns = 5;       // Optional explicit column mapping; empty = producer infers
 }

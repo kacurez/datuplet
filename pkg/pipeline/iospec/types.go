@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"reflect"
+	"slices"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -25,8 +26,9 @@ const (
 
 // Write modes.
 const (
-	WriteModeAppend  = "append"
-	WriteModeReplace = "replace"
+	WriteModeAppend            = "append"
+	WriteModeReplace           = "replace"
+	WriteModeReplacePartitions = "replace_partitions"
 
 	DefaultWriteMode = WriteModeReplace
 )
@@ -132,6 +134,12 @@ func (out *Output) WriteMode() string {
 // set the mode on every output, because a defaulted replace would wipe what
 // earlier increments wrote.
 func (out *Output) ModeExplicit() bool { return out.Write != nil && out.Write.Mode != "" }
+
+// DeclaresPartitions reports whether partitionBy has a field that is not void:
+// a table with void fields only is unpartitioned.
+func (out *Output) DeclaresPartitions() bool {
+	return slices.ContainsFunc(out.PartitionBy, func(f PartitionField) bool { return f.Transform != "void" })
+}
 
 // EffectiveTransform returns the transform with the default applied.
 func (f PartitionField) EffectiveTransform() string {

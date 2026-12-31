@@ -62,6 +62,16 @@ func partTable(t *testing.T, fx *commitSharedFixture, name string, partitioned b
 	return ident
 }
 
+// appendRow appends (id, name) to b; an empty name is null.
+func appendRow(b *array.RecordBuilder, id int64, name string) {
+	b.Field(0).(*array.Int64Builder).Append(id)
+	if name == "" {
+		b.Field(1).AppendNull()
+		return
+	}
+	b.Field(1).(*array.StringBuilder).Append(name)
+}
+
 // writeRows writes rows (id, name) without field ids under the table's
 // data/ directory and returns the file:// path.
 func writeRows(t *testing.T, fx *commitSharedFixture, ident icebergtable.Identifier, file string, ids []int64, name string) string {
@@ -78,8 +88,7 @@ func writeRows(t *testing.T, fx *commitSharedFixture, ident icebergtable.Identif
 	b := array.NewRecordBuilder(memory.NewGoAllocator(), partArrowSchema)
 	defer b.Release()
 	for _, id := range ids {
-		b.Field(0).(*array.Int64Builder).Append(id)
-		b.Field(1).(*array.StringBuilder).Append(name)
+		appendRow(b, id, name)
 	}
 	rec := b.NewRecordBatch()
 	defer rec.Release()

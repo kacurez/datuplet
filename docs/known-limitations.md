@@ -171,7 +171,9 @@ the table's data on every run. Set `write: {mode: append}` to accumulate.
 Iceberg partition spec from the output's `partitionBy`; an existing table
 is always written with its own current spec. Changing `partitionBy` on an
 existing table only logs a warning naming both specs (`replace` replaces files,
-not the table); drop the table to change its partitioning.
+not the table); drop the table to change its partitioning. `replace_partitions`
+replaces the partitions the table has, not the ones declared: with days declared
+over a table partitioned by month, a run replaces whole months.
 
 **Iceberg v3 is the default for new tables.** The gateway creates every new
 table as format-version 3, and Lakekeeper warehouses default to v3. Existing v2
@@ -249,10 +251,17 @@ write with an error naming the partition field; it is never truncated.
 the audit properties in the snapshot summary. Tooling that listed them must read
 the snapshot instead.
 
-**A `replace` table takes one writer per component run.** A second
-`OpenWriter` for the same table fails with a user error, because its commit
-would replace the first writer's rows. The built-in components open one writer
+**A `replace` or `replace_partitions` table takes one writer per component
+run.** A second `OpenWriter` for the same table fails with a user error, because
+its commit would replace the first writer's rows. The built-in components open one writer
 per table; `append` tables take any number.
+
+**`replace_partitions` does not empty partitions.** A partition the run writes
+no rows to keeps its data, so rows deleted upstream stay until a `replace`.
+
+**`replace_partitions` refuses a table with files under an older partition
+spec.** Only another engine can change a table's spec. The commit fails with
+`table has files under an older partition spec`; run a `replace` first.
 
 **Replacing a v3 table with delete files needs `commit.retry.num-retries` 0.**
 The gateway sets it on the tables it creates. On a table created by another
@@ -370,15 +379,17 @@ longer returned.
 
 **Incremental processing is limited to time windows.** An input is read in full
 (`read.mode: all`) or by a window over a time column (`read.mode: window`). The
-write modes are `replace` and `append`, and there are no checkpoints ("only rows
-added since the last run"), no clustering and no stored component state. These
+write modes are `replace`, `append` and `replace_partitions`, and there are no
+checkpoints ("only rows added since the last run"), no clustering and no stored
+component state. These
 are planned: see the
 [design](superpowers/specs/2026-12-27-incremental-io-design.md).
 
 **`window` with `append` writes the whole window again on every run.** A 7-day
 window that runs daily appends each row about seven times. With `replace` the
-output holds only the current window. A mode that replaces just the partitions a
-run writes (`replace_partitions`) comes next.
+output holds only the current window. `replace_partitions` replaces just the
+partitions a run writes, but the component must write them whole
+([pipeline-api.md](pipeline-api.md#inputs-and-outputs)).
 
 **A window never returns rows whose column is null,** and it only filters on
 top-level `date`, `timestamp` and `timestamptz` columns.

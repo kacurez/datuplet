@@ -601,7 +601,7 @@ func (x *OutputConfig) GetTables() []*TableOutputConfig {
 type BucketOutputConfig struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Name          string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`                            // Bucket name
-	WriteMode     string                 `protobuf:"bytes,2,opt,name=write_mode,json=writeMode,proto3" json:"write_mode,omitempty"` // append or replace
+	WriteMode     string                 `protobuf:"bytes,2,opt,name=write_mode,json=writeMode,proto3" json:"write_mode,omitempty"` // append, replace or replace_partitions
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -655,7 +655,7 @@ type TableOutputConfig struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Name          string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`                            // Iceberg target table name
 	Bucket        string                 `protobuf:"bytes,2,opt,name=bucket,proto3" json:"bucket,omitempty"`                        // Bucket name
-	WriteMode     string                 `protobuf:"bytes,3,opt,name=write_mode,json=writeMode,proto3" json:"write_mode,omitempty"` // append or replace
+	WriteMode     string                 `protobuf:"bytes,3,opt,name=write_mode,json=writeMode,proto3" json:"write_mode,omitempty"` // append, replace or replace_partitions
 	Alias         string                 `protobuf:"bytes,4,opt,name=alias,proto3" json:"alias,omitempty"`                          // Name the component uses for the table (defaults to name when empty)
 	Columns       []*ColumnConfig        `protobuf:"bytes,5,rep,name=columns,proto3" json:"columns,omitempty"`                      // Optional explicit column mapping; empty = producer infers
 	unknownFields protoimpl.UnknownFields

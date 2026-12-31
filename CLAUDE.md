@@ -221,14 +221,16 @@ These are conventions a new contributor wouldn't infer from the code:
   removed with the Go data plane. `CloseWriter` closes the goplane writer
   and dispatches the writer's parquet paths to the commit pool
   (`pkg/datagateway/commit_pool.go`), which calls
-  `icebergjob.CommitTableFiles` — `txn.AddFiles` (document mode `append`) or
-  `txn.ReplaceDataFiles` (`replace`, the default), 409-conflict retry, idempotency key
-  in the snapshot summary. Partitioned tables (spec from
-  `partitionBy` on create; an existing table's spec wins) get one
-  file per partition tuple and commit with explicit tuples via
-  `txn.AddDataFiles` / `txn.ReplaceDataFilesWithDataFiles`. The session Commit RPC is the barrier that
-  drains the pool and reconciles per-writer results. Zero paths =
-  success-zero.
+  `icebergjob.CommitTableFiles`: 409-conflict retry, idempotency key in the
+  snapshot summary. `append` uses `txn.AddFiles`; `replace` (the default)
+  `txn.ReplaceDataFiles`, or `txn.ReplaceFiles` when the table has delete
+  files; `replace_partitions` `txn.ReplaceFiles` on the partitions of the new
+  files. Partitioned tables (spec from `partitionBy` on create; an existing
+  table's spec wins) get one file per partition tuple and commit with explicit
+  tuples via `txn.AddDataFiles` / `txn.ReplaceFiles`. The session Commit RPC is
+  the barrier that drains the pool and reconciles per-writer results. Zero rows:
+  `replace` empties the table (dispatched by Commit, not CloseWriter), the other
+  modes commit nothing.
 - **Per-run JWT**: pipeline-api mints **one RS256 JWT per run** via
   `tokens.MintRunToken`. Audience is `datuplet-catalog` (lakekeeper). The
   K8s run-token Secret carries a single `token` key.

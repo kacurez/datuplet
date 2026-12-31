@@ -459,7 +459,7 @@ func snapshotIDOf(tbl *icebergtable.Table) int64 {
 
 // noReplay rebinds tbl to a catalog that turns iceberg-go's internal
 // refresh-and-replay after a 409 into the 409 itself, whatever the table's
-// commit.retry.num-retries: every retry must go through the history check.
+// commit.retry.num-retries: every retry must check the table's files again.
 func noReplay(tbl *icebergtable.Table, cat catalog.Catalog) *icebergtable.Table {
 	return icebergtable.New(tbl.Identifier(), tbl.Metadata(), tbl.MetadataLocation(), tbl.FS, &noReplayCatalog{Catalog: cat})
 }
@@ -471,7 +471,7 @@ type noReplayCatalog struct {
 
 func (c *noReplayCatalog) LoadTable(ctx context.Context, ident icebergtable.Identifier) (*icebergtable.Table, error) {
 	if c.conflicted {
-		return nil, fmt.Errorf("%w: replay disabled for compaction", rest.ErrCommitFailed)
+		return nil, fmt.Errorf("%w: the commit must be planned again", rest.ErrCommitFailed)
 	}
 	return c.Catalog.LoadTable(ctx, ident)
 }

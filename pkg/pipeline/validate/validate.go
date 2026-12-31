@@ -250,6 +250,7 @@ func validateComponent(c *datupletv1.ComponentSpec, stageIdx, compIdx int, avail
 
 	findings = append(findings, ioFindings(c.Name, iospec.ValidateInputs(base+".inputs", c.Inputs))...)
 	findings = append(findings, ioFindings(c.Name, iospec.ValidateOutputs(base+".outputs", c.Outputs))...)
+	findings = append(findings, ioFindings(c.Name, iospec.ValidateComponent(base, c.Inputs, c.Outputs))...)
 	if stageIdx > 0 {
 		findings = append(findings, checkInputsAvailable(c, base+".inputs", availableBuckets)...)
 	}

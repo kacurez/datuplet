@@ -8,7 +8,7 @@
 
 export const TABLE_PATTERN = /^[a-z_][a-z0-9_]{0,127}$/;
 export const BUCKET_PATTERN = /^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/;
-export const WRITE_MODES = ['replace', 'append'];
+export const WRITE_MODES = { table: ['replace', 'append', 'replace_partitions'], bucket: ['replace', 'append'] };
 export const TRANSFORMS = ['identity', 'year', 'month', 'day', 'hour', 'void'];
 export const COLUMN_TYPES = ['int', 'long', 'float', 'double', 'boolean', 'string', 'variant', 'date', 'timestamp', 'timestamptz'];
 export const PARAM_TRANSFORM_PATTERN = /^(bucket|truncate)\[([1-9]\d*)\]$/;

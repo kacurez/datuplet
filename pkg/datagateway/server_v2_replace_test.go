@@ -118,6 +118,86 @@ func TestSecondWriterOfReplaceTableRejected(t *testing.T) {
 	openClose(t, s, "log")
 }
 
+func replacePartitionsOutput(fields ...iospec.PartitionField) []iospec.Output {
+	return []iospec.Output{{Table: "raw.orders", Write: &iospec.Write{Mode: "replace_partitions"}, PartitionBy: fields}}
+}
+
+// A replace_partitions writer needs a partitioned table: at OpenWriter when
+// the table exists or the entry declares no partitions, on the first chunk
+// when the table appeared in between.
+func TestReplacePartitionsNeedsPartitionedTable(t *testing.T) {
+	ctx := context.Background()
+	byName := iospec.PartitionField{Column: "name"}
+	create := func(t *testing.T, cat catalog.Catalog) {
+		t.Helper()
+		if err := cat.CreateNamespace(ctx, icebergtable.Identifier{"raw"}, nil); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := cat.CreateTable(ctx, icebergtable.Identifier{"raw", "orders"}, iceberg.NewSchema(0,
+			iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64},
+			iceberg.NestedField{ID: 2, Name: "name", Type: iceberg.PrimitiveTypes.String})); err != nil {
+			t.Fatal(err)
+		}
+	}
+	open := func(s *ServerV2) (*pb.OpenWriterResponse, error) {
+		return s.OpenWriter(ctx, &pb.OpenWriterRequest{Table: "orders", InputFormat: pb.DataFormat_FORMAT_CSV})
+	}
+	rejected := func(t *testing.T, err error) {
+		t.Helper()
+		if status.Code(err) != codes.InvalidArgument || !strings.Contains(err.Error(), "raw.orders is not partitioned") {
+			t.Fatalf("err = %v, want InvalidArgument naming the unpartitioned table", err)
+		}
+	}
+
+	t.Run("existing table", func(t *testing.T) {
+		s, _, cat := partitionedServer(t)
+		s.config.Outputs = replacePartitionsOutput(byName)
+		create(t, cat)
+		_, err := open(s)
+		rejected(t, err)
+	})
+	t.Run("missing table, only void fields", func(t *testing.T) {
+		s, _, _ := partitionedServer(t)
+		s.config.Outputs = replacePartitionsOutput(iospec.PartitionField{Column: "name", Transform: "void"})
+		_, err := open(s)
+		rejected(t, err)
+	})
+	t.Run("table created after OpenWriter", func(t *testing.T) {
+		s, p, cat := partitionedServer(t)
+		s.config.Outputs = replacePartitionsOutput(byName)
+		w, err := open(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		create(t, cat)
+		for range 2 {
+			_, err = s.WriteChunk(ctx, &pb.WriteChunkRequest{WriterId: w.WriterId, Data: []byte("id,name\n1,a\n")})
+			rejected(t, err)
+		}
+		if len(p.writers) != 0 {
+			t.Fatalf("%d plane writers opened", len(p.writers))
+		}
+	})
+}
+
+// One writer per table, as for replace; without rows nothing is committed.
+func TestReplacePartitionsWriters(t *testing.T) {
+	s, _ := newWriteTestServer(t, &Config{Outputs: replacePartitionsOutput(iospec.PartitionField{Column: "name"})})
+	commits := recordCommits(s)
+	openClose(t, s, "orders")
+	_, err := s.OpenWriter(context.Background(), &pb.OpenWriterRequest{Table: "orders", InputFormat: pb.DataFormat_FORMAT_CSV})
+	if status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), "write.mode replace_partitions takes one writer") {
+		t.Fatalf("second writer: %v, want FailedPrecondition", err)
+	}
+	resp, err := s.Commit(context.Background(), &pb.CommitRequest{})
+	if err != nil || !resp.Success || resp.Buckets[0].Tables[0].Status != pb.TableCommitResult_STATUS_SKIPPED {
+		t.Fatalf("Commit = %+v, %v; want success, SKIPPED", resp, err)
+	}
+	if got := commits(); len(got) != 0 {
+		t.Fatalf("commits without rows: %q", got)
+	}
+}
+
 // Empty commits have no paths to tell two components of a run apart.
 func TestEmptyCommitKeyPerComponent(t *testing.T) {
 	keys := map[string]bool{}

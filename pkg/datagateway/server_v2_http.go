@@ -281,6 +281,9 @@ func (s *ServerV2) ensureTableWriter(ctx context.Context, ws *writerState, infer
 		if lkErr != nil {
 			return nil, nil, nil, fmt.Errorf("lakekeeper deferred create %s.%s: %w", ws.bucket, ws.table, lkErr)
 		}
+		if err := checkReplacePartitions(ws.output, ws.bucket, ws.table, target); err != nil {
+			return nil, nil, nil, err
+		}
 		adoptTarget(ws, target)
 		if err := checkDeclaredTarget(ws.output.Columns, ws.tableSchema); err != nil {
 			return nil, nil, nil, err

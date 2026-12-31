@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -509,6 +510,8 @@ func TestCloseWriterDispatchesWrittenFiles(t *testing.T) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
+	// The pool runs jobs in any order.
+	slices.SortFunc(dispatched, func(a, b []string) int { return len(b) - len(a) })
 	if len(dispatched) != 2 || len(dispatched[0]) != 1 || dispatched[0][0] != wantPath || len(dispatched[1]) != 0 {
 		t.Errorf("dispatched = %v, want [[%s] []]", dispatched, wantPath)
 	}

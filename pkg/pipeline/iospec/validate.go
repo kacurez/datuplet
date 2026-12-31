@@ -49,7 +49,7 @@ var (
 	writeModes = []mode{
 		{WriteModeAppend, true},
 		{WriteModeReplace, true},
-		{"replace_partitions", false},
+		{WriteModeReplacePartitions, true},
 		{"upsert", false},
 	}
 )
@@ -126,10 +126,58 @@ func ValidateOutputs(path string, outputs []Output) []Finding {
 		if out.IsBucket() && len(out.Columns) > 0 {
 			findings = append(findings, errorf(p+".columns", "columns belongs to table entries, not to bucket entries"))
 		}
+		if out.WriteMode() == WriteModeReplacePartitions {
+			if out.IsBucket() {
+				findings = append(findings, errorf(p+".write.mode", "write.mode replace_partitions belongs to table entries: it needs partitionBy"))
+			} else if !out.DeclaresPartitions() {
+				findings = append(findings, errorf(p+".partitionBy", "write.mode replace_partitions needs partitionBy with at least one field that is not void"))
+			}
+		}
 		findings = append(findings, validatePartitionBy(p+".partitionBy", out.PartitionBy, out.Columns)...)
 		findings = append(findings, validateColumns(p+".columns", out.Columns)...)
 	}
 	return append(findings, validateUnique(refs, true)...)
+}
+
+// ValidateComponent checks a component's input entries against its output
+// entries. path is the path of the component.
+//
+// replace_partitions replaces whole partitions, so the window that feeds it
+// must cover every partition it touches: the start of the window is rounded to
+// a day or an hour, and a partition coarser than that can begin before it.
+func ValidateComponent(path string, inputs []Input, outputs []Output) []Finding {
+	unit := "" // the finest one: h if any window is in hours
+	for i := range inputs {
+		in := &inputs[i]
+		if in.ReadMode() != ReadModeWindow {
+			continue
+		}
+		if m := lastRegex.FindStringSubmatch(in.Read.Last); m != nil && unit != "h" {
+			unit = m[2]
+		}
+	}
+	if unit == "" {
+		return nil
+	}
+	windowIn := map[string]string{"d": "days", "h": "hours"}[unit]
+	tooCoarse := map[string]string{"year": "yearly", "month": "monthly"}
+	if unit == "h" {
+		tooCoarse["day"] = "daily"
+	}
+	var findings []Finding
+	for i := range outputs {
+		out := &outputs[i]
+		if out.WriteMode() != WriteModeReplacePartitions {
+			continue
+		}
+		for j, f := range out.PartitionBy {
+			if partitions, bad := tooCoarse[f.EffectiveTransform()]; bad {
+				findings = append(findings, errorf(fmt.Sprintf("%s.outputs[%d].partitionBy[%d].transform", path, i, j),
+					"a window in %s cannot safely replace %s partitions: the first one can begin before the window, and its older rows would be lost", windowIn, partitions))
+			}
+		}
+	}
+	return findings
 }
 
 // ref is what an input and an output entry have in common.

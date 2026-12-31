@@ -104,6 +104,23 @@ func adoptTarget(ws *writerState, target *dglakekeeper.WriterTarget) {
 	}
 }
 
+// checkReplacePartitions fails a write.mode replace_partitions output on an
+// unpartitioned table. target is nil while the table does not exist and waits
+// for the first chunk's schema: it will get the declared partitionBy.
+func checkReplacePartitions(out *iospec.Output, bucket, table string, target *dglakekeeper.WriterTarget) error {
+	if out.WriteMode() != iospec.WriteModeReplacePartitions {
+		return nil
+	}
+	partitioned := out.DeclaresPartitions()
+	if target != nil {
+		partitioned = !target.Spec.IsUnpartitioned()
+	}
+	if partitioned {
+		return nil
+	}
+	return fmt.Errorf("%w: table %s.%s is not partitioned, and write.mode replace_partitions needs a partitioned table; use write.mode replace, or write to a new table with partitionBy", ErrInvalidPartition, bucket, table)
+}
+
 // resolveStatus maps a name resolution failure to its gRPC status.
 func resolveStatus(err error) error {
 	if errors.Is(err, iospec.ErrNotDeclared) {
@@ -187,6 +204,10 @@ func (s *ServerV2) openWriter(ctx context.Context, req *pb.OpenWriterRequest) (*
 		return nil, fmt.Errorf("no storage backend configured (need lakekeeper resolver or local data dir)")
 	}
 
+	if err := checkReplacePartitions(out, bucket, table, target); err != nil {
+		return nil, err
+	}
+
 	var tableSchema *iceberg.Schema
 	if target != nil {
 		tableSchema = target.Schema
@@ -221,13 +242,13 @@ func (s *ServerV2) openWriter(ctx context.Context, req *pb.OpenWriterRequest) (*
 
 	// Generate writer ID and store state
 	s.mu.Lock()
-	if commitMode(out) == icebergjob.WriteModeFullLoad {
+	if commitMode(out) != icebergjob.WriteModeAppend {
 		// Each writer commits on its own, so a second one would replace the
 		// first one's files.
 		key := bucket + "." + table
 		if s.replaced[key] {
 			s.mu.Unlock()
-			return nil, status.Errorf(codes.FailedPrecondition, "table %s already has a writer in this component: a table with write.mode replace takes one writer; write all rows through it, or use write.mode append", key)
+			return nil, status.Errorf(codes.FailedPrecondition, "table %s already has a writer in this component: a table with write.mode %s takes one writer; write all rows through it, or use write.mode append", key, out.WriteMode())
 		}
 		s.replaced[key] = true
 	}
@@ -460,8 +481,11 @@ func writableArrowType(dt arrow.DataType) bool {
 
 // commitMode returns the commit mode of an output entry.
 func commitMode(out *iospec.Output) icebergjob.WriteMode {
-	if out.WriteMode() == iospec.WriteModeAppend {
+	switch out.WriteMode() {
+	case iospec.WriteModeAppend:
 		return icebergjob.WriteModeAppend
+	case iospec.WriteModeReplacePartitions:
+		return icebergjob.WriteModeReplacePartitions
 	}
 	return icebergjob.WriteModeFullLoad
 }

@@ -103,7 +103,7 @@ stages:
 | `alias` | inputs, outputs | table | Name the component sees. Default: the table name. |
 | `read.mode` | inputs | table | `all` (the default) reads the whole table; `window` reads the rows of a time window. |
 | `read.column`, `read.last` | inputs | table | The window, see below. Required with `window`, not allowed with `all`. |
-| `write.mode` | outputs | both | `replace` (the default) or `append`. |
+| `write.mode` | outputs | both | `replace` (the default), `append`, or `replace_partitions` (table entries only). |
 | `partitionBy` | outputs | table | Partition spec, see [Output partitioning](#output-partitioning-partitionby). |
 | `columns` | outputs | table | Column mapping, see [Output column mapping](#output-column-mapping-columns). |
 
@@ -111,6 +111,39 @@ stages:
 `append` adds to it. **Appending is an explicit choice:** an entry without
 `write.mode` replaces. A `replace` with no rows empties the table. A declared
 table the component did not write is untouched.
+
+`replace_partitions` replaces, in a partitioned table, every partition this run
+writes at least one row to. Other partitions keep their data. It replaces
+**whole partitions, so the component must write every row of each partition it
+touches**; rows it leaves out are lost, and Datuplet cannot check that. With a
+`window` input this holds when the window column is the column the output is
+partitioned on, the partitions are days (or hours), and the SQL drops no row it
+should keep:
+
+```yaml
+inputs:
+  - table: staging.orders
+    read: {mode: window, column: order_ts, last: 7d}
+outputs:
+  - table: marts.orders
+    write: {mode: replace_partitions}
+    partitionBy:
+      - {column: order_ts, transform: day}
+```
+
+Each run recomputes the last seven days and today, and replaces those days; a
+rerun over the same input gives the same table. A window on another column is
+wrong: with `updated_at` as the window column, every day with one updated order
+would lose its orders that were not updated.
+
+- The entry needs `partitionBy` with at least one field that is not `void`. An
+  existing table must be partitioned, or the write fails.
+- With a window in days, `month` and `year` partitions are rejected; with a
+  window in hours, `day` partitions too. Such a partition can begin before the
+  window.
+- A partition the run writes no rows to is not emptied, and a run without rows
+  changes nothing.
+- As with `replace`, a table takes one writer per component run.
 
 **Read modes.** `window` reads only the rows whose `column` is at or after a
 cutoff:
@@ -130,7 +163,8 @@ inputs:
   column fails the read. A `date` is compared with the UTC day of the cutoff.
 - Rows with a null in `column` are not read. There is no upper bound, so rows
   dated after the trigger time are.
-- With `write.mode: append` each run appends its whole window again.
+- With `write.mode: append` each run appends its whole window again. Use
+  `replace_partitions` to replace the days it covers.
 
 **Names.** Table names and aliases match `^[a-z_][a-z0-9_]{0,127}$`. Bucket
 names are 3-63 lowercase letters, digits or hyphens, starting and ending with a

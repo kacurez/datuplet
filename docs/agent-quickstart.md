@@ -363,8 +363,8 @@ Behaviour that differs from a real run:
   stage* of the same doc reads the scratch copy, even if a real table of that
   name already exists. Inputs from buckets no stage produces read the real
   tables, uncapped.
-- **`append` vs `replace` is not observable.** Each preview starts from
-  empty scratch tables, so both write modes produce the same result.
+- **The write mode is not observable.** Each preview starts from empty scratch
+  tables, so every write mode produces the same result.
 - **Undeclared tables fail.** The gateway rejects a component that reads a
   table its `inputs` do not cover or writes one its `outputs` do not cover
   (this is true for real runs too).

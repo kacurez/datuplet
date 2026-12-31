@@ -533,11 +533,16 @@ func TestIOFindingPaths(t *testing.T) {
         component: y
         inputs: [{table: raw.other}, {bucket: raw}, {bucket: nope}, {table: nodot}]
         outputs: [{bucket: out}, {table: out.T}]
+      - name: c3
+        component: y
+        inputs: [{table: raw.t, read: {mode: window, column: ts, last: 7d}}]
+        outputs: [{table: out.m, write: {mode: replace_partitions}, partitionBy: [{column: ts, transform: month}]}]
 `), "p", nil, nil)
 	want := []Finding{
 		{"stages[1].components[0].inputs[3].table", `component c2: table "nodot" must be <bucket>.<table>`, "error"},
 		{"stages[1].components[0].outputs[1].table", `component c2: table name "T" is invalid: must match ^[a-z_][a-z0-9_]{0,127}$`, "error"},
 		{"stages[1].components[0].inputs[2]", `component c2: input bucket "nope" not available from previous stages`, "error"},
+		{"stages[1].components[1].outputs[0].partitionBy[0].transform", `component c3: a window in days cannot safely replace monthly partitions: the first one can begin before the window, and its older rows would be lost`, "error"},
 	}
 	if !reflect.DeepEqual(fs, want) {
 		t.Fatalf("findings = %+v, want %+v", fs, want)

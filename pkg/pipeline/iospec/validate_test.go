@@ -121,12 +121,19 @@ func TestValidateOutputs(t *testing.T) {
 			}},
 
 		{"replace", []Output{{Table: "raw.a", Write: write("replace")}}, nil},
-		{"replace_partitions", []Output{{Table: "raw.a", Write: write("replace_partitions")}},
-			[]want{{"[0].write.mode", `write.mode "replace_partitions" is not available yet`}}},
+		{"replace_partitions",
+			[]Output{{Table: "raw.a", Write: write("replace_partitions"), PartitionBy: []PartitionField{{Column: "v", Transform: "void"}, {Column: "c"}}}}, nil},
+		{"replace_partitions without partitionBy", []Output{{Table: "raw.a", Write: write("replace_partitions")}},
+			[]want{{"[0].partitionBy", "needs partitionBy with at least one field that is not void"}}},
+		{"replace_partitions with void fields only",
+			[]Output{{Table: "raw.a", Write: write("replace_partitions"), PartitionBy: []PartitionField{{Column: "c", Transform: "void"}}}},
+			[]want{{"[0].partitionBy", "needs partitionBy with at least one field that is not void"}}},
+		{"replace_partitions on a bucket", []Output{{Bucket: "raw", Write: write("replace_partitions")}},
+			[]want{{"[0].write.mode", "replace_partitions belongs to table entries"}}},
 		{"upsert", []Output{{Table: "raw.a", Write: write("upsert")}},
 			[]want{{"[0].write.mode", `write.mode "upsert" is not available yet`}}},
 		{"old mode name", []Output{{Bucket: "raw", Write: write("FULL_LOAD")}},
-			[]want{{"[0].write.mode", `invalid write.mode "FULL_LOAD" (supported: append, replace)`}}},
+			[]want{{"[0].write.mode", `invalid write.mode "FULL_LOAD" (supported: append, replace, replace_partitions)`}}},
 
 		{"same table twice", []Output{{Table: "raw.a", Alias: "x"}, {Table: "raw.a", Alias: "y"}},
 			[]want{{"[1].table", `table "raw.a" is already listed at io[0]`}}},
@@ -155,6 +162,47 @@ func TestValidateOutputs(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			checkFindings(t, ValidateOutputs("io", tc.out), tc.wants)
+		})
+	}
+}
+
+func TestValidateComponent(t *testing.T) {
+	all := Input{Table: "raw.b"}
+	window := func(last string) Input {
+		return Input{Table: "raw.a", Read: &Read{Mode: ReadModeWindow, Column: "ts", Last: last}}
+	}
+	output := func(mode string, transforms ...string) Output {
+		out := Output{Table: "mart.a", Write: &Write{Mode: mode}}
+		for _, tr := range transforms {
+			out.PartitionBy = append(out.PartitionBy, PartitionField{Column: "ts", Transform: tr})
+		}
+		return out
+	}
+	for _, tc := range []struct {
+		name  string
+		in    []Input
+		out   Output
+		wants []want
+	}{
+		{"days into day", []Input{window("7d")}, output("replace_partitions", "day"), nil},
+		{"days into hour", []Input{window("7d")}, output("replace_partitions", "hour"), nil},
+		{"days into month", []Input{all, window("7d")}, output("replace_partitions", "bucket[4]", "month"),
+			[]want{{".outputs[1].partitionBy[1].transform", "a window in days cannot safely replace monthly partitions"}}},
+		{"days into year", []Input{window("400d")}, output("replace_partitions", "year"),
+			[]want{{".outputs[1].partitionBy[0].transform", "a window in days cannot safely replace yearly partitions"}}},
+		{"hours into hour", []Input{window("36h")}, output("replace_partitions", "hour"), nil},
+		{"hours into day", []Input{window("36h")}, output("replace_partitions", "day"),
+			[]want{{".outputs[1].partitionBy[0].transform", "a window in hours cannot safely replace daily partitions"}}},
+		{"hours and days into day", []Input{window("36h"), window("7d")}, output("replace_partitions", "day"),
+			[]want{{".outputs[1].partitionBy[0].transform", "a window in hours"}}},
+		{"hours into month", []Input{window("36h")}, output("replace_partitions", "month"),
+			[]want{{".outputs[1].partitionBy[0].transform", "a window in hours cannot safely replace monthly partitions"}}},
+		{"no window", []Input{all}, output("replace_partitions", "month"), nil},
+		{"replace", []Input{window("7d")}, output("replace", "month"), nil},
+		{"invalid last", []Input{window("7w")}, output("replace_partitions", "month"), nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checkFindings(t, ValidateComponent("io", tc.in, []Output{{Bucket: "raw"}, tc.out}), tc.wants)
 		})
 	}
 }

@@ -42,8 +42,8 @@ import (
 
 // WriteMode specifies how data should be written to the table.
 //
-// Both APPEND and FULL_LOAD are implemented end-to-end against
-// lakekeeper; CommitTable / CommitTableFiles own the actual dispatch.
+// Every mode is implemented end-to-end against lakekeeper; CommitTable /
+// CommitTableFiles own the actual dispatch.
 //
 // UPSERT is a future addition and would extend this type plus the
 // files.json schema (delete_paths) without changing the locked signature.
@@ -55,6 +55,9 @@ const (
 	// WriteModeFullLoad replaces the table's content: every data and
 	// delete file of the current snapshot goes.
 	WriteModeFullLoad WriteMode = "FULL_LOAD"
+	// WriteModeReplacePartitions replaces the content of every partition the
+	// new files are in; other partitions keep theirs.
+	WriteModeReplacePartitions WriteMode = "REPLACE_PARTITIONS"
 )
 
 // ErrManifestEmpty signals that the manifest exists but its DataPaths
@@ -208,6 +211,11 @@ var assignFirstRowIDs = func(builders []*iceberg.DataFileBuilder, files []iceber
 // empties the table; if it is empty already there is no snapshot, and so no
 // stored commit key.
 //
+// REPLACE_PARTITIONS needs part. Every attempt selects the files to remove
+// from the fresh snapshot (filesOfPartitions), so files that a concurrent
+// commit added to a replaced partition go too. Without dataPaths nothing is
+// replaced.
+//
 // idempotencyKey, when non-empty, is (a) checked against existing
 // snapshot summaries (key "datuplet.commit-key") on every attempt — a
 // match short-circuits to success-zero (protects against
@@ -229,6 +237,10 @@ func CommitTableFiles(
 	}
 	switch mode {
 	case WriteModeAppend, WriteModeFullLoad:
+	case WriteModeReplacePartitions:
+		if part == nil {
+			return nil, fmt.Errorf("CommitTableFiles: %s needs the files' partitions; table %v was written as unpartitioned", mode, ident)
+		}
 	default:
 		return nil, fmt.Errorf("CommitTableFiles: unsupported write mode %q", mode)
 	}
@@ -301,6 +313,16 @@ func CommitTableFiles(
 				assignFirstRowIDs(builders, dataFiles, fresh.Metadata().NextRowID())
 			}
 		}
+		if mode == WriteModeReplacePartitions {
+			data, deletes, err := currentSnapshotFiles(ctx, fresh)
+			if err != nil {
+				return fmt.Errorf("list current snapshot files: %w", err)
+			}
+			if oldData, oldDeletes, err = filesOfPartitions(fresh.Spec(), part.Tuples, data, deletes); err != nil {
+				return err
+			}
+			fresh = noReplay(fresh, cat)
+		}
 		txn := fresh.NewTransaction()
 		switch mode {
 		case WriteModeAppend:
@@ -309,6 +331,10 @@ func CommitTableFiles(
 					return err
 				}
 			} else if err := txnAddFiles(ctx, txn, dataPaths, props); err != nil {
+				return err
+			}
+		case WriteModeReplacePartitions:
+			if err := txn.ReplaceFiles(ctx, oldData, dataFiles, oldDeletes, props); err != nil {
 				return err
 			}
 		case WriteModeFullLoad:
@@ -650,7 +676,7 @@ func partitionLogicalTypes(spec iceberg.PartitionSpec, sc *iceberg.Schema) map[i
 
 // currentSnapshotFiles returns the live data files and the live delete files
 // (position, equality, deletion vectors) of the table's current snapshot:
-// what FULL_LOAD replaces.
+// what FULL_LOAD replaces, and REPLACE_PARTITIONS selects from.
 //
 // Returns none when the table has no current snapshot (initial FULL_LOAD
 // into a fresh table) — iceberg-go's ReplaceDataFiles / ReplaceFiles handle
