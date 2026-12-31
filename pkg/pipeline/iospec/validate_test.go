@@ -1,0 +1,219 @@
+package iospec
+
+import (
+	"math"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/apache/iceberg-go"
+)
+
+// want is an expected finding: its path under "io" and a part of its message.
+type want struct{ path, msg string }
+
+func checkFindings(t *testing.T, got []Finding, wants []want) {
+	t.Helper()
+	if len(got) != len(wants) {
+		t.Fatalf("findings = %+v, want %+v", got, wants)
+	}
+	for i, w := range wants {
+		if got[i].Path != "io"+w.path || !strings.Contains(got[i].Message, w.msg) || got[i].Severity != "error" {
+			t.Errorf("finding %d = %+v, want %+v", i, got[i], w)
+		}
+	}
+}
+
+func TestValidateInputs(t *testing.T) {
+	read := func(mode string) *Read { return &Read{Mode: mode} }
+	for _, tc := range []struct {
+		name  string
+		in    []Input
+		wants []want
+	}{
+		{"none", nil, nil},
+		{"valid", wantInputs, nil},
+		{"neither table nor bucket", []Input{{Alias: "a"}}, []want{{"[0]", "one of table or bucket is required"}}},
+		{"both table and bucket", []Input{{Table: "raw.a", Bucket: "raw"}}, []want{{"[0]", "mutually exclusive"}}},
+		{"no dot", []Input{{Table: "orders"}}, []want{{"[0].table", "must be <bucket>.<table>"}}},
+		{"two dots", []Input{{Table: "raw.a.b"}}, []want{{"[0].table", `table name "a.b" is invalid`}}},
+		{"empty bucket part", []Input{{Table: ".a"}}, []want{{"[0].table", "bucket name is required"}}},
+		{"empty table part", []Input{{Table: "raw."}}, []want{{"[0].table", "table name is required"}}},
+		{"bad bucket part", []Input{{Table: "Raw.a"}}, []want{{"[0].table", `bucket name "Raw" is invalid`}}},
+		{"short bucket", []Input{{Bucket: "ab"}}, []want{{"[0].bucket", `bucket name "ab" is invalid`}}},
+		{"dotted bucket", []Input{{Bucket: "raw.a"}}, []want{{"[0].bucket", "cannot contain dots"}}},
+		{"uppercase table", []Input{{Table: "raw.Orders"}}, []want{{"[0].table", `table name "Orders" is invalid`}}},
+		{"table starting with a digit", []Input{{Table: "raw.1a"}}, []want{{"[0].table", "is invalid"}}},
+		{"table with underscore and digit", []Input{{Table: "raw._a1"}}, nil},
+		{"bad alias", []Input{{Table: "raw.a", Alias: "A-b"}}, []want{{"[0].alias", `alias "A-b" is invalid`}}},
+
+		{"alias on bucket", []Input{{Bucket: "raw", Alias: "a"}}, []want{{"[0].alias", "belongs to table entries"}}},
+		{"default read on bucket", []Input{{Bucket: "raw", Read: read("all")}}, nil},
+		{"other read on bucket", []Input{{Bucket: "raw", Read: read("window")}}, []want{
+			{"[0].read.mode", "not available yet"},
+			{"[0].read", "belongs to table entries"},
+		}},
+
+		{"window", []Input{{Table: "raw.a", Read: read("window")}}, []want{{"[0].read.mode", `read.mode "window" is not available yet`}}},
+		{"new", []Input{{Table: "raw.a", Read: read("new")}}, []want{{"[0].read.mode", `read.mode "new" is not available yet`}}},
+		{"unknown mode", []Input{{Table: "raw.a", Read: read("ALL")}}, []want{{"[0].read.mode", `invalid read.mode "ALL" (supported: all)`}}},
+
+		{"duplicate alias", []Input{{Table: "raw.a", Alias: "x"}, {Table: "raw.b", Alias: "x"}},
+			[]want{{"[1].alias", `name "x" is already used at io[0]`}}},
+		{"same table twice", []Input{{Table: "raw.a"}, {Table: "raw.a"}},
+			[]want{{"[1].table", `name "a" is already used at io[0]`}}},
+		{"same table name in two buckets", []Input{{Table: "raw.a"}, {Table: "staging.a"}},
+			[]want{{"[1].table", `name "a" is already used at io[0]; set an alias`}}},
+		{"same table name told apart by alias", []Input{{Table: "raw.a"}, {Table: "staging.a", Alias: "staged"}}, nil},
+		{"same table under two names", []Input{{Table: "raw.a", Alias: "a"}, {Table: "raw.a", Alias: "prev"}}, nil},
+		{"same table, alias repeats its name", []Input{{Table: "raw.a"}, {Table: "raw.a", Alias: "a"}},
+			[]want{{"[1].alias", `name "a" is already used at io[0]`}}},
+		{"alias is a later table's name", []Input{{Table: "raw.a", Alias: "b"}, {Table: "raw.b"}},
+			[]want{{"[0].alias", `alias "b" is the name of table "raw.b" at io[1]`}}},
+		{"alias is an aliased table's name", []Input{{Table: "raw.b", Alias: "x"}, {Table: "raw.a", Alias: "b"}},
+			[]want{{"[1].alias", `alias "b" is the name of table "raw.b" at io[0]`}}},
+		{"alias is its own table's name", []Input{{Table: "raw.a", Alias: "a"}, {Table: "raw.b"}}, nil},
+		{"same bucket twice", []Input{{Bucket: "raw"}, {Bucket: "raw"}},
+			[]want{{"[1].bucket", `bucket "raw" is already listed at io[0]`}}},
+		{"table inside a listed bucket", []Input{{Bucket: "raw"}, {Table: "raw.a"}}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checkFindings(t, ValidateInputs("io", tc.in), tc.wants)
+		})
+	}
+}
+
+func TestValidateOutputs(t *testing.T) {
+	write := func(mode string) *Write { return &Write{Mode: mode} }
+	for _, tc := range []struct {
+		name  string
+		out   []Output
+		wants []want
+	}{
+		{"none", nil, nil},
+		{"valid", wantOutputs, nil},
+		{"neither table nor bucket", []Output{{}}, []want{{"[0]", "one of table or bucket is required"}}},
+		{"both table and bucket", []Output{{Table: "raw.a", Bucket: "raw"}}, []want{{"[0]", "mutually exclusive"}}},
+		{"bad table", []Output{{Table: "raw.A"}}, []want{{"[0].table", "is invalid"}}},
+
+		{"bucket with table-only fields",
+			[]Output{{
+				Bucket: "raw", Alias: "a", Write: write("append"),
+				PartitionBy: []PartitionField{{Column: "c"}},
+				Columns:     []Column{{Name: "c", Type: "int"}},
+			}},
+			[]want{
+				{"[0].alias", "belongs to table entries"},
+				{"[0].partitionBy", "belongs to table entries"},
+				{"[0].columns", "belongs to table entries"},
+			}},
+
+		{"replace", []Output{{Table: "raw.a", Write: write("replace")}}, nil},
+		{"replace_partitions", []Output{{Table: "raw.a", Write: write("replace_partitions")}},
+			[]want{{"[0].write.mode", `write.mode "replace_partitions" is not available yet`}}},
+		{"upsert", []Output{{Table: "raw.a", Write: write("upsert")}},
+			[]want{{"[0].write.mode", `write.mode "upsert" is not available yet`}}},
+		{"old mode name", []Output{{Bucket: "raw", Write: write("FULL_LOAD")}},
+			[]want{{"[0].write.mode", `invalid write.mode "FULL_LOAD" (supported: append, replace)`}}},
+
+		{"same table twice", []Output{{Table: "raw.a", Alias: "x"}, {Table: "raw.a", Alias: "y"}},
+			[]want{{"[1].table", `table "raw.a" is already listed at io[0]`}}},
+		{"same bucket twice", []Output{{Bucket: "raw"}, {Bucket: "raw"}},
+			[]want{{"[1].bucket", `bucket "raw" is already listed at io[0]`}}},
+		{"duplicate alias", []Output{{Table: "raw.a", Alias: "x"}, {Table: "raw.b", Alias: "x"}},
+			[]want{{"[1].alias", `name "x" is already used at io[0]`}}},
+		{"alias is another table's name", []Output{{Table: "raw.a", Alias: "b"}, {Table: "raw.b"}},
+			[]want{{"[0].alias", `alias "b" is the name of table "raw.b" at io[1]`}}},
+		{"same table name in two buckets", []Output{{Table: "raw.a"}, {Table: "staging.a"}}, nil},
+		{"table inside a listed bucket", []Output{{Bucket: "raw"}, {Table: "raw.a"}}, nil},
+
+		{"partition field and column paths",
+			[]Output{{
+				Table:       "raw.a",
+				PartitionBy: []PartitionField{{Transform: "week"}},
+				Columns:     []Column{{Type: "int"}, {Name: "c", Type: "date"}, {Name: "c", Type: "variant"}},
+			}},
+			[]want{
+				{"[0].partitionBy[0].column", "column is required"},
+				{"[0].partitionBy[0].transform", `invalid transform "week"`},
+				{"[0].columns[0].name", "name is required"},
+				{"[0].columns[1].type", `invalid type "date"`},
+				{"[0].columns[2].name", `duplicate column name "c"`},
+			}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checkFindings(t, ValidateOutputs("io", tc.out), tc.wants)
+		})
+	}
+}
+
+func TestValidateColumnTypes(t *testing.T) {
+	for _, typ := range []string{"int", "long", "float", "double", "boolean", "string", "variant"} {
+		checkFindings(t, validateColumns("io", []Column{{Name: "c", Type: typ}}), nil)
+	}
+	checkFindings(t, validateColumns("io", []Column{{Name: "c"}}), []want{{"[0].type", `invalid type ""`}})
+}
+
+func TestValidatePartitionBy(t *testing.T) {
+	pf := func(pairs ...string) []PartitionField {
+		var out []PartitionField
+		for i := 0; i < len(pairs); i += 2 {
+			out = append(out, PartitionField{Column: pairs[i], Transform: pairs[i+1]})
+		}
+		return out
+	}
+	for _, tc := range []struct {
+		name   string
+		fields []PartitionField
+		wants  []want
+	}{
+		{"default transform", pf("c", ""), nil},
+		{"bucket and truncate on one column", pf("c", "bucket[16]", "c", "truncate[4]"), nil},
+		{"identity and day on one column", pf("c", "identity", "c", "day"), nil},
+		{"year on two columns", pf("a", "year", "b", "year"), nil},
+		{"year and day on one column", pf("c", "year", "c", "day"), []want{{"[1].transform", "year(c) and day(c) are redundant"}}},
+		{"exact duplicate", pf("c", "bucket[4]", "c", "bucket[4]"), []want{{"[1]", "duplicate partition field bucket[4](c)"}}},
+		{"duplicate time transform", pf("c", "day", "c", "day"), []want{{"[1]", "duplicate partition field day(c)"}}},
+		{"default repeats identity", pf("c", "", "c", "identity"), []want{{"[1]", "duplicate partition field identity(c)"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checkFindings(t, validatePartitionBy("io", tc.fields), tc.wants)
+		})
+	}
+}
+
+// parseTransform accepts exactly the canonical spellings that iceberg-go,
+// which the Data Gateway uses, knows.
+func TestParseTransformMatchesIceberg(t *testing.T) {
+	names := []string{
+		"identity", "year", "month", "day", "hour", "void",
+		"", "week", "days", "Day", " day", "BUCKET[4]", "bucket", "bucket[", "bucket[]", "bucket[x]", "bucket[4",
+		"bucket4]", "bucket[4]]", "bucket[ 4]", "bucket[+4]", "bucket[-1]", "bucket[04]", "truncate[]", "truncate[01]", "void[1]",
+	}
+	for _, w := range []int64{0, 1, 4, 16, 100, math.MaxInt32, math.MaxInt32 + 1, 9999999999, 10000000000} {
+		names = append(names, "bucket["+strconv.FormatInt(w, 10)+"]", "truncate["+strconv.FormatInt(w, 10)+"]")
+	}
+	valid := 0
+	for _, s := range names {
+		tr, err := iceberg.ParseTransform(s)
+		wantOK := err == nil && tr.String() == s
+		if wantOK {
+			_, unknown := tr.(iceberg.UnknownTransform)
+			wantOK = !unknown
+		}
+		wantTime := false
+		switch tr.(type) {
+		case iceberg.YearTransform, iceberg.MonthTransform, iceberg.DayTransform, iceberg.HourTransform:
+			wantTime = wantOK
+		}
+		if isTime, ok := parseTransform(s); ok != wantOK || isTime != wantTime {
+			t.Errorf("parseTransform(%q) = %v, %v, want %v, %v", s, isTime, ok, wantTime, wantOK)
+		}
+		if wantOK {
+			valid++
+		}
+	}
+	if valid != 16 { // six names, five widths for bucket and truncate
+		t.Errorf("%d valid transforms, want 16", valid)
+	}
+}

@@ -1,0 +1,305 @@
+package iospec
+
+import (
+	"fmt"
+	"regexp"
+	"strconv"
+	"strings"
+)
+
+// Finding is a single validation problem. It has the fields of
+// validate.Finding, so that package can convert it directly; importing it
+// here would be a cycle (validate imports the CRD types and the config
+// package, which use these entries).
+type Finding struct {
+	Path     string `json:"path"`
+	Message  string `json:"message"`
+	Severity string `json:"severity"` // "error" | "warning"
+}
+
+const severityError = "error"
+
+func errorf(path, format string, args ...any) Finding {
+	return Finding{Path: path, Message: fmt.Sprintf(format, args...), Severity: severityError}
+}
+
+var (
+	// bucketNameRegex: lowercase alphanumeric and hyphens, 3-63 characters,
+	// starting and ending with an alphanumeric.
+	bucketNameRegex = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$`)
+
+	// tableNameRegex applies to table names and aliases.
+	tableNameRegex = regexp.MustCompile(`^[a-z_][a-z0-9_]*$`)
+)
+
+// mode is a designed mode. One that is not available is rejected until the
+// change that implements it flips the flag.
+type mode struct {
+	name      string
+	available bool
+}
+
+var (
+	readModes = []mode{
+		{ReadModeAll, true},
+		{"window", false},
+		{"new", false},
+	}
+	writeModes = []mode{
+		{WriteModeAppend, true},
+		{WriteModeReplace, true},
+		{"replace_partitions", false},
+		{"upsert", false},
+	}
+)
+
+const supportedTransforms = "identity, year, month, day, hour, void, bucket[N], truncate[W]"
+
+var validColumnTypes = map[string]bool{
+	"int":     true,
+	"long":    true,
+	"float":   true,
+	"double":  true,
+	"boolean": true,
+	"string":  true,
+	"variant": true,
+}
+
+// ValidateInputs checks a component's input entries. path is the path of the
+// list, e.g. "stages[0].components[1].inputs"; findings are reported under it.
+func ValidateInputs(path string, inputs []Input) []Finding {
+	var findings []Finding
+	refs := make([]ref, len(inputs))
+	for i := range inputs {
+		in := &inputs[i]
+		p := fmt.Sprintf("%s[%d]", path, i)
+		refs[i] = ref{path: p, table: in.Table, bucket: in.Bucket, alias: in.Alias}
+		findings = append(findings, validateRef(refs[i])...)
+		findings = append(findings, validateMode(p, "read.mode", in.ReadMode(), readModes)...)
+		if in.IsBucket() && in.ReadMode() != DefaultReadMode {
+			findings = append(findings, errorf(p+".read", "read belongs to table entries, not to bucket entries"))
+		}
+	}
+	return append(findings, validateUnique(refs, false)...)
+}
+
+// ValidateOutputs checks a component's output entries. path is the path of
+// the list, as in ValidateInputs.
+func ValidateOutputs(path string, outputs []Output) []Finding {
+	var findings []Finding
+	refs := make([]ref, len(outputs))
+	for i := range outputs {
+		out := &outputs[i]
+		p := fmt.Sprintf("%s[%d]", path, i)
+		refs[i] = ref{path: p, table: out.Table, bucket: out.Bucket, alias: out.Alias}
+		findings = append(findings, validateRef(refs[i])...)
+		findings = append(findings, validateMode(p, "write.mode", out.WriteMode(), writeModes)...)
+		if out.IsBucket() && len(out.PartitionBy) > 0 {
+			findings = append(findings, errorf(p+".partitionBy", "partitionBy belongs to table entries, not to bucket entries"))
+		}
+		if out.IsBucket() && len(out.Columns) > 0 {
+			findings = append(findings, errorf(p+".columns", "columns belongs to table entries, not to bucket entries"))
+		}
+		findings = append(findings, validatePartitionBy(p+".partitionBy", out.PartitionBy)...)
+		findings = append(findings, validateColumns(p+".columns", out.Columns)...)
+	}
+	return append(findings, validateUnique(refs, true)...)
+}
+
+// ref is what an input and an output entry have in common.
+type ref struct {
+	path, table, bucket, alias string
+}
+
+func validateRef(r ref) []Finding {
+	var findings []Finding
+	switch {
+	case r.table == "" && r.bucket == "":
+		findings = append(findings, errorf(r.path, "one of table or bucket is required"))
+	case r.table != "" && r.bucket != "":
+		findings = append(findings, errorf(r.path, "table and bucket are mutually exclusive"))
+	case r.bucket != "":
+		if msg := bucketNameError(r.bucket); msg != "" {
+			findings = append(findings, errorf(r.path+".bucket", "%s", msg))
+		}
+		if r.alias != "" {
+			findings = append(findings, errorf(r.path+".alias", "alias belongs to table entries, not to bucket entries"))
+		}
+	default:
+		bucket, table, ok := strings.Cut(r.table, ".")
+		if !ok {
+			findings = append(findings, errorf(r.path+".table", "table %q must be <bucket>.<table>", r.table))
+			break
+		}
+		if msg := bucketNameError(bucket); msg != "" {
+			findings = append(findings, errorf(r.path+".table", "%s", msg))
+		}
+		if table == "" {
+			findings = append(findings, errorf(r.path+".table", "table name is required"))
+		} else if !tableNameRegex.MatchString(table) {
+			findings = append(findings, errorf(r.path+".table", "table name %q is invalid: must match %s", table, tableNameRegex))
+		}
+	}
+	if r.alias != "" && !tableNameRegex.MatchString(r.alias) {
+		findings = append(findings, errorf(r.path+".alias", "alias %q is invalid: must match %s", r.alias, tableNameRegex))
+	}
+	return findings
+}
+
+func bucketNameError(name string) string {
+	if name == "" {
+		return "bucket name is required"
+	}
+	if strings.Contains(name, ".") {
+		return fmt.Sprintf("bucket name %q cannot contain dots", name)
+	}
+	if !bucketNameRegex.MatchString(name) {
+		return fmt.Sprintf("bucket name %q is invalid: must be lowercase alphanumeric with hyphens, 3-63 chars", name)
+	}
+	return ""
+}
+
+func validateMode(path, field, value string, modes []mode) []Finding {
+	var available []string
+	for _, m := range modes {
+		if m.available {
+			available = append(available, m.name)
+		}
+		if m.name != value {
+			continue
+		}
+		if m.available {
+			return nil
+		}
+		return []Finding{errorf(path+"."+field, "%s %q is not available yet", field, value)}
+	}
+	return []Finding{errorf(path+"."+field, "invalid %s %q (supported: %s)", field, value, strings.Join(available, ", "))}
+}
+
+// validateUnique reports repeated entries and names that could mean two
+// tables, at most one finding per entry. An input table may be listed twice
+// under different aliases; an output table may not. Two output tables with
+// the same name in different buckets are fine: the component writes to them
+// as <bucket>.<table>.
+func validateUnique(refs []ref, outputs bool) []Finding {
+	var findings []Finding
+	for i, r := range refs {
+		for j, o := range refs {
+			if i == j {
+				continue
+			}
+			if f, bad := conflict(r, o, j < i, outputs); bad {
+				findings = append(findings, f)
+				break
+			}
+		}
+	}
+	return findings
+}
+
+// conflict compares r with another entry o; earlier says that o comes first
+// in the list, so that a symmetric conflict is reported once.
+func conflict(r, o ref, earlier, outputs bool) (Finding, bool) {
+	if r.bucket != "" || o.bucket != "" {
+		if earlier && r.bucket == o.bucket {
+			return errorf(r.path+".bucket", "bucket %q is already listed at %s", r.bucket, o.path), true
+		}
+		return Finding{}, false
+	}
+	name, other := effectiveName(r.alias, r.table), effectiveName(o.alias, o.table)
+	if name == "" || other == "" {
+		return Finding{}, false
+	}
+	switch {
+	case outputs && r.table == o.table:
+		if earlier {
+			return errorf(r.path+".table", "table %q is already listed at %s", r.table, o.path), true
+		}
+	case aliasHidesTable(r, o):
+		return errorf(r.path+".alias", "alias %q is the name of table %q at %s", r.alias, o.table, o.path), true
+	case earlier && name == other && !aliasHidesTable(o, r):
+		if r.alias != "" {
+			return errorf(r.path+".alias", "name %q is already used at %s", name, o.path), true
+		}
+		if !outputs {
+			return errorf(r.path+".table", "name %q is already used at %s; set an alias", name, o.path), true
+		}
+	}
+	return Finding{}, false
+}
+
+// aliasHidesTable reports whether r's alias is the name of o's different table.
+func aliasHidesTable(r, o ref) bool {
+	return r.alias != "" && r.table != o.table && r.alias == effectiveName("", o.table)
+}
+
+// parseTransform accepts the canonical spelling of the transforms the Data
+// Gateway writes, and reports whether s is year, month, day or hour.
+func parseTransform(s string) (isTime, ok bool) {
+	switch s {
+	case "year", "month", "day", "hour":
+		return true, true
+	case TransformIdentity, "void":
+		return false, true
+	}
+	width, found := strings.CutPrefix(s, "bucket[")
+	if !found {
+		width, found = strings.CutPrefix(s, "truncate[")
+	}
+	width, closed := strings.CutSuffix(width, "]")
+	if !found || !closed {
+		return false, false
+	}
+	n, err := strconv.ParseInt(width, 10, 32)
+	return false, err == nil && n >= 1 && strconv.FormatInt(n, 10) == width
+}
+
+func validatePartitionBy(path string, fields []PartitionField) []Finding {
+	var findings []Finding
+	seen := make(map[PartitionField]bool)
+	timeTransform := make(map[string]string) // column -> its time transform
+	for i, f := range fields {
+		p := fmt.Sprintf("%s[%d]", path, i)
+		f.Transform = f.EffectiveTransform()
+		if f.Column == "" {
+			findings = append(findings, errorf(p+".column", "column is required"))
+		}
+		isTime, ok := parseTransform(f.Transform)
+		if !ok {
+			findings = append(findings, errorf(p+".transform", "invalid transform %q (supported: %s; N and W integers 1-2147483647)", f.Transform, supportedTransforms))
+		}
+		if f.Column == "" || !ok {
+			continue
+		}
+		if seen[f] {
+			findings = append(findings, errorf(p, "duplicate partition field %s(%s)", f.Transform, f.Column))
+		}
+		seen[f] = true
+		if isTime {
+			// The gateway rejects a spec with two time transforms on a column.
+			if prev, dup := timeTransform[f.Column]; dup && prev != f.Transform {
+				findings = append(findings, errorf(p+".transform", "%s(%s) and %s(%s) are redundant; use one time transform per column", prev, f.Column, f.Transform, f.Column))
+			}
+			timeTransform[f.Column] = f.Transform
+		}
+	}
+	return findings
+}
+
+func validateColumns(path string, cols []Column) []Finding {
+	var findings []Finding
+	seen := make(map[string]bool)
+	for i, col := range cols {
+		p := fmt.Sprintf("%s[%d]", path, i)
+		if col.Name == "" {
+			findings = append(findings, errorf(p+".name", "name is required"))
+		} else if seen[col.Name] {
+			findings = append(findings, errorf(p+".name", "duplicate column name %q", col.Name))
+		}
+		seen[col.Name] = true
+		if !validColumnTypes[col.Type] {
+			findings = append(findings, errorf(p+".type", "invalid type %q (supported: int, long, float, double, boolean, string, variant)", col.Type))
+		}
+	}
+	return findings
+}
