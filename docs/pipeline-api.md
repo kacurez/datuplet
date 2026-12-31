@@ -752,6 +752,29 @@ Pages are ordered newest-first. `next_cursor` is `null` (JSON) once there are no
 
 `imported`/`exported` entries describe tables or buckets declared in the pipeline YAML for that stage; `kind` is `"table"` or `"bucket"`. `timeline` is `null` when no stage-status snapshot has been recorded yet for the run.
 
+`GET /api/v1/projects/{pid}/runs/{id}/commits` returns, per component, how that run read each input and what it committed:
+
+```json
+{
+  "components": [
+    {
+      "component": "load",
+      "inputs": [
+        { "name": "orders", "table": "raw.orders", "mode": "new", "from_snapshot_id": "41", "to_snapshot_id": "57" },
+        { "name": "events", "table": "raw.events", "mode": "window", "last": "7d" },
+        { "bucket": "lake", "mode": "all" }
+      ],
+      "commit": {
+        "intent_id": "…", "completed_at": "2026-07-05T12:01:09Z",
+        "tables": [{ "table": "mart.orders", "snapshot_id": "912", "files": 1, "rows": 250 }]
+      }
+    }
+  ]
+}
+```
+
+`commit` is absent when the component committed nothing in that run. Snapshot ids are strings. Only inputs of mode `new` have a range: without `from_snapshot_id` the run read the whole table (a full refresh). The other inputs come from the pipeline document as it is now, since a run does not store its own. Same permission as the run itself.
+
 ### Cancel a run
 
 ```bash
@@ -770,10 +793,12 @@ under `/api/v1/projects/{pid}/pipelines/{name}`.
 | Endpoint | Needs | Behavior |
 |---|---|---|
 | `GET …/state` | `describe_effective` | `{"pipeline", "components": [...]}`, every component of the saved document in order: `component`, `epoch`, `version`, `checkpoints` (by input: `table`, `table_uuid`, `snapshot_id` as a string), `state`, `updated_at`, `active_run_id` (the unfinished run that holds it), `last_commit` (`run_id`, `completed_at`, `tables` with `table`, `snapshot_id`, `files`, `rows`; `inputs`) and `unresolved` (`intent_id`, `state` `prepared` or `blocked`, `reason`, `run_id`, `tables`, `prepared_at`). |
-| `POST …/state/reset` | `data_admin` | Body `{"component": "<name>"}`, or empty for all components. Clears checkpoints and state. `200 {"reset": n}`, with a `warning` when a run is in progress. `404` unknown component, `409` while a commit is unresolved. |
-| `POST …/state/abandon` | `data_admin` | Body `{"component": "<name>"}`. Drops the unresolved commit without advancing anything. `200` with `component`, `intent_id`, `run_id`, `state`, `reason`, `tables` (`table`, `mode`, `status` `committed` / `not_committed` / `unknown`, `snapshot_id`) and `warning`. `404` no unresolved commit, `409` while the run holding the component is unfinished. |
+| `POST …/state/reset` | `data_admin` | Body `{"component": "<name>"}` or `{"all": true}`; anything else is `400`. Clears checkpoints and state. `200 {"reset": n}`, with a `warning` when a run is in progress. `404` unknown component, `409` while a commit is unresolved. |
+| `POST …/state/abandon` | `data_admin` | Body `{"component": "<name>"}`. Drops the unresolved commit without advancing anything. `200` with `component`, `intent_id`, `run_id`, `state`, `reason`, `tables` (`table`, `mode`, `status` `committed` / `not_committed` / `unknown`, `snapshot_id`) and `warning`. `404` no unresolved commit. `409` while the run holding the component is unfinished, while a finished run that had begun the component may still be committing (its pods must be gone and its access revoked, see [incremental.md](incremental.md#state-and-recovery)), and when a run resolved the commit meanwhile. |
 
-Reset and abandon are logged with the user's id.
+Reset and abandon need `Content-Type: application/json` (`415` otherwise), and
+refuse a request with the session cookie that a browser marks as coming from
+another origin (`403`). They are logged with the user's id.
 
 ## Config additions (K8s cluster mode)
 

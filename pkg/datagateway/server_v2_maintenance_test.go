@@ -9,7 +9,6 @@ import (
 
 	"github.com/apache/iceberg-go/catalog"
 	icebergtable "github.com/apache/iceberg-go/table"
-	"github.com/google/uuid"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
@@ -213,13 +212,13 @@ func (u unresolvedFn) Unresolved(_ context.Context, req commitproto.UnresolvedRe
 
 func TestMaintenanceRPCs_SkipWithoutAClearAnswer(t *testing.T) {
 	ctx := context.Background()
-	run := uuid.New()
 	for name, tc := range map[string]struct {
-		runs []uuid.UUID
+		resp commitproto.UnresolvedResponse
 		err  error
 		want string
 	}{
-		"unresolved":  {runs: []uuid.UUID{run}, want: "SKIPPED: unresolved commit intent (run " + run.String() + ")"},
+		"prepared":    {resp: commitproto.UnresolvedResponse{State: commitproto.TablePrepared}, want: "SKIPPED: unresolved commit intent (prepared)"},
+		"noAnswer":    {want: "SKIPPED: unresolved commit intent (unknown)"},
 		"checkFailed": {err: errors.New("boom"), want: "SKIPPED: cannot check for unresolved commit intents: boom"},
 	} {
 		s := maintenanceServer(true, declaredRawEvents())
@@ -227,7 +226,7 @@ func TestMaintenanceRPCs_SkipWithoutAClearAnswer(t *testing.T) {
 			if req.Namespace != "raw" || req.Table != "events" {
 				t.Errorf("asked about %s.%s", req.Namespace, req.Table)
 			}
-			return &commitproto.UnresolvedResponse{Runs: tc.runs}, tc.err
+			return &tc.resp, tc.err
 		}}
 		s.expireFn = func(context.Context, icebergtable.Identifier, icebergjob.ExpireOpts) (*icebergjob.ExpireResult, error) {
 			t.Errorf("%s: expiry ran", name)

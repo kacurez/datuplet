@@ -439,6 +439,9 @@ datuplet pipeline state <pipeline>                       # reason, run, tables
 datuplet pipeline state <pipeline> --component <c> --abandon
 ```
 
+Abandon answers `409` until the pods of the finished run are gone and its access
+is revoked, which can take a little over an hour after it ended: try again then.
+
 Abandon rolls nothing back. Check the tables it reports as `committed`: an
 `append` table will get the same rows again on the next run. A commit that is
 only `prepared` needs no action but another run. See

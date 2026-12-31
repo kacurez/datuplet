@@ -318,8 +318,7 @@ func TestComponentCommit_BlockAndAbandon(t *testing.T) {
 	f.wantErr(f.complete(a, e, p.IntentID), store.ErrIntentBlocked)
 	_, err := store.PrepareCommit(ctx, f.pool, a, "load", e, intentTo(7))
 	f.wantErr(err, store.ErrIntentBlocked)
-	_, err = store.AbandonIntent(ctx, f.pool, f.pipeline, p.IntentID)
-	f.wantErr(err, store.ErrComponentHeld)
+	f.wantErr(store.AbandonIntent(ctx, f.pool, f.unresolved()), store.ErrComponentHeld)
 
 	f.setPhase(a, "FailedUser")
 	b := f.run()
@@ -329,15 +328,77 @@ func TestComponentCommit_BlockAndAbandon(t *testing.T) {
 		t.Errorf("message %q lacks the first reason", err)
 	}
 
-	_, err = store.AbandonIntent(ctx, f.pool, uuid.New(), p.IntentID)
-	f.wantErr(err, store.ErrIntentNotFound)
-	dropped, err := store.AbandonIntent(ctx, f.pool, f.pipeline, p.IntentID)
-	if err != nil || !dropped.Blocked || dropped.Component != "load" || !reflect.DeepEqual(dropped.PreparedIntent, *p) {
-		t.Fatalf("abandon = %+v, %v", dropped, err)
+	seen := f.unresolved()
+	if !seen.Blocked || seen.Component != "load" || !reflect.DeepEqual(seen.PreparedIntent, *p) {
+		t.Fatalf("unresolved = %+v", seen)
 	}
+	other, unblocked := *seen, *seen
+	other.IntentID, unblocked.Blocked = uuid.New(), false
+	f.wantErr(store.AbandonIntent(ctx, f.pool, &other), store.ErrIntentChanged)
+	f.wantErr(store.AbandonIntent(ctx, f.pool, &unblocked), store.ErrIntentChanged)
+	if err := store.CheckAbandon(ctx, f.pool, seen); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AbandonIntent(ctx, f.pool, seen); err != nil {
+		t.Fatal(err)
+	}
+	f.wantErr(store.AbandonIntent(ctx, f.pool, seen), store.ErrIntentChanged)
 	f.wantErr(f.complete(a, e, p.IntentID), store.ErrIntentNotFound)
 	if got := f.begin(b); got.Recover != nil || len(got.Checkpoints) != 0 {
 		t.Errorf("begin after abandon = %+v, want nothing advanced", got)
+	}
+}
+
+func (f *commitFixture) unresolved() *store.UnresolvedIntent {
+	f.t.Helper()
+	list, err := store.ListUnresolvedIntents(context.Background(), f.pool, f.pipeline)
+	if err != nil || len(list) != 1 {
+		f.t.Fatalf("unresolved intents = %+v, %v; want one", list, err)
+	}
+	return list[0]
+}
+
+// Every run that was given the intent must have stopped, not only the one that
+// holds the component now. A later run that never began it does not matter.
+func TestAbandonIntent_WaitsForStoppedRuns(t *testing.T) {
+	f := newCommitFixture(t)
+	ctx := context.Background()
+	grants := func(run uuid.UUID) {
+		t.Helper()
+		if err := store.RecordRunTuples(ctx, f.pool, run, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runs := []uuid.UUID{f.run(), f.run(), f.run()}
+	p := f.prepare(runs[0], f.begin(runs[0]).Epoch, intentTo(7))
+	for i, run := range runs {
+		grants(run)
+		if i > 0 {
+			if got := f.begin(run); got.Recover == nil || got.Recover.IntentID != p.IntentID {
+				t.Fatalf("begin of run %d = %+v, want the intent to recover", i, got)
+			}
+		}
+		f.setPhase(run, "Cancelled")
+	}
+	late := f.run()
+	grants(late)
+	f.setPhase(late, "FailedUser")
+
+	seen := f.unresolved()
+	for i := len(runs) - 1; i >= 0; i-- {
+		for _, op := range []func(context.Context, *pgxpool.Pool, *store.UnresolvedIntent) error{store.CheckAbandon, store.AbandonIntent} {
+			err := op(ctx, f.pool, seen)
+			f.wantErr(err, store.ErrRunNotStopped)
+			if !strings.Contains(err.Error(), runs[i].String()) {
+				t.Errorf("message %q does not name run %d, %s", err, i, runs[i])
+			}
+		}
+		if err := store.DeleteRunTuples(ctx, f.pool, runs[i]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := store.AbandonIntent(ctx, f.pool, seen); err != nil {
+		t.Errorf("abandon once every run has stopped: %v", err)
 	}
 }
 

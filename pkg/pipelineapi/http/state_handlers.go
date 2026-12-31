@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"mime"
 	"net/http"
+	"net/url"
 	"time"
 
 	"github.com/google/uuid"
@@ -143,19 +145,47 @@ func intentState(u *store.UnresolvedIntent) string {
 	return "prepared"
 }
 
-type stateChangeRequest struct {
-	Component string `json:"component"`
+// readStateChange reads the JSON body of a reset or abandon into dst, strictly.
+// Unlike the older routes of this API, which rely on the session cookie being
+// SameSite=Lax, it refuses what a page of another origin could send with the
+// user's cookie: a body that is not declared as JSON, which needs no CORS
+// preflight, and a request the browser marks as not same-origin. A bearer token is
+// not sent by a browser on its own, and a client that is no browser sends neither
+// header.
+func readStateChange(w http.ResponseWriter, r *http.Request, dst any) bool {
+	if mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type")); err != nil || mediaType != "application/json" {
+		writeError(w, http.StatusUnsupportedMediaType, "Content-Type must be application/json")
+		return false
+	}
+	if r.Header.Get("Authorization") == "" && crossOrigin(r) {
+		writeError(w, http.StatusForbidden, "cross-origin request")
+		return false
+	}
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<10))
+	dec.DisallowUnknownFields()
+	err := dec.Decode(dst)
+	if err == nil && dec.Decode(&struct{}{}) != io.EOF {
+		err = errors.New("unexpected data after the JSON value")
+	}
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body: "+err.Error())
+		return false
+	}
+	return true
 }
 
-// readStateChange reads the body of a reset or abandon; an empty body names no
-// component.
-func readStateChange(w http.ResponseWriter, r *http.Request) (req stateChangeRequest, ok bool) {
-	r.Body = http.MaxBytesReader(w, r.Body, 4<<10)
-	if err := readJSON(r, &req); err != nil && !errors.Is(err, io.EOF) {
-		writeError(w, http.StatusBadRequest, "invalid request body: "+err.Error())
-		return req, false
+// crossOrigin reports whether a browser says that r comes from another origin.
+// Origin is compared by host only, as TLS may end before this server.
+func crossOrigin(r *http.Request) bool {
+	if site := r.Header.Get("Sec-Fetch-Site"); site != "" {
+		return site != "same-origin"
 	}
-	return req, true
+	origin := r.Header.Get("Origin")
+	if origin == "" {
+		return false
+	}
+	u, err := url.Parse(origin)
+	return err != nil || u.Host != r.Host
 }
 
 func (s *Server) handleResetPipelineState(w http.ResponseWriter, r *http.Request) {
@@ -163,8 +193,15 @@ func (s *Server) handleResetPipelineState(w http.ResponseWriter, r *http.Request
 	if !ok {
 		return
 	}
-	req, ok := readStateChange(w, r)
-	if !ok {
+	var req struct {
+		Component string `json:"component"`
+		All       bool   `json:"all"`
+	}
+	if !readStateChange(w, r, &req) {
+		return
+	}
+	if (req.Component != "") == req.All {
+		writeError(w, http.StatusBadRequest, `the body must be {"component": "<name>"} or {"all": true}`)
 		return
 	}
 	states, err := store.PipelineState(r.Context(), s.db, pl.ID)
@@ -172,9 +209,9 @@ func (s *Server) handleResetPipelineState(w http.ResponseWriter, r *http.Request
 		stateError(w, r, err)
 		return
 	}
-	found, running := req.Component == "", false
+	found, running := req.All, false
 	for _, st := range states {
-		if req.Component == "" || st.Component == req.Component {
+		if req.All || st.Component == req.Component {
 			found = true
 			running = running || st.HolderActive
 		}
@@ -219,8 +256,10 @@ func (s *Server) handleAbandonPipelineState(w http.ResponseWriter, r *http.Reque
 	if !ok {
 		return
 	}
-	req, ok := readStateChange(w, r)
-	if !ok {
+	var req struct {
+		Component string `json:"component"`
+	}
+	if !readStateChange(w, r, &req) {
 		return
 	}
 	if req.Component == "" {
@@ -238,14 +277,20 @@ func (s *Server) handleAbandonPipelineState(w http.ResponseWriter, r *http.Reque
 			intent = i
 		}
 	}
-	if intent != nil {
-		intent, err = store.AbandonIntent(r.Context(), s.db, pl.ID, intent.IntentID)
-	}
-	switch {
-	case intent == nil && (err == nil || errors.Is(err, store.ErrIntentNotFound)):
+	if intent == nil {
 		writeError(w, http.StatusNotFound, fmt.Sprintf("component %q has no unresolved commit", req.Component))
 		return
-	case errors.Is(err, store.ErrComponentHeld):
+	}
+	// The catalog is asked while the intent still keeps maintenance from expiring
+	// the snapshots that carry its keys. A run may recover the intent meanwhile:
+	// then AbandonIntent refuses.
+	var outcomes []TableOutcome
+	if err = store.CheckAbandon(r.Context(), s.db, intent); err == nil {
+		outcomes = s.tableOutcomes(r.Context(), projectID, intent)
+		err = store.AbandonIntent(r.Context(), s.db, intent)
+	}
+	switch {
+	case errors.Is(err, store.ErrComponentHeld), errors.Is(err, store.ErrRunNotStopped), errors.Is(err, store.ErrIntentChanged):
 		writeError(w, http.StatusConflict, err.Error())
 		return
 	case err != nil:
@@ -257,12 +302,12 @@ func (s *Server) handleAbandonPipelineState(w http.ResponseWriter, r *http.Reque
 	writeJSON(w, http.StatusOK, abandonResponse{
 		Component: req.Component, IntentID: intent.IntentID, RunID: intent.RunID,
 		State: intentState(intent), Reason: intent.BlockedReason,
-		Tables:  s.tableOutcomes(r.Context(), projectID, intent),
+		Tables:  outcomes,
 		Warning: fmt.Sprintf(abandonWarning, intent.RunID),
 	})
 }
 
-// tableOutcomes asks the catalog which tables of an abandoned commit were
+// tableOutcomes asks the catalog which tables of an unresolved commit were
 // committed. Without a probe, or an answer, a table is unknown.
 func (s *Server) tableOutcomes(ctx context.Context, projectID uuid.UUID, intent *store.UnresolvedIntent) []TableOutcome {
 	out := make([]TableOutcome, len(intent.Intent.Tables))
@@ -275,7 +320,7 @@ func (s *Server) tableOutcomes(ctx context.Context, projectID uuid.UUID, intent 
 	}
 	proj, err := s.projects.GetByID(ctx, projectID)
 	if err != nil {
-		log.Printf("pipeline state: probe abandoned intent %s: %v", intent.IntentID, err)
+		log.Printf("pipeline state: probe intent %s: %v", intent.IntentID, err)
 		return out
 	}
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)

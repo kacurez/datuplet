@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/google/uuid"
@@ -12,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/datuplet/datuplet/pkg/commitproto"
+	"github.com/datuplet/datuplet/pkg/pipeline/iospec"
 )
 
 // Refusals of the commit protocol, matched with errors.Is. Their messages are
@@ -28,6 +30,9 @@ var (
 	ErrIntentMismatch   = errors.New("a different commit is already prepared for this attempt")
 	ErrIntentNotFound   = errors.New("no such commit is prepared: it was never prepared, or was abandoned")
 	ErrInvalidResults   = errors.New("invalid commit results")
+	ErrTableNotDeclared = errors.New("the table is not a table entry of the component's outputs")
+	ErrIntentChanged    = errors.New("the commit was resolved or changed in the meantime; look at the state again")
+	ErrRunNotStopped    = errors.New("the gateway of a finished run may still be committing")
 )
 
 // UnresolvedIntent is a commit that was prepared and neither completed nor
@@ -447,50 +452,75 @@ func BlockIntent(ctx context.Context, pool *pgxpool.Pool, runID uuid.UUID, compo
 	})
 }
 
+// CheckAbandon returns the error AbandonIntent would, and changes nothing.
+func CheckAbandon(ctx context.Context, pool *pgxpool.Pool, seen *UnresolvedIntent) error {
+	return inReadCommitted(ctx, pool, func(tx pgx.Tx) error { return lockForAbandon(ctx, tx, seen) })
+}
+
 // AbandonIntent drops an unresolved intent, prepared or blocked, without
-// advancing anything, and returns it. Tables of it that were committed stay
-// committed. It refuses while the run that holds the component is unfinished,
-// since its gateway may be committing. The new epoch fences that gateway.
-func AbandonIntent(ctx context.Context, pool *pgxpool.Pool, pipelineID, intentID uuid.UUID) (*UnresolvedIntent, error) {
-	var intent *UnresolvedIntent
-	err := inReadCommitted(ctx, pool, func(tx pgx.Tx) error {
-		var (
-			component string
-			holder    *uuid.UUID
-		)
-		err := tx.QueryRow(ctx,
-			`SELECT s.component, s.run_id
-			   FROM component_state s JOIN commit_intents i USING (pipeline_id, component)
-			  WHERE i.id = $1 AND i.pipeline_id = $2
-			    FOR UPDATE OF s`, intentID, pipelineID).Scan(&component, &holder)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return ErrIntentNotFound
-		}
-		if err != nil {
-			return fmt.Errorf("lock component state: %w", err)
-		}
-		if intent, err = getIntent(ctx, tx, pipelineID, component); err != nil {
+// advancing anything. Tables of it that were committed stay committed. It
+// refuses with ErrIntentChanged when the intent is no longer the one seen, with
+// ErrComponentHeld while the run that holds the component is unfinished, and with
+// ErrRunNotStopped while the gateway of a finished run may still be committing.
+func AbandonIntent(ctx context.Context, pool *pgxpool.Pool, seen *UnresolvedIntent) error {
+	return inReadCommitted(ctx, pool, func(tx pgx.Tx) error {
+		if err := lockForAbandon(ctx, tx, seen); err != nil {
 			return err
-		}
-		if intent == nil || intent.IntentID != intentID {
-			return ErrIntentNotFound
-		}
-		if holder != nil {
-			if err := checkRunFinished(ctx, tx, *holder, component); err != nil {
-				return err
-			}
 		}
 		if _, err := tx.Exec(ctx,
 			`UPDATE component_state SET epoch = epoch + 1, updated_at = now()
-			  WHERE pipeline_id = $1 AND component = $2`, pipelineID, component); err != nil {
+			  WHERE pipeline_id = $1 AND component = $2`, seen.PipelineID, seen.Component); err != nil {
 			return fmt.Errorf("fence component: %w", err)
 		}
-		return deleteIntent(ctx, tx, intentID)
+		return deleteIntent(ctx, tx, seen.IntentID)
 	})
-	if err != nil {
-		return nil, err
+}
+
+// lockForAbandon locks the component's state row and checks that the intent
+// seen can be dropped.
+func lockForAbandon(ctx context.Context, tx pgx.Tx, seen *UnresolvedIntent) error {
+	var (
+		holder *uuid.UUID
+		begun  time.Time // nothing but a begin updates the row while an intent is unresolved
+	)
+	err := tx.QueryRow(ctx,
+		`SELECT run_id, updated_at FROM component_state WHERE pipeline_id = $1 AND component = $2 FOR UPDATE`,
+		seen.PipelineID, seen.Component).Scan(&holder, &begun)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrIntentChanged
 	}
-	return intent, nil
+	if err != nil {
+		return fmt.Errorf("lock component state: %w", err)
+	}
+	intent, err := getIntent(ctx, tx, seen.PipelineID, seen.Component)
+	if err != nil {
+		return err
+	}
+	if intent == nil || intent.IntentID != seen.IntentID || intent.Blocked != seen.Blocked {
+		return ErrIntentChanged
+	}
+	if holder != nil {
+		if err := checkRunFinished(ctx, tx, *holder, seen.Component); err != nil {
+			return err
+		}
+	}
+	// The phase of a cancelled run is final at once, while its gateway may live on
+	// with grants that could not be revoked. The reaper drops the run_tuples row
+	// after its final sweep, once the pods are gone. Every run that may have begun
+	// the component counts, not only the last one: each was given the intent.
+	var run uuid.UUID
+	err = tx.QueryRow(ctx,
+		`SELECT r.id FROM runs r JOIN run_tuples t ON t.run_id = r.id
+		  WHERE r.pipeline_id = $1 AND r.created_at <= $2 AND r.phase NOT IN `+activeRunPhases+`
+		  ORDER BY r.created_at DESC LIMIT 1`, seen.PipelineID, begun).Scan(&run)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("check run grants: %w", err)
+	}
+	return fmt.Errorf("%w: run %s; try again later. It is possible once the run's pods are gone and its access is revoked, "+
+		"which is checked every few minutes; the pods of a run that was not cancelled are removed about an hour after it ended", ErrRunNotStopped, run)
 }
 
 // ResetComponentState clears the checkpoints and the state of a pipeline's
@@ -550,28 +580,70 @@ func UnresolvedIntentsForTable(ctx context.Context, pool *pgxpool.Pool, projectI
 		projectID, namespace+"."+table)
 }
 
-// UnresolvedRunsForTable returns the runs whose unresolved intents write a
-// table of the project of id, which is a run or a preview.
-func UnresolvedRunsForTable(ctx context.Context, pool *pgxpool.Pool, id uuid.UUID, namespace, table string) ([]uuid.UUID, error) {
-	var projectID uuid.UUID
+// TableUnresolved says, for a component of the run that declares the table as
+// an output, how the project's unresolved intents hold the table: "" for none,
+// else commitproto.TablePrepared or TableBlocked. It refuses a component that is
+// not in the run's pipeline and a table that is not a table entry of its outputs,
+// which are the ones the gateway maintains.
+func TableUnresolved(ctx context.Context, pool *pgxpool.Pool, runID uuid.UUID, component, namespace, table string) (string, error) {
+	var (
+		projectID uuid.UUID
+		raw       []byte
+	)
 	err := pool.QueryRow(ctx,
-		`SELECT project_id FROM runs WHERE id = $1 UNION ALL SELECT project_id FROM previews WHERE id = $1`, id,
-	).Scan(&projectID)
+		`SELECT r.project_id, p.doc FROM runs r JOIN pipelines p ON p.id = r.pipeline_id WHERE r.id = $1`, runID,
+	).Scan(&projectID, &raw)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, ErrRunNotFound
+		return "", ErrRunNotFound
 	}
 	if err != nil {
-		return nil, fmt.Errorf("select run project: %w", err)
+		return "", fmt.Errorf("select run pipeline: %w", err)
+	}
+	outputs, ok, err := componentOutputs(raw, component)
+	if err != nil {
+		return "", err
+	}
+	if !ok {
+		return "", fmt.Errorf("%w: %q", ErrUnknownComponent, component)
+	}
+	if !slices.ContainsFunc(outputs, func(o iospec.Output) bool {
+		b, t := o.BucketAndTable()
+		return t != "" && b == namespace && t == table
+	}) {
+		return "", fmt.Errorf("%w: %s.%s, component %q", ErrTableNotDeclared, namespace, table, component)
 	}
 	intents, err := UnresolvedIntentsForTable(ctx, pool, projectID, namespace, table)
-	if err != nil {
-		return nil, err
+	if err != nil || len(intents) == 0 {
+		return "", err
 	}
-	runs := make([]uuid.UUID, len(intents))
-	for i, in := range intents {
-		runs[i] = in.RunID
+	if slices.ContainsFunc(intents, func(i *UnresolvedIntent) bool { return i.Blocked }) {
+		return commitproto.TableBlocked, nil
 	}
-	return runs, nil
+	return commitproto.TablePrepared, nil
+}
+
+// componentOutputs returns the outputs of a component of a stored PipelineDoc;
+// ok is false if there is no such component.
+func componentOutputs(doc []byte, component string) (outputs []iospec.Output, ok bool, err error) {
+	var d struct {
+		Stages []struct {
+			Components []struct {
+				Name    string          `json:"name"`
+				Outputs []iospec.Output `json:"outputs"`
+			} `json:"components"`
+		} `json:"stages"`
+	}
+	if err := json.Unmarshal(doc, &d); err != nil {
+		return nil, false, fmt.Errorf("decode pipeline doc: %w", err)
+	}
+	for _, s := range d.Stages {
+		for _, c := range s.Components {
+			if c.Name == component {
+				return c.Outputs, true, nil
+			}
+		}
+	}
+	return nil, false, nil
 }
 
 type querier interface {

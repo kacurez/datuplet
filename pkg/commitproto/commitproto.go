@@ -1,8 +1,8 @@
 // Package commitproto defines what the Data Gateway and pipeline-api exchange
 // around a component's commit: begin at gateway start, prepare before the
 // catalog commits, complete after them, and block when a stored intent cannot
-// be carried out. Before maintenance that deletes, the gateway also asks which
-// unresolved intents name a table (op "unresolved").
+// be carried out. Before maintenance that deletes, the gateway also asks whether
+// an unresolved intent names a table (op "unresolved").
 //
 // The routes are POST <RoutePrefix>/{run_id}/components/{component}/<op>,
 // authenticated with the run token. A refusal is an ErrorResponse.
@@ -43,7 +43,8 @@ const (
 	KindIntentMismatch    = "intent_mismatch"   // a different intent is stored for this attempt
 	KindUnknownIntent     = "unknown_intent"    // never prepared, or abandoned
 	KindPreviewIsReadOnly = "preview_read_only" // a preview only begins
-	KindInternal          = "internal"          // retry
+	KindTableNotDeclared  = "table_not_declared"
+	KindInternal          = "internal" // retry
 )
 
 // ErrorResponse is the body of every status other than 200.
@@ -221,17 +222,26 @@ type BlockRequest struct {
 	Reason   string    `json:"reason"`
 }
 
-// UnresolvedRequest asks which unresolved intents, blocked ones included,
-// write a table of the run's project.
+// UnresolvedRequest asks whether an unresolved intent, of any pipeline of the
+// run's project, writes a table that the component declares as an output.
 type UnresolvedRequest struct {
 	Namespace string `json:"namespace"`
 	Table     string `json:"table"`
 }
 
-// UnresolvedResponse names the runs that prepared them; none when it is empty.
+// UnresolvedResponse says whether files and snapshots of the table may be
+// deleted. An answer that does not say so means no.
 type UnresolvedResponse struct {
-	Runs []uuid.UUID `json:"runs"`
+	Clear bool   `json:"clear"`
+	State string `json:"state,omitempty"` // when not clear: TablePrepared or TableBlocked
 }
+
+// States of a table with unresolved intents. TableBlocked: one of them waits for
+// an operator to abandon it.
+const (
+	TablePrepared = "prepared"
+	TableBlocked  = "blocked"
+)
 
 // OKResponse answers complete and block.
 type OKResponse struct {

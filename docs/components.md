@@ -448,8 +448,9 @@ default of 10 applies only when the field is omitted.
   computed; the files are left for `delete_orphan_files`.
 - `expire_snapshots` and `delete_orphan_files` (dry runs too) leave a table alone
   while a commit that writes it is unfinished or blocked: the summary says
-  `SKIPPED: unresolved commit intent (run <id>)`. Run that pipeline again, or
-  abandon the commit. If the gateway cannot ask pipeline-api, it skips as well
+  `SKIPPED: unresolved commit intent (prepared)` or `(blocked)`. Find the
+  pipeline that writes the table with `datuplet pipeline state <name>`, then run
+  it again, or abandon the commit. If the gateway cannot ask pipeline-api, it skips as well
   and says so. Both exit 0; the other tasks and tables run as usual.
 - gRPC `NotFound`, `PermissionDenied`, `InvalidArgument`, `FailedPrecondition`
   exit 1 (FailedUser); anything else (conflict exhaustion, storage/catalog

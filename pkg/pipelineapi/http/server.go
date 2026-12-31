@@ -510,6 +510,10 @@ func (s *Server) Handler() http.Handler {
 			s.withUserAuthz(http.HandlerFunc(s.handleListRuns)))
 		mux.Handle("GET /api/v1/projects/{pid}/runs/{id}",
 			s.withUserAuthz(http.HandlerFunc(s.handleGetRun)))
+		if s.db != nil && s.pipelines != nil {
+			mux.Handle("GET /api/v1/projects/{pid}/runs/{id}/commits",
+				s.withUserAuthz(http.HandlerFunc(s.handleGetRunCommits)))
+		}
 	}
 
 	if s.resolver != nil && s.authzr != nil && s.backend != nil {

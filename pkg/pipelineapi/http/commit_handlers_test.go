@@ -9,7 +9,6 @@ import (
 	"math"
 	stdhttp "net/http"
 	"net/http/httptest"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -20,6 +19,7 @@ import (
 
 	"github.com/datuplet/datuplet/pkg/commitproto"
 	"github.com/datuplet/datuplet/pkg/pipelineapi/auth"
+	"github.com/datuplet/datuplet/pkg/pipelineapi/authz"
 	"github.com/datuplet/datuplet/pkg/pipelineapi/authz/authztest"
 	apihttp "github.com/datuplet/datuplet/pkg/pipelineapi/http"
 	"github.com/datuplet/datuplet/pkg/pipelineapi/store"
@@ -42,25 +42,49 @@ func newCommitServer(t *testing.T) *commitServer {
 	base, pool, cleanup := freshCLITokenServer(t, true)
 	base.Close()
 	t.Cleanup(cleanup)
-	signer, fga := mustNewSigner(t), authztest.New()
-	ts := httptest.NewServer(apihttp.NewServer(pool).
-		WithSigner(signer).
-		WithUserResolver(auth.NewPostgresResolver(pool, false)).
-		WithAuthorizer(fga).
-		WithProjectReader(apihttp.NewPgxProjectReader(pool, fga)).
-		WithPipelineStore(apihttp.NewPgxPipelineStore(pool)).
-		Handler())
-	t.Cleanup(ts.Close)
-	cookie, _, proj := seedProject(t, ts, pool, fga, "lk-commit", "data_admin")
+	s := &commitServer{t: t, pool: pool, signer: mustNewSigner(t), fga: authztest.New()}
+	ts := s.serve(nil)
+	cookie, user, proj := seedProject(t, ts, pool, s.fga, "lk-commit", "data_admin")
+	// The fake authorizer does not inherit: the editor reads with its own tuple.
+	s.fga.Allow(authz.UserObject(user.ID.String()).String(), "describe_effective", authz.ProjectObject("lk-commit"))
 	if _, err := store.CreatePipeline(context.Background(), pool, proj.ID, "etl", "", []byte(validPipelineYAML)); err != nil {
 		t.Fatal(err)
 	}
-	return &commitServer{t: t, pool: pool, signer: signer, url: ts.URL, project: proj.ID, cookie: cookie, fga: fga}
+	s.url, s.project, s.cookie = ts.URL, proj.ID, cookie
+	return s
+}
+
+func (s *commitServer) serve(probe apihttp.CommitProbe) *httptest.Server {
+	s.t.Helper()
+	ts := httptest.NewServer(apihttp.NewServer(s.pool).
+		WithSigner(s.signer).
+		WithUserResolver(auth.NewPostgresResolver(s.pool, false)).
+		WithAuthorizer(s.fga).
+		WithProjectReader(apihttp.NewPgxProjectReader(s.pool, s.fga)).
+		WithPipelineStore(apihttp.NewPgxPipelineStore(s.pool)).
+		WithRunReader(apihttp.NewPgxRunReader(s.pool)).
+		WithCommitProbe(probe).
+		Handler())
+	s.t.Cleanup(ts.Close)
+	return ts
+}
+
+// withProbe is s with a second server on the same database that has the probe.
+func (s *commitServer) withProbe(probe apihttp.CommitProbe) *commitServer {
+	s.t.Helper()
+	other := *s
+	other.url = s.serve(probe).URL
+	return &other
 }
 
 func (s *commitServer) run() uuid.UUID {
 	s.t.Helper()
-	pl, err := store.GetPipelineByName(context.Background(), s.pool, s.project, "etl")
+	return s.runOf("etl")
+}
+
+func (s *commitServer) runOf(pipeline string) uuid.UUID {
+	s.t.Helper()
+	pl, err := store.GetPipelineByName(context.Background(), s.pool, s.project, pipeline)
 	if err != nil {
 		s.t.Fatal(err)
 	}
@@ -111,6 +135,9 @@ func (s *commitServer) do(method, path string, body []byte, token string) (int, 
 		req.Header.Set("Authorization", "Bearer "+token)
 	} else {
 		req.AddCookie(s.cookie)
+	}
+	if json.Valid(body) {
+		req.Header.Set("Content-Type", "application/json")
 	}
 	resp, err := stdhttp.DefaultClient.Do(req)
 	if err != nil {
@@ -496,15 +523,23 @@ func TestCommitRoutes_DeepStateRoundTrips(t *testing.T) {
 	}
 }
 
-// Maintenance asks for a table's unresolved intents with its own run's token.
+// maintainYAML maintains the table that etl writes, and two that it does not.
+const maintainYAML = `{"name": "maintain", "stages": [{"name": "s", "components": [
+  {"name": "sweep", "component": "iceberg-maintenance", "outputs": [{"table": "mart.orders"}, {"table": "mart.other", "alias": "x"}]},
+  {"name": "loader", "component": "x", "inputs": [{"table": "mart.orders"}], "outputs": [{"bucket": "mart"}]}
+]}]}`
+
+// Maintenance asks with its own run's token, about the tables it declares.
 func TestCommitRoutes_Unresolved(t *testing.T) {
 	s := newCommitServer(t)
-	writer, maintainer := s.run(), s.run()
-	ask := func(namespace, table string) []uuid.UUID {
+	ctx := context.Background()
+	if _, err := store.CreatePipeline(ctx, s.pool, s.project, "maintain", "", []byte(maintainYAML)); err != nil {
+		t.Fatal(err)
+	}
+	writer, maintainer := s.run(), s.runOf("maintain")
+	ask := func(run uuid.UUID, component, namespace, table string) (int, []byte) {
 		t.Helper()
-		var resp commitproto.UnresolvedResponse
-		s.call(maintainer, "unresolved", commitproto.UnresolvedRequest{Namespace: namespace, Table: table}, &resp)
-		return resp.Runs
+		return s.post(s.token(run, time.Hour), run, component, "unresolved", commitproto.UnresolvedRequest{Namespace: namespace, Table: table})
 	}
 	prepare := func() (int64, uuid.UUID) {
 		t.Helper()
@@ -514,43 +549,45 @@ func TestCommitRoutes_Unresolved(t *testing.T) {
 		s.call(writer, "prepare", commitproto.PrepareRequest{Epoch: begun.Epoch, Intent: testIntent()}, &prepared)
 		return begun.Epoch, prepared.IntentID
 	}
-	want := func(state string, runs ...uuid.UUID) {
+	want := func(body string) {
 		t.Helper()
-		if got := ask("mart", "orders"); !slices.Equal(got, runs) {
-			t.Errorf("%s: mart.orders = %v, want %v", state, got, runs)
+		if status, out := ask(maintainer, "sweep", "mart", "orders"); status != 200 || strings.TrimSpace(string(out)) != body {
+			t.Errorf("mart.orders: %d %s, want %s", status, out, body)
 		}
 		// Only the tables the intent writes are held back.
-		for _, other := range [][2]string{{"raw", "orders"}, {"mart", "other"}} {
-			if got := ask(other[0], other[1]); len(got) != 0 {
-				t.Errorf("%s: %v = %v, want none", state, other, got)
-			}
+		if status, out := ask(maintainer, "sweep", "mart", "other"); status != 200 || strings.TrimSpace(string(out)) != `{"clear":true}` {
+			t.Errorf("mart.other: %d %s", status, out)
 		}
 	}
 
-	want("nothing prepared")
+	want(`{"clear":true}`)
 	epoch, intent := prepare()
-	want("prepared", writer)
+	// The answer names no run: it is another pipeline's.
+	want(`{"clear":false,"state":"prepared"}`)
 	s.call(writer, "block", commitproto.BlockRequest{Epoch: epoch, IntentID: intent, Reason: "table dropped"}, &commitproto.OKResponse{})
-	want("blocked", writer)
+	want(`{"clear":false,"state":"blocked"}`)
 
-	pl, err := store.GetPipelineByName(context.Background(), s.pool, s.project, "etl")
-	if err != nil {
+	for _, c := range []struct{ what, component, namespace, table, kind string }{
+		{"undeclared table", "sweep", "raw", "orders", commitproto.KindTableNotDeclared},
+		{"only an input or in a bucket entry", "loader", "mart", "orders", commitproto.KindTableNotDeclared},
+		{"component of another pipeline", "c1", "mart", "orders", commitproto.KindUnknownComponent},
+	} {
+		status, out := ask(maintainer, c.component, c.namespace, c.table)
+		wantStatus := 403
+		if c.kind == commitproto.KindUnknownComponent {
+			wantStatus = 404
+		}
+		wantRefusal(t, c.what, status, out, wantStatus, c.kind)
+	}
+	preview := uuid.New()
+	if err := store.InsertPreview(ctx, s.pool, &store.Preview{ID: preview, ProjectID: s.project, Workspace: "w", Doc: []byte(maintainYAML), K8sNamespace: "ns"}, store.PreviewCaps{}); err != nil {
 		t.Fatal(err)
 	}
-	s.finish(writer, "Failed") // an intent of an unfinished run cannot be abandoned
-	if _, err := store.AbandonIntent(context.Background(), s.pool, pl.ID, intent); err != nil {
-		t.Fatal(err)
-	}
-	want("abandoned")
+	status, out := ask(preview, "sweep", "mart", "orders")
+	wantRefusal(t, "preview", status, out, 409, commitproto.KindPreviewIsReadOnly)
 
-	writer = s.run()
-
-	epoch, intent = prepare()
-	want("prepared again", writer)
-	s.call(writer, "complete", completeRequest(epoch, intent), &commitproto.OKResponse{})
-	want("completed")
-
-	s.refused(maintainer, "unresolved", commitproto.UnresolvedRequest{Table: "orders"}, 400, commitproto.KindInvalidRequest)
-	status, out := s.post(s.token(maintainer, time.Hour), writer, "c1", "unresolved", commitproto.UnresolvedRequest{Namespace: "mart", Table: "orders"})
+	status, out = ask(maintainer, "sweep", "", "orders")
+	wantRefusal(t, "no namespace", status, out, 400, commitproto.KindInvalidRequest)
+	status, out = s.post(s.token(maintainer, time.Hour), writer, "sweep", "unresolved", commitproto.UnresolvedRequest{Namespace: "mart", Table: "orders"})
 	wantRefusal(t, "other run", status, out, 403, commitproto.KindUnauthorized)
 }

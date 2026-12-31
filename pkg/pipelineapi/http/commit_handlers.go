@@ -122,8 +122,9 @@ func (s *Server) handleCommitBlock(w http.ResponseWriter, r *http.Request, runID
 }
 
 // handleCommitUnresolved tells the gateway whether maintenance may delete from
-// a table. It reads only, so any phase of the run may ask.
-func (s *Server) handleCommitUnresolved(w http.ResponseWriter, r *http.Request, runID uuid.UUID, _ string) {
+// a table. It reads only, so any phase of the run may ask. The intent may be
+// another pipeline's, so the answer does not say whose it is.
+func (s *Server) handleCommitUnresolved(w http.ResponseWriter, r *http.Request, runID uuid.UUID, component string) {
 	var req commitproto.UnresolvedRequest
 	if !decodeCommitRequest(w, r, commitproto.MaxCompleteBytes, &req) {
 		return
@@ -132,12 +133,12 @@ func (s *Server) handleCommitUnresolved(w http.ResponseWriter, r *http.Request, 
 		writeCommitError(w, http.StatusBadRequest, commitproto.KindInvalidRequest, "namespace and table are required")
 		return
 	}
-	runs, err := store.UnresolvedRunsForTable(r.Context(), s.db, runID, req.Namespace, req.Table)
+	state, err := store.TableUnresolved(r.Context(), s.db, runID, component, req.Namespace, req.Table)
 	if err != nil {
-		s.writeCommitFailure(w, r, err)
+		s.writeCommitFailure(w, r, s.previewReadOnly(r.Context(), runID, err))
 		return
 	}
-	writeJSON(w, http.StatusOK, commitproto.UnresolvedResponse{Runs: runs})
+	writeJSON(w, http.StatusOK, commitproto.UnresolvedResponse{Clear: state == "", State: state})
 }
 
 func (s *Server) writeCommitOutcome(w http.ResponseWriter, r *http.Request, runID uuid.UUID, err error) {
@@ -187,6 +188,7 @@ var commitFailures = []struct {
 }{
 	{store.ErrRunNotFound, http.StatusNotFound, commitproto.KindUnknownRun},
 	{store.ErrUnknownComponent, http.StatusNotFound, commitproto.KindUnknownComponent},
+	{store.ErrTableNotDeclared, http.StatusForbidden, commitproto.KindTableNotDeclared},
 	{store.ErrInvalidResults, http.StatusBadRequest, commitproto.KindInvalidRequest},
 	{store.ErrRunFinished, http.StatusConflict, commitproto.KindRunFinished},
 	{store.ErrProjectDeleting, http.StatusConflict, commitproto.KindRunFinished},

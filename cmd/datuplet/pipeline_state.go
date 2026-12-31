@@ -134,7 +134,11 @@ func runPipelineState(args []string) error {
 		}
 	}
 
-	reqBody, err := json.Marshal(map[string]string{"component": component})
+	change := map[string]any{"component": component}
+	if all {
+		change = map[string]any{"all": true}
+	}
+	reqBody, err := json.Marshal(change)
 	if err != nil {
 		return err
 	}
@@ -236,7 +240,7 @@ func showPipelineState(stateURL, token, name, component string, asJSON bool) err
 // fit a row: component state and unresolved commits.
 func renderPipelineState(out io.Writer, pipeline string, resp pipelineStateResponse) error {
 	w := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(w, "COMPONENT\tINPUT\tCHECKPOINT\tLAST COMMIT RUN\tCOMMITTED AT\tCOMMIT STATE")
+	fmt.Fprintln(w, "COMPONENT\tVERSION\tINPUT\tCHECKPOINT\tLAST COMMIT RUN\tCOMMITTED AT\tCOMMIT STATE")
 	for _, c := range resp.Components {
 		run, at, state := "-", "-", "-"
 		if l := c.LastCommit; l != nil {
@@ -251,10 +255,10 @@ func renderPipelineState(out io.Writer, pipeline string, resp pipelineStateRespo
 		}
 		sort.Strings(inputs)
 		if len(inputs) == 0 {
-			fmt.Fprintf(w, "%s\t-\t-\t%s\t%s\t%s\n", c.Component, run, at, state)
+			fmt.Fprintf(w, "%s\t%d\t-\t-\t%s\t%s\t%s\n", c.Component, c.Version, run, at, state)
 		}
 		for _, n := range inputs {
-			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n", c.Component, n, c.Checkpoints[n].SnapshotID, run, at, state)
+			fmt.Fprintf(w, "%s\t%d\t%s\t%s\t%s\t%s\t%s\n", c.Component, c.Version, n, c.Checkpoints[n].SnapshotID, run, at, state)
 		}
 	}
 	if err := w.Flush(); err != nil {
@@ -262,7 +266,7 @@ func renderPipelineState(out io.Writer, pipeline string, resp pipelineStateRespo
 	}
 	for _, c := range resp.Components {
 		if s := string(c.State); s != "" && s != "{}" {
-			fmt.Fprintf(out, "\n%s state (version %d): %s\n", c.Component, c.Version, s)
+			fmt.Fprintf(out, "\n%s state: %s\n", c.Component, s)
 		}
 		u := c.Unresolved
 		if u == nil {

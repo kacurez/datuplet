@@ -35,6 +35,7 @@ import { resolveProduces } from '/ui/lib/produces.js';
 import { renderIOEditor } from '/ui/lib/io-editor.js';
 import { expandAliases, placeFindings, splitRef } from '/ui/lib/io-entries.js';
 import { GATEWAY_FIELDS, mergeGateway } from '/ui/lib/gateway.js';
+import { newRender } from '/ui/lib/render-guard.js';
 import { summarizeState } from '/ui/lib/state.js';
 import { load as yamlLoad, dump as yamlDump } from '/ui/vendor/js-yaml.mjs';
 
@@ -54,7 +55,6 @@ let mode = 'form';
 let pid = null;
 let pipelineName = '';
 let isNew = false;
-let pagePath = '';
 
 let catalog = [];                 // getComponents() list (each carries `io`)
 let secretKeys = [];
@@ -70,11 +70,11 @@ let editorToken = 0;
 let ioFindings = placeFindings(null, []);
 let yamlFindings = null;
 
-// isStale reports whether the user navigated away since this page render
-// started; every post-await DOM write guards on it.
-function isStale() {
-  return window.location.pathname !== pagePath;
-}
+// isStale reports whether the user navigated away since the current page render
+// started; every post-await DOM write guards on it. It is the newest render's, so
+// work that an older one may have started must capture it before its first await
+// (`const stale = isStale`) or also check editorToken.
+let isStale = () => false;
 
 export async function renderPipelineDetail(ctx) {
   const app = document.getElementById('app');
@@ -87,7 +87,9 @@ export async function renderPipelineDetail(ctx) {
   }
   pipelineName = ctx.params[0];
   isNew = pipelineName === '_new';
-  pagePath = window.location.pathname;
+  const stale = newRender();
+  isStale = stale;
+  editorToken++; // drops the previous page's editor continuations
 
   // Reset module state for this page instance.
   doc = { name: '', stages: [{ name: 'stage-1', components: [] }] };
@@ -102,7 +104,7 @@ export async function renderPipelineDetail(ctx) {
   let pipelineID = '';
   if (!isNew) {
     const pipe = await api(`/api/v1/projects/${encodeURIComponent(pid)}/pipelines/${encodeURIComponent(pipelineName)}`);
-    if (isStale()) return;
+    if (stale()) return;
     // `pipe.doc` is the full canonical PipelineDoc (RFC 027 §5.1) — keep it
     // whole; the form mutates only the subpaths it renders.
     doc = normalizeDoc(pipe.doc);
@@ -188,10 +190,11 @@ export async function renderPipelineDetail(ctx) {
         if (!confirm(`Delete pipeline "${pipelineName}"? Runs that reference it by ID stay in history, but you won't be able to trigger new ones.`)) return;
         try {
           await api(`/api/v1/projects/${encodeURIComponent(pid)}/pipelines/${encodeURIComponent(pipelineName)}`, { method: 'DELETE' });
+          if (stale()) return;
           window.history.replaceState({}, '', '/ui/pipelines');
           if (typeof window.renderRoute === 'function') window.renderRoute();
         } catch (err) {
-          if (String(err.message) !== 'not authenticated') {
+          if (String(err.message) !== 'not authenticated' && !stale()) {
             document.getElementById('builder-msg').innerHTML = `<div class="callout callout--warn">${esc(err.message)}</div>`;
           }
         }
@@ -201,10 +204,10 @@ export async function renderPipelineDetail(ctx) {
 
   if (!isNew) {
     // Best-effort, like the runs below; nothing is shown when nothing is stored.
-    loadState(pid, pipelineName).catch((err) => {
-      if (String(err.message) === 'not authenticated') return;
+    loadState(pid, pipelineName, stale).catch((err) => {
+      if (String(err.message) === 'not authenticated' || stale()) return;
       const section = document.getElementById('pipeline-state');
-      if (!section || isStale()) return;
+      if (!section) return;
       section.innerHTML = `<p><small>Couldn't load incremental state: ${esc(err.message)}</small></p>`;
       section.hidden = false;
     });
@@ -212,8 +215,8 @@ export async function renderPipelineDetail(ctx) {
 
   if (!isNew && pipelineID) {
     // Best-effort: a slow/failing runs fetch must not block the builder above.
-    loadRecentRuns(pid, pipelineID).catch((err) => {
-      if (String(err.message) === 'not authenticated') return;
+    loadRecentRuns(pid, pipelineID, stale).catch((err) => {
+      if (String(err.message) === 'not authenticated' || stale()) return;
       const container = document.getElementById('pipeline-runs');
       if (container) container.innerHTML = `<p><small>Couldn't load recent runs: ${esc(err.message)}</small></p>`;
     });
@@ -222,19 +225,21 @@ export async function renderPipelineDetail(ctx) {
   // Secret keys populate the config form's $[...] pickers (optional).
   try {
     const s = await listSecrets(pid);
-    if (isStale()) return;
+    if (stale()) return;
     secretKeys = (s || []).map((x) => x.key);
   } catch { /* secrets optional */ }
 
   // Component catalog: powers the "+ Add component" modal and getComponentMeta.
+  let components;
   try {
-    catalog = await getComponents();
+    components = await getComponents();
   } catch {
     // Swallow the centralized 401 redirect; on any other error leave the
     // catalog empty (the "+ Add component" modal then shows an empty state).
-    catalog = [];
+    components = [];
   }
-  if (isStale()) return;
+  if (stale()) return;
+  catalog = components;
 
   renderGateway();
   renderOutline();
@@ -869,6 +874,7 @@ function applyMode(m) {
 // ---- Save / Validate ------------------------------------------------------
 
 export async function saveDoc() {
+  const stale = isStale;
   const msg = document.getElementById('builder-msg');
   // In YAML mode the textarea is authoritative; the server parses/validates
   // it (S6 content negotiation). Do NOT commitForm (the hidden form is stale)
@@ -904,6 +910,7 @@ export async function saveDoc() {
     const res = yamlMode
       ? await putPipelineYAML(pid, targetName, yamlText)
       : await putPipelineDoc(pid, targetName, doc);
+    if (stale()) return;
     showIOFindings(res.findings || [], yamlText);
     if (res.ok && (!res.findings || res.findings.length === 0)) {
       msg.innerHTML = `<div class="callout">Saved.</div>`;
@@ -930,6 +937,7 @@ export async function validateDoc() {
   // Mode-aware, mirroring saveDoc: YAML mode sends the raw textarea text with
   // application/yaml (server is authoritative); form mode POSTs the doc as
   // JSON. The validate endpoint negotiates both (S6/S7).
+  const stale = isStale;
   const yamlMode = mode === 'yaml';
   if (!yamlMode) commitForm();
   const msg = document.getElementById('builder-msg');
@@ -954,6 +962,7 @@ export async function validateDoc() {
     }
     const ct = r.headers.get('content-type') || '';
     const raw = await r.text();
+    if (stale()) return;
     let body = null;
     if (ct.includes('application/json') && raw) {
       try { body = JSON.parse(raw); } catch { /* leave null */ }
@@ -1017,10 +1026,10 @@ async function putPipelineDoc(projectId, name, docObj) {
 // loadRecentRuns fetches the pipeline's most recent runs via the paged runs
 // API (filtered by pipeline_id) and renders a compact table into
 // #pipeline-runs. Fired once on page load — no live poll here.
-async function loadState(pid, name) {
+async function loadState(pid, name, stale) {
   const resp = await api(`/api/v1/projects/${encodeURIComponent(pid)}/pipelines/${encodeURIComponent(name)}/state`);
   const section = document.getElementById('pipeline-state');
-  if (!section || isStale()) return;
+  if (!section || stale()) return;
   const components = summarizeState(resp, name);
   if (!components.length) return;
   const warnings = components.filter((c) => c.warning).map((c) => `
@@ -1053,10 +1062,10 @@ async function loadState(pid, name) {
   section.hidden = false;
 }
 
-async function loadRecentRuns(pid, pipelineID) {
+async function loadRecentRuns(pid, pipelineID, stale) {
   const resp = await api(`/api/v1/projects/${encodeURIComponent(pid)}/runs?pipeline_id=${encodeURIComponent(pipelineID)}&limit=10`);
   const container = document.getElementById('pipeline-runs');
-  if (!container) return; // navigated away
+  if (!container || stale()) return;
   const runs = resp.runs || [];
   if (runs.length === 0) {
     container.innerHTML = '<p><small>No runs yet.</small></p>';

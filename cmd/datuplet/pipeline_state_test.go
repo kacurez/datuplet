@@ -14,7 +14,7 @@ const stateBody = `{"pipeline":"etl","components":[
   "checkpoints":{"orders":{"table":"raw.orders","snapshot_id":"9007199254740993"}},
   "last_commit":{"run_id":"run-1","completed_at":"2026-12-01T10:00:00Z","tables":[{"table":"mart.a","snapshot_id":"5"}]},
   "unresolved":{"state":"blocked","reason":"table mart.a was dropped","run_id":"run-2","tables":["mart.a"],"prepared_at":"2026-12-02T10:00:00Z"}},
- {"component":"report","checkpoints":{},"state":{}}
+ {"component":"report","version":41,"checkpoints":{},"state":{}}
 ]}`
 
 func stateServer(t *testing.T, calls *[]string) *httptest.Server {
@@ -51,6 +51,17 @@ func TestPipelineStateShow(t *testing.T) {
 		"reason: table mart.a was dropped", `{"cursor":"9"}`, "datuplet pipeline state etl --component load --abandon", "report"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("output lacks %q:\n%s", want, out)
+		}
+	}
+	// Every component shows its version, one without state too.
+	for component, version := range map[string]string{"load": "2", "report": "41"} {
+		shown := false
+		for _, line := range strings.Split(out, "\n") {
+			f := strings.Fields(line)
+			shown = shown || len(f) > 2 && f[0] == component && f[1] == version
+		}
+		if !shown {
+			t.Errorf("no row of %s with version %s:\n%s", component, version, out)
 		}
 	}
 	if calls[0] != "GET /api/v1/projects/p1/pipelines/etl/state " {
@@ -94,15 +105,22 @@ func TestPipelineStateChange(t *testing.T) {
 	orig := os.Stdin
 	os.Stdin = devNull
 	defer func() { os.Stdin = orig }()
-	if err := runPipelineState([]string{"etl", "--reset", "--all", "--project", "p1"}); err == nil || !strings.Contains(err.Error(), "--yes") {
+	_, prompt := captureStdoutAndStderr(t, func() {
+		err = runPipelineState([]string{"etl", "--reset", "--all", "--project", "p1"})
+	})
+	if err == nil || !strings.Contains(err.Error(), "--yes") {
 		t.Errorf("unconfirmed reset: %v", err)
+	}
+	// With the remote and the token from the environment only the id is known.
+	if !strings.Contains(prompt, `in project "p1"`) {
+		t.Errorf("the prompt does not name the project: %q", prompt)
 	}
 	if len(calls) != 0 {
 		t.Fatalf("calls before confirmation: %v", calls)
 	}
 
 	out := captureStdout(t, func() { err = runPipelineState([]string{"etl", "--reset", "--all", "-y", "--project", "p1"}) })
-	if err != nil || !strings.Contains(out, "reset 2") || calls[0] != `POST /api/v1/projects/p1/pipelines/etl/state/reset {"component":""}` {
+	if err != nil || !strings.Contains(out, "reset 2") || calls[0] != `POST /api/v1/projects/p1/pipelines/etl/state/reset {"all":true}` {
 		t.Errorf("reset: %v %q %q", err, out, calls)
 	}
 	stdout, stderr := captureStdoutAndStderr(t, func() {

@@ -30,7 +30,7 @@ type ComponentState struct {
 	Unresolved   *UnresolvedIntent
 }
 
-// ComponentCommit is the newest completed commit of a component.
+// ComponentCommit is a completed commit of a component.
 type ComponentCommit struct {
 	RunID       uuid.UUID
 	CompletedAt time.Time
@@ -114,6 +114,32 @@ func PipelineState(ctx context.Context, pool *pgxpool.Pool, pipelineID uuid.UUID
 		return nil
 	})
 	return out, err
+}
+
+// RunCommits returns what the components of a run committed, by component name.
+func RunCommits(ctx context.Context, pool *pgxpool.Pool, runID uuid.UUID) (map[string]*ComponentCommit, error) {
+	rows, err := pool.Query(ctx,
+		`SELECT component, completed_at, result FROM component_commits WHERE run_id = $1`, runID)
+	if err != nil {
+		return nil, fmt.Errorf("query run commits: %w", err)
+	}
+	var (
+		out  = map[string]*ComponentCommit{}
+		name string
+		at   time.Time
+		raw  []byte
+	)
+	if _, err := pgx.ForEachRow(rows, []any{&name, &at, &raw}, func() error {
+		c := &ComponentCommit{RunID: runID, CompletedAt: at}
+		if err := json.Unmarshal(raw, &c.CommitRecord); err != nil {
+			return fmt.Errorf("decode component commit: %w", err)
+		}
+		out[name] = c
+		return nil
+	}); err != nil {
+		return nil, fmt.Errorf("scan run commits: %w", err)
+	}
+	return out, nil
 }
 
 func pipelineDoc(ctx context.Context, tx pgx.Tx, pipelineID uuid.UUID) ([]byte, error) {

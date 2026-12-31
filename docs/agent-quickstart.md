@@ -479,7 +479,8 @@ datuplet pipeline state events-etl --component load --abandon --yes --json
 ```
 
 A `prepared` commit is carried out by the next run; only a `blocked` one needs
-abandoning. Abandon does not roll committed tables back, so read the returned
+abandoning. It is refused with `409` for up to about an hour after the run ended,
+until its pods are gone. Abandon does not roll committed tables back, so read the returned
 `tables` and `warning`, and ask the user before abandoning or using `--reset`.
 See [incremental.md](incremental.md#state-and-recovery).
 

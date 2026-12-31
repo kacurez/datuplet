@@ -218,13 +218,20 @@ func (s *Session) Block(_ context.Context, req commitproto.BlockRequest) error {
 func (s *Session) Unresolved(_ context.Context, req commitproto.UnresolvedRequest) (*commitproto.UnresolvedResponse, error) {
 	s.store.mu.Lock()
 	defer s.store.mu.Unlock()
-	resp := &commitproto.UnresolvedResponse{Runs: []uuid.UUID{}}
+	resp := &commitproto.UnresolvedResponse{Clear: true}
 	for _, c := range s.store.components {
 		if c.intent == nil {
 			continue
 		}
-		if _, ok := c.intent.CommitKeys[req.Namespace+"."+req.Table]; ok {
-			resp.Runs = append(resp.Runs, c.intent.RunID)
+		if _, ok := c.intent.CommitKeys[req.Namespace+"."+req.Table]; !ok {
+			continue
+		}
+		resp.Clear = false
+		if resp.State != commitproto.TableBlocked {
+			resp.State = commitproto.TablePrepared
+		}
+		if c.blocked != "" {
+			resp.State = commitproto.TableBlocked
 		}
 	}
 	return resp, nil

@@ -1,11 +1,11 @@
 package datagateway
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"log"
-	"strings"
 	"time"
 
 	"github.com/apache/iceberg-go/catalog"
@@ -71,12 +71,8 @@ func (s *ServerV2) skipForUnresolvedCommit(task, bucket, table string) string {
 	switch {
 	case err != nil:
 		reason = "cannot check for unresolved commit intents: " + err.Error()
-	case len(resp.Runs) > 0:
-		runs := make([]string, len(resp.Runs))
-		for i, r := range resp.Runs {
-			runs[i] = "run " + r.String()
-		}
-		reason = "unresolved commit intent (" + strings.Join(runs, ", ") + ")"
+	case !resp.Clear:
+		reason = "unresolved commit intent (" + cmp.Or(resp.State, "unknown") + ")"
 	default:
 		return ""
 	}

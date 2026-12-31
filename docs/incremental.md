@@ -83,7 +83,8 @@ datuplet pipeline state daily-orders --reset --all
 datuplet pipeline state daily-orders --component load --abandon
 ```
 
-The pipeline page of the UI shows the same, read-only. Reading needs the right
+The pipeline page of the UI shows the same, read-only, and the page of a run
+shows how that run read each input and what it committed. Reading needs the right
 to read the pipeline; reset and abandon need the right to save it
 (`data_admin`). Both prompt; `--yes` (`-y`) skips the prompt and is needed when
 there is no one to answer.
@@ -93,7 +94,11 @@ Outputs written with `append` then get the old rows a second time. A run that is
 in progress while you reset fails at its commit.
 
 **Abandon** drops the unresolved commit. It is refused while the run that holds
-the component is unfinished (wait, or cancel it). Nothing advances and nothing
+the component is unfinished (wait, or cancel it), and after that until no run
+that had begun the component can still commit: its pods must be gone and its
+access to the catalog revoked. That is checked every five minutes and takes
+about ten minutes after a cancel. The pods of a run that ended by itself stay for
+an hour, so there it takes a little longer than that. Nothing advances and nothing
 is rolled back: the answer lists each table as `committed`, `not_committed` or
 `unknown` (the table is gone or could not be loaded; check `datuplet storage
 history <bucket>.<table>` for the run's id). Because the next run processes the
