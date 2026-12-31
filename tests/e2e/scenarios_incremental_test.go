@@ -172,13 +172,13 @@ func TestIncremental_ExtractorCursorRequestsOnlyNewer(t *testing.T) {
 	const fixture = "cursor-extract.yaml"
 
 	steps := []struct {
-		request string // the query the run's requests end in
+		request string // what the run logs of its request; the cursor value is never logged
 		rows    int
 		cursor  string // the stored value after the run
 	}{
 		{"/cursor-events", 5, "5"},
-		{"/cursor-events?since=5", 8, "8"},
-		{"/cursor-events?since=8", 8, "8"}, // nothing new keeps the value
+		{"/cursor-events?since=REDACTED", 8, "8"},
+		{"/cursor-events?since=REDACTED", 8, "8"}, // nothing new keeps the value
 	}
 	for i, step := range steps {
 		res := run(fixture)
