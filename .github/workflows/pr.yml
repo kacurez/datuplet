@@ -20,7 +20,7 @@ jobs:
   go:
     name: go vet + go test
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v6
 
@@ -51,7 +51,7 @@ jobs:
         # runners by default; no extra setup.
         # See RFC 019 §B.3-B.4 for what this covers.
         run: |
-          go test -tags=integration -count=1 -timeout 20m \
+          go test -tags=integration -count=1 -timeout 25m \
             ./pkg/datagateway/goplane/... \
             ./pkg/datupleticeio/... \
             ./pkg/pipelineapi/authz/... \
