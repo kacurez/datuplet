@@ -32,10 +32,13 @@ var ErrCommitQueueFull = errors.New("commit pool: queue full")
 
 type CommitJob struct {
 	WriterID, Namespace, Table, RunID string
-	DataPaths                         []string
+	// Component tells the empty commits of a run's components apart: their
+	// idempotency keys have no paths to differ by.
+	Component string
+	DataPaths []string
 	// Partition carries the files' spec id and per-file tuples (parallel
 	// to DataPaths) for a partitioned table; nil for an unpartitioned one.
-	// The idempotency key stays computed from the paths only.
+	// It is not part of the idempotency key.
 	Partition *icebergjob.PartitionedFiles
 	Mode      icebergjob.WriteMode
 }
@@ -133,7 +136,11 @@ func (p *CommitPool) Dispatch(_ context.Context, j CommitJob) error {
 
 func (p *CommitPool) run(sid uint64, j CommitJob) {
 	start := time.Now()
-	key := ComputeIdempotencyKey(j.RunID, j.Namespace, j.Table, j.DataPaths)
+	keyParts := j.DataPaths
+	if len(keyParts) == 0 {
+		keyParts = []string{"empty:" + j.Component}
+	}
+	key := ComputeIdempotencyKey(j.RunID, j.Namespace, j.Table, keyParts)
 	cr := CommitResult{WriterID: j.WriterID, Namespace: j.Namespace, Table: j.Table, IdempotencyKey: key}
 
 	cat, err := p.cfg.CatalogFn(p.parentCtx)

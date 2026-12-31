@@ -35,7 +35,7 @@ func rowIDs(t *testing.T, fx *commitSharedFixture, ident icebergtable.Identifier
 	if err != nil {
 		t.Fatal(err)
 	}
-	files, err := currentSnapshotDataFiles(context.Background(), tbl)
+	files, _, err := currentSnapshotFiles(context.Background(), tbl)
 	if err != nil {
 		t.Fatal(err)
 	}

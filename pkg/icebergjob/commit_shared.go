@@ -43,9 +43,7 @@ import (
 // WriteMode specifies how data should be written to the table.
 //
 // Both APPEND and FULL_LOAD are implemented end-to-end against
-// lakekeeper: APPEND uses iceberg-go's `txn.AddFiles`, FULL_LOAD uses
-// `txn.ReplaceDataFiles`. CommitTable / CommitTableFiles own the
-// actual dispatch.
+// lakekeeper; CommitTable / CommitTableFiles own the actual dispatch.
 //
 // UPSERT is a future addition and would extend this type plus the
 // files.json schema (delete_paths) without changing the locked signature.
@@ -54,9 +52,8 @@ type WriteMode string
 const (
 	// WriteModeAppend adds new data files to the table.
 	WriteModeAppend WriteMode = "APPEND"
-	// WriteModeFullLoad replaces all existing data in the table —
-	// implemented via iceberg-go's `txn.ReplaceDataFiles` against
-	// the table's current snapshot.
+	// WriteModeFullLoad replaces the table's content: every data and
+	// delete file of the current snapshot goes.
 	WriteModeFullLoad WriteMode = "FULL_LOAD"
 )
 
@@ -82,8 +79,9 @@ type CommitResult struct {
 	SnapshotIDBefore string
 
 	// SnapshotIDAfter is the table's current snapshot ID after the
-	// commit, formatted as a decimal string. Empty on success-zero
-	// (no commit happened).
+	// commit, formatted as a decimal string. Empty when no commit
+	// happened: nothing to append, or an empty FULL_LOAD of an already
+	// empty table.
 	SnapshotIDAfter string
 
 	// DataFilesAdded is the number of parquet paths added by this
@@ -200,11 +198,15 @@ var assignFirstRowIDs = func(builders []*iceberg.DataFileBuilder, files []iceber
 // FULL_LOAD ReplaceDataFiles. For a partitioned spec the DataFiles are built
 // once from each file's footer plus its explicit tuple, and every attempt
 // checks that the table's default spec is still part.SpecID before
-// AddDataFiles / ReplaceDataFilesWithDataFiles. On a v3 table every attempt
-// then fails, unretried, when the fresh table's commit.retry.num-retries is
-// above 0, and otherwise assigns each file first_row_id from the fresh
-// table's next-row-id. FULL_LOAD replaces the current snapshot's data files
-// (never its delete files) on both paths.
+// AddDataFiles / ReplaceFiles. On a v3 table every attempt then fails,
+// unretried, when the fresh table's commit.retry.num-retries is above 0, and
+// otherwise assigns each file first_row_id from the fresh table's next-row-id.
+//
+// FULL_LOAD removes the current snapshot's data and delete files. Only
+// ReplaceFiles removes delete files, and it takes DataFiles, so a table that
+// has some commits as a partitioned one does. Without dataPaths FULL_LOAD
+// empties the table; if it is empty already there is no snapshot, and so no
+// stored commit key.
 //
 // idempotencyKey, when non-empty, is (a) checked against existing
 // snapshot summaries (key "datuplet.commit-key") on every attempt — a
@@ -222,7 +224,7 @@ func CommitTableFiles(
 	snapshotProps iceberg.Properties,
 	idempotencyKey string,
 ) (*CommitResult, error) {
-	if len(dataPaths) == 0 {
+	if len(dataPaths) == 0 && mode != WriteModeFullLoad {
 		return &CommitResult{WriteMode: mode}, nil // success-zero
 	}
 	switch mode {
@@ -267,13 +269,33 @@ func CommitTableFiles(
 				return errIdempotencyHit
 			}
 		}
+		var oldData, oldDeletes []iceberg.DataFile
+		if mode == WriteModeFullLoad {
+			if oldData, oldDeletes, err = currentSnapshotFiles(ctx, fresh); err != nil {
+				return fmt.Errorf("list current snapshot files: %w", err)
+			}
+			if len(dataPaths)+len(oldData)+len(oldDeletes) == 0 {
+				return nil
+			}
+			if part == nil && len(dataPaths) > 0 && len(oldDeletes) > 0 {
+				spec := fresh.Spec()
+				if spec.NumFields() > 0 {
+					return fmt.Errorf("partition spec changed during the run (unpartitioned → spec id %d)", spec.ID())
+				}
+				flat := &PartitionedFiles{SpecID: spec.ID(), Tuples: make([]map[int]any, len(dataPaths))}
+				if dataFiles, builders, err = buildDataFiles(ctx, fresh, dataPaths, flat); err != nil {
+					return err
+				}
+				part = flat
+			}
+		}
 		if part != nil {
 			if cur := fresh.Metadata().DefaultPartitionSpec(); cur != part.SpecID {
 				return fmt.Errorf("partition spec changed during the run (spec id %d → %d)", part.SpecID, cur)
 			}
 			if fresh.Metadata().Version() >= 3 {
 				if n := fresh.Properties().GetUInt64(icebergtable.CommitNumRetriesKey, icebergtable.CommitNumRetriesDefault); n > 0 {
-					return fmt.Errorf("table %v has %s=%d: partitioned v3 commits assign explicit first_row_ids, which iceberg-go's internal retry does not re-base; set it to 0",
+					return fmt.Errorf("table %v has %s=%d: this v3 commit assigns explicit first_row_ids, which iceberg-go's internal retry does not re-base; set it to 0",
 						ident, icebergtable.CommitNumRetriesKey, n)
 				}
 				assignFirstRowIDs(builders, dataFiles, fresh.Metadata().NextRowID())
@@ -290,18 +312,14 @@ func CommitTableFiles(
 				return err
 			}
 		case WriteModeFullLoad:
-			old, err := currentSnapshotDataFiles(ctx, fresh)
-			if err != nil {
-				return fmt.Errorf("list current snapshot files: %w", err)
-			}
-			if part != nil {
-				if err := txn.ReplaceDataFilesWithDataFiles(ctx, old, dataFiles, props); err != nil {
+			if part != nil || len(dataPaths) == 0 {
+				if err := txn.ReplaceFiles(ctx, oldData, dataFiles, oldDeletes, props); err != nil {
 					return err
 				}
 				break
 			}
-			oldPaths := make([]string, len(old))
-			for i, df := range old {
+			oldPaths := make([]string, len(oldData))
+			for i, df := range oldData {
 				oldPaths[i] = df.FilePath()
 			}
 			if err := txn.ReplaceDataFiles(ctx, oldPaths, dataPaths, props); err != nil {
@@ -630,31 +648,29 @@ func partitionLogicalTypes(spec iceberg.PartitionSpec, sc *iceberg.Schema) map[i
 	return out
 }
 
-// currentSnapshotDataFiles returns the data files (never position or
-// equality delete files) of the table's current snapshot: FULL_LOAD's
-// files to replace.
+// currentSnapshotFiles returns the live data files and the live delete files
+// (position, equality, deletion vectors) of the table's current snapshot:
+// what FULL_LOAD replaces.
 //
-// Returns an empty slice when the table has no current snapshot
-// (initial FULL_LOAD into a fresh table) — iceberg-go's
-// ReplaceDataFiles / ReplaceDataFilesWithDataFiles handle the
-// empty-delete + non-empty-add case by delegating to an append.
-func currentSnapshotDataFiles(ctx context.Context, tbl *icebergtable.Table) ([]iceberg.DataFile, error) {
+// Returns none when the table has no current snapshot (initial FULL_LOAD
+// into a fresh table) — iceberg-go's ReplaceDataFiles / ReplaceFiles handle
+// the empty-delete + non-empty-add case by delegating to an append.
+func currentSnapshotFiles(ctx context.Context, tbl *icebergtable.Table) (data, deletes []iceberg.DataFile, err error) {
 	if tbl == nil {
-		return nil, errors.New("currentSnapshotDataFiles: nil table")
+		return nil, nil, errors.New("currentSnapshotFiles: nil table")
 	}
 	snap := tbl.CurrentSnapshot()
 	if snap == nil {
-		return nil, nil
+		return nil, nil, nil
 	}
 	fs, err := tbl.FS(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("open table FS: %w", err)
+		return nil, nil, fmt.Errorf("open table FS: %w", err)
 	}
 	manifests, err := snap.Manifests(fs)
 	if err != nil {
-		return nil, fmt.Errorf("read manifest list: %w", err)
+		return nil, nil, fmt.Errorf("read manifest list: %w", err)
 	}
-	var files []iceberg.DataFile
 	for _, mf := range manifests {
 		// discardDeleted=true: skip manifest entries marked DELETED so a
 		// previous overwrite-style commit's tombstones don't get
@@ -662,15 +678,17 @@ func currentSnapshotDataFiles(ctx context.Context, tbl *icebergtable.Table) ([]i
 		// existingManifests() walk in snapshot_producers.go.
 		entries, err := mf.FetchEntries(fs, true)
 		if err != nil {
-			return nil, fmt.Errorf("fetch manifest entries: %w", err)
+			return nil, nil, fmt.Errorf("fetch manifest entries: %w", err)
 		}
 		for _, entry := range entries {
 			if df := entry.DataFile(); df.ContentType() == iceberg.EntryContentData {
-				files = append(files, df)
+				data = append(data, df)
+			} else {
+				deletes = append(deletes, df)
 			}
 		}
 	}
-	return files, nil
+	return data, deletes, nil
 }
 
 // snapshotIDOrEmpty returns the table's current snapshot ID as a

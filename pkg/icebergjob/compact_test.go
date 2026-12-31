@@ -142,7 +142,7 @@ func (e *cmpEnv) addFiles(paths ...string) {
 
 func (e *cmpEnv) liveFiles() []iceberg.DataFile {
 	e.t.Helper()
-	files, err := currentSnapshotDataFiles(context.Background(), e.load())
+	files, _, err := currentSnapshotFiles(context.Background(), e.load())
 	if err != nil {
 		e.t.Fatal(err)
 	}

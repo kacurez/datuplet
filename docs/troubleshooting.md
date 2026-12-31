@@ -236,9 +236,9 @@ kubectl logs -n datuplet <component-pod-name> -c gateway
 **Causes and fixes.**
 
 - No rows were produced for a table. This is expected when an upstream stage
-  produced zero rows; the commit pool treats zero parquet paths for a table as
-  success-zero and skips the commit. If you see this as a failure, check that
-  the component actually produced output.
+  produced zero rows: an `append` skips the commit, and a `replace` empties the
+  table (or skips when it is empty already or does not exist). If you see this
+  as a failure, check that the component actually produced output.
 - Lakekeeper returned a 409 conflict and the retry budget
   (`catalogwriter.RetryOnConflict`) was exhausted. This happens when multiple
   runs write to the same table concurrently; retries are automatic, but a

@@ -362,3 +362,34 @@ func TestFieldsProjectingSink_ComposesDeclaredColumns(t *testing.T) {
 		t.Fatalf("row has %d columns, want exactly 2 (user_id, amount): %v", len(row), row)
 	}
 }
+
+// TestEmptyTableSchema: an empty replace output is created from its declared
+// columns, with the types the sink's batches would have.
+func TestEmptyTableSchema(t *testing.T) {
+	var cols []sdk.ColumnRef
+	for name := range gatewayTypes {
+		if _, err := dgarrow.ArrowTypeFor(name); err != nil {
+			t.Errorf("gatewayTypes has %q: %v", name, err)
+		}
+		cols = append(cols, sdk.ColumnRef{Name: "c_" + name, Type: name})
+	}
+	tables := []sdk.OutputTableRef{
+		{Name: "replaced", WriteMode: "replace", Columns: cols},
+		{Name: "appended", WriteMode: "append", Columns: cols},
+		{Name: "inferred", WriteMode: "replace"},
+	}
+	s := emptyTableSchema(tables, "replaced")
+	if s == nil || len(s.Columns) != len(cols) {
+		t.Fatalf("schema = %v, want %d columns", s, len(cols))
+	}
+	for i, c := range s.Columns {
+		if c.Name != cols[i].Name || c.Type != gatewayTypes[cols[i].Type] || !c.Nullable {
+			t.Errorf("column %d = %v for %v", i, c, cols[i])
+		}
+	}
+	for _, name := range []string{"appended", "inferred", "missing"} {
+		if got := emptyTableSchema(tables, name); got != nil {
+			t.Errorf("emptyTableSchema(%s) = %v, want nil", name, got)
+		}
+	}
+}

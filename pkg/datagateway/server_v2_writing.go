@@ -221,6 +221,16 @@ func (s *ServerV2) openWriter(ctx context.Context, req *pb.OpenWriterRequest) (*
 
 	// Generate writer ID and store state
 	s.mu.Lock()
+	if commitMode(out) == icebergjob.WriteModeFullLoad {
+		// Each writer commits on its own, so a second one would replace the
+		// first one's files.
+		key := bucket + "." + table
+		if s.replaced[key] {
+			s.mu.Unlock()
+			return nil, status.Errorf(codes.FailedPrecondition, "table %s already has a writer in this component: a table with write.mode replace takes one writer; write all rows through it, or use write.mode append", key)
+		}
+		s.replaced[key] = true
+	}
 	s.writerCounter++
 	writerID := fmt.Sprintf("w%d", s.writerCounter)
 	s.writers[writerID] = &writerState{
@@ -294,9 +304,13 @@ func (s *ServerV2) CloseWriter(ctx context.Context, req *pb.CloseWriterRequest) 
 		return nil, fmt.Errorf("failed to close writer: %w", err)
 	}
 
-	// Dispatch the inline commit for the files just written.
-	if err := s.finalizeAndDispatch(ctx, ws, s.config.GetRunID()); err != nil {
-		return nil, err
+	// Dispatch the inline commit for the files just written. A writer without
+	// files is left to Commit: a component closes its writers on failure too,
+	// and that must not empty a replace table.
+	if len(files) > 0 {
+		if err := s.finalizeAndDispatch(ctx, ws, s.config.GetRunID()); err != nil {
+			return nil, err
+		}
 	}
 
 	var totalRows, totalBytes int64
@@ -331,8 +345,8 @@ func (s *ServerV2) closeTableWriter(ctx context.Context, ws *writerState) ([]Wri
 }
 
 // finalizeAndDispatch dispatches a closed writer's parquet files to the
-// commit pool. Zero files: nothing is dispatched (the table result is
-// SKIPPED).
+// commit pool. Zero files: a replace of an existing table is dispatched and
+// empties it; otherwise nothing is (the table result is SKIPPED).
 //
 // Claims the writer under s.mu (sets ws.committed) then releases the lock for
 // the dispatch. MUST be called WITHOUT s.mu held. No-op when the writer is
@@ -348,7 +362,12 @@ func (s *ServerV2) finalizeAndDispatch(ctx context.Context, ws *writerState, run
 	files := ws.files
 	s.mu.Unlock()
 
-	if s.commitPool == nil || len(files) == 0 {
+	mode := commitMode(ws.output)
+	if s.commitPool == nil || (len(files) == 0 && mode != icebergjob.WriteModeFullLoad) {
+		return nil
+	}
+	if ws.basePath == "" {
+		log.Printf("writer=%s table=%s.%s closed without rows and without a schema: the table does not exist and is not created", ws.writerID, ws.bucket, ws.table)
 		return nil
 	}
 	paths := make([]string, len(files))
@@ -356,16 +375,15 @@ func (s *ServerV2) finalizeAndDispatch(ctx context.Context, ws *writerState, run
 		paths[i] = f.Path
 	}
 	var part *icebergjob.PartitionedFiles
-	if files[0].Partition != nil {
+	if len(files) > 0 && files[0].Partition != nil {
 		part = &icebergjob.PartitionedFiles{SpecID: files[0].SpecID, Tuples: make([]map[int]any, len(files))}
 		for i, f := range files {
 			part.Tuples[i] = f.Partition
 		}
 	}
-	mode := commitMode(ws.output)
 	if err := s.commitPool.Dispatch(ctx, CommitJob{
 		WriterID: ws.writerID, Namespace: ws.bucket, Table: ws.table,
-		DataPaths: paths, Partition: part, Mode: mode, RunID: runID,
+		DataPaths: paths, Partition: part, Mode: mode, RunID: runID, Component: s.config.ComponentName,
 	}); err != nil {
 		return fmt.Errorf("dispatch commit %s.%s: %w", ws.bucket, ws.table, err)
 	}

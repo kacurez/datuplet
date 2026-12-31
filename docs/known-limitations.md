@@ -249,8 +249,15 @@ write with an error naming the partition field; it is never truncated.
 the audit properties in the snapshot summary. Tooling that listed them must read
 the snapshot instead.
 
-**`replace` with zero rows does not truncate.** A writer that closes with no
-rows writes no file and commits nothing (SKIPPED), so the table keeps its data.
+**A `replace` table takes one writer per component run.** A second
+`OpenWriter` for the same table fails with a user error, because its commit
+would replace the first writer's rows. The built-in components open one writer
+per table; `append` tables take any number.
+
+**Replacing a v3 table with delete files needs `commit.retry.num-retries` 0.**
+The gateway sets it on the tables it creates. On a table created by another
+engine, whose delete files `replace` must remove, the commit fails with an
+error naming the property.
 
 **Raw passthrough falls back to decode for non-canonical types.** A data file is
 served as-is only when its Parquet-derived Arrow schema equals the table's

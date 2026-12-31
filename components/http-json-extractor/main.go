@@ -245,11 +245,13 @@ func main() {
 	}
 	if rows == 0 {
 		client.Log(ctx, "WARN", "No records found")
-		// No writer was ever opened, so there is nothing for the gateway to
-		// fail on here — but check Success anyway rather than discard the
-		// result: the contract is that a per-table failure arrives as a
-		// successful RPC with Success=false, and a future writer opened above
-		// this point would otherwise be silently dropped.
+		if err := writeEmptyOutput(ctx, client, outputTable); err != nil {
+			if sdk.IsUserError(err) {
+				sdk.ExitUserError(err.Error())
+			}
+			sdk.ExitAppError(err.Error())
+		}
+		// A per-table failure arrives as a successful RPC with Success=false.
 		result, err := client.Commit(ctx)
 		if err != nil {
 			sdk.ExitAppError(fmt.Sprintf("commit failed: %v", err))
@@ -411,7 +413,7 @@ func runPaginatedExtraction(ctx context.Context, client *sdk.Client, cfg *Config
 		currentValue += increment
 	}
 
-	// Flush + close (no-op writer when zero records; commit still runs).
+	// Flush + close (no writer when zero records, see below).
 	rows, closeResult, err := sink.Finish()
 	if err != nil {
 		// Returned unwrapped: main's pagination-branch classifier (in main())
@@ -425,9 +427,9 @@ func runPaginatedExtraction(ctx context.Context, client *sdk.Client, cfg *Config
 	if rows > 0 {
 		client.Log(ctx, "INFO", fmt.Sprintf("Completed output %s.%s: %d rows", sink.Writer().Bucket(), sink.Writer().Table(), closeResult.TotalRows))
 	} else {
-		// Lazy open means zero rows never opened a writer, so there is no
-		// bucket.table to name; log completion against the configured
-		// output table instead of fabricating a bucket.
+		if err := writeEmptyOutput(ctx, client, outputTable); err != nil {
+			return err
+		}
 		client.Log(ctx, "INFO", fmt.Sprintf("Completed output %s: 0 rows", outputTable))
 	}
 	if keys, dropped := sink.UnknownKeys(); dropped > 0 {

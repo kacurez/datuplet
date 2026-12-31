@@ -30,8 +30,8 @@ func (s *ServerV2) Commit(ctx context.Context, req *pb.CommitRequest) (*pb.Commi
 	}
 	s.mu.Unlock()
 
-	// Defensive sweep: close + finalize any writers that CloseWriter
-	// didn't process (e.g. abandoned stream).
+	// Close + finalize the writers CloseWriter didn't: those without files,
+	// and any it never saw (e.g. abandoned stream).
 	var sweepErr error
 	for _, ws := range sweepList {
 		if _, cerr := s.closeTableWriter(ctx, ws); cerr != nil {
@@ -74,7 +74,7 @@ func (s *ServerV2) Commit(ctx context.Context, req *pb.CommitRequest) (*pb.Commi
 			tcr.Status = pb.TableCommitResult_STATUS_SKIPPED
 			// A skipped table is indistinguishable from a committed one in an
 			// unlogged run, which reads as "data was written" when none was.
-			log.Printf("commit skipped for %s.%s (writer=%s): no data files to commit",
+			log.Printf("commit skipped for %s.%s (writer=%s): no data files, and the table is already empty",
 				r.Namespace, r.Table, r.WriterID)
 		default:
 			tcr.Status = pb.TableCommitResult_STATUS_COMMITTED
@@ -100,8 +100,9 @@ func (s *ServerV2) Commit(ctx context.Context, req *pb.CommitRequest) (*pb.Commi
 	// Reconciliation: handle writers not in the pool results.
 	// In nil-pool (test/static-backend) mode no commit is dispatched, so
 	// writers that produced files legitimately have no pool result →
-	// report COMMITTED. Writers that produced no files → SKIPPED.
-	// In pool mode, an absent result is a bug → FAILED.
+	// report COMMITTED. Writers that produced no files and had no
+	// table to empty → SKIPPED. In pool mode, any other absent result is a
+	// bug → FAILED.
 	for id, ws := range expected {
 		if seen[id] {
 			continue

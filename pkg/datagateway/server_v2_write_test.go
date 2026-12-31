@@ -444,7 +444,8 @@ func TestCancelInterruptsPlaneAndAbortsWriters(t *testing.T) {
 }
 
 // CloseWriter closes the plane writer, reports totals from its files and
-// dispatches exactly those paths; a writer with no data dispatches nothing.
+// dispatches exactly those paths; a replace writer with no data dispatches an
+// empty commit, and only at Commit.
 func TestCloseWriterDispatchesWrittenFiles(t *testing.T) {
 	dir := t.TempDir()
 	s, p := newWriteTestServer(t, &Config{
@@ -498,6 +499,9 @@ func TestCloseWriterDispatchesWrittenFiles(t *testing.T) {
 	if _, err := s.CloseWriter(ctx, &pb.CloseWriterRequest{WriterId: empty.WriterId}); err != nil {
 		t.Fatalf("CloseWriter (no data): %v", err)
 	}
+	if s.writers[empty.WriterId].committed {
+		t.Error("CloseWriter dispatched the writer without files; a failed component would empty the table")
+	}
 
 	resp, err := s.Commit(ctx, &pb.CommitRequest{})
 	if err != nil || !resp.Success {
@@ -505,8 +509,8 @@ func TestCloseWriterDispatchesWrittenFiles(t *testing.T) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if len(dispatched) != 1 || len(dispatched[0]) != 1 || dispatched[0][0] != wantPath {
-		t.Errorf("dispatched = %v, want [[%s]]", dispatched, wantPath)
+	if len(dispatched) != 2 || len(dispatched[0]) != 1 || dispatched[0][0] != wantPath || len(dispatched[1]) != 0 {
+		t.Errorf("dispatched = %v, want [[%s] []]", dispatched, wantPath)
 	}
 	statuses := map[string]pb.TableCommitResult_Status{}
 	for _, b := range resp.Buckets {
@@ -514,8 +518,8 @@ func TestCloseWriterDispatchesWrittenFiles(t *testing.T) {
 			statuses[tbl.Table] = tbl.Status
 		}
 	}
-	if statuses["orders"] != pb.TableCommitResult_STATUS_COMMITTED || statuses["nothing"] != pb.TableCommitResult_STATUS_SKIPPED {
-		t.Errorf("statuses = %v, want orders COMMITTED, nothing SKIPPED", statuses)
+	if statuses["orders"] != pb.TableCommitResult_STATUS_COMMITTED || statuses["nothing"] != pb.TableCommitResult_STATUS_COMMITTED {
+		t.Errorf("statuses = %v, want both COMMITTED", statuses)
 	}
 }
 
@@ -742,7 +746,9 @@ func TestRowCap_SlicesCrossingChunk(t *testing.T) {
 }
 
 func TestRowCap_SharedAcrossWriters(t *testing.T) {
-	s, _ := newWriteTestServer(t, previewCfg(5))
+	cfg := previewCfg(5)
+	cfg.Outputs[0].Write = &iospec.Write{Mode: "append"}
+	s, _ := newWriteTestServer(t, cfg)
 	ctx := context.Background()
 	w1 := openIPCWriter(t, s, "t")
 	w2 := openIPCWriter(t, s, "t")

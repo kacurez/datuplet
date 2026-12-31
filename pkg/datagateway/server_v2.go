@@ -57,7 +57,10 @@ type ServerV2 struct {
 	rowCap *rowCap
 
 	writers map[string]*writerState
-	readers map[string]*readerState
+	// replaced holds every bucket.table a writer with write mode replace was
+	// opened for.
+	replaced map[string]bool
+	readers  map[string]*readerState
 
 	writerCounter int
 	readerCounter int
@@ -254,6 +257,7 @@ func NewServerV2(cfg *Config, newPlane DataPlaneFactory) (*ServerV2, error) {
 		allocator:       memory.NewGoAllocator(),
 		registry:        format.DefaultRegistry(),
 		writers:         make(map[string]*writerState),
+		replaced:        make(map[string]bool),
 		readers:         make(map[string]*readerState),
 		httpAddr:        httpAddr,
 		runToken:        runToken,

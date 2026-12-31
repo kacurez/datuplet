@@ -177,8 +177,10 @@ Responsibilities per commit (RFC 021 — inline, no separate Job):
   `txn.ReplaceDataFiles` (`replace`, the default), retried on 409 conflict with exponential backoff, with an
   idempotency key stamped into the snapshot summary. A partitioned table's
   files are committed with their explicit tuples through `txn.AddDataFiles` /
-  `txn.ReplaceDataFilesWithDataFiles`, after checking that the table's spec
-  did not change since the write. `replace` replaces data files only.
+  `txn.ReplaceFiles`, after checking that the table's spec did not change
+  since the write. `replace` also removes the table's delete files (through
+  `txn.ReplaceFiles` when there are any), and empties the table when the writer
+  had no rows; that commit is dispatched by the session `Commit`.
 - New tables are created as Iceberg format-version 3 (existing tables keep
   their version). On v3, partitioned commits assign each file's `first_row_id`
   per attempt and require `commit.retry.num-retries` of 0, so iceberg-go's

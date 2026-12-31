@@ -160,6 +160,50 @@ func newExtractorSink(ctx context.Context, client *sdk.Client, outputTable strin
 	return sink, nil
 }
 
+// gatewayTypes maps a declared column type to the gateway schema type the
+// sink's batches would have for it (dgarrow.ArrowTypeFor).
+var gatewayTypes = map[string]string{
+	"int": "int32", "long": "int64", "float": "float64", "double": "float64",
+	"boolean": "boolean", "string": "string",
+	"date": "date", "timestamp": "timestamp", "timestamptz": "timestamptz",
+}
+
+// emptyTableSchema returns the schema to create outputTable with when there
+// are no records: its declared columns, nil when it has none. It is nil for an
+// append output too, for which no records mean no change.
+func emptyTableSchema(outputTables []sdk.OutputTableRef, outputTable string) *pb.Schema {
+	for _, t := range outputTables {
+		if t.Name != outputTable {
+			continue
+		}
+		if t.WriteMode == "append" || len(t.Columns) == 0 {
+			return nil
+		}
+		s := &pb.Schema{}
+		for _, c := range t.Columns {
+			s.Columns = append(s.Columns, &pb.ColumnDef{Name: c.Name, Type: gatewayTypes[c.Type], Nullable: true})
+		}
+		return s
+	}
+	return nil
+}
+
+// writeEmptyOutput opens and closes a writer for outputTable without writing,
+// which is how a replace output is emptied. The sinks open none without
+// records. Call it only after a successful extraction.
+func writeEmptyOutput(ctx context.Context, client *sdk.Client, outputTable string) error {
+	cfg := client.Config()
+	w, err := client.OpenWriter(ctx, outputTable, sdk.WithFormat(pb.DataFormat_FORMAT_ARROW_IPC),
+		sdk.WithSchema(emptyTableSchema(cfg.OutputTables, outputTable)))
+	if err == nil {
+		_, err = w.Close(ctx)
+	}
+	if err != nil {
+		return &dgarrow.WriteError{Err: err}
+	}
+	return nil
+}
+
 // finishQuietly calls sink.Finish() and discards the result. It exists
 // because sdk.ExitUserError/ExitAppError call os.Exit, which skips all of
 // main's deferred cleanup — so an already-opened gateway writer (e.g. a

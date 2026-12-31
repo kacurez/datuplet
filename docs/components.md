@@ -281,8 +281,8 @@ type-fit failures entirely. See [docs/known-limitations.md](known-limitations.md
 schema does not match it** — a different column set, or the same column
 name now inferred/declared with a different Arrow type than the table
 already has — fails Iceberg's schema check, for both `append` and
-`replace` — `ReplaceDataFiles` (used by `replace`) replaces the table's
-data files, not its catalog schema. Use a fresh table name, declare
+`replace` — `replace` replaces the table's data and delete files, not its
+catalog schema. Use a fresh table name, declare
 `columns` to pin a stable schema across runs, or drop the
 old table first.
 

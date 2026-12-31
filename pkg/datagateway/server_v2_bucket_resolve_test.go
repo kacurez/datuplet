@@ -179,9 +179,6 @@ func TestOpenByAlias(t *testing.T) {
 // A bare table name never reaches an entry that goes by an alias: orders is a
 // table of the bucket entry and takes its append, not a replace of mart.orders.
 func TestOpenWriterBareNameSkipsAliasedTable(t *testing.T) {
-	s, _ := newWriteTestServer(t, &Config{
-		Outputs: []iospec.Output{{Table: "mart.orders", Alias: "published"}, {Bucket: "raw", Write: &iospec.Write{Mode: "append"}}},
-	})
 	for name, want := range map[string]struct {
 		bucket string
 		mode   icebergjob.WriteMode
@@ -190,6 +187,9 @@ func TestOpenWriterBareNameSkipsAliasedTable(t *testing.T) {
 		"published":   {"mart", icebergjob.WriteModeFullLoad},
 		"mart.orders": {"mart", icebergjob.WriteModeFullLoad},
 	} {
+		s, _ := newWriteTestServer(t, &Config{
+			Outputs: []iospec.Output{{Table: "mart.orders", Alias: "published"}, {Bucket: "raw", Write: &iospec.Write{Mode: "append"}}},
+		})
 		open, err := s.OpenWriter(context.Background(), &pb.OpenWriterRequest{Table: name, InputFormat: pb.DataFormat_FORMAT_ARROW_IPC})
 		if err != nil {
 			t.Fatalf("%s: %v", name, err)

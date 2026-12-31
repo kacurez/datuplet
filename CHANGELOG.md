@@ -16,6 +16,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `docs/troubleshooting.md`).
 - **The default write mode is now `replace`.** Appending needs
   `write: {mode: append}`.
+- **`replace` with no rows empties the table.** It kept the old data before.
+  `http-json-extractor` does this for an empty response. `replace` also removes
+  the table's delete files, and takes one writer per table and component run.
 - **The Data Gateway refuses reads and writes of tables no entry covers.**
 - Existing clusters need `make k8s-reload-crds` (or the equivalent
   `kubectl apply` of the chart CRDs): helm does not upgrade CRDs.

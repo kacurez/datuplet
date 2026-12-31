@@ -109,7 +109,8 @@ stages:
 
 **Write modes.** `replace` replaces the table's data with what this run writes.
 `append` adds to it. **Appending is an explicit choice:** an entry without
-`write.mode` replaces.
+`write.mode` replaces. A `replace` with no rows empties the table. A declared
+table the component did not write is untouched.
 
 **Read modes.** `window` reads only the rows whose `column` is at or after a
 cutoff:
