@@ -269,5 +269,5 @@ func (s *ServerV2) recoverIntent(ctx context.Context, epoch int64, p *commitprot
 }
 
 func (s *ServerV2) abandonHint() string {
-	return fmt.Sprintf("an operator has to drop it with `datuplet pipeline state %s --abandon`", s.config.PipelineName)
+	return fmt.Sprintf("an operator has to drop it with `datuplet pipeline state %s --component %s --abandon`", s.config.PipelineName, s.config.ComponentName)
 }

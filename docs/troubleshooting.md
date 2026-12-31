@@ -420,3 +420,26 @@ or names a removed field, for example `"writeMode" was replaced by write.mode`.
 effect, and `rowGroupSize` counts rows, not bytes. An entry without `write.mode` now replaces the table, so set
 `append` where you relied on appending. On an existing cluster, run
 `make k8s-reload-crds` (helm does not upgrade CRDs).
+
+---
+
+## 13. A component fails with `an earlier commit cannot be carried out`
+
+**Symptom.** The component fails at start with that message, or saving or
+deleting the pipeline answers `409` with `a commit is unresolved`.
+
+**Cause.** A run stopped between recording its commit and finishing it. The next
+run normally carries it out. A *blocked* commit cannot be: a table in it was
+dropped, recreated or changed its layout.
+
+**Fix.** Look at it, then drop it:
+
+```bash
+datuplet pipeline state <pipeline>                       # reason, run, tables
+datuplet pipeline state <pipeline> --component <c> --abandon
+```
+
+Abandon rolls nothing back. Check the tables it reports as `committed`: an
+`append` table will get the same rows again on the next run. A commit that is
+only `prepared` needs no action but another run. See
+[incremental.md](incremental.md#state-and-recovery).

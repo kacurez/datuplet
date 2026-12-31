@@ -33,6 +33,7 @@ type commitServer struct {
 	url     string
 	project uuid.UUID
 	cookie  *stdhttp.Cookie
+	fga     *authztest.Fake
 }
 
 // newCommitServer serves a project with the pipeline etl (component c1).
@@ -54,7 +55,7 @@ func newCommitServer(t *testing.T) *commitServer {
 	if _, err := store.CreatePipeline(context.Background(), pool, proj.ID, "etl", "", []byte(validPipelineYAML)); err != nil {
 		t.Fatal(err)
 	}
-	return &commitServer{t: t, pool: pool, signer: signer, url: ts.URL, project: proj.ID, cookie: cookie}
+	return &commitServer{t: t, pool: pool, signer: signer, url: ts.URL, project: proj.ID, cookie: cookie, fga: fga}
 }
 
 func (s *commitServer) run() uuid.UUID {
@@ -323,7 +324,7 @@ func TestPipelineChangesWhileIntentUnresolved(t *testing.T) {
 		body   []byte
 	}{{"PUT", renamed}, {"DELETE", nil}} {
 		status, out := s.do(c.method, path, c.body, "")
-		if status != 409 || !strings.Contains(string(out), "datuplet pipeline state etl --abandon") {
+		if status != 409 || !strings.Contains(string(out), "datuplet pipeline state etl --component c1 --abandon") {
 			t.Errorf("%s: %d %s, want 409", c.method, status, out)
 		}
 	}

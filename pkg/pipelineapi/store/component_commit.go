@@ -119,23 +119,15 @@ func (l *lockedRun) checkEpoch(epoch int64) error {
 	return nil
 }
 
-// docComponents returns the component names of a stored PipelineDoc.
+// docComponents returns the component names of a stored PipelineDoc as a set.
 func docComponents(doc []byte) (map[string]bool, error) {
-	var d struct {
-		Stages []struct {
-			Components []struct {
-				Name string `json:"name"`
-			} `json:"components"`
-		} `json:"stages"`
-	}
-	if err := json.Unmarshal(doc, &d); err != nil {
-		return nil, fmt.Errorf("decode pipeline doc: %w", err)
+	list, err := componentNames(doc)
+	if err != nil {
+		return nil, err
 	}
 	names := map[string]bool{}
-	for _, s := range d.Stages {
-		for _, c := range s.Components {
-			names[c.Name] = true
-		}
+	for _, n := range list {
+		names[n] = true
 	}
 	return names, nil
 }
@@ -739,11 +731,11 @@ func removeComponents(ctx context.Context, tx pgx.Tx, pipelineID uuid.UUID, pipe
 }
 
 func unresolvedError(component, pipeline string) error {
-	return fmt.Errorf("%w: component %q prepared a commit that is not carried out yet; run the pipeline once, or abandon it with `datuplet pipeline state %s --abandon`",
-		ErrIntentUnresolved, component, pipeline)
+	return fmt.Errorf("%w: component %q prepared a commit that is not carried out yet; run the pipeline once, or abandon it with `datuplet pipeline state %s --component %s --abandon`",
+		ErrIntentUnresolved, component, pipeline, component)
 }
 
 func blockedError(i *UnresolvedIntent) error {
-	return fmt.Errorf("%w: component %q, run %s: %s; resolve it with `datuplet pipeline state %s --abandon`",
-		ErrIntentBlocked, i.Component, i.RunID, i.BlockedReason, i.PipelineName)
+	return fmt.Errorf("%w: component %q, run %s: %s; resolve it with `datuplet pipeline state %s --component %s --abandon`",
+		ErrIntentBlocked, i.Component, i.RunID, i.BlockedReason, i.PipelineName, i.Component)
 }

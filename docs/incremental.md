@@ -55,6 +55,53 @@ groups inside each day. See
   transaction across tables.
 - **`window` with `append`** appends the whole window again on every run.
 
+## State and recovery
+
+Datuplet stores, per pipeline and component, what a run leaves behind:
+
+- **Checkpoints**: per input, the table and the snapshot the component last
+  consumed. Only `read.mode: new` inputs have them, so there are none until that
+  mode is available.
+- **State**: the component's own key-value data.
+- **The last commit**: the run, the time and the snapshot written per table.
+- **An unresolved commit**, if a run stopped in the middle of one. Before it
+  writes to the catalog the gateway records what it is about to commit
+  (`prepared`); the record is dropped when every table is committed.
+
+A **prepared** commit of a running run is a commit in progress. If the run is
+over, the next run of the component carries the commit out first, table by
+table, and skips tables that already have it. If that cannot work, because a
+table was dropped, recreated or changed its layout, the commit is **blocked**:
+the component cannot run until an operator drops it. While a commit is
+unresolved the pipeline cannot be deleted, the component cannot be removed or
+renamed, and its state cannot be reset.
+
+```bash
+datuplet pipeline state daily-orders                      # [--component c] [--json]
+datuplet pipeline state daily-orders --component load --reset
+datuplet pipeline state daily-orders --reset --all
+datuplet pipeline state daily-orders --component load --abandon
+```
+
+The pipeline page of the UI shows the same, read-only. Reading needs the right
+to read the pipeline; reset and abandon need the right to save it
+(`data_admin`). Both prompt; `--yes` (`-y`) skips the prompt and is needed when
+there is no one to answer.
+
+**Reset** clears checkpoints and state, so the next run reads everything again.
+Outputs written with `append` then get the old rows a second time. A run that is
+in progress while you reset fails at its commit.
+
+**Abandon** drops the unresolved commit. It is refused while the run that holds
+the component is unfinished (wait, or cancel it). Nothing advances and nothing
+is rolled back: the answer lists each table as `committed`, `not_committed` or
+`unknown` (the table is gone or could not be loaded; check `datuplet storage
+history <bucket>.<table>` for the run's id). Because the next run processes the
+same input again, a committed `append` table gets those rows twice: repair it
+before running again. `replace` and `replace_partitions` tables are just written
+again. A replace with no rows of an already empty table leaves no snapshot and
+reads as `not_committed`.
+
 ## Not available yet
 
 - `read.mode: new` (only rows added since the last run) and the checkpoints it

@@ -275,7 +275,7 @@ func TestCommitFailsAfterPrepare(t *testing.T) {
 		}
 		want := "the next attempt or run of this component carries out commit " + in.IntentID.String()
 		if tc.blocked {
-			want = "`datuplet pipeline state daily --abandon`"
+			want = "`datuplet pipeline state daily --component loader --abandon`"
 		}
 		if !strings.Contains(resp.Error, want) {
 			t.Errorf("%s: error %q, want %q", name, resp.Error, want)
@@ -359,7 +359,7 @@ func TestBeginFailures(t *testing.T) {
 		commitproto.KindComponentHeld: false, commitproto.KindRunFinished: false, commitproto.KindUnauthorized: false,
 	} {
 		s, _, _ := barrierServer(t)
-		s.config.PipelineName = "daily"
+		s.config.ComponentName, s.config.PipelineName = "loader", "daily"
 		s.protocol = beginner{begin: func(context.Context) (*commitproto.BeginResponse, error) {
 			return nil, &commitproto.Refusal{Kind: kind, Message: "refused: " + kind}
 		}}
@@ -373,7 +373,7 @@ func TestBeginFailures(t *testing.T) {
 		if got := gate.wait(context.Background()); status.Code(got) != want || !strings.Contains(got.Error(), "refused: "+kind) {
 			t.Errorf("%s: the component gets %v, want %v", kind, got, want)
 		}
-		if kind == commitproto.KindIntentBlocked && !strings.Contains(err.Error(), "datuplet pipeline state daily --abandon") {
+		if kind == commitproto.KindIntentBlocked && !strings.Contains(err.Error(), "datuplet pipeline state daily --component loader --abandon") {
 			t.Errorf("err = %v", err)
 		}
 	}

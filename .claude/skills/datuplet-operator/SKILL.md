@@ -197,6 +197,15 @@ datuplet query --sql 'SELECT count(*) FROM "<bucket>"."<table>"'   # ad-hoc SQL 
 Check row counts and shape against the goal. If the numbers are wrong, the fix
 is almost always in the transform SQL or the input selection — back to step 2.
 
+### Stuck on an earlier commit
+
+A component failing with "an earlier commit cannot be carried out" has a blocked
+commit. Inspect it with `datuplet pipeline state <name>`. `--component <c>
+--abandon` drops it without rolling back committed tables (an `append` table can
+get duplicate rows), and `--reset` makes the next run reprocess everything: both
+are the user's call, so show what `state` reports and ask first. Details:
+`docs/incremental.md`, "State and recovery".
+
 ## When no existing component fits
 
 Sometimes the goal needs a data source, transform, or destination that **no

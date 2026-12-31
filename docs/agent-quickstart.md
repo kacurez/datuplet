@@ -471,6 +471,18 @@ A compaction already running on the table exits non-zero naming that run;
 a "server busy" error means retry shortly. v1 does not reclaim storage — the
 old files stay until snapshots are expired.
 
+## When a run is stuck on an earlier commit
+
+```bash
+datuplet pipeline state events-etl --json     # per component: checkpoints, last_commit, unresolved
+datuplet pipeline state events-etl --component load --abandon --yes --json
+```
+
+A `prepared` commit is carried out by the next run; only a `blocked` one needs
+abandoning. Abandon does not roll committed tables back, so read the returned
+`tables` and `warning`, and ask the user before abandoning or using `--reset`.
+See [incremental.md](incremental.md#state-and-recovery).
+
 ## Full loop, back to back
 
 ```bash

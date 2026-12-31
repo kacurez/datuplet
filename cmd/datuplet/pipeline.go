@@ -53,6 +53,7 @@ type pipelineRefJSON struct {
 //   - get:    GET    /api/v1/projects/{pid}/pipelines/{name}
 //   - put:    PUT    /api/v1/projects/{pid}/pipelines/{name}  (create OR update)
 //   - delete: DELETE /api/v1/projects/{pid}/pipelines/{name}
+//   - state:  GET …/{name}/state, POST …/{name}/state/{reset,abandon}
 //
 // All require an api-token (from ~/.datuplet/api-token), the same
 // token the trigger + storage subcommands use. Authentication errors
@@ -60,7 +61,7 @@ type pipelineRefJSON struct {
 // resolved.RequireAPIToken.
 func runPipeline(args []string) error {
 	if len(args) < 1 {
-		return fmt.Errorf("usage: datuplet pipeline <list|get|put|delete> [args]\n%s", pipelineHelpText())
+		return fmt.Errorf("usage: datuplet pipeline <list|get|put|delete|validate|state> [args]\n%s", pipelineHelpText())
 	}
 	sub := args[0]
 	rest := args[1:]
@@ -75,6 +76,8 @@ func runPipeline(args []string) error {
 		return runPipelineDelete(rest)
 	case "validate":
 		return runPipelineValidate(rest)
+	case "state":
+		return runPipelineState(rest)
 	case "help", "-h", "--help":
 		fmt.Println(pipelineHelpText())
 		return nil
@@ -92,15 +95,20 @@ func pipelineHelpText() string {
   validate -f <file> [--name <n>] validate a doc without persisting
                                   (--name engages the update-mode resource-gate diff)
   delete <name>                   delete a pipeline (prompts unless -y)
+  state <name> [--component <c>]  show checkpoints, last commit and unresolved commits
+  state <name> --reset (--component <c> | --all)
+                                  clear checkpoints and state (prompts unless -y)
+  state <name> --component <c> --abandon
+                                  drop an unresolved commit (prompts unless -y)
 
 common flags:
   --remote <url>     pipeline-api URL (defaults to logged-in cluster)
   --token-file <p>   override default ~/.datuplet/token path
   --project <name>   project to operate in (defaults to first project)
-  --json             emit JSON output (list, get, validate)
+  --json             emit JSON output (list, get, validate, state)
   -f, --file <path>  read pipeline body from a YAML/JSON file ('-' for stdin)
   --name <n>         validate only: diff against this stored pipeline
-  -y, --yes          skip the interactive confirmation on delete
+  -y, --yes          skip the interactive confirmation (delete, state --reset/--abandon)
 
 exit codes (validate only):
   0   no error-severity finding (warnings still print)
@@ -114,6 +122,7 @@ examples:
   datuplet pipeline validate -f gen-big-pipeline.yaml
   datuplet pipeline validate -f gen-big-pipeline.yaml --name gen-big-pipeline --json
   datuplet pipeline delete gen-big-pipeline -y
+  datuplet pipeline state daily-orders --component loader --abandon
 `
 }
 

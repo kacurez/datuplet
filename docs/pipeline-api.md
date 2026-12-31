@@ -761,6 +761,20 @@ curl -sS -b /tmp/cookies -X POST \
 
 Cancel order: the run's FGA tuples deleted first → pod annotated `datuplet.io/cancel=true` → PipelineRun CR deleted → Postgres phase set to Cancelled. DG's next lakekeeper call is refused within ≤15 s.
 
+## Component state
+
+What a pipeline's components keep between runs. See
+[incremental.md](incremental.md#state-and-recovery) for the terms. All routes are
+under `/api/v1/projects/{pid}/pipelines/{name}`.
+
+| Endpoint | Needs | Behavior |
+|---|---|---|
+| `GET …/state` | `describe_effective` | `{"pipeline", "components": [...]}`, every component of the saved document in order: `component`, `epoch`, `version`, `checkpoints` (by input: `table`, `table_uuid`, `snapshot_id` as a string), `state`, `updated_at`, `active_run_id` (the unfinished run that holds it), `last_commit` (`run_id`, `completed_at`, `tables` with `table`, `snapshot_id`, `files`, `rows`; `inputs`) and `unresolved` (`intent_id`, `state` `prepared` or `blocked`, `reason`, `run_id`, `tables`, `prepared_at`). |
+| `POST …/state/reset` | `data_admin` | Body `{"component": "<name>"}`, or empty for all components. Clears checkpoints and state. `200 {"reset": n}`, with a `warning` when a run is in progress. `404` unknown component, `409` while a commit is unresolved. |
+| `POST …/state/abandon` | `data_admin` | Body `{"component": "<name>"}`. Drops the unresolved commit without advancing anything. `200` with `component`, `intent_id`, `run_id`, `state`, `reason`, `tables` (`table`, `mode`, `status` `committed` / `not_committed` / `unknown`, `snapshot_id`) and `warning`. `404` no unresolved commit, `409` while the run holding the component is unfinished. |
+
+Reset and abandon are logged with the user's id.
+
 ## Config additions (K8s cluster mode)
 
 | Variable | Default | Purpose |

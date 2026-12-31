@@ -35,6 +35,7 @@ import { resolveProduces } from '/ui/lib/produces.js';
 import { renderIOEditor } from '/ui/lib/io-editor.js';
 import { expandAliases, placeFindings, splitRef } from '/ui/lib/io-entries.js';
 import { GATEWAY_FIELDS, mergeGateway } from '/ui/lib/gateway.js';
+import { summarizeState } from '/ui/lib/state.js';
 import { load as yamlLoad, dump as yamlDump } from '/ui/vendor/js-yaml.mjs';
 
 // ---- Module-level builder state (state contract for U4–U6) ----------------
@@ -163,6 +164,7 @@ export async function renderPipelineDetail(ctx) {
     </div>
     <div id="catalog-host"></div>
     ${isNew ? '' : `
+    <section id="pipeline-state" style="margin-top:var(--s-5);" hidden></section>
     <section style="margin-top:var(--s-5);">
       <h2>Recent runs</h2>
       <div id="pipeline-runs"><p><small>Loading…</small></p></div>
@@ -195,6 +197,17 @@ export async function renderPipelineDetail(ctx) {
         }
       });
     }
+  }
+
+  if (!isNew) {
+    // Best-effort, like the runs below; nothing is shown when nothing is stored.
+    loadState(pid, pipelineName).catch((err) => {
+      if (String(err.message) === 'not authenticated') return;
+      const section = document.getElementById('pipeline-state');
+      if (!section || isStale()) return;
+      section.innerHTML = `<p><small>Couldn't load incremental state: ${esc(err.message)}</small></p>`;
+      section.hidden = false;
+    });
   }
 
   if (!isNew && pipelineID) {
@@ -1004,6 +1017,42 @@ async function putPipelineDoc(projectId, name, docObj) {
 // loadRecentRuns fetches the pipeline's most recent runs via the paged runs
 // API (filtered by pipeline_id) and renders a compact table into
 // #pipeline-runs. Fired once on page load — no live poll here.
+async function loadState(pid, name) {
+  const resp = await api(`/api/v1/projects/${encodeURIComponent(pid)}/pipelines/${encodeURIComponent(name)}/state`);
+  const section = document.getElementById('pipeline-state');
+  if (!section || isStale()) return;
+  const components = summarizeState(resp, name);
+  if (!components.length) return;
+  const warnings = components.filter((c) => c.warning).map((c) => `
+    <div class="callout callout--warn" role="alert">
+      <strong>${esc(c.component)}: ${esc(c.warning.title)}</strong>
+      ${c.warning.reason ? `<div>${esc(c.warning.reason)}</div>` : ''}
+      <div>${esc(c.warning.note)} <code class="inline">${esc(c.warning.command)}</code></div>
+    </div>`).join('');
+  const rows = components.map((c) => {
+    const checkpoints = c.checkpoints.map((cp) =>
+      `<div><code class="mono">${esc(cp.input)}</code> <span class="muted">${esc(cp.table)} @</span> <code class="mono">${esc(cp.snapshot)}</code></div>`
+    ).join('') || '<span class="muted">—</span>';
+    const commit = c.commit
+      ? `<a href="/ui/runs/${encodeURIComponent(c.commit.run_id)}"><code class="mono">${esc(String(c.commit.run_id).slice(0, 8))}</code></a> ${timeTag(c.commit.completed_at)}`
+      : '<span class="muted">—</span>';
+    return `<tr>
+        <td><code class="mono">${esc(c.component)}</code>${c.committing ? ' <span class="muted">committing…</span>' : ''}</td>
+        <td>${checkpoints}</td>
+        <td>${commit}</td>
+      </tr>`;
+  }).join('');
+  section.innerHTML = `
+    <h2>Incremental state</h2>
+    ${warnings}
+    <table class="table">
+      <thead><tr><th>Component</th><th>Checkpoints</th><th>Last commit</th></tr></thead>
+      <tbody>${rows}</tbody>
+    </table>
+  `;
+  section.hidden = false;
+}
+
 async function loadRecentRuns(pid, pipelineID) {
   const resp = await api(`/api/v1/projects/${encodeURIComponent(pid)}/runs?pipeline_id=${encodeURIComponent(pipelineID)}&limit=10`);
   const container = document.getElementById('pipeline-runs');
