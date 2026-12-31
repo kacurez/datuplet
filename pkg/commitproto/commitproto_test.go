@@ -2,6 +2,7 @@ package commitproto
 
 import (
 	"encoding/json"
+	"errors"
 	"reflect"
 	"strings"
 	"testing"
@@ -25,7 +26,8 @@ func validIntent() Intent {
 }
 
 func TestIntentRoundTrip(t *testing.T) {
-	want := PrepareRequest{Epoch: 3, Intent: validIntent()}
+	in := validIntent()
+	want := PrepareRequest{Epoch: 3, Intent: &in}
 	if err := want.Intent.Validate(); err != nil {
 		t.Fatal(err)
 	}
@@ -43,7 +45,7 @@ func TestIntentRoundTrip(t *testing.T) {
 }
 
 func TestDecodeIsStrict(t *testing.T) {
-	for _, body := range []string{``, `{"epoch":1,"nope":2}`, `{"epoch":1} {}`, `{"epoch":1} x`} {
+	for _, body := range []string{``, `{"epoch":1,"nope":2}`, `{"epoch":1} {}`, `{"epoch":1} x`, `{"Epoch":1}`, `{"epoch":1,"epoch":2}`, "{\"intent_id\":\"\xff\"}"} {
 		if err := Decode(strings.NewReader(body), new(CompleteRequest)); err == nil {
 			t.Errorf("Decode(%q) succeeded", body)
 		}
@@ -62,6 +64,15 @@ func TestIntentValidate(t *testing.T) {
 			in.State = json.RawMessage(`{"a":"` + strings.Repeat("x", MaxStateBytes) + `"}`)
 		}, "the limit is"},
 		"table twice":       {func(in *Intent) { in.Tables = append(in.Tables, in.Tables[0]) }, "listed twice"},
+		"input name":        {func(in *Intent) { in.Inputs[0].Name = "a\x00" }, "is invalid"},
+		"input table":       {func(in *Intent) { in.Inputs[0].Table = "orders" }, "<bucket>.<table>"},
+		"namespace":         {func(in *Intent) { in.Tables[0].Namespace = "ma\nrt" }, "is invalid"},
+		"dotted namespace":  {func(in *Intent) { in.Tables[0].Namespace = "mart.x" }, "is invalid"},
+		"table name":        {func(in *Intent) { in.Tables[0].Table = strings.Repeat("t", 129) }, "is invalid"},
+		"path":              {func(in *Intent) { in.Tables[0].Files[0].Path = "s3://b/\x00" }, "control character"},
+		"long path":         {func(in *Intent) { in.Tables[0].Files[0].Path = strings.Repeat("p", MaxPathBytes+1) }, "the limit is"},
+		"key":               {func(in *Intent) { in.Tables[0].Key = []string{"id\x7f"} }, "control character"},
+		"partition type":    {func(in *Intent) { in.Tables[0].Files[0].Partition[0].Type = "\x01" }, "control character"},
 		"table without id":  {func(in *Intent) { in.Tables[0].TableUUID = uuid.Nil }, "table_uuid"},
 		"unknown mode":      {func(in *Intent) { in.Tables[0].Mode = "merge" }, "unknown mode"},
 		"unknown content":   {func(in *Intent) { in.Tables[0].Files[0].Content = "" }, "unknown content"},
@@ -86,5 +97,49 @@ func TestValidateResults(t *testing.T) {
 		if in.ValidateResults(bad) == nil {
 			t.Errorf("ValidateResults(%+v) succeeded", bad)
 		}
+	}
+}
+
+// Each body is far below MaxPrepareBytes and holds more entries than allowed.
+func TestDecodeBoundsEntries(t *testing.T) {
+	list := func(item string, n int) string {
+		return "[" + strings.TrimSuffix(strings.Repeat(item+",", n), ",") + "]"
+	}
+	intent := func(s string) string { return `{"epoch":1,"intent":{` + s + `}}` }
+	for name, c := range map[string]struct {
+		body  func(n int) string
+		limit int
+	}{
+		"tables":           {func(n int) string { return intent(`"tables":` + list("{}", n)) }, MaxTables},
+		"inputs":           {func(n int) string { return intent(`"inputs":` + list("null", n)) }, MaxInputs},
+		"files":            {func(n int) string { return intent(`"tables":[{"files":[{}]},{"files":` + list("{}", n-1) + `}]`) }, MaxFiles},
+		"partition values": {func(n int) string { return intent(`"tables":[{"files":[{"partition":` + list("{}", n) + `}]}]`) }, MaxPartitionValues},
+		"equality ids":     {func(n int) string { return intent(`"tables":[{"files":[{"equality_ids":` + list("1", n) + `}]}]`) }, MaxEqualityIDs},
+		"key columns":      {func(n int) string { return intent(`"tables":[{"key":` + list(`""`, n) + `}]`) }, MaxKeyColumns},
+	} {
+		if err := Decode(strings.NewReader(c.body(c.limit)), new(PrepareRequest)); err != nil {
+			t.Errorf("%s: at the limit: %v", name, err)
+		}
+		req := new(PrepareRequest)
+		err := Decode(strings.NewReader(c.body(c.limit+1)), req)
+		if !errors.Is(err, ErrTooLarge) || !strings.Contains(err.Error(), name) || req.Intent != nil {
+			t.Errorf("%s: over the limit: err = %v, decoded %t", name, err, req.Intent != nil)
+		}
+	}
+	deep := intent(`"state":{"a":` + strings.Repeat("[", 10_000) + strings.Repeat("]", 10_000) + `}`)
+	if err := Decode(strings.NewReader(deep), new(PrepareRequest)); err == nil {
+		t.Error("a deeply nested state was accepted")
+	}
+	results := `{"tables":` + list("{}", MaxTables+1) + `}`
+	if err := Decode(strings.NewReader(results), new(CompleteRequest)); !errors.Is(err, ErrTooLarge) {
+		t.Errorf("results: err = %v", err)
+	}
+}
+
+func TestValidateBoundsEntries(t *testing.T) {
+	in := validIntent()
+	in.Tables[0].Files = make([]File, MaxFiles+1)
+	if err := in.Validate(); !errors.Is(err, ErrTooLarge) {
+		t.Errorf("err = %v", err)
 	}
 }

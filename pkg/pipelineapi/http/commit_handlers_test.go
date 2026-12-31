@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
+	"math"
 	stdhttp "net/http"
 	"net/http/httptest"
 	"strings"
@@ -146,8 +148,8 @@ func wantRefusal(t *testing.T, what string, status int, body []byte, wantStatus 
 	}
 }
 
-func testIntent() commitproto.Intent {
-	return commitproto.Intent{
+func testIntent() *commitproto.Intent {
+	return &commitproto.Intent{
 		Inputs: []commitproto.InputRange{{Name: "orders", Table: "raw.orders", TableUUID: uuid.MustParse("aaaaaaaa-0000-0000-0000-000000000001"), ToSnapshotID: 7}},
 		Tables: []commitproto.TableIntent{{Namespace: "mart", Table: "orders", TableUUID: uuid.MustParse("aaaaaaaa-0000-0000-0000-000000000002"), Mode: "append",
 			Files: []commitproto.File{{Path: "s3://b/1.parquet", Content: commitproto.ContentData, Rows: 1, Bytes: 9}}}},
@@ -219,9 +221,9 @@ func TestCommitRoutes_HappyPathAndReplays(t *testing.T) {
 	}
 
 	s.refused(run, "prepare", `{"epoch":1,"nope":1}`, 400, commitproto.KindInvalidRequest)
-	bad := prepare
-	bad.Intent.Tables = append(bad.Intent.Tables, bad.Intent.Tables[0])
-	s.refused(run, "prepare", bad, 400, commitproto.KindInvalidRequest)
+	bad := testIntent()
+	bad.Tables = append(bad.Tables, bad.Tables[0])
+	s.refused(run, "prepare", commitproto.PrepareRequest{Epoch: b.Epoch, Intent: bad}, 400, commitproto.KindInvalidRequest)
 	s.refused(run, "complete", commitproto.CompleteRequest{Epoch: 1, IntentID: p.IntentID}, 400, commitproto.KindInvalidRequest)
 	s.refused(run, "complete", completeRequest(1, uuid.New()), 409, commitproto.KindUnknownIntent)
 
@@ -331,11 +333,116 @@ func TestPipelineChangesWhileIntentUnresolved(t *testing.T) {
 
 	var ok commitproto.OKResponse
 	s.call(run, "complete", completeRequest(b.Epoch, p.IntentID), &ok)
-	if status, out := s.do("PUT", path, renamed, ""); status != 204 {
-		t.Errorf("PUT after complete: %d %s", status, out)
+	if status, out := s.do("PUT", path, renamed, ""); status != 409 || !strings.Contains(string(out), run.String()) {
+		t.Errorf("PUT while the run is unfinished: %d %s, want 409", status, out)
 	}
-	s.refused(run, "begin", nil, 404, commitproto.KindUnknownComponent)
+	s.finish(run, "Succeeded")
+	if status, out := s.do("PUT", path, renamed, ""); status != 204 {
+		t.Errorf("PUT after the run: %d %s", status, out)
+	}
+	s.refused(s.run(), "begin", nil, 404, commitproto.KindUnknownComponent)
 	if status, out := s.do("DELETE", path, nil, ""); status != 204 {
 		t.Errorf("DELETE after complete: %d %s", status, out)
 	}
+}
+
+// A malformed prepare must not become an empty commit; an explicit one is a
+// commit that a pod retry finds done.
+func TestCommitRoutes_IntentIsExplicit(t *testing.T) {
+	s := newCommitServer(t)
+	run := s.run()
+	var b commitproto.BeginResponse
+	s.call(run, "begin", nil, &b)
+	for _, body := range []string{`{"epoch":1}`, `{"epoch":1,"intent":null}`, `{"epoch":1,"Intent":{}}`, `{"epoch":1,"intent":[]}`} {
+		s.refused(run, "prepare", body, 400, commitproto.KindInvalidRequest)
+	}
+	var p commitproto.PrepareResponse
+	s.call(run, "prepare", `{"epoch":1,"intent":{}}`, &p)
+	var ok commitproto.OKResponse
+	s.call(run, "complete", commitproto.CompleteRequest{Epoch: 1, IntentID: p.IntentID}, &ok)
+	b = commitproto.BeginResponse{}
+	s.call(run, "begin", nil, &b)
+	if b.AlreadyCommitted == nil {
+		t.Errorf("begin after an empty commit = %+v", b)
+	}
+}
+
+// The largest intent that is accepted, with the longest names, is completed;
+// one more table is refused before anything is stored.
+func TestCommitRoutes_AcceptedIntentCanComplete(t *testing.T) {
+	s := newCommitServer(t)
+	run := s.run()
+	var b commitproto.BeginResponse
+	s.call(run, "begin", nil, &b)
+	in := &commitproto.Intent{}
+	var results []commitproto.TableResult
+	for i := range commitproto.MaxTables + 1 {
+		tbl := commitproto.TableIntent{Namespace: strings.Repeat("b", 63), Table: fmt.Sprintf("t%0127d", i), TableUUID: uuid.New(), Mode: "append"}
+		in.Tables = append(in.Tables, tbl)
+		results = append(results, commitproto.TableResult{Table: tbl.Name(), SnapshotID: math.MinInt64, Files: math.MaxInt64, Rows: math.MaxInt64})
+	}
+	s.refused(run, "prepare", commitproto.PrepareRequest{Epoch: b.Epoch, Intent: in}, 413, commitproto.KindInvalidRequest)
+	in.Tables, results = in.Tables[:commitproto.MaxTables], results[:commitproto.MaxTables]
+	var p commitproto.PrepareResponse
+	s.call(run, "prepare", commitproto.PrepareRequest{Epoch: b.Epoch, Intent: in}, &p)
+	var ok commitproto.OKResponse
+	s.call(run, "complete", commitproto.CompleteRequest{Epoch: b.Epoch, IntentID: p.IntentID, Tables: results}, &ok)
+}
+
+func TestCommitRoutes_HostileText(t *testing.T) {
+	s := newCommitServer(t)
+	run := s.run()
+	var b commitproto.BeginResponse
+	s.call(run, "begin", nil, &b)
+	for name, change := range map[string]func(*commitproto.Intent){
+		"input name": func(in *commitproto.Intent) { in.Inputs[0].Name = "a\x00b" },
+		"namespace":  func(in *commitproto.Intent) { in.Tables[0].Namespace = "ma\x00rt" },
+		"path":       func(in *commitproto.Intent) { in.Tables[0].Files[0].Path = "s3://b/\x00" },
+	} {
+		in := testIntent()
+		change(in)
+		status, out := s.post(s.token(run, time.Hour), run, "c1", "prepare", commitproto.PrepareRequest{Epoch: b.Epoch, Intent: in})
+		wantRefusal(t, name, status, out, 400, commitproto.KindInvalidRequest)
+	}
+
+	// State is user data: a NUL in it survives a whole commit.
+	in := testIntent()
+	in.State = json.RawMessage(`{"cursor":"a\u0000"}`)
+	var p commitproto.PrepareResponse
+	var ok commitproto.OKResponse
+	s.call(run, "prepare", commitproto.PrepareRequest{Epoch: b.Epoch, Intent: in}, &p)
+	s.call(run, "complete", completeRequest(b.Epoch, p.IntentID), &ok)
+	s.finish(run, "Succeeded")
+
+	run = s.run()
+	s.call(run, "begin", nil, &b)
+	if string(b.State) != string(in.State) {
+		t.Errorf("state = %s", b.State)
+	}
+	s.call(run, "prepare", commitproto.PrepareRequest{Epoch: b.Epoch, Intent: testIntent()}, &p)
+	reason := "bad\x00 " + strings.Repeat("é", 10_000)
+	s.call(run, "block", commitproto.BlockRequest{Epoch: b.Epoch, IntentID: p.IntentID, Reason: reason}, &ok)
+}
+
+func TestCommitRoutes_HeldIsRetryable(t *testing.T) {
+	s := newCommitServer(t)
+	a, b := s.run(), s.run()
+	var resp commitproto.BeginResponse
+	s.call(a, "begin", nil, &resp)
+	s.refused(b, "begin", nil, 409, commitproto.KindComponentHeld)
+	req, err := stdhttp.NewRequest("POST", s.url+commitproto.RoutePrefix+"/"+b.String()+"/components/c1/begin", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+s.token(b, time.Hour))
+	held, err := stdhttp.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	held.Body.Close()
+	if held.Header.Get("Retry-After") == "" {
+		t.Error("component_held without Retry-After")
+	}
+	s.finish(a, "Succeeded") // the observer catches up
+	s.call(b, "begin", nil, &resp)
 }

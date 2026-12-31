@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"io"
 	"slices"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 )
@@ -33,7 +34,7 @@ const (
 	KindUnknownRun        = "unknown_run"
 	KindUnknownComponent  = "unknown_component" // not in the run's pipeline (any more)
 	KindRunFinished       = "run_finished"      // the run is finished or cancelled
-	KindComponentHeld     = "component_held"    // another unfinished run holds the component
+	KindComponentHeld     = "component_held"    // another unfinished run holds the component; retry, see BeginResponse
 	KindStaleEpoch        = "stale_epoch"       // a later begin, or a state reset, replaced this gateway
 	KindAlreadyCommitted  = "already_committed" // this run already committed this component
 	KindIntentUnresolved  = "intent_unresolved" // an earlier intent must be carried out first
@@ -51,6 +52,11 @@ type ErrorResponse struct {
 }
 
 // BeginResponse answers a begin, whose request has no body.
+//
+// A refusal with KindComponentHeld carries a Retry-After header. It can be
+// transient: a run counts as finished only once pipeline-observer has recorded
+// it, which may be a moment after its pods are gone. The gateway repeats the
+// begin with a backoff for up to 5 minutes before it fails.
 //
 //   - AlreadyCommitted set: the gateway refuses reads and writes; nothing else
 //     is set.
@@ -85,8 +91,10 @@ type Checkpoint struct {
 // PrepareRequest stores Intent as the commit of this attempt. Repeating it with
 // the same epoch and intent returns the same response.
 type PrepareRequest struct {
-	Epoch  int64  `json:"epoch"`
-	Intent Intent `json:"intent"`
+	Epoch int64 `json:"epoch"`
+	// Intent is required. One without tables is a commit too: it advances the
+	// inputs and the state it has, if any, and counts as the run's commit.
+	Intent *Intent `json:"intent"`
 }
 
 // PrepareResponse answers a prepare.
@@ -231,30 +239,35 @@ func NewPreparedIntent(id, runID uuid.UUID, epoch int64, in Intent) *PreparedInt
 	return p
 }
 
-// Decode reads the single JSON value in r into v, rejecting unknown fields.
+// Decode reads the single JSON value in r, a message of this package, into v.
+// It rejects unknown, misspelled and repeated fields, and, before it allocates
+// them, more list entries than the limits allow (ErrTooLarge). It holds all of r
+// in memory; the caller bounds that.
 func Decode(r io.Reader, v any) error {
-	dec := json.NewDecoder(r)
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(v); err != nil {
+	data, err := io.ReadAll(r)
+	if err != nil {
 		return err
 	}
-	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
-		if err != nil {
-			return err
-		}
-		return errors.New("unexpected data after the JSON value")
+	if !utf8.Valid(data) {
+		return errors.New("not valid UTF-8")
 	}
-	return nil
+	if err := scan(data, v); err != nil {
+		return err
+	}
+	return json.Unmarshal(data, v)
 }
 
 // Validate reports the first thing that makes in unusable for a commit.
 func (in *Intent) Validate() error {
+	if err := in.checkCounts(); err != nil {
+		return err
+	}
 	seen := map[string]bool{}
 	for i, r := range in.Inputs {
-		switch {
-		case r.Name == "" || r.Table == "" || r.TableUUID == uuid.Nil || r.ToSnapshotID == 0:
-			return fmt.Errorf("inputs[%d]: name, table, table_uuid and to_snapshot_id are required", i)
-		case seen[r.Name]:
+		if err := r.validate(); err != nil {
+			return fmt.Errorf("inputs[%d]: %w", i, err)
+		}
+		if seen[r.Name] {
 			return fmt.Errorf("inputs[%d]: input %q is listed twice", i, r.Name)
 		}
 		seen[r.Name] = true
@@ -285,6 +298,17 @@ func (t *TableIntent) validate() error {
 	if t.Namespace == "" || t.Table == "" || t.TableUUID == uuid.Nil {
 		return errors.New("namespace, table and table_uuid are required")
 	}
+	if err := checkNames(t.Name(), ""); err != nil {
+		return err
+	}
+	if err := checkText("strategy", t.Strategy, MaxNameBytes); err != nil {
+		return err
+	}
+	for i, c := range t.Key {
+		if err := checkText(fmt.Sprintf("key[%d]", i), c, MaxNameBytes); err != nil {
+			return err
+		}
+	}
 	if !slices.Contains([]string{"append", "replace", "replace_partitions", "upsert"}, t.Mode) {
 		return fmt.Errorf("unknown mode %q", t.Mode)
 	}
@@ -299,6 +323,14 @@ func (t *TableIntent) validate() error {
 			return fmt.Errorf("files[%d]: unknown content %q", i, f.Content)
 		case (f.Content == ContentEqualityDelete) != (len(f.EqualityIDs) > 0):
 			return fmt.Errorf("files[%d]: equality_ids belong to equality deletes, which need them", i)
+		}
+		if err := checkText("path", f.Path, MaxPathBytes); err != nil {
+			return fmt.Errorf("files[%d]: %w", i, err)
+		}
+		for j, v := range f.Partition {
+			if err := checkText("type", v.Type, MaxNameBytes); err != nil {
+				return fmt.Errorf("files[%d]: partition[%d]: %w", i, j, err)
+			}
 		}
 	}
 	return nil

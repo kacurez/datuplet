@@ -122,7 +122,8 @@ Responsibilities:
   `POST /internal/v1/runs/{run_id}/components/{component}/{begin,prepare,complete,block}`,
   authenticated with the run token of that run. `begin` returns the component's input
   checkpoints, its state and a new epoch, and refuses while another unfinished run holds
-  the component. `prepare` stores the whole commit as an intent before any catalog commit;
+  the component (409 `component_held` with `Retry-After`: the observer may not have
+  recorded the end of that run yet). `prepare` stores the whole commit as an intent before any catalog commit;
   a stored intent is carried out by this gateway or a later one, also after a cancel.
   `complete` advances the checkpoints and records the commit in one transaction. `block`
   marks an intent that cannot be carried out. A preview can only `begin`, which changes

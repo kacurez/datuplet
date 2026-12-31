@@ -45,6 +45,13 @@ type UnresolvedIntent struct {
 // pipeline, run, component_state. The state row serializes the attempts of one
 // component; statements after its lock see what the previous holder committed.
 
+// inReadCommitted runs fn in a READ COMMITTED transaction, whatever the default
+// of the database or the pool is: after waiting for a lock, fn must read what the
+// previous holder committed, which a snapshot taken before the wait would miss.
+func inReadCommitted(ctx context.Context, pool *pgxpool.Pool, fn func(tx pgx.Tx) error) error {
+	return pgx.BeginTxFunc(ctx, pool, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, fn)
+}
+
 const activeRunPhases = `('Pending','Running')`
 
 // lockedRun is a run's component with the pipeline, the run and, after
@@ -127,12 +134,13 @@ func docComponents(doc []byte) (map[string]bool, error) {
 
 // BeginComponent starts an attempt of a run's component: it makes the run the
 // component's holder and increments the epoch, which fences every earlier
-// attempt. It changes nothing when the run already committed the component, or
+// attempt. The component must be in the saved pipeline: a run does not store its
+// own document, so removeComponents keeps what an unfinished run may still need. It changes nothing when the run already committed the component, or
 // when it returns an error: the run is finished, another unfinished run holds
 // the component, or the unresolved intent is blocked.
 func BeginComponent(ctx context.Context, pool *pgxpool.Pool, runID uuid.UUID, component string) (*commitproto.BeginResponse, error) {
 	var resp *commitproto.BeginResponse
-	err := pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+	err := inReadCommitted(ctx, pool, func(tx pgx.Tx) error {
 		l, err := lockRun(ctx, tx, runID, component)
 		if err != nil {
 			return err
@@ -261,7 +269,7 @@ func PrepareCommit(ctx context.Context, pool *pgxpool.Pool, runID uuid.UUID, com
 		tables[i] = in.Tables[i].Name()
 	}
 	var id uuid.UUID
-	err = pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+	err = inReadCommitted(ctx, pool, func(tx pgx.Tx) error {
 		l, err := lockRun(ctx, tx, runID, component)
 		if err != nil {
 			return err
@@ -328,7 +336,7 @@ func PrepareCommit(ctx context.Context, pool *pgxpool.Pool, runID uuid.UUID, com
 // be recovering another run's intent. The caller's run may be finished: a cancel
 // does not undo a prepared commit. A repeated call is a no-op.
 func CompleteCommit(ctx context.Context, pool *pgxpool.Pool, runID uuid.UUID, component string, epoch int64, intentID uuid.UUID, results []commitproto.TableResult) error {
-	return pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+	return inReadCommitted(ctx, pool, func(tx pgx.Tx) error {
 		l, err := lockRun(ctx, tx, runID, component)
 		if err != nil {
 			return err
@@ -396,7 +404,7 @@ func CompleteCommit(ctx context.Context, pool *pgxpool.Pool, runID uuid.UUID, co
 // BlockIntent marks an intent that cannot be carried out. Only an operator
 // resolves it, with AbandonIntent. A repeated call keeps the first reason.
 func BlockIntent(ctx context.Context, pool *pgxpool.Pool, runID uuid.UUID, component string, epoch int64, intentID uuid.UUID, reason string) error {
-	return pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+	return inReadCommitted(ctx, pool, func(tx pgx.Tx) error {
 		l, err := lockRun(ctx, tx, runID, component)
 		if err != nil {
 			return err
@@ -432,7 +440,7 @@ func BlockIntent(ctx context.Context, pool *pgxpool.Pool, runID uuid.UUID, compo
 // since its gateway may be committing. The new epoch fences that gateway.
 func AbandonIntent(ctx context.Context, pool *pgxpool.Pool, pipelineID, intentID uuid.UUID) (*UnresolvedIntent, error) {
 	var intent *UnresolvedIntent
-	err := pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+	err := inReadCommitted(ctx, pool, func(tx pgx.Tx) error {
 		var (
 			component string
 			holder    *uuid.UUID
@@ -478,9 +486,11 @@ func AbandonIntent(ctx context.Context, pool *pgxpool.Pool, pipelineID, intentID
 // is running keeps reading, but the new epoch refuses its prepare.
 func ResetComponentState(ctx context.Context, pool *pgxpool.Pool, pipelineID uuid.UUID, component string) (int64, error) {
 	var n int64
-	err := pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+	err := inReadCommitted(ctx, pool, func(tx pgx.Tx) error {
+		// The lock keeps out a begin, which may be about to insert a state row
+		// that does not exist yet to be locked.
 		var name string
-		err := tx.QueryRow(ctx, `SELECT name FROM pipelines WHERE id = $1 FOR KEY SHARE`, pipelineID).Scan(&name)
+		err := tx.QueryRow(ctx, `SELECT name FROM pipelines WHERE id = $1 FOR NO KEY UPDATE`, pipelineID).Scan(&name)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrPipelineNotFound
 		}
@@ -523,7 +533,7 @@ func ListUnresolvedIntents(ctx context.Context, pool *pgxpool.Pool, pipelineID u
 // UnresolvedIntentsForTable returns the unresolved intents, blocked ones
 // included, that write a table of the project.
 func UnresolvedIntentsForTable(ctx context.Context, pool *pgxpool.Pool, projectID uuid.UUID, namespace, table string) ([]*UnresolvedIntent, error) {
-	return queryIntents(ctx, pool, `WHERE pl.project_id = $1 AND $2 = ANY(i.tables) ORDER BY i.created_at, i.id`,
+	return queryIntents(ctx, pool, `WHERE pl.project_id = $1 AND i.tables @> ARRAY[$2]::text[] ORDER BY i.created_at, i.id`,
 		projectID, namespace+"."+table)
 }
 
@@ -596,6 +606,16 @@ func getCommit(ctx context.Context, tx pgx.Tx, runID uuid.UUID, component string
 	return rec, nil
 }
 
+// CheckProjectResolved returns ErrIntentUnresolved while a pipeline of the
+// project has an unresolved intent.
+func CheckProjectResolved(ctx context.Context, pool *pgxpool.Pool, projectID uuid.UUID) error {
+	found, err := queryIntents(ctx, pool, `WHERE pl.project_id = $1 ORDER BY pl.name, i.component`, projectID)
+	if err != nil || len(found) == 0 {
+		return err
+	}
+	return unresolvedError(found[0].Component, found[0].PipelineName)
+}
+
 // unresolvedComponents returns the components of a pipeline that have an
 // unresolved intent.
 func unresolvedComponents(ctx context.Context, tx pgx.Tx, pipelineID uuid.UUID) ([]string, error) {
@@ -609,6 +629,49 @@ func unresolvedComponents(ctx context.Context, tx pgx.Tx, pipelineID uuid.UUID) 
 		return nil, fmt.Errorf("query unresolved components: %w", err)
 	}
 	return names, nil
+}
+
+// removeComponents drops the state of the components that keep, the names in
+// the document being saved, leaves out: one that is added again later starts
+// anew. It refuses with ErrIntentUnresolved while one of them has an unresolved
+// intent, and with ErrComponentHeld while a run of the pipeline is unfinished and
+// one of them has begun, in that run or before: the run may begin it (again). tx
+// holds the pipeline's lock, which keeps out begin and prepare.
+func removeComponents(ctx context.Context, tx pgx.Tx, pipelineID uuid.UUID, pipeline string, keep map[string]bool) error {
+	unresolved, err := unresolvedComponents(ctx, tx, pipelineID)
+	if err != nil {
+		return err
+	}
+	for _, c := range unresolved {
+		if !keep[c] {
+			return unresolvedError(c, pipeline)
+		}
+	}
+	names := make([]string, 0, len(keep))
+	for c := range keep {
+		names = append(names, c)
+	}
+	var (
+		component string
+		run       uuid.UUID
+	)
+	err = tx.QueryRow(ctx,
+		`SELECT s.component, r.id
+		   FROM component_state s JOIN runs r ON r.pipeline_id = s.pipeline_id AND r.phase IN `+activeRunPhases+`
+		  WHERE s.pipeline_id = $1 AND s.component <> ALL($2) AND s.run_id IS NOT NULL
+		  ORDER BY s.component, r.created_at LIMIT 1`, pipelineID, names).Scan(&component, &run)
+	if err == nil {
+		return fmt.Errorf("%w: component %q cannot be removed or renamed before run %s is finished; wait for it or cancel it",
+			ErrComponentHeld, component, run)
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return fmt.Errorf("check unfinished runs: %w", err)
+	}
+	if _, err := tx.Exec(ctx,
+		`DELETE FROM component_state WHERE pipeline_id = $1 AND component <> ALL($2)`, pipelineID, names); err != nil {
+		return fmt.Errorf("delete component state: %w", err)
+	}
+	return nil
 }
 
 func unresolvedError(component, pipeline string) error {

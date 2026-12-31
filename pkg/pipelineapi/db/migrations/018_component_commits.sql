@@ -4,8 +4,9 @@
 -- One row per component that ever began. epoch increases with every begin and
 -- fences a stale gateway out; run_id is the run that began last and holds the
 -- component until it is finished. checkpoints maps an input name to
--- {table, table_uuid, snapshot_id}. The JSON columns are json, not jsonb, where
--- the text is not ours: jsonb refuses \u0000.
+-- {table, table_uuid, snapshot_id}. The columns that hold state and partition
+-- values are json, not jsonb: they are user data, which may contain the \u0000
+-- that jsonb refuses. The names in checkpoints are validated and cannot.
 CREATE TABLE component_state (
     pipeline_id  UUID NOT NULL REFERENCES pipelines(id) ON DELETE CASCADE,
     component    TEXT NOT NULL,
@@ -36,6 +37,7 @@ CREATE TABLE commit_intents (
     updated_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
     UNIQUE (pipeline_id, component)
 );
+CREATE INDEX idx_commit_intents_tables ON commit_intents USING gin (tables);
 
 -- What a run's component committed (a commitproto.CommitRecord); at most once
 -- per run and component.

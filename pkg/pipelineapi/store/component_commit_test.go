@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -481,41 +482,266 @@ func TestComponentCommit_DeletedWithProject(t *testing.T) {
 	}
 }
 
-// A save that drops the component and a prepare of it never both succeed.
-func TestUpdatePipeline_ConcurrentWithPrepare(t *testing.T) {
+const (
+	docWithLoad    = `{"name":"etl","stages":[{"name":"s","components":[{"name":"load"},{"name":"other"}]}]}`
+	docWithoutLoad = `{"name":"etl","stages":[{"name":"s","components":[{"name":"other"}]}]}`
+)
+
+func (f *commitFixture) save(doc string) error {
+	return store.UpdatePipeline(context.Background(), f.pool, f.project, "etl", "", []byte(doc))
+}
+
+// A save that drops the component and a first begin of it never both succeed.
+func TestUpdatePipeline_ConcurrentWithBegin(t *testing.T) {
 	f := newCommitFixture(t)
 	ctx := context.Background()
-	with := []byte(`{"name":"etl","stages":[{"name":"s","components":[{"name":"load"}]}]}`)
-	without := []byte(`{"name":"etl","stages":[]}`)
 	for range 20 {
 		run := f.run()
-		e := f.begin(run).Epoch
-		var id uuid.UUID
 		errs := race(2, func(i int) error {
 			if i == 0 {
-				return store.UpdatePipeline(ctx, f.pool, f.project, "etl", "", without)
+				return f.save(docWithoutLoad)
 			}
-			p, err := store.PrepareCommit(ctx, f.pool, run, "load", e, intentTo(1))
-			if err == nil {
-				id = p.IntentID
-			}
+			_, err := store.BeginComponent(ctx, f.pool, run, "load")
 			return err
 		})
 		switch {
 		case errs[1] == nil:
-			f.wantErr(errs[0], store.ErrIntentUnresolved)
-			f.wantErr(store.DeletePipeline(ctx, f.pool, f.project, "etl"), store.ErrIntentUnresolved)
-			if err := f.complete(run, e, id); err != nil {
-				t.Fatal(err)
-			}
+			f.wantErr(errs[0], store.ErrComponentHeld)
 		case errs[0] == nil:
 			f.wantErr(errs[1], store.ErrUnknownComponent)
-			if err := store.UpdatePipeline(ctx, f.pool, f.project, "etl", "", with); err != nil {
-				t.Fatal(err)
-			}
 		default:
 			t.Fatalf("errs = %v", errs)
 		}
 		f.setPhase(run, "Succeeded")
+		for _, doc := range []string{docWithoutLoad, docWithLoad} { // back to a component that never began
+			if err := f.save(doc); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+}
+
+func TestUpdatePipeline_RemovedComponent(t *testing.T) {
+	f := newCommitFixture(t)
+	a := f.run()
+	e := f.begin(a).Epoch
+	p := f.prepare(a, e, intentTo(1))
+	f.wantErr(f.save(docWithoutLoad), store.ErrIntentUnresolved)
+	if err := f.complete(a, e, p.IntentID); err != nil {
+		t.Fatal(err)
+	}
+	f.wantErr(f.save(docWithoutLoad), store.ErrComponentHeld) // a pod retry of a would not find it
+	if err := f.save(docWithLoad); err != nil {
+		t.Errorf("save that keeps the component: %v", err)
+	}
+	f.setPhase(a, "Succeeded")
+
+	b := f.run() // has not begun the component yet, but will
+	f.wantErr(f.save(docWithoutLoad), store.ErrComponentHeld)
+	f.setPhase(b, "Cancelled")
+
+	// The component comes back without the checkpoints and the state it had.
+	for _, doc := range []string{docWithoutLoad, docWithLoad} {
+		if err := f.save(doc); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := f.begin(f.run()); len(got.Checkpoints) != 0 || string(got.State) != "{}" {
+		t.Errorf("begin of the re-added component = %+v, want no old state", got)
+	}
+}
+
+// repeatableRead makes the fixture's pool start transactions as a database
+// with default_transaction_isolation = 'repeatable read' would.
+func (f *commitFixture) repeatableRead() {
+	f.t.Helper()
+	cfg := f.pool.Config()
+	cfg.ConnConfig.RuntimeParams["default_transaction_isolation"] = "repeatable read"
+	pool, err := pgxpool.NewWithConfig(context.Background(), cfg)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	f.t.Cleanup(pool.Close)
+	f.pool = pool
+}
+
+// waitBlocked waits until n sessions wait for a lock, or a few seconds: a
+// caller whose operation does not block fails on its result.
+func (f *commitFixture) waitBlocked(n int) {
+	f.t.Helper()
+	for range 60 {
+		var got int
+		if err := f.pool.QueryRow(context.Background(),
+			`SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'`).Scan(&got); err != nil {
+			f.t.Fatal(err)
+		}
+		if got >= n {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// An operation that waits for a prepare sees the intent it stored, whatever
+// the default isolation of the database is.
+func TestPipelineChanges_WaitForPrepare(t *testing.T) {
+	for name, change := range map[string]func(f *commitFixture) error{
+		"save": func(f *commitFixture) error { return f.save(docWithoutLoad) },
+		"delete": func(f *commitFixture) error {
+			return store.DeletePipeline(context.Background(), f.pool, f.project, "etl")
+		},
+		"reset": func(f *commitFixture) error {
+			_, err := store.ResetComponentState(context.Background(), f.pool, f.pipeline, "")
+			return err
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newCommitFixture(t)
+			ctx := context.Background()
+			f.repeatableRead()
+			run := f.run()
+			e := f.begin(run).Epoch
+
+			// The prepare stops at the state row, holding the pipeline's lock.
+			gate, err := f.pool.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = gate.Rollback(ctx) }()
+			if _, err := gate.Exec(ctx, `SELECT 1 FROM component_state FOR UPDATE`); err != nil {
+				t.Fatal(err)
+			}
+			prepared, changed := make(chan error, 1), make(chan error, 1)
+			go func() {
+				_, err := store.PrepareCommit(ctx, f.pool, run, "load", e, intentTo(1))
+				prepared <- err
+			}()
+			f.waitBlocked(1)
+			go func() { changed <- change(f) }()
+			f.waitBlocked(2)
+			if err := gate.Rollback(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := <-prepared; err != nil {
+				t.Fatalf("prepare: %v", err)
+			}
+			f.wantErr(<-changed, store.ErrIntentUnresolved)
+		})
+	}
+}
+
+// A reset that meets the first begin of a component, which has no state row to
+// lock yet, waits for it and fences it.
+func TestResetComponentState_WaitsForFirstBegin(t *testing.T) {
+	f := newCommitFixture(t)
+	ctx := context.Background()
+	run := f.run()
+	gate, err := f.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = gate.Rollback(ctx) }()
+	// The begin stops at its insert, holding the pipeline's lock.
+	if _, err := gate.Exec(ctx, `INSERT INTO component_state(pipeline_id, component) VALUES ($1, 'load')`, f.pipeline); err != nil {
+		t.Fatal(err)
+	}
+	var epoch, reset int64
+	begun, done := make(chan error, 1), make(chan error, 1)
+	go func() {
+		b, err := store.BeginComponent(ctx, f.pool, run, "load")
+		if err == nil {
+			epoch = b.Epoch
+		}
+		begun <- err
+	}()
+	f.waitBlocked(1)
+	go func() {
+		var err error
+		reset, err = store.ResetComponentState(ctx, f.pool, f.pipeline, "")
+		done <- err
+	}()
+	f.waitBlocked(2)
+	if err := gate.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(<-begun, <-done); err != nil {
+		t.Fatal(err)
+	}
+	if reset != 1 {
+		t.Errorf("reset %d components, want the one that was beginning", reset)
+	}
+	_, err = store.PrepareCommit(ctx, f.pool, run, "load", epoch, intentTo(1))
+	f.wantErr(err, store.ErrStaleEpoch)
+}
+
+// A pod retry of a run finds the intent its first attempt prepared: it recovers
+// it, and then learns that the run has committed.
+func TestComponentCommit_PodRetryRecoversOwnIntent(t *testing.T) {
+	f := newCommitFixture(t)
+	run := f.run()
+	first := f.begin(run).Epoch
+	p := f.prepare(run, first, intentTo(7))
+	retry := f.begin(run)
+	if retry.Epoch != first+1 || retry.Recover == nil || retry.Recover.IntentID != p.IntentID {
+		t.Fatalf("begin of the retry = %+v", retry)
+	}
+	f.wantErr(f.complete(run, first, p.IntentID), store.ErrStaleEpoch)
+	if err := f.complete(run, retry.Epoch, p.IntentID); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.complete(run, first, p.IntentID); err != nil {
+		t.Errorf("late complete of the first attempt: %v", err)
+	}
+	if got := f.begin(run); got.AlreadyCommitted == nil || got.AlreadyCommitted.IntentID != p.IntentID {
+		t.Errorf("begin after the recovery = %+v", got)
+	}
+}
+
+// The replay of a complete is recognized by the intent, not by the run alone.
+func TestComponentCommit_ReplayOfAnotherIntent(t *testing.T) {
+	f := newCommitFixture(t)
+	ctx := context.Background()
+	run := f.run()
+	e := f.begin(run).Epoch
+	p := f.prepare(run, e, intentTo(7))
+	if err := f.complete(run, e, p.IntentID); err != nil {
+		t.Fatal(err)
+	}
+	f.wantErr(f.complete(run, e, uuid.New()), store.ErrIntentNotFound)
+	f.wantErr(store.CompleteCommit(ctx, f.pool, run, "other", e, p.IntentID, martResult), store.ErrIntentNotFound)
+}
+
+// The run that prepared an intent is cancelled, and so is the one that recovers
+// it. The commit is recorded under the first.
+func TestComponentCommit_CancelledRecovery(t *testing.T) {
+	f := newCommitFixture(t)
+	ctx := context.Background()
+	a := f.run()
+	p := f.prepare(a, f.begin(a).Epoch, intentTo(7))
+	f.setPhase(a, "Cancelled")
+	b := f.run()
+	eb := f.begin(b).Epoch
+	f.setPhase(b, "Cancelled")
+	c := f.run()
+	bc := f.begin(c)
+	if bc.Recover == nil || !reflect.DeepEqual(bc.Recover, p) {
+		t.Fatalf("begin = %+v, want %+v", bc, p)
+	}
+	f.wantErr(f.complete(b, eb, p.IntentID), store.ErrStaleEpoch)
+	if err := f.complete(c, bc.Epoch, p.IntentID); err != nil {
+		t.Fatal(err)
+	}
+	var owner uuid.UUID
+	if err := f.pool.QueryRow(ctx, `SELECT run_id FROM component_commits WHERE intent_id = $1`, p.IntentID).Scan(&owner); err != nil || owner != a {
+		t.Errorf("commit recorded under %s (%v), want the preparing run %s", owner, err, a)
+	}
+}
+
+func TestCommitIntents_TablesIndexed(t *testing.T) {
+	f := newCommitFixture(t)
+	var n int
+	if err := f.pool.QueryRow(context.Background(),
+		`SELECT count(*) FROM pg_indexes WHERE tablename = 'commit_intents' AND indexdef LIKE '%USING gin (tables)%'`).Scan(&n); err != nil || n != 1 {
+		t.Errorf("%d GIN indexes on tables (%v), want 1", n, err)
 	}
 }

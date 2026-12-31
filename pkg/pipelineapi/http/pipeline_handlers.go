@@ -312,7 +312,7 @@ func (s *Server) handlePutPipeline(w http.ResponseWriter, r *http.Request) {
 	// PUT is upsert — pgx adapter tries UPDATE first and falls back to
 	// INSERT. No conflict path today.
 	if err := s.pipelines.Put(r.Context(), projectID, name, canonical, doc.Description); err != nil {
-		if errors.Is(err, store.ErrIntentUnresolved) {
+		if errors.Is(err, store.ErrIntentUnresolved) || errors.Is(err, store.ErrComponentHeld) {
 			writeError(w, http.StatusConflict, err.Error())
 			return
 		}

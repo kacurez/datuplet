@@ -15,9 +15,11 @@ import (
 )
 
 const (
-	// maxPrepareBytes bounds an intent; it holds one entry per written file.
-	maxPrepareBytes = 16 << 20
-	maxCommitBytes  = 1 << 20
+	// heldRetryAfter is the Retry-After of KindComponentHeld, in seconds. It is
+	// about how long the observer takes to record that a run has finished.
+	heldRetryAfter = "5"
+
+	maxBlockReasonBytes = 4 << 10
 )
 
 // registerCommitRoutes registers the commit protocol the Data Gateway speaks.
@@ -71,14 +73,18 @@ func (s *Server) handleCommitBegin(w http.ResponseWriter, r *http.Request, runID
 
 func (s *Server) handleCommitPrepare(w http.ResponseWriter, r *http.Request, runID uuid.UUID, component string) {
 	var req commitproto.PrepareRequest
-	if !decodeCommitRequest(w, r, maxPrepareBytes, &req) {
+	if !decodeCommitRequest(w, r, commitproto.MaxPrepareBytes, &req) {
+		return
+	}
+	if req.Intent == nil {
+		writeCommitError(w, http.StatusBadRequest, commitproto.KindInvalidRequest, "intent is required")
 		return
 	}
 	if err := req.Intent.Validate(); err != nil {
 		writeCommitError(w, http.StatusBadRequest, commitproto.KindInvalidRequest, "intent: "+err.Error())
 		return
 	}
-	resp, err := store.PrepareCommit(r.Context(), s.db, runID, component, req.Epoch, req.Intent)
+	resp, err := store.PrepareCommit(r.Context(), s.db, runID, component, req.Epoch, *req.Intent)
 	if err != nil {
 		s.writeCommitFailure(w, r, s.previewReadOnly(r.Context(), runID, err))
 		return
@@ -88,7 +94,7 @@ func (s *Server) handleCommitPrepare(w http.ResponseWriter, r *http.Request, run
 
 func (s *Server) handleCommitComplete(w http.ResponseWriter, r *http.Request, runID uuid.UUID, component string) {
 	var req commitproto.CompleteRequest
-	if !decodeCommitRequest(w, r, maxCommitBytes, &req) {
+	if !decodeCommitRequest(w, r, commitproto.MaxCompleteBytes, &req) {
 		return
 	}
 	err := store.CompleteCommit(r.Context(), s.db, runID, component, req.Epoch, req.IntentID, req.Tables)
@@ -97,14 +103,20 @@ func (s *Server) handleCommitComplete(w http.ResponseWriter, r *http.Request, ru
 
 func (s *Server) handleCommitBlock(w http.ResponseWriter, r *http.Request, runID uuid.UUID, component string) {
 	var req commitproto.BlockRequest
-	if !decodeCommitRequest(w, r, maxCommitBytes, &req) {
+	if !decodeCommitRequest(w, r, commitproto.MaxCompleteBytes, &req) {
 		return
 	}
 	if req.Reason == "" {
 		writeCommitError(w, http.StatusBadRequest, commitproto.KindInvalidRequest, "reason is required")
 		return
 	}
-	err := store.BlockIntent(r.Context(), s.db, runID, component, req.Epoch, req.IntentID, req.Reason)
+	// The reason quotes errors of other systems. It is cut, not refused: the
+	// intent has to be blocked.
+	reason := strings.ReplaceAll(req.Reason, "\x00", "")
+	if len(reason) > maxBlockReasonBytes {
+		reason = strings.ToValidUTF8(reason[:maxBlockReasonBytes], "")
+	}
+	err := store.BlockIntent(r.Context(), s.db, runID, component, req.Epoch, req.IntentID, reason)
 	s.writeCommitOutcome(w, r, runID, err)
 }
 
@@ -141,7 +153,7 @@ func decodeCommitRequest(w http.ResponseWriter, r *http.Request, limit int64, ds
 	}
 	status := http.StatusBadRequest
 	var tooLarge *http.MaxBytesError
-	if errors.As(err, &tooLarge) {
+	if errors.As(err, &tooLarge) || errors.Is(err, commitproto.ErrTooLarge) {
 		status = http.StatusRequestEntityTooLarge
 	}
 	writeCommitError(w, status, commitproto.KindInvalidRequest, "request body: "+err.Error())
@@ -170,6 +182,9 @@ var commitFailures = []struct {
 func (s *Server) writeCommitFailure(w http.ResponseWriter, r *http.Request, err error) {
 	for _, f := range commitFailures {
 		if errors.Is(err, f.err) {
+			if f.kind == commitproto.KindComponentHeld {
+				w.Header().Set("Retry-After", heldRetryAfter)
+			}
 			writeCommitError(w, f.status, f.kind, err.Error())
 			return
 		}

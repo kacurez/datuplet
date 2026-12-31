@@ -382,7 +382,7 @@ no value for the budget.
 
 | Endpoint | Behavior |
 |---|---|
-| `PUT /api/v1/projects/{pid}/pipelines/{name}` | Body is the doc, as `application/json` or YAML (any other Content-Type, or none, parsed as YAML). 1 MiB cap. `204` clean save / `200` + warning findings / `400` + error findings / `409` when it removes or renames a component whose commit is unresolved. |
+| `PUT /api/v1/projects/{pid}/pipelines/{name}` | Body is the doc, as `application/json` or YAML (any other Content-Type, or none, parsed as YAML). 1 MiB cap. `204` clean save / `200` + warning findings / `400` + error findings / `409` when it removes or renames a component whose commit is unresolved, or one that has run before while a run of the pipeline is unfinished. The checkpoints and state of a removed component are deleted. |
 | `GET /api/v1/projects/{pid}/pipelines/{name}` | Returns `{"id", "name", "doc", "created_at", "updated_at"}` — `doc` is the canonical-JSON PipelineDoc. `?format=yaml` returns `text/yaml` instead, deterministically rendered (struct field order; sorted map keys). |
 | `GET /api/v1/projects/{pid}/pipelines` | List items are `{"name", "description", "created_at", "updated_at"}` (timestamps omitted when zero). |
 | `POST /api/v1/projects/{pid}/pipelines/validate` | **New.** Body = doc (JSON or YAML); `?name=` optional — when given, diffs against the stored doc for the resources/gateway gate (mirrors PUT's update semantics); when absent, validates with create semantics. Runs the full PUT-time validation (structure, registry resolution, configSchema, secret refs, IO capability, resource gate) without persisting. |

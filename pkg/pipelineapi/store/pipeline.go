@@ -126,15 +126,15 @@ func UpsertSystemPipeline(ctx context.Context, pool *pgxpool.Pool, projectID uui
 	return id, nil
 }
 
-// UpdatePipeline replaces the doc + description of an existing pipeline. It
-// returns ErrIntentUnresolved when doc removes or renames a component whose
-// commit is unresolved.
+// UpdatePipeline replaces the doc + description of an existing pipeline, and
+// forgets the state of the components doc removes or renames. It refuses to
+// remove some of them: see removeComponents.
 func UpdatePipeline(ctx context.Context, pool *pgxpool.Pool, projectID uuid.UUID, name, description string, doc []byte) error {
 	keep, err := docComponents(doc)
 	if err != nil {
 		return err
 	}
-	return pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+	return inReadCommitted(ctx, pool, func(tx pgx.Tx) error {
 		// The lock keeps a prepare from storing an intent before the update.
 		var id uuid.UUID
 		err := tx.QueryRow(ctx,
@@ -146,14 +146,8 @@ func UpdatePipeline(ctx context.Context, pool *pgxpool.Pool, projectID uuid.UUID
 		if err != nil {
 			return fmt.Errorf("lock pipeline: %w", err)
 		}
-		unresolved, err := unresolvedComponents(ctx, tx, id)
-		if err != nil {
+		if err := removeComponents(ctx, tx, id, name, keep); err != nil {
 			return err
-		}
-		for _, c := range unresolved {
-			if !keep[c] {
-				return unresolvedError(c, name)
-			}
 		}
 		if _, err := tx.Exec(ctx,
 			`UPDATE pipelines SET description = $2, doc = $3, updated_at = now() WHERE id = $1`,
@@ -173,7 +167,7 @@ var ErrSystemPipeline = errors.New("system pipeline")
 // K8s is NOT deleted by this call (operators can kubectl delete manually
 // once Plan C3 makes this a routine operation).
 func DeletePipeline(ctx context.Context, pool *pgxpool.Pool, projectID uuid.UUID, name string) error {
-	return pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+	return inReadCommitted(ctx, pool, func(tx pgx.Tx) error {
 		var (
 			id     uuid.UUID
 			system bool

@@ -419,6 +419,11 @@ func adminDeleteProject(ctx context.Context, pool *pgxpool.Pool, args []string) 
 			return fmt.Errorf("lookup project: %w", err)
 		}
 	}
+	// Checked before anything is deleted: a prepared commit is carried out by the
+	// pipeline's next run, which needs the project's authorization and catalog.
+	if err := store.CheckProjectResolved(ctx, pool, proj.ID); err != nil {
+		return fmt.Errorf("project %q: %w", proj.Name, err)
+	}
 	fmt.Printf("Deleting project %q (id=%s, lakekeeper_project_id=%q)\n", proj.Name, proj.ID, proj.LakekeeperProjectID)
 
 	// Step 1: FGA tuples. Delete BEFORE the lakekeeper Project so a
