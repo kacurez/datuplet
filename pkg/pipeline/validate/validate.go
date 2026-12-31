@@ -325,9 +325,9 @@ func checkUpserts(p *datupletv1.Pipeline) []Finding {
 			}
 		}
 	}
-	limit := p.Spec.Gateway.MaxPendingDeleteKeys
-	if limit <= 0 {
-		limit = iospec.DefaultMaxPendingDeleteKeys
+	limit := int64(iospec.DefaultMaxPendingDeleteKeys)
+	if n := p.Spec.Gateway.MaxPendingDeleteKeys; n != nil && *n > 0 {
+		limit = *n
 	}
 	var findings []Finding
 	upserted := map[string]string{} // table -> the component that upserts it

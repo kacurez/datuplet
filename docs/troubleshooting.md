@@ -341,9 +341,12 @@ kubectl logs -n datuplet <component-pod-name> -c gateway
   - `more than N keys in one run (gateway.upsertMaxKeys)` or `the keys of one run
     take more than 512 MiB`: write in smaller runs, or use a shorter key. Raising
     `upsertMaxKeys` above `maxPendingDeleteKeys` does not help.
-  - `has N pending equality deletes, and this run would add M: the limit is L`:
-    compact the table with `iceberg-maintenance` and run again. If `M` alone is
-    over the limit, split the rows into smaller runs, or load with `replace`.
+  - `is more than this gateway allows`: lower the setting in the pipeline, or
+    have the operator raise the environment variable the message names.
+  - `has at least N pending equality deletes, and this run would add M: the limit
+    is L`: compact the table with `iceberg-maintenance` and run again.
+  - `this run would add M keys, more than the L that can be pending`: split the
+    rows into smaller runs, or load with `replace`.
   - `table has files under an older partition spec`: run once with
     `write.mode: replace`, then upsert again. A commit already recorded is marked
     blocked and has to be abandoned (section 13).

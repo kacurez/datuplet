@@ -63,18 +63,20 @@ type GatewaySpec struct {
 	RowGroupSize int64 `json:"rowGroupSize,omitempty"`
 
 	// UpsertMaxKeys is how many keys a run may write to a table with write.mode
-	// upsert, which the gateway keeps in memory (default MaxPendingDeleteKeys)
+	// upsert, which the gateway keeps in memory (default MaxPendingDeleteKeys).
+	// It can only lower what the operator of the gateway allows (2000000)
 	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:validation:Maximum=100000000
 	// +optional
-	UpsertMaxKeys int64 `json:"upsertMaxKeys,omitempty"`
+	UpsertMaxKeys *int64 `json:"upsertMaxKeys,omitempty"`
 
 	// MaxPendingDeleteKeys is how many equality deletes an upserted table may
-	// have pending compaction (default 2000000)
+	// have pending compaction. It can only lower what the operator of the
+	// gateway allows (default 2000000)
 	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:validation:Maximum=100000000
 	// +optional
-	MaxPendingDeleteKeys int64 `json:"maxPendingDeleteKeys,omitempty"`
+	MaxPendingDeleteKeys *int64 `json:"maxPendingDeleteKeys,omitempty"`
 }
 
 // StageSpec defines a pipeline stage
@@ -237,10 +239,21 @@ func (in *PipelineList) DeepCopyObject() runtime.Object {
 	return nil
 }
 
+// DeepCopyInto copies the receiver into out
+func (in *GatewaySpec) DeepCopyInto(out *GatewaySpec) {
+	*out = *in
+	if in.UpsertMaxKeys != nil {
+		out.UpsertMaxKeys = new(*in.UpsertMaxKeys)
+	}
+	if in.MaxPendingDeleteKeys != nil {
+		out.MaxPendingDeleteKeys = new(*in.MaxPendingDeleteKeys)
+	}
+}
+
 // DeepCopyInto for PipelineSpec
 func (in *PipelineSpec) DeepCopyInto(out *PipelineSpec) {
 	*out = *in
-	out.Gateway = in.Gateway
+	in.Gateway.DeepCopyInto(&out.Gateway)
 	if in.Stages != nil {
 		in, out := &in.Stages, &out.Stages
 		*out = make([]StageSpec, len(*in))

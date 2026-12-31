@@ -566,11 +566,11 @@ func (r *PipelineRunReconciler) generateGatewayConfig(pr *datupletv1.PipelineRun
 	if gw.RowGroupSize != 0 {
 		settings["row_group_size"] = gw.RowGroupSize
 	}
-	if gw.UpsertMaxKeys != 0 {
-		settings["upsert_max_keys"] = gw.UpsertMaxKeys
+	if gw.UpsertMaxKeys != nil {
+		settings["upsert_max_keys"] = *gw.UpsertMaxKeys
 	}
-	if gw.MaxPendingDeleteKeys != 0 {
-		settings["max_pending_delete_keys"] = gw.MaxPendingDeleteKeys
+	if gw.MaxPendingDeleteKeys != nil {
+		settings["max_pending_delete_keys"] = *gw.MaxPendingDeleteKeys
 	}
 	configMap["gateway"] = settings
 

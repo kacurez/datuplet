@@ -53,8 +53,8 @@ type GatewaySettings struct {
 	BufferSize     int64 `yaml:"buffer_size"`      // see WriterSpec.BufferBytes
 	RowGroupSize   int64 `yaml:"row_group_size"`   // rows, see WriterSpec.RowGroupRows
 
-	UpsertMaxKeys        int64 `yaml:"upsert_max_keys,omitempty"`         // see Config.UpsertMaxKeys
-	MaxPendingDeleteKeys int64 `yaml:"max_pending_delete_keys,omitempty"` // see Config.MaxPendingDeleteKeys
+	UpsertMaxKeys        *int64 `yaml:"upsert_max_keys,omitempty"`         // see Config.UpsertMaxKeys
+	MaxPendingDeleteKeys *int64 `yaml:"max_pending_delete_keys,omitempty"` // see Config.MaxPendingDeleteKeys
 }
 
 // LoadGatewayConfigFile strictly parses and validates the gateway YAML at
@@ -124,8 +124,8 @@ func (cfg *GatewayConfig) ToConfig(runTokenPath, podAnnotationsPath string) *Con
 		TargetFileSize:       cfg.Gateway.TargetFileSize,
 		BufferSize:           cfg.Gateway.BufferSize,
 		RowGroupSize:         cfg.Gateway.RowGroupSize,
-		UpsertMaxKeys:        cfg.Gateway.UpsertMaxKeys,
-		MaxPendingDeleteKeys: cfg.Gateway.MaxPendingDeleteKeys,
+		UpsertMaxKeys:        deref(cfg.Gateway.UpsertMaxKeys),
+		MaxPendingDeleteKeys: deref(cfg.Gateway.MaxPendingDeleteKeys),
 		LakekeeperURL:        cfg.LakekeeperURL,
 		PipelineAPIJWKSURL:   cfg.PipelineAPIJWKSURL,
 		RunTokenPath:         runTokenPath,
@@ -137,4 +137,12 @@ func (cfg *GatewayConfig) ToConfig(runTokenPath, podAnnotationsPath string) *Con
 		out.RunTime = time.UnixMilli(cfg.RunTimeMs).UTC()
 	}
 	return out
+}
+
+// deref returns *p, 0 if p is nil.
+func deref(p *int64) int64 {
+	if p == nil {
+		return 0
+	}
+	return *p
 }

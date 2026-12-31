@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   WRITE_MODES, expandAliases, entryView, setRef, setWriteMode, setReadMode, setReadField,
-  setClusterBy, entryHints, invalidFields, READ_MODES, setWriteKey, setStrategy,
+  setClusterBy, entryHints, invalidFields, READ_MODES, setWriteKey, setStrategy, setKind, fieldsLostBy,
 } from './io-entries.js';
 import { load, dump } from '../vendor/js-yaml.mjs';
 
@@ -145,4 +145,22 @@ test('an upsert entry round-trips through YAML', () => {
   const back = load(dump(doc));
   assert.deepEqual(back, doc);
   assert.deepEqual(back.outputs[0].write, { mode: 'upsert', key: ['id'], strategy: 'equality_delete' });
+});
+
+test('an upsert table turned into a bucket loses the write settings a bucket cannot have', () => {
+  const e = { table: 'raw.a', write: { mode: 'upsert', key: ['id'], strategy: 'equality_delete', extra: 1 } };
+  assert.deepEqual(fieldsLostBy(e, 'outputs', 'bucket'), ['write.mode upsert', 'write.key', 'write.strategy']);
+  setKind(e, 'outputs', 'bucket');
+  assert.deepEqual(e, { bucket: 'raw', write: { extra: 1 } });
+  assert.equal(entryView(e).mode, '');
+
+  const partitions = { table: 'raw.a', write: { mode: 'replace_partitions' }, partitionBy: [{ column: 'd' }] };
+  assert.deepEqual(fieldsLostBy(partitions, 'outputs', 'bucket'), ['partitionBy', 'write.mode replace_partitions']);
+  setKind(partitions, 'outputs', 'bucket');
+  assert.deepEqual(partitions, { bucket: 'raw' });
+
+  const append = { table: 'raw.a', write: { mode: 'append' } };
+  assert.deepEqual(fieldsLostBy(append, 'outputs', 'bucket'), []);
+  setKind(append, 'outputs', 'bucket');
+  assert.deepEqual(append, { bucket: 'raw', write: { mode: 'append' } });
 });

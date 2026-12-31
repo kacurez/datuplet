@@ -107,7 +107,14 @@ compacts the table.
 |---|---|
 | Keys one run writes to a table (`gateway.upsertMaxKeys`) | `maxPendingDeleteKeys` |
 | Pending equality deletes of a table after the commit (`gateway.maxPendingDeleteKeys`) | 2 000 000 |
-| Encoded keys a table's writers hold in memory | 512 MiB, fixed |
+| Memory of the keys a table's writers hold: encoded keys plus 64 bytes each for the index | 512 MiB, fixed |
+
+The keys are kept in memory, so the operator sets the most, with the gateway
+environment variables `DATUPLET_GATEWAY_UPSERT_MAX_KEYS` and
+`DATUPLET_GATEWAY_MAX_PENDING_DELETE_KEYS` (default 2 000 000 each, 1 -
+100000000; an invalid value means the default). A document can only lower the
+two settings: with a larger value the gateway refuses to start. The chart and
+the operator set neither variable.
 
 The keys of a run are held in gateway memory. The pending limit counts the delete
 records the table has plus the keys of the run, also when the table is still

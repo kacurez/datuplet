@@ -35,7 +35,8 @@ type Config struct {
 	// UpsertMaxKeys is how many keys a run may write to an upserted table, which
 	// the gateway keeps in memory; <=0 → MaxPendingDeleteKeys, which is how
 	// many records the equality delete files of such a table may have after the
-	// commit; <=0 → 2 million.
+	// commit; <=0 → the operator's ceiling. Neither may be above its ceiling,
+	// see upsertLimits.
 	UpsertMaxKeys        int64  `yaml:"upsert_max_keys,omitempty"`
 	MaxPendingDeleteKeys int64  `yaml:"max_pending_delete_keys,omitempty"`
 	HTTPAddr             string `yaml:"http_addr,omitempty"`

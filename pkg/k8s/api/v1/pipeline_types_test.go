@@ -77,3 +77,12 @@ func TestComponentSpec_DeepCopy_IOIsolation(t *testing.T) {
 		t.Errorf("changing the copy changed the original: %+v", orig)
 	}
 }
+
+func TestGatewaySpecDeepCopy(t *testing.T) {
+	in := &PipelineSpec{Gateway: GatewaySpec{UpsertMaxKeys: new(int64(1)), MaxPendingDeleteKeys: new(int64(2))}}
+	out := in.DeepCopy()
+	*out.Gateway.UpsertMaxKeys, *out.Gateway.MaxPendingDeleteKeys = 3, 4
+	if *in.Gateway.UpsertMaxKeys != 1 || *in.Gateway.MaxPendingDeleteKeys != 2 {
+		t.Errorf("the copy shares the limits: %d, %d", *in.Gateway.UpsertMaxKeys, *in.Gateway.MaxPendingDeleteKeys)
+	}
+}

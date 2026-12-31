@@ -22,8 +22,12 @@ import (
 )
 
 const (
-	// maxKeyBytes bounds the encoded keys that a table's writers hold together.
+	// maxKeyBytes bounds the memory of the keys that a table's writers hold
+	// together: the encoded keys, and keyIndexBytes for each in the hash index.
 	maxKeyBytes int64 = 512 << 20
+	// keyIndexBytes is at least what keySet.seen takes per key: a measured 57
+	// bytes where the map has just grown.
+	keyIndexBytes = 64
 
 	// A batch of a delete file ends at either, at most one key above the bytes:
 	// the offsets of an Arrow string column are int32.
@@ -54,7 +58,7 @@ type keySet struct {
 	maxBytes int64
 
 	mu    sync.Mutex
-	bytes int64             // of the keys
+	bytes int64             // of the encoded keys
 	seen  map[uint64]keyRef // by hash, or the next free number after it
 	parts map[string]int    // index in order, by tuple key
 	order []*partitionKeys
@@ -249,8 +253,8 @@ func (c *keyColumns) add(rec arrow.RecordBatch, g *rowGroup, part *partitioner) 
 		if int64(len(k.seen)) >= k.spec.MaxKeys {
 			return invalidKey("table %s: more than %d keys in one run (gateway.upsertMaxKeys), which are kept in memory; %s", k.spec.Table, k.spec.MaxKeys, smallerRuns)
 		}
-		if k.bytes+int64(len(key)) > k.maxBytes {
-			return invalidKey("table %s: the keys of one run take more than %g MiB, the limit for what is kept in memory; %s, or use a shorter key", k.spec.Table, float64(k.maxBytes)/(1<<20), smallerRuns)
+		if k.bytes+int64(len(key))+int64(len(k.seen)+1)*keyIndexBytes > k.maxBytes {
+			return invalidKey("table %s: the keys of one run take more than %g MiB with their index, the limit for what is kept in memory; %s, or use a shorter key", k.spec.Table, float64(k.maxBytes)/(1<<20), smallerRuns)
 		}
 		k.bytes += int64(len(key))
 		chunk, off := k.order[at].add(key)

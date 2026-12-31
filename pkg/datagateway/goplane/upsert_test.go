@@ -366,8 +366,8 @@ func TestUpsertReplacesRows(t *testing.T) {
 				check("overwrite", "3")
 				pt.upsert(key, add(evRow{2, "a", 3}, evRow{1, "b", 3}))
 				check("overwrite", "5")
-				if n, err := icebergjob.PendingEqualityDeletes(context.Background(), pt.reload()); err != nil || n != 5 {
-					t.Errorf("PendingEqualityDeletes = %d, %v", n, err)
+				if n, err := icebergjob.CheckPendingDeletes(context.Background(), pt.reload(), 100); err != nil || n != 5 {
+					t.Errorf("CheckPendingDeletes = %d, %v", n, err)
 				}
 			})
 		}

@@ -13,7 +13,7 @@ import (
 func TestDocCRDocRoundTripLossless(t *testing.T) {
 	doc := &Pipeline{
 		Name: "rt", Description: "d",
-		Gateway: GatewayConfig{ChunkSize: 1024, TargetFileSize: 2048, BufferSize: 4096, RowGroupSize: 8192, UpsertMaxKeys: 10, MaxPendingDeleteKeys: 20},
+		Gateway: GatewayConfig{ChunkSize: 1024, TargetFileSize: 2048, BufferSize: 4096, RowGroupSize: 8192, UpsertMaxKeys: new(int64(10)), MaxPendingDeleteKeys: new(int64(20))},
 		Stages: []Stage{{Name: "s", Components: []Component{{
 			Name: "c", Component: "sql-transform", Version: "1.2.3",
 			Config: map[string]any{"sql": "SELECT 1"},

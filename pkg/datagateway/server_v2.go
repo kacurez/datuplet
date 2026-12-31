@@ -158,6 +158,10 @@ type ServerV2 struct {
 	validatedClaims *runtokenpkg.ValidatedClaims
 
 	recordSize recordSize
+	// The limits of write.mode upsert, within the operator's ceilings; 0 (a
+	// server not built by NewServerV2) is the default.
+	upsertKeys     int64
+	pendingDeletes int64
 }
 
 // String redacts the run token, which must not reach a log (RFC 019 §4.10).
@@ -325,6 +329,11 @@ func NewServerV2(cfg *Config, newPlane DataPlaneFactory) (*ServerV2, error) {
 		}
 	}
 
+	upsertKeys, pendingDeletes, err := upsertLimits(cfg)
+	if err != nil {
+		return nil, fmt.Errorf("data gateway: %w", err)
+	}
+
 	httpAddr := cfg.HTTPListenAddr()
 	// Validate the mounted run-token JWT against pipeline-api's JWKS.
 	// Soft-degrade preserved for tests without a mounted token — caller
@@ -362,6 +371,8 @@ func NewServerV2(cfg *Config, newPlane DataPlaneFactory) (*ServerV2, error) {
 		runToken:        runToken,
 		validatedClaims: validatedClaims,
 		attempt:         uuid.NewString()[:8],
+		upsertKeys:      upsertKeys,
+		pendingDeletes:  pendingDeletes,
 	}
 	if validatedClaims != nil {
 		s.protocol = newProtocolClient(cfg.PipelineAPIJWKSURL, runToken, cfg.GetRunID(), cfg.ComponentName)

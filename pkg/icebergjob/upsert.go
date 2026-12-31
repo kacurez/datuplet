@@ -9,6 +9,7 @@ import (
 
 	"github.com/apache/arrow-go/v18/parquet/schema"
 	"github.com/apache/iceberg-go"
+	iceio "github.com/apache/iceberg-go/io"
 	icebergtable "github.com/apache/iceberg-go/table"
 	"golang.org/x/sync/errgroup"
 )
@@ -63,18 +64,33 @@ func stageUpsert(ctx context.Context, tbl *icebergtable.Table, txn *icebergtable
 // of a partitioned spec apply only to files of the same spec and partition. That
 // error is IsNotApplicable.
 func CheckUpsert(ctx context.Context, tbl *icebergtable.Table) (hasData bool, err error) {
+	_, manifests, err := readManifestList(ctx, tbl)
+	if err != nil {
+		return false, err
+	}
+	return checkDataSpecs(tbl, manifests)
+}
+
+// readManifestList returns the manifests of tbl's current snapshot, none if it
+// has no snapshot.
+func readManifestList(ctx context.Context, tbl *icebergtable.Table) (iceio.IO, []iceberg.ManifestFile, error) {
 	snap := tbl.CurrentSnapshot()
 	if snap == nil {
-		return false, nil
+		return nil, nil, nil
 	}
 	fs, err := tbl.FS(ctx)
 	if err != nil {
-		return false, fmt.Errorf("open table FS: %w", err)
+		return nil, nil, fmt.Errorf("open table FS: %w", err)
 	}
 	manifests, err := snap.Manifests(fs)
 	if err != nil {
-		return false, fmt.Errorf("read manifest list: %w", err)
+		return nil, nil, fmt.Errorf("read manifest list: %w", err)
 	}
+	return fs, manifests, nil
+}
+
+// checkDataSpecs is CheckUpsert over the manifests of tbl.
+func checkDataSpecs(tbl *icebergtable.Table, manifests []iceberg.ManifestFile) (hasData bool, err error) {
 	spec := tbl.Spec()
 	for _, m := range manifests {
 		if m.ManifestContent() != iceberg.ManifestContentData || !m.HasAddedFiles() && !m.HasExistingFiles() {
@@ -88,22 +104,19 @@ func CheckUpsert(ctx context.Context, tbl *icebergtable.Table) (hasData bool, er
 	return hasData, nil
 }
 
-// PendingEqualityDeletes returns how many records the live equality delete files
-// of tbl have: what every reader has to load until compaction removes them. It
-// reads the delete manifests. The total in the snapshot summary can be too small:
-// iceberg-go counts from zero when the parent snapshot has none.
-func PendingEqualityDeletes(ctx context.Context, tbl *icebergtable.Table) (int64, error) {
-	snap := tbl.CurrentSnapshot()
-	if snap == nil {
-		return 0, nil
-	}
-	fs, err := tbl.FS(ctx)
+// CheckPendingDeletes checks tbl as CheckUpsert does and returns how many
+// records its live equality delete files have: what every reader has to load
+// until compaction removes them. It stops reading once there are more than most,
+// so a result above most is a lower bound. It reads the delete manifests: the
+// total in the snapshot summary can be too small, because iceberg-go counts from
+// zero when the parent snapshot has none.
+func CheckPendingDeletes(ctx context.Context, tbl *icebergtable.Table, most int64) (int64, error) {
+	fs, manifests, err := readManifestList(ctx, tbl)
 	if err != nil {
-		return 0, fmt.Errorf("open table FS: %w", err)
+		return 0, err
 	}
-	manifests, err := snap.Manifests(fs)
-	if err != nil {
-		return 0, fmt.Errorf("read manifest list: %w", err)
+	if _, err := checkDataSpecs(tbl, manifests); err != nil {
+		return 0, err
 	}
 	var total atomic.Int64
 	g, ctx := errgroup.WithContext(ctx)
@@ -113,16 +126,21 @@ func PendingEqualityDeletes(ctx context.Context, tbl *icebergtable.Table) (int64
 			continue
 		}
 		g.Go(func() error {
-			if err := ctx.Err(); err != nil {
-				return err
+			if total.Load() > most {
+				return nil
 			}
-			entries, err := m.FetchEntries(fs, true)
-			if err != nil {
-				return fmt.Errorf("read delete manifest: %w", err)
-			}
-			for _, e := range entries {
+			for e, err := range m.Entries(fs, true) {
+				if err != nil {
+					return fmt.Errorf("read delete manifest: %w", err)
+				}
+				if err := ctx.Err(); err != nil {
+					return err
+				}
 				if f := e.DataFile(); f.ContentType() == iceberg.EntryContentEqDeletes {
 					total.Add(f.Count())
+				}
+				if total.Load() > most {
+					break
 				}
 			}
 			return nil

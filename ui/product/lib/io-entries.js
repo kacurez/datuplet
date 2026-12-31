@@ -92,13 +92,37 @@ export function setAlias(e, alias) {
 export function setKind(e, list, kind) {
   if (entryKind(e) === kind) return;
   const { bucket } = entryView(e);
-  if (kind === 'bucket') renameKey(e, 'table', 'bucket', bucket);
-  else renameKey(e, 'bucket', 'table', joinRef(bucket, ''));
+  if (kind === 'bucket') {
+    dropWrite(e, incompatibleWrite(e, list));
+    renameKey(e, 'table', 'bucket', bucket);
+  } else renameKey(e, 'bucket', 'table', joinRef(bucket, ''));
   dropInvalidFields(e, list);
 }
 
 export function fieldsLostBy(e, list, kind) {
-  return kind === 'bucket' ? TABLE_ONLY[list].filter((k) => has(e, k)) : [];
+  if (kind !== 'bucket') return [];
+  const settings = incompatibleWrite(e, list)
+    .map((k) => (k === 'mode' ? `write.mode ${e.write.mode}` : `write.${k}`));
+  return [...TABLE_ONLY[list].filter((k) => has(e, k)), ...settings];
+}
+
+// incompatibleWrite lists the `write` keys of an output that a bucket entry
+// cannot have: a mode of tables only, and the settings of upsert.
+function incompatibleWrite(e, list) {
+  if (list !== 'outputs' || !isObject(e.write)) return [];
+  const { mode } = e.write;
+  return [
+    ...(mode && !WRITE_MODES.bucket.includes(mode) ? ['mode'] : []),
+    ...['key', 'strategy'].filter((k) => has(e.write, k)),
+  ];
+}
+
+function dropWrite(e, keys) {
+  if (!keys.length) return;
+  const write = { ...e.write };
+  for (const k of keys) delete write[k];
+  if (Object.keys(write).length) e.write = write;
+  else delete e.write;
 }
 
 // renameKey keeps the object identity and key order. defineProperty keeps a

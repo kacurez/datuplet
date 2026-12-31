@@ -112,9 +112,11 @@ func TestRowGroupSettingsBounds(t *testing.T) {
 		{datupletv1.GatewaySpec{BufferSize: -1}, "gateway.bufferSize"},
 		{datupletv1.GatewaySpec{RowGroupSize: 1023}, "gateway.rowGroupSize"},
 		{datupletv1.GatewaySpec{RowGroupSize: 1<<20 + 1}, "gateway.rowGroupSize"},
-		{datupletv1.GatewaySpec{UpsertMaxKeys: 1, MaxPendingDeleteKeys: iospec.MaxUpsertKeys}, ""},
-		{datupletv1.GatewaySpec{UpsertMaxKeys: -1}, "gateway.upsertMaxKeys"},
-		{datupletv1.GatewaySpec{MaxPendingDeleteKeys: iospec.MaxUpsertKeys + 1}, "gateway.maxPendingDeleteKeys"},
+		{datupletv1.GatewaySpec{UpsertMaxKeys: new(int64(1)), MaxPendingDeleteKeys: new(int64(iospec.MaxUpsertKeys))}, ""},
+		{datupletv1.GatewaySpec{UpsertMaxKeys: new(int64(-1))}, "gateway.upsertMaxKeys"},
+		{datupletv1.GatewaySpec{UpsertMaxKeys: new(int64(0))}, "gateway.upsertMaxKeys"},
+		{datupletv1.GatewaySpec{MaxPendingDeleteKeys: new(int64(0))}, "gateway.maxPendingDeleteKeys"},
+		{datupletv1.GatewaySpec{MaxPendingDeleteKeys: new(int64(iospec.MaxUpsertKeys + 1))}, "gateway.maxPendingDeleteKeys"},
 	} {
 		p := pipelineWithComponent("c", nil)
 		p.Spec.Gateway = tc.gw

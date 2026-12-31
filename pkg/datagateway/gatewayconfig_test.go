@@ -148,6 +148,8 @@ func TestLoadConfigFile_Errors(t *testing.T) {
 		{"unavailable strategy", "outputs: [{table: raw.a, write: {mode: upsert, key: [id], strategy: copy_on_write}}]\n", `outputs[0].write.strategy: write.strategy copy_on_write is not available yet`},
 		{"upsert without key", "outputs: [{table: raw.a, write: {mode: upsert}}]\n", "outputs[0].write.key: write.mode upsert needs write.key"},
 		{"negative key cap", "gateway: {upsert_max_keys: -1}\n", "gateway.upsert_max_keys=-1 is not in"},
+		{"zero key cap", "gateway: {upsert_max_keys: 0}\n", "gateway.upsert_max_keys=0 is not in"},
+		{"zero pending cap", "gateway: {max_pending_delete_keys: 0}\n", "gateway.max_pending_delete_keys=0 is not in"},
 	} {
 		if _, err := LoadConfigFile(writeTemp(t, tc.yaml), "", ""); err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("%s: error = %v, want %q", tc.name, err, tc.want)

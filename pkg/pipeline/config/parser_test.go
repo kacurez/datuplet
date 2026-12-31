@@ -161,3 +161,15 @@ func TestParseRejectsConfigWithoutJSONForm(t *testing.T) {
 		t.Errorf("error = %v", err)
 	}
 }
+
+// An explicit zero is not the same as unset: validation refuses it.
+func TestParseKeepsExplicitZeroUpsertLimits(t *testing.T) {
+	p, err := Parse([]byte("name: x\ngateway: {upsertMaxKeys: 0, maxPendingDeleteKeys: 0}\nstages: []\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := DocToCR(p).Spec.Gateway
+	if g.UpsertMaxKeys == nil || *g.UpsertMaxKeys != 0 || g.MaxPendingDeleteKeys == nil || *g.MaxPendingDeleteKeys != 0 {
+		t.Errorf("gateway = %+v, want both set to 0", g)
+	}
+}

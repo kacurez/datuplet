@@ -70,7 +70,8 @@ spec:
                   maxPendingDeleteKeys:
                     description: |-
                       MaxPendingDeleteKeys is how many equality deletes an upserted table may
-                      have pending compaction (default 2000000)
+                      have pending compaction. It can only lower what the operator of the
+                      gateway allows (default 2000000)
                     format: int64
                     maximum: 100000000
                     minimum: 1
@@ -92,7 +93,8 @@ spec:
                   upsertMaxKeys:
                     description: |-
                       UpsertMaxKeys is how many keys a run may write to a table with write.mode
-                      upsert, which the gateway keeps in memory (default MaxPendingDeleteKeys)
+                      upsert, which the gateway keeps in memory (default MaxPendingDeleteKeys).
+                      It can only lower what the operator of the gateway allows (2000000)
                     format: int64
                     maximum: 100000000
                     minimum: 1

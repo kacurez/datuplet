@@ -496,7 +496,7 @@ func TestIntegrationUpsertRefusals(t *testing.T) {
 
 	// The table has no rows, but it could when the commit is made.
 	maxKeys = 5
-	if got := load(1, 2, 3, 4, 5); !strings.Contains(got, "has 0 pending equality deletes, and this run would add 5: the limit is 4") {
+	if got := load(1, 2, 3, 4, 5); !strings.Contains(got, "this run would add 5 keys, more than the 4 that can be pending") {
 		t.Errorf("more keys than can be pending into an empty table: %q", got)
 	}
 	maxKeys = 3
@@ -508,9 +508,9 @@ func TestIntegrationUpsertRefusals(t *testing.T) {
 		{[]int64{1, 2, 3, 4}, "gateway.upsertMaxKeys"},
 		{[]int64{1, 2, 3}, ""}, // adds no deletes
 		{[]int64{1, 2, 3}, ""}, // 3 of 4
-		{[]int64{1, 2}, "has 3 pending equality deletes, and this run would add 2: the limit is 4"},
+		{[]int64{1, 2}, "has at least 3 pending equality deletes, and this run would add 2: the limit is 4"},
 		{[]int64{4}, ""},
-		{[]int64{5}, "has 4 pending equality deletes"},
+		{[]int64{5}, "has at least 4 pending equality deletes"},
 	} {
 		if got := load(step.ids...); step.want == "" && got != "" || !strings.Contains(got, step.want) {
 			t.Fatalf("%v: %q, want %q", step.ids, got, step.want)

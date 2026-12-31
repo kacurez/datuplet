@@ -440,8 +440,9 @@ too.
 - Only `strategy: equality_delete`; `copy_on_write` is not available yet.
 - The keys of a run are held in gateway memory (512 MiB at most), and a run is
   refused when the table's pending deletes plus its keys would pass
-  `gateway.maxPendingDeleteKeys` (2 million), even into an empty table. Load more
-  than that with `replace`.
+  `gateway.maxPendingDeleteKeys` (2 million, the most unless the operator raises
+  it), even into an empty table. Load more than
+  that with `replace`.
 - Without compaction deletes pile up: reads get slower, then upserts are refused.
   The validator only sees the pipeline being validated.
 - Row counts from snapshot metadata include replaced rows until compaction.

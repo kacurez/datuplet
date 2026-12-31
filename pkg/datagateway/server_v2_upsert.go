@@ -1,6 +1,7 @@
 package datagateway
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"slices"
@@ -130,15 +131,10 @@ func (s *ServerV2) keySet(ws *writerState) (KeySet, error) {
 	if t.keys != nil {
 		return t.keys, nil
 	}
-	// By default no more than can be pending: Commit would refuse them.
-	maxKeys := s.config.UpsertMaxKeys
-	if maxKeys <= 0 {
-		maxKeys = s.maxPendingDeleteKeys()
-	}
 	var err error
 	t.keys, err = s.plane.OpenKeySet(KeySetSpec{
 		Key:           t.key,
-		MaxKeys:       maxKeys,
+		MaxKeys:       s.upsertMaxKeys(),
 		DataPrefix:    ws.basePath,
 		FilePrefix:    filePrefix(s.config.GetRunID(), s.attempt, "deletes"),
 		Creds:         ws.creds,
@@ -149,11 +145,12 @@ func (s *ServerV2) keySet(ws *writerState) (KeySet, error) {
 	return t.keys, err
 }
 
+func (s *ServerV2) upsertMaxKeys() int64 {
+	return cmp.Or(s.upsertKeys, iospec.DefaultMaxPendingDeleteKeys)
+}
+
 func (s *ServerV2) maxPendingDeleteKeys() int64 {
-	if n := s.config.MaxPendingDeleteKeys; n > 0 {
-		return n
-	}
-	return iospec.DefaultMaxPendingDeleteKeys
+	return cmp.Or(s.pendingDeletes, iospec.DefaultMaxPendingDeleteKeys)
 }
 
 // addDeletes writes the equality delete files of the upserted tables of intent
@@ -217,20 +214,18 @@ func (s *ServerV2) checkPendingDeletes(ctx context.Context, t *outputTable) erro
 	if err != nil {
 		return unavailable(err)
 	}
-	if _, err := icebergjob.CheckUpsert(ctx, tbl); err != nil {
+	limit, n := s.maxPendingDeleteKeys(), t.keys.Len()
+	// Counted only until this run no longer fits.
+	pending, err := icebergjob.CheckPendingDeletes(ctx, tbl, limit-n)
+	switch {
+	case icebergjob.IsNotApplicable(err):
 		return status.Errorf(codes.FailedPrecondition, "nothing was committed: table %s.%s: %v", t.bucket, t.table, err)
-	}
-	pending, err := icebergjob.PendingEqualityDeletes(ctx, tbl)
-	if err != nil {
+	case err != nil:
 		return unavailable(err)
-	}
-	limit := s.maxPendingDeleteKeys()
-	if n := t.keys.Len(); pending+n > limit {
-		hint := "compact the table with the iceberg-maintenance component and run it again"
-		if n > limit {
-			hint = "split the rows into smaller runs, or load a new table with write.mode replace"
-		}
-		return status.Errorf(codes.FailedPrecondition, "nothing was committed: table %s.%s has %d pending equality deletes, and this run would add %d: the limit is %d (gateway.maxPendingDeleteKeys), because every reader loads them; %s", t.bucket, t.table, pending, n, limit, hint)
+	case n > limit:
+		return status.Errorf(codes.FailedPrecondition, "nothing was committed: table %s.%s: this run would add %d keys, more than the %d that can be pending (gateway.maxPendingDeleteKeys), because every reader loads them; split the rows into smaller runs, or load a new table with write.mode replace", t.bucket, t.table, n, limit)
+	case pending > limit-n:
+		return status.Errorf(codes.FailedPrecondition, "nothing was committed: table %s.%s has at least %d pending equality deletes, and this run would add %d: the limit is %d (gateway.maxPendingDeleteKeys), because every reader loads them; compact the table with the iceberg-maintenance component and run it again", t.bucket, t.table, pending, n, limit)
 	}
 	return nil
 }

@@ -412,8 +412,13 @@ The two settings are under the pipeline's top-level `gateway`:
 |---|---|---|---|
 | `bufferSize` | uncompressed bytes | 1048576 - 1073741824 (1 MiB - 1 GiB) | 67108864 (64 MiB) when the writer sorts; otherwise unset, and row groups end by rows only |
 | `rowGroupSize` | rows | 1024 - 1048576 | 229376 |
-| `upsertMaxKeys` | keys per run and table | 1 - 100000000 | `maxPendingDeleteKeys` |
-| `maxPendingDeleteKeys` | delete records per table | 1 - 100000000 | 2000000 |
+| `upsertMaxKeys` | keys per run and table | 1 - 100000000, and the operator's ceiling | `maxPendingDeleteKeys` |
+| `maxPendingDeleteKeys` | delete records per table | 1 - 100000000, and the operator's ceiling | the ceiling (2000000) |
+
+The last two can only lower the ceilings of the gateway
+(`DATUPLET_GATEWAY_UPSERT_MAX_KEYS`, `DATUPLET_GATEWAY_MAX_PENDING_DELETE_KEYS`,
+default 2000000, see [incremental.md](incremental.md)). Validation does not know
+them: a larger value fails the run when the gateway starts.
 
 Both also cut the row groups of outputs without `clusterBy`.
 

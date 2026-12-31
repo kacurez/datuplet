@@ -761,7 +761,7 @@ func TestGenerateGatewayConfig_Upsert(t *testing.T) {
 	pipeline := minimalPipeline()
 	comp := &pipeline.Spec.Stages[0].Components[0]
 	comp.Outputs = []iospec.Output{{Table: "raw.t", Write: &iospec.Write{Mode: "upsert", Key: []string{"id", "day"}, Strategy: "equality_delete"}}}
-	pipeline.Spec.Gateway.UpsertMaxKeys, pipeline.Spec.Gateway.MaxPendingDeleteKeys = 10, 20
+	pipeline.Spec.Gateway.UpsertMaxKeys, pipeline.Spec.Gateway.MaxPendingDeleteKeys = new(int64(10)), new(int64(20))
 	y, err := r.generateGatewayConfig(minimalPipelineRun(), pipeline, comp)
 	if err != nil {
 		t.Fatalf("generateGatewayConfig: %v", err)
