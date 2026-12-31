@@ -252,8 +252,9 @@ the audit properties in the snapshot summary. Tooling that listed them must read
 the snapshot instead.
 
 **A `replace` or `replace_partitions` table takes one writer per component
-run.** A second `OpenWriter` for the same table fails with a user error, because
-its commit would replace the first writer's rows. The built-in components open one writer
+run.** A second `OpenWriter` for the same table, also through another output
+entry, fails with a user error, because one commit would replace the other
+writer's rows. The built-in components open one writer
 per table; `append` tables take any number.
 
 **`replace_partitions` does not empty partitions.** A partition the run writes

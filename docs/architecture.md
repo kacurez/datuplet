@@ -288,7 +288,10 @@ A complete pipeline run from trigger to committed Iceberg table:
 6. **Commit.** The pool opens an iceberg-go transaction against Lakekeeper,
    `AddFiles` / `ReplaceDataFiles`, commits (retrying on 409 conflict). The
    component's session `Commit` call blocks until every dispatched commit
-   finishes, then reconciles the results.
+   finishes, then reconciles the results. It fails, and commits nothing more, if
+   a writer lost a chunk or was not closed (an `append` writer with rows is
+   closed for the component), or if the call is cancelled. A commit whose result
+   is unknown is reported as failed.
 
 7. **Cancel.** If the run is cancelled, pipeline-api deletes the FGA tuples (blast
    radius: next STS renewal after ≤15 s will fail). Operator sets

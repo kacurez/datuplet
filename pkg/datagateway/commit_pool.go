@@ -6,6 +6,10 @@
 // channel closed as a barrier (that pattern panics on concurrent
 // Dispatch / double Wait). CONTRACT: Dispatch must not run concurrently
 // with Wait — the SDK calls all CloseWriters before the session Commit.
+//
+// A job is queued until a worker starts its commit. Cancelling the pool or
+// the ctx of the session's Wait drops queued jobs; a commit in flight cannot
+// be recalled.
 package datagateway
 
 import (
@@ -75,8 +79,19 @@ type CommitPool struct {
 	inflight  int
 	closed    bool
 	resultsMu sync.Mutex
-	results   []CommitResult
-	sessionID uint64
+	session   *commitSession
+}
+
+// commitSession is the jobs dispatched between two Waits. Guarded by
+// CommitPool.resultsMu.
+type commitSession struct {
+	results []CommitResult
+	waitCtx context.Context // the ctx of Wait, nil before it
+	aborted chan struct{}   // closed when Wait returns
+}
+
+func newCommitSession() *commitSession {
+	return &commitSession{aborted: make(chan struct{})}
 }
 
 func NewCommitPool(cfg CommitPoolConfig) *CommitPool {
@@ -89,13 +104,18 @@ func NewCommitPool(cfg CommitPoolConfig) *CommitPool {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &CommitPool{
 		cfg: cfg, parentCtx: ctx, cancel: cancel,
-		sem: make(chan struct{}, cfg.Workers),
+		sem:     make(chan struct{}, cfg.Workers),
+		session: newCommitSession(),
 	}
 }
 
 // Dispatch enqueues a job. Non-blocking; returns ErrCommitQueueFull at
-// capacity, or the parent ctx error after Cancel.
-func (p *CommitPool) Dispatch(_ context.Context, j CommitJob) error {
+// capacity, or the ctx error once ctx or the pool is cancelled. ctx does not
+// bound the job.
+func (p *CommitPool) Dispatch(ctx context.Context, j CommitJob) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
@@ -111,7 +131,7 @@ func (p *CommitPool) Dispatch(_ context.Context, j CommitJob) error {
 	p.mu.Unlock()
 
 	p.resultsMu.Lock()
-	sid := p.sessionID
+	sess := p.session
 	p.resultsMu.Unlock()
 
 	go func() {
@@ -126,15 +146,32 @@ func (p *CommitPool) Dispatch(_ context.Context, j CommitJob) error {
 		case p.sem <- struct{}{}:
 			defer func() { <-p.sem }()
 		case <-p.parentCtx.Done():
-			p.record(sid, CommitResult{WriterID: j.WriterID, Namespace: j.Namespace, Table: j.Table, Err: p.parentCtx.Err()})
+		case <-sess.aborted:
+		}
+		// Also after a free worker: it can come up together with a cancel.
+		if err := p.cancelled(sess); err != nil {
+			p.record(sess, CommitResult{WriterID: j.WriterID, Namespace: j.Namespace, Table: j.Table, Err: err})
 			return
 		}
-		p.run(sid, j)
+		p.run(sess, j)
 	}()
 	return nil
 }
 
-func (p *CommitPool) run(sid uint64, j CommitJob) {
+// cancelled returns why a job of sess must not start its commit any more.
+func (p *CommitPool) cancelled(sess *commitSession) error {
+	if err := p.parentCtx.Err(); err != nil {
+		return err
+	}
+	p.resultsMu.Lock()
+	defer p.resultsMu.Unlock()
+	if sess.waitCtx != nil {
+		return sess.waitCtx.Err()
+	}
+	return nil
+}
+
+func (p *CommitPool) run(sess *commitSession, j CommitJob) {
 	start := time.Now()
 	keyParts := j.DataPaths
 	if len(keyParts) == 0 {
@@ -144,12 +181,15 @@ func (p *CommitPool) run(sid uint64, j CommitJob) {
 	cr := CommitResult{WriterID: j.WriterID, Namespace: j.Namespace, Table: j.Table, IdempotencyKey: key}
 
 	cat, err := p.cfg.CatalogFn(p.parentCtx)
+	if err == nil {
+		err = p.cancelled(sess)
+	}
 	if err != nil {
 		cr.Err = err
 		cr.Duration = time.Since(start)
 		commitErrors.WithLabelValues(classifyCommitError(cr.Err)).Inc()
 		commitDuration.WithLabelValues(string(j.Mode), "err").Observe(cr.Duration.Seconds())
-		p.record(sid, cr)
+		p.record(sess, cr)
 		return
 	}
 	res, err := p.cfg.CommitFn(p.parentCtx, cat, icebergtable.Identifier{j.Namespace, j.Table}, j.DataPaths, j.Partition, j.Mode, key)
@@ -174,7 +214,7 @@ func (p *CommitPool) run(sid uint64, j CommitJob) {
 	default:
 		commitDuration.WithLabelValues(mode, "ok").Observe(cr.Duration.Seconds())
 	}
-	p.record(sid, cr)
+	p.record(sess, cr)
 }
 
 // looksLikeSchemaMismatch reports whether a commit error is plausibly an
@@ -244,21 +284,23 @@ func logCatalogSchemaOnMismatch(ctx context.Context, cat catalog.Catalog, ns, ta
 		ns, table, len(fields), strings.Join(parts, ", "), truncated)
 }
 
-func (p *CommitPool) record(sid uint64, cr CommitResult) {
+func (p *CommitPool) record(sess *commitSession, cr CommitResult) {
 	p.resultsMu.Lock()
-	if p.sessionID == sid {
-		p.results = append(p.results, cr)
-	}
+	sess.results = append(sess.results, cr)
 	p.resultsMu.Unlock()
 }
 
 // Wait blocks until all dispatched jobs finish OR ctx is cancelled, then
 // returns and clears the result list. Reusable across sessions. Safe to
-// call twice. Must not run concurrently with Dispatch. On ctx timeout it
-// returns the results recorded so far (in-flight jobs keep running in the
-// background but no longer block the caller) — used by the bounded
-// shutdown drain in ServerV2.Close().
+// call twice. Must not run concurrently with Dispatch. When ctx ends first it
+// drops the queued jobs and returns the results recorded so far; jobs in
+// flight keep running in the background, their outcome unknown to the caller.
 func (p *CommitPool) Wait(ctx context.Context) []CommitResult {
+	p.resultsMu.Lock()
+	sess := p.session
+	sess.waitCtx = ctx
+	p.resultsMu.Unlock()
+
 	done := make(chan struct{})
 	go func() { p.wg.Wait(); close(done) }()
 	select {
@@ -266,10 +308,13 @@ func (p *CommitPool) Wait(ctx context.Context) []CommitResult {
 	case <-ctx.Done():
 	}
 	p.resultsMu.Lock()
-	out := p.results
-	p.results = nil
-	p.sessionID++
-	p.resultsMu.Unlock()
+	defer p.resultsMu.Unlock()
+	if p.session == sess {
+		p.session = newCommitSession()
+		close(sess.aborted)
+	}
+	out := sess.results
+	sess.results = nil
 	return out
 }
 

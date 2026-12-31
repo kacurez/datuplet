@@ -57,15 +57,22 @@ type ServerV2 struct {
 	rowCap *rowCap
 
 	writers map[string]*writerState
-	// replaced holds every bucket.table a writer with write mode replace or
-	// replace_partitions was opened for.
-	replaced map[string]bool
-	readers  map[string]*readerState
+	// written holds every physical bucket.table a writer was opened for in
+	// this process: true when it takes no other writer (write mode replace or
+	// replace_partitions).
+	written map[string]bool
+	readers map[string]*readerState
 
 	writerCounter int
 	readerCounter int
 
 	mu sync.RWMutex
+
+	// commitMu serializes the Commit RPC. commitFailure, guarded by it, is
+	// why an earlier Commit failed: every later one fails too, because its
+	// outcome may be unknown and its writers are gone.
+	commitMu      sync.Mutex
+	commitFailure string
 
 	// gRPC and HTTP servers (published under mu by BootGate.Ready; used by
 	// Close for graceful stop).
@@ -187,6 +194,13 @@ type writerState struct {
 	// successfully. Set under s.mu.
 	files []WrittenFile
 
+	// pendingWrites counts the chunks being processed; writeErr is the first
+	// failure of one. closing is set when a close starts and refuses later
+	// chunks; closed is set when it succeeded. All under s.mu.
+	pendingWrites   int
+	writeErr        error
+	closing, closed bool
+
 	// committed is set once finalizeAndDispatch has CLAIMED this writer,
 	// so a later defensive sweep in Commit() does not double-process it.
 	// Set under s.mu.
@@ -257,7 +271,7 @@ func NewServerV2(cfg *Config, newPlane DataPlaneFactory) (*ServerV2, error) {
 		allocator:       memory.NewGoAllocator(),
 		registry:        format.DefaultRegistry(),
 		writers:         make(map[string]*writerState),
-		replaced:        make(map[string]bool),
+		written:         make(map[string]bool),
 		readers:         make(map[string]*readerState),
 		httpAddr:        httpAddr,
 		runToken:        runToken,

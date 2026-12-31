@@ -384,8 +384,8 @@ func TestVariantConcurrentCreateRace(t *testing.T) {
 			if len(p.writers) != 0 {
 				t.Fatalf("plane writers opened: %d", len(p.writers))
 			}
-			if _, err := s.CloseWriter(ctx, &pb.CloseWriterRequest{WriterId: open.WriterId}); err != nil {
-				t.Fatalf("CloseWriter: %v", err)
+			if _, err := s.CloseWriter(ctx, &pb.CloseWriterRequest{WriterId: open.WriterId}); err == nil || !strings.Contains(err.Error(), "did not declare it variant") {
+				t.Fatalf("CloseWriter = %v, want the chunk's failure", err)
 			}
 			tb, err := cat.LoadTable(ctx, catalog.ToIdentifier("raw", "orders"))
 			if err != nil {

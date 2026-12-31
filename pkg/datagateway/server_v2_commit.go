@@ -6,15 +6,24 @@ import (
 	"log"
 	"time"
 
+	"google.golang.org/grpc/status"
+
 	pb "github.com/datuplet/datuplet/pkg/datagateway/proto/v2"
 )
 
-// Commit is the session-level barrier. CloseWriter already finalizes and
-// dispatches each writer's iceberg commit to the pool; Commit drains the
-// pool and reconciles results. Writers that were not yet closed at Commit
-// time (e.g. the session was aborted mid-stream) are swept here as a
-// defensive fallback.
+// Commit is the session-level barrier. CloseWriter already dispatches the
+// commit of a writer with files to the pool; Commit dispatches the rest (empty
+// replaces, append writers left open), drains the pool and reconciles results.
+//
+// When a writer lost a chunk or was abandoned, or ctx is cancelled, nothing
+// more is dispatched and the Commit fails. A commit whose result is missing is
+// a failure, never SKIPPED. A failed Commit is final for the process.
 func (s *ServerV2) Commit(ctx context.Context, req *pb.CommitRequest) (*pb.CommitResponse, error) {
+	s.commitMu.Lock()
+	defer s.commitMu.Unlock()
+	if s.commitFailure != "" {
+		return &pb.CommitResponse{Error: "an earlier Commit failed: " + s.commitFailure}, nil
+	}
 	runID := s.config.GetRunID()
 
 	// Snapshot the writer map under lock; release before any I/O so we
@@ -22,27 +31,44 @@ func (s *ServerV2) Commit(ctx context.Context, req *pb.CommitRequest) (*pb.Commi
 	s.mu.Lock()
 	expected := make(map[string]*writerState, len(s.writers))
 	sweepList := make([]*writerState, 0, len(s.writers))
+	refused := make(map[string]error)
+	var abandoned []TableWriter
 	for id, ws := range s.writers {
 		expected[id] = ws
-		if !ws.committed {
+		if err := ws.notCommittable(); err != nil {
+			refused[id] = err
+			log.Printf("ERROR: writer=%s table=%s.%s is not committed: %v", id, ws.bucket, ws.table, err)
+			if ws.tw != nil {
+				abandoned = append(abandoned, ws.tw)
+			}
+		} else if !ws.committed {
 			sweepList = append(sweepList, ws)
 		}
 	}
 	s.mu.Unlock()
+	for _, tw := range abandoned {
+		tw.Abort() // a no-op for a closed one
+	}
 
-	// Close + finalize the writers CloseWriter didn't: those without files,
-	// and any it never saw (e.g. abandoned stream).
+	// Close every writer before dispatching any, so that one failure leaves
+	// all of them uncommitted.
 	var sweepErr error
+	if len(refused) > 0 {
+		sweepErr = fmt.Errorf("%d writer(s) failed or were not closed; no pending table was committed", len(refused))
+	}
 	for _, ws := range sweepList {
-		if _, cerr := s.closeTableWriter(ctx, ws); cerr != nil {
-			if sweepErr == nil {
-				sweepErr = fmt.Errorf("sweep close %s.%s: %w", ws.bucket, ws.table, cerr)
-			}
-			continue
+		if sweepErr != nil {
+			break
 		}
-		if err := s.finalizeAndDispatch(ctx, ws, runID); err != nil && sweepErr == nil {
-			sweepErr = err
+		if _, err := s.closeTableWriter(ctx, ws); err != nil {
+			sweepErr = fmt.Errorf("sweep close %s.%s: %w", ws.bucket, ws.table, err)
 		}
+	}
+	for _, ws := range sweepList {
+		if sweepErr != nil {
+			break
+		}
+		sweepErr = s.finalizeAndDispatch(ctx, ws, runID)
 	}
 
 	// Block until all dispatched commits finish.
@@ -70,6 +96,10 @@ func (s *ServerV2) Commit(ctx context.Context, req *pb.CommitRequest) (*pb.Commi
 			// of WHY the commit failed anywhere in the pod's logs.
 			log.Printf("ERROR: commit failed for %s.%s (writer=%s): %v",
 				r.Namespace, r.Table, r.WriterID, r.Err)
+		case refused[r.WriterID] != nil:
+			// Committed at CloseWriter, then sent more rows.
+			tcr.Status = pb.TableCommitResult_STATUS_FAILED
+			tcr.Error = refused[r.WriterID].Error()
 		case r.DataFilesAdded == 0 && r.SnapshotIDAfter == "":
 			tcr.Status = pb.TableCommitResult_STATUS_SKIPPED
 			// A skipped table is indistinguishable from a committed one in an
@@ -97,45 +127,39 @@ func (s *ServerV2) Commit(ctx context.Context, req *pb.CommitRequest) (*pb.Commi
 		bucketTables[r.Namespace] = append(bucketTables[r.Namespace], tcr)
 	}
 
-	// Reconciliation: handle writers not in the pool results.
-	// In nil-pool (test/static-backend) mode no commit is dispatched, so
-	// writers that produced files legitimately have no pool result →
-	// report COMMITTED. Writers that produced no files and had no
-	// table to empty → SKIPPED. In pool mode, any other absent result is a
-	// bug → FAILED.
+	// Reconciliation: handle writers not in the pool results. In nil-pool
+	// (test) mode no commit is dispatched, so a claimed writer with files is
+	// COMMITTED. In pool mode only a writer with nothing to commit is SKIPPED.
+	//
+	// One session per sidecar: the writers map is cleared, so the next Commit
+	// finds none.
+	s.mu.Lock()
 	for id, ws := range expected {
 		if seen[id] {
 			continue
 		}
+		tcr := &pb.TableCommitResult{Table: ws.table, Bucket: ws.bucket}
 		switch {
-		case !writerProducedFiles(ws):
-			bucketTables[ws.bucket] = append(bucketTables[ws.bucket], &pb.TableCommitResult{
-				Table: ws.table, Bucket: ws.bucket,
-				Status: pb.TableCommitResult_STATUS_SKIPPED,
-			})
-		case s.commitPool == nil:
-			// Nil-pool: no iceberg commit happens, which is expected in
-			// test mode.
-			bucketTables[ws.bucket] = append(bucketTables[ws.bucket], &pb.TableCommitResult{
-				Table: ws.table, Bucket: ws.bucket,
-				Status:    pb.TableCommitResult_STATUS_COMMITTED,
-				RowsAdded: writerRowsWritten(ws),
-			})
+		case refused[id] != nil:
+			tcr.Status = pb.TableCommitResult_STATUS_FAILED
+			tcr.Error = refused[id].Error()
+		case s.commitPool == nil && ws.committed && writerProducedFiles(ws):
+			tcr.Status = pb.TableCommitResult_STATUS_COMMITTED
+			tcr.RowsAdded = writerRowsWritten(ws)
+		case s.commitPool == nil && ws.committed, ws.closed && !ws.needsCommit():
+			tcr.Status = pb.TableCommitResult_STATUS_SKIPPED
+		case !ws.committed:
+			tcr.Status = pb.TableCommitResult_STATUS_FAILED
+			tcr.Error = "not committed: the Commit failed before this table"
 		default:
-			// Pool is live but this writer has no result — should not happen.
-			bucketTables[ws.bucket] = append(bucketTables[ws.bucket], &pb.TableCommitResult{
-				Table: ws.table, Bucket: ws.bucket,
-				Status: pb.TableCommitResult_STATUS_FAILED,
-				Error:  "commit not dispatched (reconciliation failure)",
-			})
+			tcr.Status = pb.TableCommitResult_STATUS_FAILED
+			tcr.Error = "the commit was not dispatched, or its outcome is unknown"
+		}
+		if tcr.Status == pb.TableCommitResult_STATUS_FAILED {
 			allSuccess = false
 		}
+		bucketTables[ws.bucket] = append(bucketTables[ws.bucket], tcr)
 	}
-
-	// N5 (documented assumption): one session per sidecar, no concurrent
-	// second session between barrier and clear. Clear writers map so a
-	// future defensive sweep in a next Commit finds nothing.
-	s.mu.Lock()
 	s.writers = make(map[string]*writerState)
 	s.mu.Unlock()
 
@@ -159,6 +183,16 @@ func (s *ServerV2) Commit(ctx context.Context, req *pb.CommitRequest) (*pb.Commi
 	if sweepErr != nil {
 		log.Printf("ERROR: commit sweep error: %v", sweepErr)
 		resp.Error = sweepErr.Error()
+	}
+	if !allSuccess {
+		s.commitFailure = "its response names the tables"
+		if resp.Error != "" {
+			s.commitFailure = resp.Error
+		}
+		if err := ctx.Err(); err != nil {
+			s.commitFailure = fmt.Sprintf("%v; tables may or may not be committed", err)
+			return nil, status.Errorf(status.FromContextError(err).Code(), "commit: %s", s.commitFailure)
+		}
 	}
 	return resp, nil
 }

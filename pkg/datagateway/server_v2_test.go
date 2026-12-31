@@ -473,6 +473,9 @@ func TestServerV2_Commit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("WriteChunk error: %v", err)
 	}
+	if _, err := server.CloseWriter(ctx, &pb.CloseWriterRequest{WriterId: openResp.WriterId}); err != nil {
+		t.Fatalf("CloseWriter error: %v", err)
+	}
 
 	// Commit
 	commitResp, err := server.Commit(ctx, &pb.CommitRequest{})

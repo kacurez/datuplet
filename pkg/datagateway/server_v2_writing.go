@@ -242,16 +242,17 @@ func (s *ServerV2) openWriter(ctx context.Context, req *pb.OpenWriterRequest) (*
 
 	// Generate writer ID and store state
 	s.mu.Lock()
-	if commitMode(out) != icebergjob.WriteModeAppend {
-		// Each writer commits on its own, so a second one would replace the
-		// first one's files.
-		key := bucket + "." + table
-		if s.replaced[key] {
-			s.mu.Unlock()
+	// Each writer commits on its own, so a replace would erase the files of
+	// another writer of the table, whichever output entry that one came from.
+	key, replaces := bucket+"."+table, commitMode(out) != icebergjob.WriteModeAppend
+	if exclusive, open := s.written[key]; open && (exclusive || replaces) {
+		s.mu.Unlock()
+		if replaces {
 			return nil, status.Errorf(codes.FailedPrecondition, "table %s already has a writer in this component: a table with write.mode %s takes one writer; write all rows through it, or use write.mode append", key, out.WriteMode())
 		}
-		s.replaced[key] = true
+		return nil, status.Errorf(codes.FailedPrecondition, "table %s already has a writer in this component that replaces its data, so it takes no other writer; write all rows through that one, or use write.mode append for both", key)
 	}
+	s.written[key] = replaces
 	s.writerCounter++
 	writerID := fmt.Sprintf("w%d", s.writerCounter)
 	s.writers[writerID] = &writerState{
@@ -301,7 +302,9 @@ func (s *ServerV2) WriteChunk(ctx context.Context, req *pb.WriteChunkRequest) (*
 	}
 
 	// Use shared processing logic
-	resp, err := s.processWriteChunk(ctx, ws, req.Data)
+	resp, err := s.trackWrite(ws, func() (*pb.WriteChunkResponse, error) {
+		return s.processWriteChunk(ctx, ws, req.Data)
+	})
 	return resp, partitionStatus(err)
 }
 
@@ -347,22 +350,66 @@ func (s *ServerV2) CloseWriter(ctx context.Context, req *pb.CloseWriterRequest) 
 }
 
 // closeTableWriter closes ws's plane writer and records its files. A writer
-// that never received a chunk has no plane writer and no files. Safe to call
-// again (TableWriter.Close is idempotent): the Commit sweep relies on that.
+// that never received a chunk has no plane writer and no files. A writer with
+// a failed or unfinished chunk is not closed: its rows are incomplete. Safe to
+// call again (TableWriter.Close is idempotent): the Commit sweep relies on
+// that.
 func (s *ServerV2) closeTableWriter(ctx context.Context, ws *writerState) ([]WrittenFile, error) {
-	ws.initMu.Lock()
-	defer ws.initMu.Unlock()
-	if ws.tw == nil {
-		return nil, nil
+	s.mu.Lock()
+	err := ws.incomplete()
+	if err == nil {
+		ws.closing = true
 	}
-	files, err := ws.tw.Close(ctx)
+	s.mu.Unlock()
 	if err != nil {
 		return nil, err
 	}
+
+	ws.initMu.Lock()
+	defer ws.initMu.Unlock()
+	var files []WrittenFile
+	if ws.tw != nil {
+		if files, err = ws.tw.Close(ctx); err != nil {
+			return nil, err
+		}
+	}
 	s.mu.Lock()
 	ws.files = files
+	ws.closed = true
 	s.mu.Unlock()
 	return files, nil
+}
+
+// incomplete returns why ws does not hold every chunk sent to it, nil when it
+// does. The caller holds s.mu.
+func (ws *writerState) incomplete() error {
+	if ws.writeErr != nil {
+		return fmt.Errorf("a chunk was not written: %w", ws.writeErr)
+	}
+	if ws.pendingWrites > 0 {
+		return errors.New("a chunk is still being written")
+	}
+	return nil
+}
+
+// notCommittable returns why Commit must not commit ws, nil when it may. Only
+// an append writer with rows may be left open. An open replace writer may lack
+// rows, and committing it would lose the table's data. The caller holds s.mu.
+func (ws *writerState) notCommittable() error {
+	if err := ws.incomplete(); err != nil {
+		return err
+	}
+	if ws.closed || ws.tw != nil && commitMode(ws.output) == icebergjob.WriteModeAppend {
+		return nil
+	}
+	return errors.New("the writer was not closed")
+}
+
+// needsCommit reports whether a closed writer has something to commit: files,
+// or a replace of an existing table, which empties it. A replace without rows
+// and without a schema has no table (basePath is empty) and creates none.
+func (ws *writerState) needsCommit() bool {
+	return len(ws.files) > 0 || commitMode(ws.output) == icebergjob.WriteModeFullLoad && ws.basePath != ""
 }
 
 // finalizeAndDispatch dispatches a closed writer's parquet files to the
@@ -384,11 +431,13 @@ func (s *ServerV2) finalizeAndDispatch(ctx context.Context, ws *writerState, run
 	s.mu.Unlock()
 
 	mode := commitMode(ws.output)
-	if s.commitPool == nil || (len(files) == 0 && mode != icebergjob.WriteModeFullLoad) {
+	if s.commitPool == nil {
 		return nil
 	}
-	if ws.basePath == "" {
-		log.Printf("writer=%s table=%s.%s closed without rows and without a schema: the table does not exist and is not created", ws.writerID, ws.bucket, ws.table)
+	if !ws.needsCommit() {
+		if ws.basePath == "" {
+			log.Printf("writer=%s table=%s.%s closed without rows and without a schema: the table does not exist and is not created", ws.writerID, ws.bucket, ws.table)
+		}
 		return nil
 	}
 	paths := make([]string, len(files))

@@ -268,6 +268,7 @@ func TestCommit_NoPool_WriterWithFiles(t *testing.T) {
 	ws := &writerState{
 		writerID: "w1", bucket: "raw", table: "t1",
 		files:     []WrittenFile{{Path: "s3://b/f.parquet", Rows: 1, Bytes: 100}},
+		closed:    true,
 		committed: true, // already claimed (simulates CloseWriter path)
 	}
 	server.writers["w1"] = ws
@@ -309,6 +310,7 @@ func TestCommit_NoPool_WriterWithNoFiles(t *testing.T) {
 		writerID:  "w1",
 		bucket:    "raw",
 		table:     "empty_table",
+		closed:    true,
 		committed: true,
 		// no table writer, no files
 	}
