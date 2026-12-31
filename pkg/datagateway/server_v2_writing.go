@@ -118,7 +118,7 @@ func (s *ServerV2) OpenWriter(ctx context.Context, req *pb.OpenWriterRequest) (*
 
 func (s *ServerV2) openWriter(ctx context.Context, req *pb.OpenWriterRequest) (*pb.OpenWriterResponse, error) {
 	if req.Table == "" {
-		return nil, fmt.Errorf("table is required")
+		return nil, status.Error(codes.InvalidArgument, "table is required")
 	}
 	out, bucket, table, err := iospec.ResolveOutput(s.config.Outputs, req.Bucket, req.Table)
 	if err != nil {

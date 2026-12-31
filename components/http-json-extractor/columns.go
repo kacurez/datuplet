@@ -72,13 +72,14 @@ func fieldColumns(fields []FieldMapping) ([]string, func(rec map[string]any, i i
 }
 
 // columnMappingFor returns the declared Columns of the cfg.OutputTables
-// entry whose alias (Name) or physical table name equals outputTable, or
-// nil when no entry matches or the matched entry declares no columns. The
-// first match wins; a pipeline doc is not expected to declare the same
-// output table twice.
+// entry named outputTable, or nil when no entry matches or the matched entry
+// declares no columns. Name is the alias when one is set: the gateway does not
+// open such an entry by its bare table name, so its columns do not apply to
+// that name either. The first match wins; a pipeline doc is not expected to
+// declare the same output table twice.
 func columnMappingFor(outputTables []sdk.OutputTableRef, outputTable string) []sdk.ColumnRef {
 	for _, t := range outputTables {
-		if t.Name == outputTable || t.Table == outputTable {
+		if t.Name == outputTable {
 			return t.Columns
 		}
 	}

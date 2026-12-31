@@ -10,6 +10,7 @@ import (
 var (
 	ErrNotDeclared   = errors.New("is not declared")
 	ErrAmbiguousName = errors.New("is ambiguous")
+	ErrInvalidName   = errors.New("is invalid")
 )
 
 // ResolveInput finds the input entry for a table name a component passes, and
@@ -39,20 +40,26 @@ func ResolveOutput(outputs []Output, bucket, name string) (out *Output, b, table
 	return &outputs[i], b, table, nil
 }
 
-// resolve finds the entry of refs for the name a component passes. With an
-// empty bucket, name is an alias, <bucket>.<table> or a bare table name; with
-// a bucket, it is a table of that bucket. In this order:
+// resolve finds the entry of refs for the name a component passes. With a
+// bucket, or as <bucket>.<table>, the name is qualified: it names the table
+// entry of that table, else a table of that bucket's entry. A table listed
+// under several aliases is ambiguous, unless one of its entries has no alias.
+//
+// A bare name resolves in this order:
 //
 //   - an alias names its entry;
-//   - a table name, qualified or bare, names the table entry of that table. A
-//     bare name that is a table of several buckets is ambiguous. So is a table
-//     listed under several aliases, unless one of its entries has no alias:
-//     the table name is that entry's name;
-//   - a qualified name belongs to the entry of its bucket, a bare one to the
-//     only bucket entry.
+//   - a table name names the only table entry of that name without an alias. An
+//     entry with an alias never matches by its bare table name: a component
+//     that writes orders to a bucket entry must not reach mart.orders, which
+//     goes by another name. Several such entries are ambiguous;
+//   - any other name is a table of the only bucket entry.
+//
+// The table name must be a valid one, however it is passed: a bucket entry
+// takes any table, so nothing else checks it.
 func resolve(list string, refs []ref, bucket, name string) (entry int, b, table string, err error) {
 	shown := name
-	if bucket != "" {
+	qualified := bucket != ""
+	if qualified {
 		shown = bucket + "." + name
 	} else {
 		for i, r := range refs {
@@ -61,29 +68,28 @@ func resolve(list string, refs []ref, bucket, name string) (entry int, b, table 
 				return i, b, table, nil
 			}
 		}
-		if q, t, qualified := strings.Cut(name, "."); qualified {
-			bucket, name = q, t
-			if bucket == "" {
-				name = "" // ".x" names nothing
-			}
+		if q, t, ok := strings.Cut(name, "."); ok {
+			bucket, name, qualified = q, t, true
 		}
+	}
+	if !tableNameRegex.MatchString(name) {
+		return 0, "", "", fmt.Errorf("table name %q %w: use lowercase letters, digits and underscores, not starting with a digit, 1-128 characters", name, ErrInvalidName)
 	}
 
 	var matches, buckets []int
-	sameTable := true
 	for i, r := range refs {
 		if r.bucket != "" {
-			if name != "" && (bucket == "" || bucket == r.bucket) {
+			if !qualified || bucket == r.bucket {
 				buckets = append(buckets, i)
 			}
 			continue
 		}
-		if rb, rt := bucketAndTable("", r.table); name != "" && rt == name && (bucket == "" || bucket == rb) {
-			sameTable = sameTable && (len(matches) == 0 || refs[matches[0]].table == r.table)
+		rb, rt := bucketAndTable("", r.table)
+		if rt == name && (qualified && rb == bucket || !qualified && r.alias == "") {
 			matches = append(matches, i)
 		}
 	}
-	if len(matches) > 1 && sameTable {
+	if qualified && len(matches) > 1 {
 		for _, i := range matches {
 			if refs[i].alias == "" {
 				matches = []int{i}
@@ -96,10 +102,10 @@ func resolve(list string, refs []ref, bucket, name string) (entry int, b, table 
 	case len(matches) == 1:
 		b, table = bucketAndTable("", refs[matches[0]].table)
 		return matches[0], b, table, nil
-	case len(matches) > 1 && sameTable:
+	case len(matches) > 1 && qualified:
 		return 0, "", "", fmt.Errorf("table %q %w: %s list it as %s; use an alias", shown, ErrAmbiguousName, list, describe(refs, matches))
 	case len(matches) > 1:
-		return 0, "", "", fmt.Errorf("table %q %w: %s list %s; use the alias or <bucket>.<table>", shown, ErrAmbiguousName, list, describe(refs, matches))
+		return 0, "", "", fmt.Errorf("table %q %w: %s list %s; use <bucket>.<table>", shown, ErrAmbiguousName, list, describe(refs, matches))
 	case len(buckets) == 1:
 		return buckets[0], refs[buckets[0]].bucket, name, nil
 	case len(buckets) > 1:
@@ -107,9 +113,6 @@ func resolve(list string, refs []ref, bucket, name string) (entry int, b, table 
 	}
 	if bucket == "" {
 		bucket = "<bucket>"
-	}
-	if name == "" {
-		name = "<table>"
 	}
 	all := make([]int, len(refs))
 	for i := range refs {

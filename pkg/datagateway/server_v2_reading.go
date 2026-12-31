@@ -82,7 +82,7 @@ type readChunk struct {
 
 func (s *ServerV2) OpenReader(ctx context.Context, req *pb.OpenReaderRequest) (*pb.OpenReaderResponse, error) {
 	if req.Table == "" {
-		return nil, fmt.Errorf("table is required for reads")
+		return nil, status.Error(codes.InvalidArgument, "table is required for reads")
 	}
 	_, bucket, table, err := iospec.ResolveInput(s.config.Inputs, req.Bucket, req.Table)
 	if err != nil {

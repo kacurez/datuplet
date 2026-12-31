@@ -357,7 +357,8 @@ func (w *Writer) Stats() WriterStats {
 
 // OpenWriter opens a writer for a declared output. table is the alias of an
 // outputs entry, <bucket>.<table>, or a table name that names one output: the
-// only table entry of that name, else a table of the only bucket entry.
+// only table entry of that name without an alias, else a table of the only
+// bucket entry.
 func (c *Client) OpenWriter(ctx context.Context, table string, opts ...WriterOption) (*Writer, error) {
 	return c.OpenWriterToBucket(ctx, "", table, opts...)
 }

@@ -17,6 +17,8 @@ import (
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/datuplet/datuplet/pkg/datagateway/format"
 	pb "github.com/datuplet/datuplet/pkg/datagateway/proto/v2"
@@ -323,6 +325,9 @@ func TestServerV2_MissingRequiredFields(t *testing.T) {
 			err := tc.call(server)
 			if err == nil {
 				t.Fatal("expected an error for the missing field")
+			}
+			if status.Code(err) != codes.InvalidArgument {
+				t.Errorf("code = %s, want InvalidArgument", status.Code(err))
 			}
 			if !strings.Contains(err.Error(), tc.wantSub) {
 				t.Errorf("error %q does not contain %q", err, tc.wantSub)

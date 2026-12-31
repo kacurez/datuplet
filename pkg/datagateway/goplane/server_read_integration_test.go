@@ -47,7 +47,7 @@ var serverReadSchema = arrow.NewSchema([]arrow.Field{
 // startReadServer boots a real ServerV2 on the Go plane (run token validated
 // against a JWKS) serving gRPC and HTTP; it returns the server and its gRPC
 // address.
-func startReadServer(t *testing.T, fx *fixture, runID, ns string) (*datagateway.ServerV2, string) {
+func startReadServer(t *testing.T, fx *fixture, runID string, in iospec.Input, out iospec.Output) (*datagateway.ServerV2, string) {
 	t.Helper()
 	iss := newRunTokenIssuer(t)
 	tokenPath := filepath.Join(t.TempDir(), "token")
@@ -61,8 +61,8 @@ func startReadServer(t *testing.T, fx *fixture, runID, ns string) (*datagateway.
 	srv, err := datagateway.NewServerV2(&datagateway.Config{
 		RunID:              runID,
 		ComponentName:      "gw-it",
-		Inputs:             []iospec.Input{{Bucket: ns}},
-		Outputs:            []iospec.Output{{Bucket: ns, Write: &iospec.Write{Mode: "append"}}},
+		Inputs:             []iospec.Input{in},
+		Outputs:            []iospec.Output{out},
 		LakekeeperURL:      fx.catalogURL(),
 		PipelineAPIJWKSURL: iss.jwks.URL,
 		RunTokenPath:       tokenPath,
@@ -163,7 +163,7 @@ func checkIDs(t *testing.T, ids map[int64]int, want int64) {
 func TestIntegrationServerReadParquetEndToEnd(t *testing.T) {
 	fx := sharedFixture(t)
 	const ns, tbl = "gw_server_read", "parquet"
-	srv, _ := startReadServer(t, fx, "0123456789abcdef-server-read-pq", ns)
+	srv, _ := startReadServer(t, fx, "0123456789abcdef-server-read-pq", iospec.Input{Bucket: ns}, iospec.Output{Bucket: ns, Write: &iospec.Write{Mode: "append"}})
 	want := writeServerReadTable(t, fx, srv, ns, tbl)
 
 	ctx := context.Background()
@@ -278,7 +278,7 @@ func expectedSDKWire(t *testing.T, s *pb.Schema) *arrow.Schema {
 func TestIntegrationServerReadArrowIPCWithSDKWire(t *testing.T) {
 	fx := sharedFixture(t)
 	const ns, tbl = "gw_server_read", "ipc"
-	srv, grpcAddr := startReadServer(t, fx, "0123456789abcdef-server-read-ipc", ns)
+	srv, grpcAddr := startReadServer(t, fx, "0123456789abcdef-server-read-ipc", iospec.Input{Bucket: ns}, iospec.Output{Bucket: ns, Write: &iospec.Write{Mode: "append"}})
 	want := writeServerReadTable(t, fx, srv, ns, tbl)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
@@ -358,14 +358,15 @@ func TestIntegrationServerReadArrowIPCWithSDKWire(t *testing.T) {
 }
 
 // The run token may read and write the whole warehouse; the gateway still
-// refuses a table the component did not declare, over real gRPC.
+// refuses a table the component did not declare, also one in the bucket of a
+// declared table, over real gRPC.
 func TestIntegrationServerRefusesUndeclaredTables(t *testing.T) {
 	fx := sharedFixture(t)
-	const ns, other, tbl = "gw_declared", "gw_undeclared", "orders"
-	_, grpcAddr := startReadServer(t, fx, "0123456789abcdef-server-undeclared", ns)
+	const ns, tbl, other = "gw_declared", "orders", "customers"
+	_, grpcAddr := startReadServer(t, fx, "0123456789abcdef-server-undeclared", iospec.Input{Table: ns + "." + tbl}, iospec.Output{Table: ns + "." + tbl})
 	r := resolver(t, fx)
 	createReadTableWith(t, r, ns, tbl, serverReadSchema)
-	createReadTableWith(t, r, other, tbl, serverReadSchema)
+	createReadTableWith(t, r, ns, other, serverReadSchema)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
@@ -376,17 +377,17 @@ func TestIntegrationServerRefusesUndeclaredTables(t *testing.T) {
 	defer conn.Close()
 	client := pb.NewDataGatewayClient(conn)
 
-	for bucket, want := range map[string]codes.Code{ns: codes.OK, other: codes.PermissionDenied} {
-		read, err := client.OpenReader(ctx, &pb.OpenReaderRequest{Bucket: bucket, Table: tbl, OutputFormat: pb.DataFormat_FORMAT_PARQUET})
+	for table, want := range map[string]codes.Code{tbl: codes.OK, other: codes.PermissionDenied} {
+		read, err := client.OpenReader(ctx, &pb.OpenReaderRequest{Bucket: ns, Table: table, OutputFormat: pb.DataFormat_FORMAT_PARQUET})
 		if status.Code(err) != want {
-			t.Errorf("OpenReader(%s.%s) = %v, want %s", bucket, tbl, err, want)
+			t.Errorf("OpenReader(%s.%s) = %v, want %s", ns, table, err, want)
 		}
 		if err == nil {
 			client.CloseReader(ctx, &pb.CloseReaderRequest{ReaderId: read.ReaderId}) //nolint:errcheck
 		}
-		write, err := client.OpenWriter(ctx, &pb.OpenWriterRequest{Bucket: bucket, Table: tbl, InputFormat: pb.DataFormat_FORMAT_ARROW_IPC})
+		write, err := client.OpenWriter(ctx, &pb.OpenWriterRequest{Bucket: ns, Table: table, InputFormat: pb.DataFormat_FORMAT_ARROW_IPC})
 		if status.Code(err) != want {
-			t.Errorf("OpenWriter(%s.%s) = %v, want %s", bucket, tbl, err, want)
+			t.Errorf("OpenWriter(%s.%s) = %v, want %s", ns, table, err, want)
 		}
 		if err == nil {
 			client.CloseWriter(ctx, &pb.CloseWriterRequest{WriterId: write.WriterId}) //nolint:errcheck

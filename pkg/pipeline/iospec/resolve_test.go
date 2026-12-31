@@ -31,21 +31,25 @@ func TestResolve(t *testing.T) {
 			msg: []string{`"ref.a"`, "bucket raw, mart.a (alias m)", "- table: ref.a"}},
 		{name: "qualified, other table", refs: []ref{table("raw.a", "")}, bucket: "raw", pass: "b", err: ErrNotDeclared, msg: []string{"- table: raw.b"}},
 		{name: "bare table name", refs: []ref{bucket("tmp"), table("raw.a", "")}, pass: "a", entry: 1, want: "raw.a"},
-		{name: "bare name of an aliased table", refs: []ref{table("raw.a", "x")}, pass: "a", want: "raw.a"},
-		{name: "bare name in two buckets", refs: []ref{table("raw.a", ""), table("mart.a", "m")}, pass: "a", err: ErrAmbiguousName,
-			msg: []string{"raw.a, mart.a (alias m)", "use the alias or <bucket>.<table>"}},
+		{name: "bare name of an aliased table", refs: []ref{table("raw.a", "x")}, pass: "a", err: ErrNotDeclared, msg: []string{"raw.a (alias x)"}},
+		{name: "bare name of an aliased table goes to the only bucket", refs: []ref{table("mart.orders", "published"), bucket("raw")}, pass: "orders", entry: 1, want: "raw.orders"},
+		{name: "bare name of an aliased table with two buckets", refs: []ref{table("mart.a", "m"), bucket("raw"), bucket("tmp")}, pass: "a", err: ErrAmbiguousName,
+			msg: []string{"bucket raw, bucket tmp"}},
+		{name: "bare name of an aliased and an unaliased table", refs: []ref{table("mart.a", "m"), table("raw.a", "")}, pass: "a", entry: 1, want: "raw.a"},
+		{name: "bare name in two buckets", refs: []ref{table("raw.a", ""), table("mart.a", "")}, pass: "a", err: ErrAmbiguousName,
+			msg: []string{"raw.a, mart.a", "use <bucket>.<table>"}},
+		{name: "bare name in two buckets does not fall through to a bucket entry", refs: []ref{table("raw.a", ""), table("mart.a", ""), bucket("tmp")}, pass: "a", err: ErrAmbiguousName,
+			msg: []string{"raw.a, mart.a"}},
 		{name: "bare name to the only bucket", refs: []ref{table("mart.b", ""), bucket("raw")}, pass: "a", entry: 1, want: "raw.a"},
 		{name: "bare name with two buckets", refs: []ref{bucket("raw"), bucket("tmp")}, pass: "a", err: ErrAmbiguousName, msg: []string{"bucket raw, bucket tmp"}},
 		{name: "bare name with no bucket", refs: []ref{table("raw.a", "")}, pass: "b", err: ErrNotDeclared, msg: []string{"declared: raw.a", "- table: <bucket>.b"}},
 		{name: "one table under two aliases, qualified", refs: []ref{table("raw.a", "x"), table("raw.a", "y")}, bucket: "raw", pass: "a", err: ErrAmbiguousName,
 			msg: []string{"alias x", "alias y", "use an alias"}},
-		{name: "one table under two aliases, bare", refs: []ref{table("raw.a", "x"), table("raw.a", "y")}, pass: "a", err: ErrAmbiguousName, msg: []string{"alias x", "alias y"}},
+		{name: "one table under two aliases, bare", refs: []ref{table("raw.a", "x"), table("raw.a", "y")}, pass: "a", err: ErrNotDeclared, msg: []string{"alias x", "alias y"}},
 		{name: "one table under two aliases, by alias", refs: []ref{table("raw.a", "x"), table("raw.a", "y")}, pass: "y", entry: 1, want: "raw.a"},
 		{name: "one table with and without alias, qualified", refs: []ref{table("raw.a", "x"), table("raw.a", "")}, bucket: "raw", pass: "a", entry: 1, want: "raw.a"},
 		{name: "one table with and without alias, bare", refs: []ref{table("raw.a", "x"), table("raw.a", "")}, pass: "a", entry: 1, want: "raw.a"},
 		{name: "nothing declared", bucket: "raw", pass: "a", err: ErrNotDeclared, msg: []string{"declared: none"}},
-		{name: "no name", refs: []ref{bucket("raw")}, err: ErrNotDeclared},
-		{name: "bucket without a table", refs: []ref{bucket("raw")}, pass: "raw.", err: ErrNotDeclared},
 		{name: "table without a bucket", refs: []ref{bucket("raw"), table("raw.a", "")}, pass: ".a", err: ErrNotDeclared},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -65,6 +69,57 @@ func TestResolve(t *testing.T) {
 				t.Errorf("entry %d %s, want %d %s", entry, got, tc.entry, tc.want)
 			}
 		})
+	}
+}
+
+// A bucket entry takes any table, but only under a valid table name.
+func TestResolveTableNameContract(t *testing.T) {
+	long := strings.Repeat("a", 128)
+	for _, tc := range []struct {
+		bucket, pass string
+		ok           bool
+	}{
+		{"raw", "a", true},
+		{"raw", "_a1", true},
+		{"raw", long, true},
+		{"", long, true},
+		{"", "raw." + long, true},
+		{"raw", long + "a", false},
+		{"", long + "a", false},
+		{"", "raw." + long + "a", false},
+		{"raw", "a.b", false},
+		{"", "raw.a.b", false},
+		{"raw", "Orders", false},
+		{"", "Orders", false},
+		{"", "raw.Orders", false},
+		{"raw", "a/b", false},
+		{"", "a/b", false},
+		{"raw", "..", false},
+		{"", "..", false},
+		{"raw", "../a", false},
+		{"raw", "a-b", false},
+		{"raw", "1a", false},
+		{"raw", "a\n", false},
+		{"raw", "", false},
+		{"", "", false},
+		{"", "raw.", false},
+	} {
+		_, _, in, inErr := ResolveInput([]Input{{Bucket: "raw"}}, tc.bucket, tc.pass)
+		_, _, out, outErr := ResolveOutput([]Output{{Bucket: "raw"}}, tc.bucket, tc.pass)
+		for list, got := range map[string]struct {
+			table string
+			err   error
+		}{"input": {in, inErr}, "output": {out, outErr}} {
+			if tc.ok {
+				if got.err != nil || got.table != strings.TrimPrefix(tc.pass, "raw.") {
+					t.Errorf("%s (%q, %q) = %q, %v", list, tc.bucket, tc.pass, got.table, got.err)
+				}
+				continue
+			}
+			if !errors.Is(got.err, ErrInvalidName) || !strings.Contains(got.err.Error(), "lowercase letters, digits and underscores") {
+				t.Errorf("%s (%q, %q): err = %v, want ErrInvalidName", list, tc.bucket, tc.pass, got.err)
+			}
+		}
 	}
 }
 

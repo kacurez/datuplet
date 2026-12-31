@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -34,6 +35,7 @@ type aliasGateway struct {
 
 	mu      sync.Mutex
 	written map[string][]byte // <bucket>.<table> -> Parquet
+	reads   []string          // <bucket>/<table> of each OpenReader request
 }
 
 func (g *aliasGateway) GetConfig(context.Context, *pb.GetConfigRequest) (*pb.ComponentConfig, error) {
@@ -41,6 +43,9 @@ func (g *aliasGateway) GetConfig(context.Context, *pb.GetConfigRequest) (*pb.Com
 }
 
 func (g *aliasGateway) OpenReader(_ context.Context, req *pb.OpenReaderRequest) (*pb.OpenReaderResponse, error) {
+	g.mu.Lock()
+	g.reads = append(g.reads, req.Bucket+"/"+req.Table)
+	g.mu.Unlock()
 	_, bucket, table, err := iospec.ResolveInput(g.inputs, req.Bucket, req.Table)
 	if err != nil {
 		return nil, err
@@ -91,8 +96,9 @@ func (g *aliasGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	fmt.Fprint(w, `{"rows_accepted": 1}`)
 }
 
-// Two inputs share a table name: the SQL sees each under its alias, and the
-// output alias names the table to write.
+// Two inputs share a table name and one table is listed twice: only the alias
+// tells the entries apart, so inputs are opened by it. The SQL sees each under
+// its alias, and the output alias names the table to write.
 func TestRunNamesTablesByAlias(t *testing.T) {
 	ctx := context.Background()
 	conn := openTestConn(t)
@@ -111,16 +117,17 @@ func TestRunNamesTablesByAlias(t *testing.T) {
 
 	g := &aliasGateway{
 		config: &pb.ComponentConfig{
-			Config: []byte(`{"sql": "CREATE TABLE both_regions AS SELECT e.region AS e, u.region AS u FROM eu_orders e, us_orders u"}`),
+			Config: []byte(`{"sql": "CREATE TABLE both_regions AS SELECT e.region AS e, a.region AS a, u.region AS u FROM eu_orders e, eu_again a, us_orders u"}`),
 			InputTables: []*pb.InputTableConfig{
-				{Bucket: "eu", Table: "orders", Alias: "eu_orders"},
-				{Bucket: "us", Table: "orders", Alias: "us_orders"},
+				{Bucket: "crm-eu", Table: "orders", Alias: "eu_orders"},
+				{Bucket: "crm-eu", Table: "orders", Alias: "eu_again"},
+				{Bucket: "crm-us", Table: "orders", Alias: "us_orders"},
 			},
 			OutputConfig: &pb.OutputConfig{Tables: []*pb.TableOutputConfig{{Bucket: "mart", Name: "orders", Alias: "both_regions"}}},
 		},
-		inputs:  []iospec.Input{{Table: "eu.orders", Alias: "eu_orders"}, {Table: "us.orders", Alias: "us_orders"}},
+		inputs:  []iospec.Input{{Table: "crm-eu.orders", Alias: "eu_orders"}, {Table: "crm-eu.orders", Alias: "eu_again"}, {Table: "crm-us.orders", Alias: "us_orders"}},
 		outputs: []iospec.Output{{Table: "mart.orders", Alias: "both_regions"}},
-		files:   map[string][]byte{"eu.orders": parquetOf("eu"), "us.orders": parquetOf("us")},
+		files:   map[string][]byte{"crm-eu.orders": parquetOf("eu"), "crm-us.orders": parquetOf("us")},
 		written: map[string][]byte{},
 	}
 	hs := httptest.NewServer(g)
@@ -139,6 +146,9 @@ func TestRunNamesTablesByAlias(t *testing.T) {
 	if err := run(ctx); err != nil {
 		t.Fatal(err)
 	}
+	if want := []string{"/eu_orders", "/eu_again", "/us_orders"}; !slices.Equal(g.reads, want) {
+		t.Errorf("OpenReader requests (bucket/table) = %q, want %q: no bucket, the alias as table", g.reads, want)
+	}
 	out := g.written["mart.orders"]
 	if len(g.written) != 1 || out == nil {
 		t.Fatalf("written tables = %d, want only mart.orders", len(g.written))
@@ -147,11 +157,11 @@ func TestRunNamesTablesByAlias(t *testing.T) {
 	if err := os.WriteFile(path, out, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	var e, u sql.NullString
-	if err := conn.QueryRowContext(ctx, fmt.Sprintf("SELECT e, u FROM read_parquet('%s')", path)).Scan(&e, &u); err != nil {
+	var e, a, u sql.NullString
+	if err := conn.QueryRowContext(ctx, fmt.Sprintf("SELECT e, a, u FROM read_parquet('%s')", path)).Scan(&e, &a, &u); err != nil {
 		t.Fatal(err)
 	}
-	if e.String != "eu" || u.String != "us" {
-		t.Errorf("row = (%s, %s), want (eu, us)", e.String, u.String)
+	if e.String != "eu" || a.String != "eu" || u.String != "us" {
+		t.Errorf("row = (%s, %s, %s), want (eu, eu, us)", e.String, a.String, u.String)
 	}
 }

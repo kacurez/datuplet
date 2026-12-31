@@ -125,11 +125,15 @@ Rules:
   loss. The proto and SDK use the same names (`alias`, `column`).
 - **Enforced.** `OpenReader` and `OpenWriter` reject a table that no entry
   covers. Duplicate aliases and duplicate outputs are validation errors.
-- **Resolving a name a component passes.** An alias or `<bucket>.<table>`
-  that matches a table entry wins. A bare table name goes to the only bucket
-  entry if there is exactly one; otherwise it is an error. Today a bare name
-  resolves by physical name only
-  (`pkg/datagateway/server_v2_writing.go:161-174`).
+- **Resolving a name a component passes.** `<bucket>.<table>`
+  names the table entry of that table, else a table of that bucket's entry. A
+  bare name resolves in this order: (a) an alias; (b) the table part of exactly
+  one table entry that has no alias (several are an error); (c) if no such
+  entry matches and there is exactly one bucket entry, a table of that bucket;
+  (d) otherwise an error that lists the candidates. A table entry with an alias
+  is reachable by its alias or by `<bucket>.<table>`, never by its bare table
+  name. The table name must match the table-name pattern, also in a bucket
+  entry.
 - **Preview** keeps remapping output buckets, and inputs produced earlier in
   the same pipeline, to the scratch bucket; the rewrite works on the bucket
   part of `table`.

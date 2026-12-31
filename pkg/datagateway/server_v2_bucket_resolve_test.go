@@ -131,7 +131,8 @@ func TestOpenRejectsUndeclaredTables(t *testing.T) {
 }
 
 // The component gets the aliases in GetConfig and opens tables by them; the
-// reply names the physical table. A name that fits several tables is refused.
+// reply names the physical table. The bare table name reaches
+// neither aliased entry.
 func TestOpenByAlias(t *testing.T) {
 	ctx := context.Background()
 	s, p := newWriteTestServer(t, &Config{
@@ -158,8 +159,8 @@ func TestOpenByAlias(t *testing.T) {
 			t.Errorf("%s opened %s.%s, want %s.orders", in.Alias, open.Bucket, open.Table, want)
 		}
 	}
-	if _, err := s.OpenReader(ctx, &pb.OpenReaderRequest{Table: "orders", OutputFormat: pb.DataFormat_FORMAT_PARQUET}); status.Code(err) != codes.InvalidArgument {
-		t.Errorf("ambiguous read: err = %v, want InvalidArgument", err)
+	if _, err := s.OpenReader(ctx, &pb.OpenReaderRequest{Table: "orders", OutputFormat: pb.DataFormat_FORMAT_PARQUET}); status.Code(err) != codes.PermissionDenied {
+		t.Errorf("read by bare table name: err = %v, want PermissionDenied", err)
 	}
 
 	alias := cfg.OutputConfig.Tables[0].Alias
@@ -172,5 +173,49 @@ func TestOpenByAlias(t *testing.T) {
 	}
 	if got := commitMode(s.writers[open.WriterId].output); got != icebergjob.WriteModeAppend {
 		t.Errorf("commit mode = %s, want the entry's append", got)
+	}
+}
+
+// A bare table name never reaches an entry that goes by an alias: orders is a
+// table of the bucket entry and takes its append, not a replace of mart.orders.
+func TestOpenWriterBareNameSkipsAliasedTable(t *testing.T) {
+	s, _ := newWriteTestServer(t, &Config{
+		Outputs: []iospec.Output{{Table: "mart.orders", Alias: "published"}, {Bucket: "raw", Write: &iospec.Write{Mode: "append"}}},
+	})
+	for name, want := range map[string]struct {
+		bucket string
+		mode   icebergjob.WriteMode
+	}{
+		"orders":      {"raw", icebergjob.WriteModeAppend},
+		"published":   {"mart", icebergjob.WriteModeFullLoad},
+		"mart.orders": {"mart", icebergjob.WriteModeFullLoad},
+	} {
+		open, err := s.OpenWriter(context.Background(), &pb.OpenWriterRequest{Table: name, InputFormat: pb.DataFormat_FORMAT_ARROW_IPC})
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if got := commitMode(s.writers[open.WriterId].output); open.Bucket != want.bucket || open.Table != "orders" || got != want.mode {
+			t.Errorf("%s opened %s.%s in mode %s, want %s.orders in mode %s", name, open.Bucket, open.Table, got, want.bucket, want.mode)
+		}
+	}
+}
+
+// A bucket entry takes only valid table names; a refused open reaches neither
+// the data plane nor the catalog.
+func TestOpenRejectsInvalidTableNames(t *testing.T) {
+	ctx := context.Background()
+	s, p := newWriteTestServer(t, &Config{Inputs: []iospec.Input{{Bucket: "raw"}}, Outputs: []iospec.Output{{Bucket: "raw"}}})
+	fr := &fakeResolver{}
+	s.lakekeeperResolver = fr
+	for _, table := range []string{"a.b", "Orders", "a/b", "..", "", strings.Repeat("a", 129)} {
+		if _, err := s.OpenReader(ctx, &pb.OpenReaderRequest{Bucket: "raw", Table: table, OutputFormat: pb.DataFormat_FORMAT_PARQUET}); status.Code(err) != codes.InvalidArgument {
+			t.Errorf("read %q: err = %v, want InvalidArgument", table, err)
+		}
+		if _, err := s.OpenWriter(ctx, &pb.OpenWriterRequest{Bucket: "raw", Table: table, InputFormat: pb.DataFormat_FORMAT_ARROW_IPC}); status.Code(err) != codes.InvalidArgument {
+			t.Errorf("write %q: err = %v, want InvalidArgument", table, err)
+		}
+	}
+	if n := len(p.readers()); n != 0 || fr.calls != 0 {
+		t.Errorf("refused opens made %d readers and %d catalog calls", n, fr.calls)
 	}
 }
