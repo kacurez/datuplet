@@ -8,6 +8,7 @@ import {
   WRITE_MODES, TRANSFORMS, COLUMN_TYPES, isObject, entryKind, entryView, invalidFields,
   dropInvalidFields, setRef, setAlias, setKind, fieldsLostBy, setWriteMode, addRow, removeRow,
   setRowField, entryHints, transformHint, READ_MODES, ON_REWRITE, setReadMode, setReadField, setClusterBy,
+  STRATEGIES, setWriteKey, setStrategy,
 } from '/ui/lib/io-entries.js';
 
 const CUSTOM = '__custom';
@@ -84,10 +85,13 @@ export function renderIOEditor(host, comp, list, opts) {
       setReadField(e, f === 'readColumn' ? 'column' : 'last', value);
     } else if (f === 'clusterBy') {
       setClusterBy(e, value);
+    } else if (f === 'writeKey') {
+      setWriteKey(e, value);
     } else {
       const row = e[el.dataset.list][Number(el.dataset.j)];
       setRowField(row, f, value);
       if (f === 'transform') el.closest('.io-sub').querySelector('.io-hint').textContent = transformHint(value);
+      card.querySelector('.io-hints').textContent = entryHints(e).join(' ');
       return;
     }
     card.querySelector('.io-hints').textContent = entryHints(e).join(' ');
@@ -108,6 +112,8 @@ export function renderIOEditor(host, comp, list, opts) {
       setKind(e, list, el.value);
     } else if (f === 'mode') {
       setWriteMode(e, el.value);
+    } else if (f === 'strategy') {
+      setStrategy(e, el.value);
       return;
     } else if (f === 'readMode') {
       setReadMode(e, el.value);
@@ -170,6 +176,7 @@ function entryHTML(e, i, list, findings) {
         ${output ? `<label class="field">write mode
           <select class="input" data-f="mode">${optionsHTML([['', 'default (replace)'], ...WRITE_MODES[v.kind].map((m) => [m, m])], v.mode)}</select>
         </label>` : ''}
+        ${output && v.mode === 'upsert' ? upsertHTML(v) : ''}
         ${!output && table ? readHTML(v) : ''}
       </div>
       <div class="hint io-hint io-hints">${esc(entryHints(e).join(' '))}</div>
@@ -189,6 +196,13 @@ function readHTML(v) {
   ${v.readMode === 'new' ? `<label class="field">if the table was rewritten
     <select class="input" data-f="onRewrite">${optionsHTML([['', 'default (fail)'], ...ON_REWRITE.map((m) => [m, m])], v.onRewrite)}</select>
   </label>` : ''}`;
+}
+
+function upsertHTML(v) {
+  return `${textField('key (columns, comma-separated)', 'writeKey', v.writeKey, 'placeholder="order_id"')}
+  <label class="field">strategy
+    <select class="input" data-f="strategy">${optionsHTML([['', 'default (equality_delete)'], ...STRATEGIES], v.strategy)}</select>
+  </label>`;
 }
 
 function clusterHTML(v) {

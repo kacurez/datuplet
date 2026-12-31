@@ -173,7 +173,7 @@ spec:
 			msgContains: "metadata.name is required",
 		},
 		{
-			name: "write mode that is not available yet",
+			name: "upsert without a key",
 			yaml: `apiVersion: datuplet.io/v1
 kind: Pipeline
 metadata:
@@ -189,7 +189,7 @@ spec:
               write:
                 mode: upsert
 `,
-			msgContains: `write.mode "upsert" is not available yet`,
+			msgContains: `write.mode upsert needs write.key`,
 		},
 		{
 			name: "old mapping shape",
@@ -782,6 +782,63 @@ func TestValidateSoleWriter(t *testing.T) {
 			}
 			if got != tc.want {
 				t.Errorf("findings %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestUpsertWarnings(t *testing.T) {
+	const noCompaction, rewrite = "nothing in this pipeline compacts", "read.mode new fails after component load"
+	upsert := func(reader, maintenance string) string {
+		return `
+name: p
+stages:
+  - name: load
+    components:
+      - name: load
+        component: data-generator
+        outputs: [{table: raw.orders, write: {mode: upsert, key: [id]}}]
+` + reader + maintenance
+	}
+	reader := func(read string) string {
+		return `  - name: read
+    components:
+      - name: sums
+        component: sql-transform
+        inputs: [{table: raw.orders, read: ` + read + `}]
+        outputs: [{table: mart.sums, write: {mode: append}}]
+`
+	}
+	maintain := func(table, config string) string {
+		return `  - name: maintain
+    components:
+      - name: maintain
+        component: iceberg-maintenance
+        config: ` + config + `
+        outputs: [{table: ` + table + `}]
+`
+	}
+	for _, tc := range []struct {
+		name, doc string
+		want      []string
+	}{
+		{"no compaction", upsert("", ""), []string{noCompaction}},
+		{"compacted", upsert("", maintain("raw.orders", "{}")), nil},
+		{"compacted explicitly", upsert("", maintain("raw.orders", "{compact: {enabled: true}}")), nil},
+		{"another table compacted", upsert("", maintain("raw.items", "{}")), []string{noCompaction}},
+		{"compaction off", upsert("", maintain("raw.orders", "{compact: {enabled: false}, expire_snapshots: {enabled: true}}")), []string{noCompaction}},
+		{"dry run", upsert("", maintain("raw.orders", "{dry_run: true}")), []string{noCompaction}},
+		{"new reader", upsert(reader("{mode: new}"), maintain("raw.orders", "{}")), []string{rewrite}},
+		{"new reader that rebuilds", upsert(reader("{mode: new, onRewrite: rebuild}"), maintain("raw.orders", "{}")), nil},
+		{"reader of all", upsert(reader("{mode: all}"), maintain("raw.orders", "{}")), nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, findings := ValidatePipelineDoc([]byte(tc.doc), "", nil, nil)
+			if len(findings) != len(tc.want) {
+				t.Fatalf("findings = %+v, want %q", findings, tc.want)
+			}
+			for _, want := range tc.want {
+				requireFinding(t, findings, "warning", want)
 			}
 		})
 	}

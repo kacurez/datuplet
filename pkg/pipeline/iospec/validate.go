@@ -58,7 +58,7 @@ var (
 		{WriteModeAppend, true},
 		{WriteModeReplace, true},
 		{WriteModeReplacePartitions, true},
-		{WriteModeUpsert, false},
+		{WriteModeUpsert, true},
 	}
 )
 
@@ -129,7 +129,7 @@ func ValidateOutputs(path string, outputs []Output) []Finding {
 		refs[i] = ref{path: p, table: out.Table, bucket: out.Bucket, alias: out.Alias}
 		findings = append(findings, validateRef(refs[i])...)
 		findings = append(findings, validateMode(p, "write.mode", out.WriteMode(), writeModes)...)
-		findings = append(findings, validateUpsert(p+".write", out.Write)...)
+		findings = append(findings, validateUpsert(p, out)...)
 		if out.IsBucket() && len(out.PartitionBy) > 0 {
 			findings = append(findings, errorf(p+".partitionBy", "partitionBy belongs to table entries, not to bucket entries"))
 		}
@@ -153,15 +153,61 @@ func ValidateOutputs(path string, outputs []Output) []Finding {
 	return append(findings, validateUnique(refs, true)...)
 }
 
-// validateUpsert rejects the fields of write.mode upsert, which is not available
-// yet.
-func validateUpsert(path string, w *Write) []Finding {
-	var findings []Finding
-	if w != nil && w.Key != nil {
-		findings = append(findings, errorf(path+".key", "write.key is not available yet"))
+// validateUpsert checks write.key and write.strategy, which belong to mode
+// upsert. path is the path of the entry.
+func validateUpsert(path string, out *Output) []Finding {
+	w := out.Write
+	if w == nil {
+		return nil
 	}
-	if w != nil && w.Strategy != "" {
-		findings = append(findings, errorf(path+".strategy", "write.strategy is not available yet"))
+	var findings []Finding
+	if out.WriteMode() != WriteModeUpsert {
+		if w.Key != nil {
+			findings = append(findings, errorf(path+".write.key", "write.key belongs to write.mode upsert"))
+		}
+		if w.Strategy != "" {
+			findings = append(findings, errorf(path+".write.strategy", "write.strategy belongs to write.mode upsert"))
+		}
+		return findings
+	}
+	switch out.Strategy() {
+	case StrategyEqualityDelete:
+	case StrategyCopyOnWrite:
+		findings = append(findings, errorf(path+".write.strategy", "write.strategy copy_on_write is not available yet; use equality_delete")) // delete this line when copy_on_write is implemented
+	default:
+		findings = append(findings, errorf(path+".write.strategy", "invalid write.strategy %q (supported: %s, %s)", w.Strategy, StrategyEqualityDelete, StrategyCopyOnWrite))
+	}
+	if out.IsBucket() {
+		return append(findings, errorf(path+".write.mode", "write.mode upsert belongs to table entries: write.key names the columns of one table"))
+	}
+	if len(w.Key) == 0 {
+		return append(findings, errorf(path+".write.key", "write.mode upsert needs write.key, the columns that identify a row"))
+	}
+	for i, name := range w.Key {
+		p := fmt.Sprintf("%s.write.key[%d]", path, i)
+		declared := slices.IndexFunc(out.Columns, func(c Column) bool { return c.Name == name })
+		switch {
+		case name == "":
+			findings = append(findings, errorf(p, "column is required"))
+		case !topLevelColumnRegex.MatchString(name):
+			findings = append(findings, errorf(p, "key column %q must be a top-level column, without dots", name))
+		case slices.Contains(w.Key[:i], name):
+			findings = append(findings, errorf(p, "duplicate key column %q", name))
+		case len(out.Columns) > 0 && declared < 0:
+			findings = append(findings, errorf(p, "key column %q is not in columns", name))
+		case declared >= 0 && slices.Contains([]string{"float", "double", "variant"}, out.Columns[declared].Type):
+			findings = append(findings, errorf(p, "column %q of type %s cannot be in write.key: use int, long, string, boolean, date or timestamp columns", name, out.Columns[declared].Type))
+		}
+	}
+	// An equality delete applies to its own partition only.
+	var missing []string
+	for _, f := range out.PartitionBy {
+		if f.Column != "" && f.EffectiveTransform() != "void" && !slices.Contains(w.Key, f.Column) && !slices.Contains(missing, f.Column) {
+			missing = append(missing, f.Column)
+		}
+	}
+	if len(missing) > 0 {
+		findings = append(findings, errorf(path+".write.key", "write.key must have the partitionBy columns (missing: %s): a row that moved to another partition would exist twice", strings.Join(missing, ", ")))
 	}
 	return findings
 }

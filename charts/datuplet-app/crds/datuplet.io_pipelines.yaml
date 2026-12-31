@@ -67,6 +67,14 @@ spec:
                       operations
                     format: int64
                     type: integer
+                  maxPendingDeleteKeys:
+                    description: |-
+                      MaxPendingDeleteKeys is how many equality deletes an upserted table may
+                      have pending compaction (default 2000000)
+                    format: int64
+                    maximum: 100000000
+                    minimum: 1
+                    type: integer
                   rowGroupSize:
                     description: |-
                       RowGroupSize is the maximum number of rows of a Parquet row group
@@ -80,6 +88,14 @@ spec:
                     description: TargetFileSize is the target Parquet file size before
                       rotation
                     format: int64
+                    type: integer
+                  upsertMaxKeys:
+                    description: |-
+                      UpsertMaxKeys is how many keys a run may write to a table with write.mode
+                      upsert, which the gateway keeps in memory (default MaxPendingDeleteKeys)
+                    format: int64
+                    maximum: 100000000
+                    minimum: 1
                     type: integer
                 type: object
               stages:
@@ -225,6 +241,13 @@ spec:
                                     maxItems: 0
                                   partitionBy:
                                     maxItems: 0
+                                  write:
+                                    properties:
+                                      mode:
+                                        enum:
+                                        - append
+                                        - replace
+                                        - replace_partitions
                                 required:
                                 - bucket
                               properties:
@@ -297,31 +320,50 @@ spec:
                                   type: array
                                 write:
                                   description: Write says how the tables are written
-                                  not:
-                                    anyOf:
-                                    - required:
-                                      - key
-                                    - required:
-                                      - strategy
+                                  oneOf:
+                                  - properties:
+                                      mode:
+                                        enum:
+                                        - upsert
+                                    required:
+                                    - mode
+                                    - key
+                                  - not:
+                                      anyOf:
+                                      - required:
+                                        - key
+                                      - required:
+                                        - strategy
+                                    properties:
+                                      mode:
+                                        enum:
+                                        - append
+                                        - replace
+                                        - replace_partitions
                                   properties:
                                     key:
                                       description: Key are the columns whose values identify a
-                                        row for mode upsert; not available yet
+                                        row for mode upsert, the partitionBy columns among them
                                       items:
                                         pattern: ^[^.]+$
                                         type: string
+                                      minItems: 1
                                       type: array
+                                      x-kubernetes-list-type: set
                                     mode:
                                       description: 'Mode is replace (the default), new contents for
-                                        the table, append, or replace_partitions, new contents for
-                                        the partitions the run writes'
+                                        the table, append, replace_partitions, new contents for
+                                        the partitions the run writes, or upsert, new rows replace
+                                        the rows with the same key'
                                       enum:
                                       - append
                                       - replace
                                       - replace_partitions
+                                      - upsert
                                       type: string
                                     strategy:
-                                      description: Strategy says how mode upsert replaces rows;
+                                      description: Strategy says how mode upsert replaces rows,
+                                        equality_delete (the default) or copy_on_write, which is
                                         not available yet
                                       enum:
                                       - copy_on_write

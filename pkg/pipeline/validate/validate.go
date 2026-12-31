@@ -176,6 +176,7 @@ func ValidateTyped(p *datupletv1.Pipeline, reg RegistryView, pol *Policy) []Find
 	findings = append(findings, checkUniqueComponentNames(p)...)
 	findings = append(findings, checkIncrementSources(p)...)
 	findings = append(findings, checkSoleWriters(p)...)
+	findings = append(findings, checkUpserts(p)...)
 
 	// Secret-reference syntax validation (pkg/lib/secrets). $[name] markers are
 	// restricted to component.config — we walk only that subtree per component
@@ -307,6 +308,75 @@ func checkSoleWriters(p *datupletv1.Pipeline) []Finding {
 		}
 	}
 	return findings
+}
+
+// checkUpserts warns about what the tables written with write.mode upsert mean
+// for the rest of the pipeline. An equality delete upsert leaves delete files
+// that only compaction removes, and every upsert rewrites its table, so a
+// component cannot read it in read.mode new.
+func checkUpserts(p *datupletv1.Pipeline) []Finding {
+	compacted := map[string]bool{}
+	for _, stage := range p.Spec.Stages {
+		for i := range stage.Components {
+			if c := &stage.Components[i]; c.Component == maintenanceComponent && compacts(c) {
+				for _, out := range c.Outputs {
+					compacted[out.Table] = true
+				}
+			}
+		}
+	}
+	limit := p.Spec.Gateway.MaxPendingDeleteKeys
+	if limit <= 0 {
+		limit = iospec.DefaultMaxPendingDeleteKeys
+	}
+	var findings []Finding
+	upserted := map[string]string{} // table -> the component that upserts it
+	for i, stage := range p.Spec.Stages {
+		for j, c := range stage.Components {
+			if c.Component == maintenanceComponent {
+				continue
+			}
+			for k := range c.Outputs {
+				out := &c.Outputs[k]
+				if out.WriteMode() != iospec.WriteModeUpsert || out.IsBucket() || len(out.Key()) == 0 {
+					continue
+				}
+				upserted[out.Table] = c.Name
+				if out.Strategy() == iospec.StrategyEqualityDelete && !compacted[out.Table] {
+					findings = append(findings, Finding{Path: fmt.Sprintf("stages[%d].components[%d].outputs[%d].write.mode", i, j, k), Severity: severityWarning, Message: fmt.Sprintf(
+						"component %s: nothing in this pipeline compacts table %q: an upsert leaves equality deletes that every read loads until compaction removes them, and past %d pending ones (gateway.maxPendingDeleteKeys) upserts are refused; add an iceberg-maintenance component that lists the table, unless another pipeline compacts it",
+						c.Name, out.Table, limit)})
+				}
+			}
+		}
+	}
+	for i, stage := range p.Spec.Stages {
+		for j, c := range stage.Components {
+			for k := range c.Inputs {
+				in := &c.Inputs[k]
+				by, ok := upserted[in.Table]
+				if !ok || in.ReadMode() != iospec.ReadModeNew || in.OnRewrite() != iospec.OnRewriteFail {
+					continue
+				}
+				findings = append(findings, Finding{Path: fmt.Sprintf("stages[%d].components[%d].inputs[%d].read.mode", i, j, k), Severity: severityWarning, Message: fmt.Sprintf(
+					"component %s: read.mode new fails after component %s upserts into table %q: an upsert into a table with rows rewrites it, so its new rows cannot be told; set read.onRewrite: rebuild, or read it with all or window",
+					c.Name, by, in.Table)})
+			}
+		}
+	}
+	return findings
+}
+
+// compacts reports whether an iceberg-maintenance component compacts its
+// tables: compact.enabled is true unless the config says otherwise, and a dry
+// run changes nothing.
+func compacts(c *datupletv1.ComponentSpec) bool {
+	cfg, err := c.ConfigMap()
+	if err != nil {
+		return false
+	}
+	compact, _ := cfg["compact"].(map[string]any)
+	return compact["enabled"] != false && cfg["dry_run"] != true
 }
 
 // maintenanceComponent lists tables as outputs to maintain them.

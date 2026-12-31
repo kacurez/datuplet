@@ -297,6 +297,14 @@ func TestCRDEntryRulesMatchValidator(t *testing.T) {
 			entries[`{bucket: raw, write: {mode: append}}`] = true
 			entries[`{table: raw.a, write: {mode: append, key: [id]}}`] = false
 			entries[`{table: raw.a, write: {mode: append, strategy: copy_on_write}}`] = false
+			entries[`{table: raw.a, write: {key: [id]}}`] = false
+			entries[`{table: raw.a, write: {mode: upsert, key: [id]}}`] = true
+			entries[`{table: raw.a, write: {mode: upsert, key: [id, day], strategy: equality_delete}}`] = true
+			entries[`{table: raw.a, write: {mode: upsert}}`] = false
+			entries[`{table: raw.a, write: {mode: upsert, key: []}}`] = false
+			entries[`{table: raw.a, write: {mode: upsert, key: [a.b]}}`] = false
+			entries[`{table: raw.a, write: {mode: upsert, key: [id], strategy: merge}}`] = false
+			entries[`{bucket: raw, write: {mode: upsert, key: [id]}}`] = false
 			entries[`{table: raw.a, bucket: raw, columns: [{name: c, type: long}]}`] = false
 			entries[`{bucket: raw, partitionBy: [{column: c}]}`] = false
 			entries[`{bucket: raw, columns: [{name: c, type: long}]}`] = false

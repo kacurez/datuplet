@@ -145,7 +145,9 @@ func TestLoadConfigFile_Errors(t *testing.T) {
 		{"negative buffer", "gateway: {buffer_size: -1}\n", "gateway.buffer_size=-1 is not in 1048576-1073741824"},
 		{"buffer too large", "gateway: {buffer_size: 1073741825}\n", "gateway.buffer_size=1073741825 is not in"},
 		{"bad entry", "inputs: [{table: users}]\n", `inputs[0].table: table "users" must be <bucket>.<table>`},
-		{"unavailable mode", "outputs: [{table: raw.a, write: {mode: upsert}}]\n", `outputs[0].write.mode: write.mode "upsert" is not available yet`},
+		{"unavailable strategy", "outputs: [{table: raw.a, write: {mode: upsert, key: [id], strategy: copy_on_write}}]\n", `outputs[0].write.strategy: write.strategy copy_on_write is not available yet`},
+		{"upsert without key", "outputs: [{table: raw.a, write: {mode: upsert}}]\n", "outputs[0].write.key: write.mode upsert needs write.key"},
+		{"negative key cap", "gateway: {upsert_max_keys: -1}\n", "gateway.upsert_max_keys=-1 is not in"},
 	} {
 		if _, err := LoadConfigFile(writeTemp(t, tc.yaml), "", ""); err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("%s: error = %v, want %q", tc.name, err, tc.want)

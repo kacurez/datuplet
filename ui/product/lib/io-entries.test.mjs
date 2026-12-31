@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   WRITE_MODES, expandAliases, entryView, setRef, setWriteMode, setReadMode, setReadField,
-  setClusterBy, entryHints, invalidFields, READ_MODES,
+  setClusterBy, entryHints, invalidFields, READ_MODES, setWriteKey, setStrategy,
 } from './io-entries.js';
 import { load, dump } from '../vendor/js-yaml.mjs';
 
@@ -110,4 +110,39 @@ outputs: [{table: raw.b, clusterBy: [k, ts], write: {mode: append}}]
   assert.deepEqual(back, doc);
   assert.deepEqual(back.outputs[0].clusterBy, ['k', 'ts']);
   assert.deepEqual(back.inputs[0].read, { mode: 'window', column: 'ts', last: '12h' });
+});
+
+test('upsert: only tables offer it; key and strategy come and go with the mode', () => {
+  assert.ok(WRITE_MODES.table.includes('upsert'));
+  assert.ok(!WRITE_MODES.bucket.includes('upsert'));
+  const e = { table: 'raw.a', write: { extra: 1 } };
+  setWriteMode(e, 'upsert');
+  assert.deepEqual(entryHints(e), ['upsert: key is required, the columns that identify a row.']);
+  setWriteKey(e, ' id, day ,');
+  setStrategy(e, 'equality_delete');
+  assert.deepEqual(e.write, { extra: 1, mode: 'upsert', key: ['id', 'day'], strategy: 'equality_delete' });
+  assert.equal(entryView(e).writeKey, 'id, day');
+  setStrategy(e, '');
+  assert.ok(!('strategy' in e.write));
+  setStrategy(e, 'copy_on_write');
+  setWriteMode(e, 'append');
+  assert.deepEqual(e.write, { extra: 1, mode: 'append' });
+});
+
+test('upsert hints report what the server rejects', () => {
+  const e = { table: 'raw.a', write: { mode: 'upsert', key: ['id', 'id', 'a.b'] },
+    partitionBy: [{ column: 'day', transform: 'month' }, { column: 'x', transform: 'void' }] };
+  assert.deepEqual(entryHints(e), [
+    'key: duplicate column id.',
+    'key: a.b must be a top-level column, without dots.',
+    'key: add the partitionBy column day.',
+  ]);
+});
+
+test('an upsert entry round-trips through YAML', () => {
+  const doc = expandAliases(load(`outputs: [{table: raw.b, write: {mode: upsert, key: [id], strategy: equality_delete}}]`));
+  setRef(doc.outputs[0], 'raw', 'c');
+  const back = load(dump(doc));
+  assert.deepEqual(back, doc);
+  assert.deepEqual(back.outputs[0].write, { mode: 'upsert', key: ['id'], strategy: 'equality_delete' });
 });

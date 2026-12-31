@@ -84,7 +84,7 @@ type OutputTableRef struct {
 	Name      string
 	Bucket    string
 	Table     string
-	WriteMode string // append, replace or replace_partitions
+	WriteMode string // append, replace, replace_partitions or upsert
 
 	// Columns is the table's explicit column mapping, when declared via
 	// the entry's `columns` in the pipeline doc. Empty means no explicit

@@ -8,7 +8,8 @@
 
 export const TABLE_PATTERN = /^[a-z_][a-z0-9_]{0,127}$/;
 export const BUCKET_PATTERN = /^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/;
-export const WRITE_MODES = { table: ['replace', 'append', 'replace_partitions'], bucket: ['replace', 'append'] };
+export const WRITE_MODES = { table: ['replace', 'append', 'replace_partitions', 'upsert'], bucket: ['replace', 'append'] };
+export const STRATEGIES = [['equality_delete', 'equality_delete'], ['copy_on_write', 'copy_on_write (not available yet)']];
 export const TRANSFORMS = ['identity', 'year', 'month', 'day', 'hour', 'void'];
 export const COLUMN_TYPES = ['int', 'long', 'float', 'double', 'boolean', 'string', 'variant', 'date', 'timestamp', 'timestamptz'];
 export const READ_MODES = ['all', 'window', 'new'];
@@ -41,6 +42,9 @@ export function joinRef(bucket, table) {
   return bucket || table ? `${bucket}.${table}` : '';
 }
 
+const listText = (v) => (Array.isArray(v) ? v.map(text).join(', ') : text(v));
+const columnList = (value) => value.split(',').map((s) => s.trim()).filter(Boolean);
+
 // entryView is what the form shows for one entry.
 export function entryView(e) {
   const kind = entryKind(e);
@@ -51,11 +55,13 @@ export function entryView(e) {
     table: ref.table,
     alias: text(e.alias),
     mode: text(isObject(e.write) ? e.write.mode : ''),
+    writeKey: listText(isObject(e.write) ? e.write.key : ''),
+    strategy: text(isObject(e.write) ? e.write.strategy : ''),
     readMode: text(isObject(e.read) ? e.read.mode : ''),
     readColumn: text(isObject(e.read) ? e.read.column : ''),
     readLast: text(isObject(e.read) ? e.read.last : ''),
     onRewrite: text(isObject(e.read) ? e.read.onRewrite : ''),
-    clusterBy: Array.isArray(e.clusterBy) ? e.clusterBy.map(text).join(', ') : text(e.clusterBy),
+    clusterBy: listText(e.clusterBy),
   };
 }
 
@@ -110,14 +116,35 @@ function renameKey(obj, from, to, value) {
 }
 
 // setWriteMode stores no `write.mode` for the unset state: the backend treats
-// an explicit mode differently from the default.
+// an explicit mode differently from the default. `key` and `strategy` belong to
+// upsert only, so they go with it.
 export function setWriteMode(e, mode) {
-  if (mode) {
-    e.write = { ...(isObject(e.write) ? e.write : {}), mode };
-  } else if (isObject(e.write) && has(e.write, 'mode')) {
-    delete e.write.mode;
-    if (Object.keys(e.write).length === 0) delete e.write;
+  const write = isObject(e.write) ? { ...e.write } : {};
+  if (mode !== 'upsert') {
+    delete write.key;
+    delete write.strategy;
   }
+  if (mode) write.mode = mode;
+  else delete write.mode;
+  if (Object.keys(write).length) e.write = write;
+  else if (isObject(e.write)) delete e.write;
+}
+
+// setWriteKey stores the comma-separated key columns of an upsert, in order.
+export function setWriteKey(e, value) {
+  const key = columnList(value);
+  const write = isObject(e.write) ? { ...e.write } : {};
+  if (key.length) write.key = key;
+  else delete write.key;
+  e.write = write;
+}
+
+// setStrategy stores no `write.strategy` for the default.
+export function setStrategy(e, strategy) {
+  const write = isObject(e.write) ? { ...e.write } : {};
+  if (strategy) write.strategy = strategy;
+  else delete write.strategy;
+  e.write = write;
 }
 
 // setReadMode stores no `read.mode` for the unset state. `column` and `last`
@@ -146,7 +173,7 @@ export function setReadField(e, key, value) {
 
 // setClusterBy stores the comma-separated column names, in order.
 export function setClusterBy(e, value) {
-  const columns = value.split(',').map((s) => s.trim()).filter(Boolean);
+  const columns = columnList(value);
   if (columns.length) e.clusterBy = columns;
   else delete e.clusterBy;
 }
@@ -201,7 +228,27 @@ export function entryHints(e) {
     if (!v.readColumn) hints.push('Window: column is required.');
     if (!LAST_PATTERN.test(v.readLast)) hints.push('Window: last is whole days or hours, 1 to 99999, such as 7d or 36h.');
   }
-  return [...hints, ...clusterHints(e)];
+  return [...hints, ...upsertHints(e), ...clusterHints(e)];
+}
+
+// upsertHints mirrors the server's checks of write.key.
+function upsertHints(e) {
+  if (entryView(e).mode !== 'upsert') return [];
+  const key = Array.isArray(e.write.key) ? e.write.key.map(text) : [];
+  if (!key.length) return ['upsert: key is required, the columns that identify a row.'];
+  const hints = [];
+  for (const name of new Set(key.filter((c, i) => key.indexOf(c) !== i))) {
+    hints.push(`key: duplicate column ${name}.`);
+  }
+  for (const name of new Set(key.filter((c) => c.includes('.')))) {
+    hints.push(`key: ${name} must be a top-level column, without dots.`);
+  }
+  const partitions = (Array.isArray(e.partitionBy) ? e.partitionBy : [])
+    .filter((f) => f?.column && f.transform !== 'void').map((f) => String(f.column));
+  for (const name of new Set(partitions.filter((c) => !key.includes(c)))) {
+    hints.push(`key: add the partitionBy column ${name}.`);
+  }
+  return hints;
 }
 
 // clusterHints mirrors the server's clusterBy checks: a column is a top-level

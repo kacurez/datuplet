@@ -9,6 +9,14 @@ const (
 	MaxRowGroupSize = 1 << 20
 )
 
+// MaxUpsertKeys bounds gateway.upsertMaxKeys and gateway.maxPendingDeleteKeys.
+// The CRD has the same.
+const MaxUpsertKeys = 100_000_000
+
+// DefaultMaxPendingDeleteKeys is the default of gateway.maxPendingDeleteKeys,
+// which is also the default of gateway.upsertMaxKeys.
+const DefaultMaxPendingDeleteKeys = 2_000_000
+
 // ValidateRowGroupSettings checks a buffer size in bytes and a row group size
 // in rows, found at the two paths, against their bounds. Zero is unset.
 func ValidateRowGroupSettings(bufferPath string, bufferSize int64, rowGroupPath string, rowGroupSize int64) []Finding {
@@ -20,5 +28,19 @@ func ValidateRowGroupSettings(bufferPath string, bufferSize int64, rowGroupPath 
 	}
 	check(bufferPath, bufferSize, MinBufferSize, MaxBufferSize)
 	check(rowGroupPath, rowGroupSize, MinRowGroupSize, MaxRowGroupSize)
+	return findings
+}
+
+// ValidateUpsertSettings checks the key limits of write.mode upsert, found at
+// the two paths. Zero is unset.
+func ValidateUpsertSettings(keysPath string, maxKeys int64, pendingPath string, maxPending int64) []Finding {
+	var findings []Finding
+	check := func(path string, value int64) {
+		if value < 0 || value > MaxUpsertKeys {
+			findings = append(findings, errorf(path, "%s=%d is not in 1-%d", path, value, int64(MaxUpsertKeys)))
+		}
+	}
+	check(keysPath, maxKeys)
+	check(pendingPath, maxPending)
 	return findings
 }

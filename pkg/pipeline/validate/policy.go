@@ -2,6 +2,7 @@ package validate
 
 import (
 	"fmt"
+	"slices"
 
 	"github.com/datuplet/datuplet/pkg/pipeline/iospec"
 
@@ -83,11 +84,15 @@ func checkGatewayBounds(p *datupletv1.Pipeline, pol *Policy) []Finding {
 	return out
 }
 
-// checkRowGroupSettings reports gateway.bufferSize and gateway.rowGroupSize
-// outside their fixed bounds.
+// checkRowGroupSettings reports the gateway settings with fixed bounds that are
+// outside them.
 func checkRowGroupSettings(p *datupletv1.Pipeline) []Finding {
 	var findings []Finding
-	for _, f := range iospec.ValidateRowGroupSettings("gateway.bufferSize", p.Spec.Gateway.BufferSize, "gateway.rowGroupSize", p.Spec.Gateway.RowGroupSize) {
+	g := p.Spec.Gateway
+	for _, f := range slices.Concat(
+		iospec.ValidateRowGroupSettings("gateway.bufferSize", g.BufferSize, "gateway.rowGroupSize", g.RowGroupSize),
+		iospec.ValidateUpsertSettings("gateway.upsertMaxKeys", g.UpsertMaxKeys, "gateway.maxPendingDeleteKeys", g.MaxPendingDeleteKeys),
+	) {
 		findings = append(findings, Finding(f))
 	}
 	return findings

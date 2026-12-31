@@ -74,7 +74,8 @@ func LoadGatewayConfigFile(path string) (*GatewayConfig, error) {
 		}
 		var errs []error
 		for _, f := range slices.Concat(iospec.ValidateInputs("inputs", cfg.Inputs), iospec.ValidateOutputs("outputs", cfg.Outputs),
-			iospec.ValidateRowGroupSettings("gateway.buffer_size", cfg.Gateway.BufferSize, "gateway.row_group_size", cfg.Gateway.RowGroupSize)) {
+			iospec.ValidateRowGroupSettings("gateway.buffer_size", cfg.Gateway.BufferSize, "gateway.row_group_size", cfg.Gateway.RowGroupSize),
+			iospec.ValidateUpsertSettings("gateway.upsert_max_keys", cfg.Gateway.UpsertMaxKeys, "gateway.max_pending_delete_keys", cfg.Gateway.MaxPendingDeleteKeys)) {
 			errs = append(errs, fmt.Errorf("%s: %s", f.Path, f.Message))
 		}
 		if len(errs) > 0 {

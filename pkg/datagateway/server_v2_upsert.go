@@ -18,12 +18,6 @@ import (
 	"github.com/datuplet/datuplet/pkg/pipeline/iospec"
 )
 
-// Defaults of Config.UpsertMaxKeys and Config.MaxPendingDeleteKeys.
-const (
-	defaultUpsertMaxKeys        = 5_000_000
-	defaultMaxPendingDeleteKeys = 2_000_000
-)
-
 func invalidKey(format string, args ...any) error {
 	return fmt.Errorf("%w: "+format, append([]any{ErrInvalidKey}, args...)...)
 }
@@ -136,9 +130,10 @@ func (s *ServerV2) keySet(ws *writerState) (KeySet, error) {
 	if t.keys != nil {
 		return t.keys, nil
 	}
+	// By default no more than can be pending: Commit would refuse them.
 	maxKeys := s.config.UpsertMaxKeys
 	if maxKeys <= 0 {
-		maxKeys = defaultUpsertMaxKeys
+		maxKeys = s.maxPendingDeleteKeys()
 	}
 	var err error
 	t.keys, err = s.plane.OpenKeySet(KeySetSpec{
@@ -152,6 +147,13 @@ func (s *ServerV2) keySet(ws *writerState) (KeySet, error) {
 		TableSchema:   ws.tableSchema,
 	})
 	return t.keys, err
+}
+
+func (s *ServerV2) maxPendingDeleteKeys() int64 {
+	if n := s.config.MaxPendingDeleteKeys; n > 0 {
+		return n
+	}
+	return iospec.DefaultMaxPendingDeleteKeys
 }
 
 // addDeletes writes the equality delete files of the upserted tables of intent
@@ -222,10 +224,7 @@ func (s *ServerV2) checkPendingDeletes(ctx context.Context, t *outputTable) erro
 	if err != nil {
 		return unavailable(err)
 	}
-	limit := s.config.MaxPendingDeleteKeys
-	if limit <= 0 {
-		limit = defaultMaxPendingDeleteKeys
-	}
+	limit := s.maxPendingDeleteKeys()
 	if n := t.keys.Len(); pending+n > limit {
 		hint := "compact the table with the iceberg-maintenance component and run it again"
 		if n > limit {

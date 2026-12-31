@@ -754,6 +754,34 @@ func TestGenerateGatewayConfig_PreviewBlock(t *testing.T) {
 	}
 }
 
+// The upsert key, strategy and limits reach the gateway, which parses them
+// strictly.
+func TestGenerateGatewayConfig_Upsert(t *testing.T) {
+	r := &PipelineRunReconciler{}
+	pipeline := minimalPipeline()
+	comp := &pipeline.Spec.Stages[0].Components[0]
+	comp.Outputs = []iospec.Output{{Table: "raw.t", Write: &iospec.Write{Mode: "upsert", Key: []string{"id", "day"}, Strategy: "equality_delete"}}}
+	pipeline.Spec.Gateway.UpsertMaxKeys, pipeline.Spec.Gateway.MaxPendingDeleteKeys = 10, 20
+	y, err := r.generateGatewayConfig(minimalPipelineRun(), pipeline, comp)
+	if err != nil {
+		t.Fatalf("generateGatewayConfig: %v", err)
+	}
+	path := filepath.Join(t.TempDir(), "gateway.yaml")
+	if err := os.WriteFile(path, []byte(y), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := datagateway.LoadConfigFile(path, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.UpsertMaxKeys != 10 || cfg.MaxPendingDeleteKeys != 20 {
+		t.Errorf("UpsertMaxKeys, MaxPendingDeleteKeys = %d, %d", cfg.UpsertMaxKeys, cfg.MaxPendingDeleteKeys)
+	}
+	if !reflect.DeepEqual(cfg.Outputs, comp.Outputs) {
+		t.Errorf("outputs = %+v, want %+v", cfg.Outputs, comp.Outputs)
+	}
+}
+
 func TestGenerateGatewayConfig_RowGroupSettings(t *testing.T) {
 	r := &PipelineRunReconciler{}
 	pipeline := minimalPipeline()

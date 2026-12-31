@@ -61,6 +61,20 @@ type GatewaySpec struct {
 	// +kubebuilder:validation:Maximum=1048576
 	// +optional
 	RowGroupSize int64 `json:"rowGroupSize,omitempty"`
+
+	// UpsertMaxKeys is how many keys a run may write to a table with write.mode
+	// upsert, which the gateway keeps in memory (default MaxPendingDeleteKeys)
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=100000000
+	// +optional
+	UpsertMaxKeys int64 `json:"upsertMaxKeys,omitempty"`
+
+	// MaxPendingDeleteKeys is how many equality deletes an upserted table may
+	// have pending compaction (default 2000000)
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=100000000
+	// +optional
+	MaxPendingDeleteKeys int64 `json:"maxPendingDeleteKeys,omitempty"`
 }
 
 // StageSpec defines a pipeline stage

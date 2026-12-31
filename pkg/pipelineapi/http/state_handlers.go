@@ -40,7 +40,7 @@ const (
 	abandonWarning = "The commit is dropped and nothing advances: checkpoints and component state stay as they were before that run. " +
 		"Tables shown as committed keep its data and are not rolled back. The next run processes the same input again, " +
 		"so a committed table written with `append` gets those rows twice: check and repair it before the next run " +
-		"(replace and replace_partitions tables are simply written again). Check an unknown table with " +
+		"(replace, replace_partitions and upsert tables are simply written again). Check an unknown table with " +
 		"`datuplet storage history <bucket>.<table>`, looking for run %s. Files of tables that were not committed are left for orphan cleanup."
 	resetRunningWarning = "A run of the pipeline is not finished: its commit of a reset component will be refused."
 )

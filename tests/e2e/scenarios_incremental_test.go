@@ -238,6 +238,31 @@ func TestWrite_ReplaceWithZeroRowsEmptiesTable(t *testing.T) {
 	framework.AssertRowCount(t, target, ns, "appended", 3)
 }
 
+// TestWrite_UpsertKeepsLatestPerKey upserts ids 1-5 into a new table and then
+// ids 3-7 with another value: the table has one row per id, with the latest
+// value. The second run commits equality deletes, which DuckDB has to apply.
+func TestWrite_UpsertKeepsLatestPerKey(t *testing.T) {
+	run, target := ioSuite(t)
+	ns := runPrefix + "-upsert"
+
+	check := func(step string, want []string) {
+		t.Helper()
+		var got []string
+		for _, r := range framework.QueryRows(t, target, ns, "upsert_t", "SELECT id::VARCHAR AS id, val FROM {{TABLE}} ORDER BY id::BIGINT, val") {
+			got = append(got, r["id"].(string)+"="+r["val"].(string))
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("%s: upsert_t = %v, want %v", step, got, want)
+		}
+		framework.AssertRowCount(t, target, ns, "upsert_t", len(want))
+	}
+
+	mustSucceed(t, "upsert-first.yaml", run("upsert-first.yaml"))
+	check("first run", []string{"1=a", "2=a", "3=a", "4=a", "5=a"})
+	mustSucceed(t, "upsert-second.yaml", run("upsert-second.yaml"))
+	check("second run", []string{"1=a", "2=a", "3=b", "4=b", "5=b", "6=b", "7=b"})
+}
+
 // TestGateway_UndeclaredTableRefused checks that a component writing a table
 // outside its outputs fails as a user error that names the table.
 func TestGateway_UndeclaredTableRefused(t *testing.T) {

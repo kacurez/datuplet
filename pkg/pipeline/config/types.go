@@ -31,6 +31,16 @@ type GatewayConfig struct {
 	// RowGroupSize is the maximum number of rows of a Parquet row group.
 	// Default: 229376
 	RowGroupSize int64 `yaml:"rowGroupSize,omitempty" json:"rowGroupSize,omitempty"`
+
+	// UpsertMaxKeys is how many keys a run may write to a table with write.mode
+	// upsert, which the gateway keeps in memory.
+	// Default: MaxPendingDeleteKeys
+	UpsertMaxKeys int64 `yaml:"upsertMaxKeys,omitempty" json:"upsertMaxKeys,omitempty"`
+
+	// MaxPendingDeleteKeys is how many equality deletes an upserted table may
+	// have pending compaction.
+	// Default: 2000000
+	MaxPendingDeleteKeys int64 `yaml:"maxPendingDeleteKeys,omitempty" json:"maxPendingDeleteKeys,omitempty"`
 }
 
 // Stage represents a pipeline stage containing one or more components.

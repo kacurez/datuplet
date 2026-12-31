@@ -57,19 +57,23 @@ func CRToDoc(cr *datupletv1.Pipeline) *Pipeline {
 
 func gatewayToCRD(g GatewayConfig) datupletv1.GatewaySpec {
 	return datupletv1.GatewaySpec{
-		ChunkSize:      g.ChunkSize,
-		TargetFileSize: g.TargetFileSize,
-		BufferSize:     g.BufferSize,
-		RowGroupSize:   g.RowGroupSize,
+		ChunkSize:            g.ChunkSize,
+		TargetFileSize:       g.TargetFileSize,
+		BufferSize:           g.BufferSize,
+		RowGroupSize:         g.RowGroupSize,
+		UpsertMaxKeys:        g.UpsertMaxKeys,
+		MaxPendingDeleteKeys: g.MaxPendingDeleteKeys,
 	}
 }
 
 func gatewayFromCRD(g datupletv1.GatewaySpec) GatewayConfig {
 	return GatewayConfig{
-		ChunkSize:      g.ChunkSize,
-		TargetFileSize: g.TargetFileSize,
-		BufferSize:     g.BufferSize,
-		RowGroupSize:   g.RowGroupSize,
+		ChunkSize:            g.ChunkSize,
+		TargetFileSize:       g.TargetFileSize,
+		BufferSize:           g.BufferSize,
+		RowGroupSize:         g.RowGroupSize,
+		UpsertMaxKeys:        g.UpsertMaxKeys,
+		MaxPendingDeleteKeys: g.MaxPendingDeleteKeys,
 	}
 }
 
