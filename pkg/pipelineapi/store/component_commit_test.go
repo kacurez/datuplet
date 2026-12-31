@@ -1,0 +1,482 @@
+package store_test
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"reflect"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/datuplet/datuplet/pkg/commitproto"
+	"github.com/datuplet/datuplet/pkg/pipelineapi/store"
+)
+
+var (
+	ordersUUID = uuid.MustParse("aaaaaaaa-0000-0000-0000-000000000001")
+	martUUID   = uuid.MustParse("aaaaaaaa-0000-0000-0000-000000000002")
+)
+
+type commitFixture struct {
+	t        *testing.T
+	pool     *pgxpool.Pool
+	project  uuid.UUID
+	pipeline uuid.UUID
+}
+
+func newCommitFixture(t *testing.T) *commitFixture {
+	t.Helper()
+	pool, cleanup := testStore(t)
+	t.Cleanup(cleanup)
+	ctx := context.Background()
+	proj, err := store.CreateProject(ctx, pool, "proj")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pl, err := store.CreatePipeline(ctx, pool, proj.ID, "etl", "",
+		[]byte(`{"name":"etl","stages":[{"name":"s","components":[{"name":"load"},{"name":"other"}]}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &commitFixture{t: t, pool: pool, project: proj.ID, pipeline: pl.ID}
+}
+
+func (f *commitFixture) run() uuid.UUID {
+	f.t.Helper()
+	id := uuid.New()
+	if _, err := store.CreateRun(context.Background(), f.pool, store.CreateRunOpts{ID: id, ProjectID: f.project, PipelineID: f.pipeline}); err != nil {
+		f.t.Fatal(err)
+	}
+	return id
+}
+
+func (f *commitFixture) setPhase(run uuid.UUID, phase string) {
+	f.t.Helper()
+	if _, err := store.UpdateRunPhase(context.Background(), f.pool, run, store.UpdateRunPhaseOpts{Phase: phase}); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+func (f *commitFixture) begin(run uuid.UUID) *commitproto.BeginResponse {
+	f.t.Helper()
+	b, err := store.BeginComponent(context.Background(), f.pool, run, "load")
+	if err != nil {
+		f.t.Fatalf("begin: %v", err)
+	}
+	return b
+}
+
+func (f *commitFixture) prepare(run uuid.UUID, epoch int64, in commitproto.Intent) *commitproto.PreparedIntent {
+	f.t.Helper()
+	p, err := store.PrepareCommit(context.Background(), f.pool, run, "load", epoch, in)
+	if err != nil {
+		f.t.Fatalf("prepare: %v", err)
+	}
+	return p
+}
+
+func (f *commitFixture) complete(run uuid.UUID, epoch int64, intent uuid.UUID) error {
+	return store.CompleteCommit(context.Background(), f.pool, run, "load", epoch, intent, martResult)
+}
+
+func (f *commitFixture) wantErr(got, want error) {
+	f.t.Helper()
+	if !errors.Is(got, want) {
+		f.t.Fatalf("err = %v, want %v", got, want)
+	}
+}
+
+var martResult = []commitproto.TableResult{{Table: "mart.orders", SnapshotID: 77, Files: 1, Rows: 3}}
+
+// intentTo reads raw.orders up to snapshot to and appends one file. The state
+// and the partition value hold a NUL, which jsonb would refuse.
+func intentTo(to int64) commitproto.Intent {
+	return commitproto.Intent{
+		Inputs: []commitproto.InputRange{{Name: "orders", Table: "raw.orders", TableUUID: ordersUUID, ToSnapshotID: to}},
+		State:  json.RawMessage(`{"cursor":"a\u0000"}`),
+		Tables: []commitproto.TableIntent{{
+			Namespace: "mart", Table: "orders", TableUUID: martUUID, Mode: "append",
+			Files: []commitproto.File{{Path: "s3://b/1.parquet", Content: commitproto.ContentData, Rows: 3, Bytes: 9,
+				Partition: []commitproto.PartitionValue{{FieldID: 1000, Type: "string", Value: json.RawMessage(`"\u0000"`)}}}},
+		}},
+	}
+}
+
+func TestComponentCommit_HappyPathAndReplays(t *testing.T) {
+	f := newCommitFixture(t)
+	ctx := context.Background()
+	run := f.run()
+
+	b := f.begin(run)
+	if b.Epoch != 1 || len(b.Checkpoints) != 0 || string(b.State) != "{}" || b.Recover != nil || b.AlreadyCommitted != nil {
+		t.Fatalf("first begin = %+v", b)
+	}
+	in := intentTo(9007199254740993)
+	p := f.prepare(run, b.Epoch, in)
+	if p.CommitKeys["mart.orders"] != commitproto.CommitKey(p.IntentID, "mart.orders") {
+		t.Errorf("commit keys = %v", p.CommitKeys)
+	}
+	if again := f.prepare(run, b.Epoch, in); !reflect.DeepEqual(again, p) {
+		t.Errorf("repeated prepare = %+v, want %+v", again, p)
+	}
+	_, err := store.PrepareCommit(ctx, f.pool, run, "load", b.Epoch, intentTo(5))
+	f.wantErr(err, store.ErrIntentMismatch)
+
+	if err := store.CompleteCommit(ctx, f.pool, run, "load", b.Epoch, p.IntentID, nil); !errors.Is(err, store.ErrInvalidResults) {
+		t.Fatalf("complete without results: %v", err)
+	}
+	for range 2 {
+		if err := f.complete(run, b.Epoch, p.IntentID); err != nil {
+			t.Fatalf("complete: %v", err)
+		}
+	}
+	_, err = store.PrepareCommit(ctx, f.pool, run, "load", b.Epoch, in)
+	f.wantErr(err, store.ErrAlreadyCommitted)
+
+	// A pod retry of the same run.
+	again := f.begin(run)
+	if again.AlreadyCommitted == nil || again.AlreadyCommitted.IntentID != p.IntentID ||
+		!reflect.DeepEqual(again.AlreadyCommitted.Tables, martResult) {
+		t.Fatalf("begin after complete = %+v", again)
+	}
+
+	f.setPhase(run, "Succeeded")
+	next := f.begin(f.run())
+	want := map[string]commitproto.Checkpoint{"orders": {Table: "raw.orders", TableUUID: ordersUUID, SnapshotID: 9007199254740993}}
+	if next.Epoch != 2 || !reflect.DeepEqual(next.Checkpoints, want) || string(next.State) != string(in.State) {
+		t.Errorf("next begin = %+v", next)
+	}
+	var version int
+	if err := f.pool.QueryRow(ctx, `SELECT version FROM component_state`).Scan(&version); err != nil || version != 1 {
+		t.Errorf("version = %d (%v), want 1: a replay must not advance it", version, err)
+	}
+}
+
+func TestComponentCommit_KeepsWhatTheIntentLeavesOut(t *testing.T) {
+	f := newCommitFixture(t)
+	a := f.run()
+	e := f.begin(a).Epoch
+	if err := f.complete(a, e, f.prepare(a, e, intentTo(1)).IntentID); err != nil {
+		t.Fatal(err)
+	}
+	f.setPhase(a, "Succeeded")
+
+	b := f.run()
+	e = f.begin(b).Epoch
+	in := intentTo(4)
+	in.Inputs[0].Name, in.State = "customers", nil
+	if err := f.complete(b, e, f.prepare(b, e, in).IntentID); err != nil {
+		t.Fatal(err)
+	}
+	f.setPhase(b, "Succeeded")
+
+	got := f.begin(f.run())
+	if got.Checkpoints["orders"].SnapshotID != 1 || got.Checkpoints["customers"].SnapshotID != 4 || string(got.State) != string(intentTo(1).State) {
+		t.Errorf("begin = %+v", got)
+	}
+}
+
+func TestComponentCommit_Refusals(t *testing.T) {
+	f := newCommitFixture(t)
+	ctx := context.Background()
+	run := f.run()
+
+	_, err := store.PrepareCommit(ctx, f.pool, run, "load", 0, intentTo(1))
+	f.wantErr(err, store.ErrStaleEpoch) // never begun
+	_, err = store.BeginComponent(ctx, f.pool, run, "nope")
+	f.wantErr(err, store.ErrUnknownComponent)
+	_, err = store.BeginComponent(ctx, f.pool, uuid.New(), "load")
+	f.wantErr(err, store.ErrRunNotFound)
+
+	old := f.begin(run).Epoch
+	f.wantErr(f.complete(run, old, uuid.New()), store.ErrIntentNotFound) // never prepared
+	cur := f.begin(run).Epoch
+	_, err = store.PrepareCommit(ctx, f.pool, run, "load", old, intentTo(1))
+	f.wantErr(err, store.ErrStaleEpoch)
+
+	other := f.run()
+	_, err = store.BeginComponent(ctx, f.pool, other, "load")
+	f.wantErr(err, store.ErrComponentHeld)
+	_, err = store.PrepareCommit(ctx, f.pool, other, "load", cur, intentTo(1))
+	f.wantErr(err, store.ErrStaleEpoch) // the epoch is another run's
+	if _, err := store.BeginComponent(ctx, f.pool, other, "other"); err != nil {
+		t.Errorf("begin of another component: %v", err)
+	}
+
+	f.setPhase(run, "Cancelled")
+	_, err = store.PrepareCommit(ctx, f.pool, run, "load", cur, intentTo(1))
+	f.wantErr(err, store.ErrRunFinished)
+	_, err = store.BeginComponent(ctx, f.pool, run, "load")
+	f.wantErr(err, store.ErrRunFinished)
+	f.begin(other) // released
+}
+
+// A later run recovers the intent of one that stopped after prepare.
+func TestComponentCommit_Recovery(t *testing.T) {
+	f := newCommitFixture(t)
+	ctx := context.Background()
+	a := f.run()
+	ea := f.begin(a).Epoch
+	p := f.prepare(a, ea, intentTo(7))
+	f.setPhase(a, "FailedApplication")
+
+	b := f.run()
+	bb := f.begin(b)
+	if bb.Recover == nil || !reflect.DeepEqual(bb.Recover, p) || len(bb.Checkpoints) != 0 {
+		t.Fatalf("begin = %+v, want intent %+v and no advanced checkpoint", bb, p)
+	}
+	_, err := store.PrepareCommit(ctx, f.pool, b, "load", bb.Epoch, intentTo(8))
+	f.wantErr(err, store.ErrIntentUnresolved)
+	f.wantErr(f.complete(a, ea, p.IntentID), store.ErrStaleEpoch)
+	if err := f.complete(b, bb.Epoch, p.IntentID); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.complete(a, ea, p.IntentID); err != nil {
+		t.Errorf("late complete of a resolved intent: %v", err)
+	}
+
+	// The commit counts for run a, so run b may still make its own.
+	again := f.begin(b)
+	if again.AlreadyCommitted != nil || again.Checkpoints["orders"].SnapshotID != 7 {
+		t.Fatalf("begin after recovery = %+v", again)
+	}
+	f.prepare(b, again.Epoch, intentTo(8))
+}
+
+func TestComponentCommit_CancelAfterPrepare(t *testing.T) {
+	f := newCommitFixture(t)
+	run := f.run()
+	e := f.begin(run).Epoch
+	p := f.prepare(run, e, intentTo(7))
+	f.setPhase(run, "Cancelled")
+	f.prepare(run, e, intentTo(7)) // a lost response is still answered
+	if err := f.complete(run, e, p.IntentID); err != nil {
+		t.Errorf("complete after cancel: %v", err)
+	}
+}
+
+func TestComponentCommit_BlockAndAbandon(t *testing.T) {
+	f := newCommitFixture(t)
+	ctx := context.Background()
+	a := f.run()
+	e := f.begin(a).Epoch
+	p := f.prepare(a, e, intentTo(7))
+
+	f.wantErr(store.BlockIntent(ctx, f.pool, a, "load", e-1, p.IntentID, "x"), store.ErrStaleEpoch)
+	f.wantErr(store.BlockIntent(ctx, f.pool, a, "load", e, uuid.New(), "x"), store.ErrIntentNotFound)
+	for _, reason := range []string{"mart.orders was recreated", "second"} {
+		if err := store.BlockIntent(ctx, f.pool, a, "load", e, p.IntentID, reason); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.wantErr(f.complete(a, e, p.IntentID), store.ErrIntentBlocked)
+	_, err := store.PrepareCommit(ctx, f.pool, a, "load", e, intentTo(7))
+	f.wantErr(err, store.ErrIntentBlocked)
+	_, err = store.AbandonIntent(ctx, f.pool, f.pipeline, p.IntentID)
+	f.wantErr(err, store.ErrComponentHeld)
+
+	f.setPhase(a, "FailedUser")
+	b := f.run()
+	_, err = store.BeginComponent(ctx, f.pool, b, "load")
+	f.wantErr(err, store.ErrIntentBlocked)
+	if !strings.Contains(err.Error(), "mart.orders was recreated") {
+		t.Errorf("message %q lacks the first reason", err)
+	}
+
+	_, err = store.AbandonIntent(ctx, f.pool, uuid.New(), p.IntentID)
+	f.wantErr(err, store.ErrIntentNotFound)
+	dropped, err := store.AbandonIntent(ctx, f.pool, f.pipeline, p.IntentID)
+	if err != nil || !dropped.Blocked || dropped.Component != "load" || !reflect.DeepEqual(dropped.PreparedIntent, *p) {
+		t.Fatalf("abandon = %+v, %v", dropped, err)
+	}
+	f.wantErr(f.complete(a, e, p.IntentID), store.ErrIntentNotFound)
+	if got := f.begin(b); got.Recover != nil || len(got.Checkpoints) != 0 {
+		t.Errorf("begin after abandon = %+v, want nothing advanced", got)
+	}
+}
+
+func TestResetComponentState(t *testing.T) {
+	f := newCommitFixture(t)
+	ctx := context.Background()
+	a := f.run()
+	e := f.begin(a).Epoch
+	p := f.prepare(a, e, intentTo(7))
+	for _, c := range []string{"", "load"} {
+		_, err := store.ResetComponentState(ctx, f.pool, f.pipeline, c)
+		f.wantErr(err, store.ErrIntentUnresolved)
+	}
+	if n, err := store.ResetComponentState(ctx, f.pool, f.pipeline, "other"); err != nil || n != 0 {
+		t.Errorf("reset of a component without state = %d, %v", n, err)
+	}
+	if err := f.complete(a, e, p.IntentID); err != nil {
+		t.Fatal(err)
+	}
+	f.setPhase(a, "Succeeded")
+
+	b := f.run()
+	stale := f.begin(b).Epoch
+	if n, err := store.ResetComponentState(ctx, f.pool, f.pipeline, ""); err != nil || n != 1 {
+		t.Fatalf("reset = %d, %v", n, err)
+	}
+	_, err := store.PrepareCommit(ctx, f.pool, b, "load", stale, intentTo(9))
+	f.wantErr(err, store.ErrStaleEpoch)
+	if got := f.begin(b); len(got.Checkpoints) != 0 || string(got.State) != "{}" {
+		t.Errorf("begin after reset = %+v", got)
+	}
+}
+
+func TestUnresolvedIntents(t *testing.T) {
+	f := newCommitFixture(t)
+	ctx := context.Background()
+	run := f.run()
+	e := f.begin(run).Epoch
+	p := f.prepare(run, e, intentTo(7))
+
+	list, err := store.ListUnresolvedIntents(ctx, f.pool, f.pipeline)
+	if err != nil || len(list) != 1 || list[0].IntentID != p.IntentID || list[0].PipelineName != "etl" {
+		t.Fatalf("list = %+v, %v", list, err)
+	}
+	for _, c := range []struct {
+		project   uuid.UUID
+		namespace string
+		want      int
+	}{{f.project, "mart", 1}, {f.project, "raw", 0}, {uuid.New(), "mart", 0}} {
+		got, err := store.UnresolvedIntentsForTable(ctx, f.pool, c.project, c.namespace, "orders")
+		if err != nil || len(got) != c.want {
+			t.Errorf("for table %s.orders of %s: %d intents, %v; want %d", c.namespace, c.project, len(got), err, c.want)
+		}
+	}
+	if err := f.complete(run, e, p.IntentID); err != nil {
+		t.Fatal(err)
+	}
+	if list, err := store.ListUnresolvedIntents(ctx, f.pool, f.pipeline); err != nil || len(list) != 0 {
+		t.Errorf("list after complete = %+v, %v", list, err)
+	}
+}
+
+// race runs fn n times at once and returns the errors.
+func race(n int, fn func(i int) error) []error {
+	errs := make([]error, n)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := range n {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			errs[i] = fn(i)
+		}()
+	}
+	close(start)
+	wg.Wait()
+	return errs
+}
+
+func succeeded(errs []error) (n int) {
+	for _, err := range errs {
+		if err == nil {
+			n++
+		}
+	}
+	return n
+}
+
+func TestComponentCommit_ConcurrentRuns(t *testing.T) {
+	f := newCommitFixture(t)
+	ctx := context.Background()
+	for range 10 {
+		runs := []uuid.UUID{f.run(), f.run()}
+		errs := race(2, func(i int) error {
+			b, err := store.BeginComponent(ctx, f.pool, runs[i], "load")
+			if err != nil {
+				return err
+			}
+			p, err := store.PrepareCommit(ctx, f.pool, runs[i], "load", b.Epoch, intentTo(1))
+			if err != nil {
+				return err
+			}
+			return f.complete(runs[i], b.Epoch, p.IntentID)
+		})
+		if succeeded(errs) != 1 {
+			t.Fatalf("errs = %v, want exactly one run to commit", errs)
+		}
+		for i, err := range errs {
+			if err != nil {
+				f.wantErr(err, store.ErrComponentHeld)
+			}
+			f.setPhase(runs[i], "Succeeded")
+		}
+	}
+}
+
+// Two pods of one run: whichever began last is the only one that prepares.
+func TestComponentCommit_ConcurrentAttempts(t *testing.T) {
+	f := newCommitFixture(t)
+	ctx := context.Background()
+	for range 10 {
+		run := f.run()
+		epochs := make([]int64, 2)
+		if errs := race(2, func(i int) error {
+			b, err := store.BeginComponent(ctx, f.pool, run, "load")
+			if err == nil {
+				epochs[i] = b.Epoch
+			}
+			return err
+		}); succeeded(errs) != 2 || epochs[0] == epochs[1] {
+			t.Fatalf("begin: errs = %v, epochs = %v", errs, epochs)
+		}
+		ids := make([]uuid.UUID, 2)
+		errs := race(2, func(i int) error {
+			p, err := store.PrepareCommit(ctx, f.pool, run, "load", epochs[i], intentTo(int64(i+1)))
+			if err == nil {
+				ids[i] = p.IntentID
+			}
+			return err
+		})
+		last := 0
+		if epochs[1] > epochs[0] {
+			last = 1
+		}
+		if errs[last] != nil || !errors.Is(errs[1-last], store.ErrStaleEpoch) {
+			t.Fatalf("prepare: errs = %v, epochs = %v", errs, epochs)
+		}
+		if errs := race(4, func(int) error { return f.complete(run, epochs[last], ids[last]) }); succeeded(errs) != 4 {
+			t.Fatalf("complete: errs = %v", errs)
+		}
+		f.setPhase(run, "Succeeded")
+	}
+	var version, commits int
+	if err := f.pool.QueryRow(ctx, `SELECT version, (SELECT count(*) FROM component_commits) FROM component_state`).Scan(&version, &commits); err != nil {
+		t.Fatal(err)
+	}
+	if version != 10 || commits != 10 {
+		t.Errorf("version = %d, commits = %d, want 10 each", version, commits)
+	}
+}
+
+func TestComponentCommit_DeletedWithProject(t *testing.T) {
+	f := newCommitFixture(t)
+	ctx := context.Background()
+	run := f.run()
+	e := f.begin(run).Epoch
+	if err := f.complete(run, e, f.prepare(run, e, intentTo(1)).IntentID); err != nil {
+		t.Fatal(err)
+	}
+	f.setPhase(run, "Succeeded")
+	run = f.run()
+	f.prepare(run, f.begin(run).Epoch, intentTo(2))
+
+	if err := store.DeleteProject(ctx, f.pool, f.project); err != nil {
+		t.Fatal(err)
+	}
+	var left int
+	if err := f.pool.QueryRow(ctx,
+		`SELECT (SELECT count(*) FROM component_state) + (SELECT count(*) FROM commit_intents) + (SELECT count(*) FROM component_commits)`,
+	).Scan(&left); err != nil || left != 0 {
+		t.Errorf("%d rows left (%v)", left, err)
+	}
+}

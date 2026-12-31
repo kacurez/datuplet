@@ -1,0 +1,90 @@
+package commitproto
+
+import (
+	"encoding/json"
+	"reflect"
+	"strings"
+	"testing"
+
+	"github.com/google/uuid"
+)
+
+func validIntent() Intent {
+	return Intent{
+		Inputs: []InputRange{{Name: "orders", Table: "raw.orders", TableUUID: uuid.New(), FromSnapshotID: 1, ToSnapshotID: 9007199254740993}},
+		State:  json.RawMessage(`{"cursor":"a\u0000b"}`),
+		Tables: []TableIntent{{
+			Namespace: "mart", Table: "orders", TableUUID: uuid.New(), Mode: "append", SchemaID: 2,
+			PartitionSpec: json.RawMessage(`{"spec-id":1,"fields":[]}`),
+			Files: []File{{
+				Path: "s3://b/x.parquet", Content: ContentData, SpecID: 1, Rows: 3, Bytes: 10,
+				Partition: []PartitionValue{{FieldID: 1000, Type: "long", Value: json.RawMessage(`9007199254740993`)}, {FieldID: 1001, Type: "string", Value: json.RawMessage(`null`)}},
+			}},
+		}},
+	}
+}
+
+func TestIntentRoundTrip(t *testing.T) {
+	want := PrepareRequest{Epoch: 3, Intent: validIntent()}
+	if err := want.Intent.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(want)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got PrepareRequest
+	if err := Decode(strings.NewReader(string(raw)), &got); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("got %+v\nwant %+v", got, want)
+	}
+}
+
+func TestDecodeIsStrict(t *testing.T) {
+	for _, body := range []string{``, `{"epoch":1,"nope":2}`, `{"epoch":1} {}`, `{"epoch":1} x`} {
+		if err := Decode(strings.NewReader(body), new(CompleteRequest)); err == nil {
+			t.Errorf("Decode(%q) succeeded", body)
+		}
+	}
+}
+
+func TestIntentValidate(t *testing.T) {
+	for name, c := range map[string]struct {
+		change func(*Intent)
+		want   string
+	}{
+		"input twice":         {func(in *Intent) { in.Inputs = append(in.Inputs, in.Inputs[0]) }, "listed twice"},
+		"input without pin":   {func(in *Intent) { in.Inputs[0].ToSnapshotID = 0 }, "to_snapshot_id"},
+		"state not an object": {func(in *Intent) { in.State = json.RawMessage(`[1]`) }, "JSON object"},
+		"state too large": {func(in *Intent) {
+			in.State = json.RawMessage(`{"a":"` + strings.Repeat("x", MaxStateBytes) + `"}`)
+		}, "the limit is"},
+		"table twice":       {func(in *Intent) { in.Tables = append(in.Tables, in.Tables[0]) }, "listed twice"},
+		"table without id":  {func(in *Intent) { in.Tables[0].TableUUID = uuid.Nil }, "table_uuid"},
+		"unknown mode":      {func(in *Intent) { in.Tables[0].Mode = "merge" }, "unknown mode"},
+		"unknown content":   {func(in *Intent) { in.Tables[0].Files[0].Content = "" }, "unknown content"},
+		"delete, no key":    {func(in *Intent) { in.Tables[0].Files[0].Content = ContentEqualityDelete }, "equality_ids"},
+		"spec not a object": {func(in *Intent) { in.Tables[0].PartitionSpec = json.RawMessage(`1`) }, "JSON objects"},
+	} {
+		in := validIntent()
+		c.change(&in)
+		if err := in.Validate(); err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: err = %v, want %q", name, err, c.want)
+		}
+	}
+}
+
+func TestValidateResults(t *testing.T) {
+	in := validIntent()
+	ok := TableResult{Table: "mart.orders"}
+	if err := in.ValidateResults([]TableResult{ok}); err != nil {
+		t.Error(err)
+	}
+	for _, bad := range [][]TableResult{nil, {ok, ok}, {{Table: "mart.other"}}} {
+		if in.ValidateResults(bad) == nil {
+			t.Errorf("ValidateResults(%+v) succeeded", bad)
+		}
+	}
+}

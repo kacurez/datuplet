@@ -1,0 +1,320 @@
+// Package commitproto defines what the Data Gateway and pipeline-api exchange
+// around a component's commit: begin at gateway start, prepare before the
+// catalog commits, complete after them, and block when a stored intent cannot
+// be carried out.
+//
+// The routes are POST <RoutePrefix>/{run_id}/components/{component}/<op>,
+// authenticated with the run token. A refusal is an ErrorResponse.
+package commitproto
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"slices"
+
+	"github.com/google/uuid"
+)
+
+// RoutePrefix is the path under which pipeline-api serves the protocol.
+const RoutePrefix = "/internal/v1/runs"
+
+// MaxStateBytes bounds a component's key-value state.
+const MaxStateBytes = 64 << 10
+
+// Kinds of an ErrorResponse.
+const (
+	KindUnauthorized      = "unauthorized"
+	KindInvalidRequest    = "invalid_request"
+	KindUnknownRun        = "unknown_run"
+	KindUnknownComponent  = "unknown_component" // not in the run's pipeline (any more)
+	KindRunFinished       = "run_finished"      // the run is finished or cancelled
+	KindComponentHeld     = "component_held"    // another unfinished run holds the component
+	KindStaleEpoch        = "stale_epoch"       // a later begin, or a state reset, replaced this gateway
+	KindAlreadyCommitted  = "already_committed" // this run already committed this component
+	KindIntentUnresolved  = "intent_unresolved" // an earlier intent must be carried out first
+	KindIntentBlocked     = "intent_blocked"    // an operator has to abandon the intent
+	KindIntentMismatch    = "intent_mismatch"   // a different intent is stored for this attempt
+	KindUnknownIntent     = "unknown_intent"    // never prepared, or abandoned
+	KindPreviewIsReadOnly = "preview_read_only" // a preview only begins
+	KindInternal          = "internal"          // retry
+)
+
+// ErrorResponse is the body of every status other than 200.
+type ErrorResponse struct {
+	Error string `json:"error"`
+	Kind  string `json:"kind"`
+}
+
+// BeginResponse answers a begin, whose request has no body.
+//
+//   - AlreadyCommitted set: the gateway refuses reads and writes; nothing else
+//     is set.
+//   - Recover set: the gateway carries that intent out, completes it with this
+//     response's epoch, and begins again. The second begin returns the resulting
+//     checkpoints, or AlreadyCommitted when the intent was of this same run.
+//   - Neither: the component runs from Checkpoints and State.
+type BeginResponse struct {
+	// Epoch identifies this attempt in the calls that follow. It is 0 for a
+	// preview.
+	Epoch int64 `json:"epoch"`
+	// Checkpoints holds the inputs read before, by input name (alias, else
+	// table name). A checkpoint counts only while the table still has its UUID.
+	Checkpoints map[string]Checkpoint `json:"checkpoints"`
+	// State is the component's own key-value state, a JSON object.
+	State json.RawMessage `json:"state"`
+	// FullRefresh asks to ignore Checkpoints and State. pipeline-api does not
+	// set it yet: it comes with `trigger --full-refresh`.
+	FullRefresh      bool            `json:"full_refresh"`
+	Preview          bool            `json:"preview"`
+	AlreadyCommitted *CommitRecord   `json:"already_committed,omitempty"`
+	Recover          *PreparedIntent `json:"recover,omitempty"`
+}
+
+// Checkpoint is the last snapshot of an input table a component consumed.
+type Checkpoint struct {
+	Table      string    `json:"table"` // <bucket>.<table>
+	TableUUID  uuid.UUID `json:"table_uuid"`
+	SnapshotID int64     `json:"snapshot_id,string"`
+}
+
+// PrepareRequest stores Intent as the commit of this attempt. Repeating it with
+// the same epoch and intent returns the same PreparedIntent.
+type PrepareRequest struct {
+	Epoch  int64  `json:"epoch"`
+	Intent Intent `json:"intent"`
+}
+
+// PreparedIntent is a stored intent.
+type PreparedIntent struct {
+	IntentID uuid.UUID `json:"intent_id"`
+	RunID    uuid.UUID `json:"run_id"` // the run that prepared it
+	Epoch    int64     `json:"epoch"`  // the epoch it was prepared under
+	// CommitKeys holds, by <bucket>.<table>, the key the table's snapshot
+	// summary carries once the intent is committed there.
+	CommitKeys map[string]string `json:"commit_keys"`
+	Intent     Intent            `json:"intent"`
+}
+
+// Intent says everything needed to make a component's commit, without the
+// pipeline document.
+type Intent struct {
+	// Inputs are the `new` inputs that were read to the end. An input that was
+	// not opened is left out and keeps its checkpoint.
+	Inputs []InputRange `json:"inputs,omitempty"`
+	// State replaces the component's state; empty keeps it.
+	State  json.RawMessage `json:"state,omitempty"`
+	Tables []TableIntent   `json:"tables,omitempty"`
+}
+
+// InputRange is what was read of one input.
+type InputRange struct {
+	Name      string    `json:"name"`
+	Table     string    `json:"table"` // <bucket>.<table>
+	TableUUID uuid.UUID `json:"table_uuid"`
+	// FromSnapshotID is exclusive; 0 means the whole table was read.
+	FromSnapshotID int64 `json:"from_snapshot_id,string,omitempty"`
+	ToSnapshotID   int64 `json:"to_snapshot_id,string"`
+}
+
+// TableIntent is the one commit of an output table.
+type TableIntent struct {
+	Namespace string    `json:"namespace"`
+	Table     string    `json:"table"`
+	TableUUID uuid.UUID `json:"table_uuid"`
+
+	Mode     string   `json:"mode"` // append, replace, replace_partitions or upsert
+	Key      []string `json:"key,omitempty"`
+	Strategy string   `json:"strategy,omitempty"` // of an upsert
+
+	// The layout the files were written against. The spec and the sort order
+	// are in Iceberg's JSON form. A replace changes the table to the parts the
+	// output declares.
+	SchemaID      int             `json:"schema_id"`
+	PartitionSpec json.RawMessage `json:"partition_spec,omitempty"`
+	SortOrder     json.RawMessage `json:"sort_order,omitempty"`
+	DeclaresSpec  bool            `json:"declares_spec,omitempty"`
+	DeclaresOrder bool            `json:"declares_order,omitempty"`
+
+	Files []File `json:"files,omitempty"`
+}
+
+// Name returns <bucket>.<table>.
+func (t *TableIntent) Name() string { return t.Namespace + "." + t.Table }
+
+// Contents of a File.
+const (
+	ContentData           = "data"
+	ContentEqualityDelete = "equality_delete"
+)
+
+// File is one Parquet file of a commit.
+type File struct {
+	Path        string           `json:"path"`
+	Content     string           `json:"content"`
+	SpecID      int              `json:"spec_id"`
+	SortOrderID int              `json:"sort_order_id,omitempty"`
+	Partition   []PartitionValue `json:"partition,omitempty"`
+	Rows        int64            `json:"rows"`
+	Bytes       int64            `json:"bytes"`
+	EqualityIDs []int            `json:"equality_ids,omitempty"` // key field ids of an equality delete
+}
+
+// PartitionValue is one field of a file's partition tuple.
+type PartitionValue struct {
+	FieldID int             `json:"field_id"`
+	Type    string          `json:"type"`  // Iceberg type of the partition field, e.g. decimal(9,2)
+	Value   json.RawMessage `json:"value"` // Iceberg's JSON single-value form, or null
+}
+
+// CompleteRequest reports that every table of the intent is committed.
+// Repeating it for a completed intent changes nothing.
+type CompleteRequest struct {
+	Epoch    int64         `json:"epoch"`
+	IntentID uuid.UUID     `json:"intent_id"`
+	Tables   []TableResult `json:"tables"` // one per table of the intent
+}
+
+// TableResult is the outcome of one table's commit.
+type TableResult struct {
+	Table string `json:"table"` // <bucket>.<table>
+	// SnapshotID is 0 when the commit made no snapshot: an empty replace of an
+	// empty table.
+	SnapshotID int64 `json:"snapshot_id,string,omitempty"`
+	Files      int64 `json:"files"`
+	Rows       int64 `json:"rows"`
+}
+
+// CommitRecord is the stored result of a completed intent.
+type CommitRecord struct {
+	IntentID uuid.UUID     `json:"intent_id"`
+	Inputs   []InputRange  `json:"inputs,omitempty"`
+	Tables   []TableResult `json:"tables"`
+}
+
+// BlockRequest reports that the intent cannot be carried out.
+type BlockRequest struct {
+	Epoch    int64     `json:"epoch"`
+	IntentID uuid.UUID `json:"intent_id"`
+	Reason   string    `json:"reason"`
+}
+
+// OKResponse answers complete and block.
+type OKResponse struct {
+	OK bool `json:"ok"`
+}
+
+// CommitKey derives the key a table's snapshot summary carries for an intent.
+func CommitKey(intentID uuid.UUID, table string) string {
+	sum := sha256.Sum256([]byte(intentID.String() + "/" + table))
+	return hex.EncodeToString(sum[:])
+}
+
+// NewPreparedIntent returns the stored form of in with its commit keys.
+func NewPreparedIntent(id, runID uuid.UUID, epoch int64, in Intent) *PreparedIntent {
+	p := &PreparedIntent{IntentID: id, RunID: runID, Epoch: epoch, CommitKeys: map[string]string{}, Intent: in}
+	for i := range in.Tables {
+		name := in.Tables[i].Name()
+		p.CommitKeys[name] = CommitKey(id, name)
+	}
+	return p
+}
+
+// Decode reads the single JSON value in r into v, rejecting unknown fields.
+func Decode(r io.Reader, v any) error {
+	dec := json.NewDecoder(r)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(v); err != nil {
+		return err
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		if err != nil {
+			return err
+		}
+		return errors.New("unexpected data after the JSON value")
+	}
+	return nil
+}
+
+// Validate reports the first thing that makes in unusable for a commit.
+func (in *Intent) Validate() error {
+	seen := map[string]bool{}
+	for i, r := range in.Inputs {
+		switch {
+		case r.Name == "" || r.Table == "" || r.TableUUID == uuid.Nil || r.ToSnapshotID == 0:
+			return fmt.Errorf("inputs[%d]: name, table, table_uuid and to_snapshot_id are required", i)
+		case seen[r.Name]:
+			return fmt.Errorf("inputs[%d]: input %q is listed twice", i, r.Name)
+		}
+		seen[r.Name] = true
+	}
+	if len(in.State) > 0 {
+		if len(in.State) > MaxStateBytes {
+			return fmt.Errorf("state: %d bytes, the limit is %d", len(in.State), MaxStateBytes)
+		}
+		if !isObject(in.State) {
+			return errors.New("state: must be a JSON object")
+		}
+	}
+	clear(seen)
+	for i := range in.Tables {
+		t := &in.Tables[i]
+		if err := t.validate(); err != nil {
+			return fmt.Errorf("tables[%d]: %w", i, err)
+		}
+		if seen[t.Name()] {
+			return fmt.Errorf("tables[%d]: table %q is listed twice", i, t.Name())
+		}
+		seen[t.Name()] = true
+	}
+	return nil
+}
+
+func (t *TableIntent) validate() error {
+	if t.Namespace == "" || t.Table == "" || t.TableUUID == uuid.Nil {
+		return errors.New("namespace, table and table_uuid are required")
+	}
+	if !slices.Contains([]string{"append", "replace", "replace_partitions", "upsert"}, t.Mode) {
+		return fmt.Errorf("unknown mode %q", t.Mode)
+	}
+	if len(t.PartitionSpec) > 0 && !isObject(t.PartitionSpec) || len(t.SortOrder) > 0 && !isObject(t.SortOrder) {
+		return errors.New("partition_spec and sort_order must be JSON objects")
+	}
+	for i, f := range t.Files {
+		switch {
+		case f.Path == "":
+			return fmt.Errorf("files[%d]: path is required", i)
+		case f.Content != ContentData && f.Content != ContentEqualityDelete:
+			return fmt.Errorf("files[%d]: unknown content %q", i, f.Content)
+		case (f.Content == ContentEqualityDelete) != (len(f.EqualityIDs) > 0):
+			return fmt.Errorf("files[%d]: equality_ids belong to equality deletes, which need them", i)
+		}
+	}
+	return nil
+}
+
+// ValidateResults checks that results has exactly one entry per table of in.
+func (in *Intent) ValidateResults(results []TableResult) error {
+	missing := map[string]bool{}
+	for i := range in.Tables {
+		missing[in.Tables[i].Name()] = true
+	}
+	for i, r := range results {
+		if !missing[r.Table] {
+			return fmt.Errorf("tables[%d]: %q is not a table of the intent, or is listed twice", i, r.Table)
+		}
+		delete(missing, r.Table)
+	}
+	for name := range missing {
+		return fmt.Errorf("tables: no result for %q", name)
+	}
+	return nil
+}
+
+func isObject(raw json.RawMessage) bool {
+	return json.Valid(raw) && bytes.HasPrefix(bytes.TrimSpace(raw), []byte("{"))
+}

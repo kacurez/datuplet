@@ -1,0 +1,576 @@
+package store
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/datuplet/datuplet/pkg/commitproto"
+)
+
+// Refusals of the commit protocol, matched with errors.Is. Their messages are
+// for the user.
+var (
+	ErrRunFinished      = errors.New("the run is finished or cancelled")
+	ErrUnknownComponent = errors.New("the component is not in the run's pipeline")
+	ErrComponentHeld    = errors.New("another run of the pipeline is not finished")
+	ErrStaleEpoch       = errors.New("a later attempt or a state reset replaced this one")
+	ErrAlreadyCommitted = errors.New("this run already committed this component")
+	ErrIntentUnresolved = errors.New("a commit is unresolved")
+	ErrIntentBlocked    = errors.New("an earlier commit cannot be carried out")
+	ErrIntentMismatch   = errors.New("a different commit is already prepared for this attempt")
+	ErrIntentNotFound   = errors.New("no such commit is prepared: it was never prepared, or was abandoned")
+	ErrInvalidResults   = errors.New("invalid commit results")
+)
+
+// UnresolvedIntent is a commit that was prepared and neither completed nor
+// abandoned.
+type UnresolvedIntent struct {
+	PipelineID    uuid.UUID
+	PipelineName  string
+	Component     string
+	Blocked       bool
+	BlockedReason string
+	CreatedAt     time.Time
+	commitproto.PreparedIntent
+}
+
+// The lock order of everything here, of UpdatePipeline and of DeletePipeline is
+// pipeline, run, component_state. The state row serializes the attempts of one
+// component; statements after its lock see what the previous holder committed.
+
+const activeRunPhases = `('Pending','Running')`
+
+// lockedRun is a run's component with the pipeline, the run and, after
+// lockState, the state row locked.
+type lockedRun struct {
+	runID, pipelineID uuid.UUID
+	component         string
+	finished          bool
+	inPipeline        bool
+
+	epoch  int64
+	holder *uuid.UUID
+}
+
+func lockRun(ctx context.Context, tx pgx.Tx, runID uuid.UUID, component string) (*lockedRun, error) {
+	l := &lockedRun{runID: runID, component: component}
+	var doc []byte
+	err := tx.QueryRow(ctx,
+		`SELECT id, doc FROM pipelines WHERE id = (SELECT pipeline_id FROM runs WHERE id = $1) FOR SHARE`, runID,
+	).Scan(&l.pipelineID, &doc)
+	if err == nil {
+		err = tx.QueryRow(ctx,
+			`SELECT phase NOT IN `+activeRunPhases+` FROM runs WHERE id = $1 FOR SHARE`, runID).Scan(&l.finished)
+	}
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrRunNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("lock run: %w", err)
+	}
+	names, err := docComponents(doc)
+	if err != nil {
+		return nil, err
+	}
+	l.inPipeline = names[component]
+	return l, nil
+}
+
+// lockState locks the component's state row; without one it leaves l at epoch
+// 0, which no attempt has.
+func (l *lockedRun) lockState(ctx context.Context, tx pgx.Tx) error {
+	err := tx.QueryRow(ctx,
+		`SELECT epoch, run_id FROM component_state WHERE pipeline_id = $1 AND component = $2 FOR UPDATE`,
+		l.pipelineID, l.component).Scan(&l.epoch, &l.holder)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return fmt.Errorf("lock component state: %w", err)
+	}
+	return nil
+}
+
+// checkEpoch reports whether epoch is the component's current attempt, begun
+// by this run.
+func (l *lockedRun) checkEpoch(epoch int64) error {
+	if epoch != l.epoch || l.holder == nil || *l.holder != l.runID {
+		return ErrStaleEpoch
+	}
+	return nil
+}
+
+// docComponents returns the component names of a stored PipelineDoc.
+func docComponents(doc []byte) (map[string]bool, error) {
+	var d struct {
+		Stages []struct {
+			Components []struct {
+				Name string `json:"name"`
+			} `json:"components"`
+		} `json:"stages"`
+	}
+	if err := json.Unmarshal(doc, &d); err != nil {
+		return nil, fmt.Errorf("decode pipeline doc: %w", err)
+	}
+	names := map[string]bool{}
+	for _, s := range d.Stages {
+		for _, c := range s.Components {
+			names[c.Name] = true
+		}
+	}
+	return names, nil
+}
+
+// BeginComponent starts an attempt of a run's component: it makes the run the
+// component's holder and increments the epoch, which fences every earlier
+// attempt. It changes nothing when the run already committed the component, or
+// when it returns an error: the run is finished, another unfinished run holds
+// the component, or the unresolved intent is blocked.
+func BeginComponent(ctx context.Context, pool *pgxpool.Pool, runID uuid.UUID, component string) (*commitproto.BeginResponse, error) {
+	var resp *commitproto.BeginResponse
+	err := pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+		l, err := lockRun(ctx, tx, runID, component)
+		if err != nil {
+			return err
+		}
+		if l.finished {
+			return ErrRunFinished
+		}
+		if !l.inPipeline {
+			return fmt.Errorf("%w: %q", ErrUnknownComponent, component)
+		}
+		if _, err := tx.Exec(ctx,
+			`INSERT INTO component_state(pipeline_id, component) VALUES ($1, $2) ON CONFLICT DO NOTHING`,
+			l.pipelineID, component); err != nil {
+			return fmt.Errorf("insert component state: %w", err)
+		}
+		if err := l.lockState(ctx, tx); err != nil {
+			return err
+		}
+
+		done, err := getCommit(ctx, tx, runID, component)
+		if err != nil {
+			return err
+		}
+		if done != nil {
+			resp = &commitproto.BeginResponse{AlreadyCommitted: done}
+			return nil
+		}
+		if err := l.checkHolder(ctx, tx); err != nil {
+			return err
+		}
+		intent, err := getIntent(ctx, tx, l.pipelineID, component)
+		if err != nil {
+			return err
+		}
+		if intent != nil && intent.Blocked {
+			return blockedError(intent)
+		}
+
+		resp = &commitproto.BeginResponse{}
+		if intent != nil {
+			resp.Recover = &intent.PreparedIntent
+		}
+		if err := tx.QueryRow(ctx,
+			`UPDATE component_state SET epoch = epoch + 1, run_id = $3, updated_at = now()
+			  WHERE pipeline_id = $1 AND component = $2
+			  RETURNING epoch, checkpoints, state`,
+			l.pipelineID, component, runID).Scan(&resp.Epoch, &resp.Checkpoints, &resp.State); err != nil {
+			return fmt.Errorf("begin component: %w", err)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return resp, nil
+}
+
+// checkHolder refuses when another run holds the component and is unfinished.
+func (l *lockedRun) checkHolder(ctx context.Context, tx pgx.Tx) error {
+	if l.holder == nil || *l.holder == l.runID {
+		return nil
+	}
+	return checkRunFinished(ctx, tx, *l.holder, l.component)
+}
+
+func checkRunFinished(ctx context.Context, tx pgx.Tx, holder uuid.UUID, component string) error {
+	var active bool
+	if err := tx.QueryRow(ctx,
+		`SELECT EXISTS (SELECT 1 FROM runs WHERE id = $1 AND phase IN `+activeRunPhases+`)`, holder).Scan(&active); err != nil {
+		return fmt.Errorf("check holding run: %w", err)
+	}
+	if active {
+		return fmt.Errorf("%w: run %s holds component %q; wait for it or cancel it", ErrComponentHeld, holder, component)
+	}
+	return nil
+}
+
+// PrepareCommit stores in as the commit of the attempt epoch. From then on it
+// will be carried out, by this gateway or a later one. Repeating the call with
+// the same epoch and intent returns what is stored, even after a cancel.
+func PrepareCommit(ctx context.Context, pool *pgxpool.Pool, runID uuid.UUID, component string, epoch int64, in commitproto.Intent) (*commitproto.PreparedIntent, error) {
+	payload, err := json.Marshal(in)
+	if err != nil {
+		return nil, fmt.Errorf("encode intent: %w", err)
+	}
+	tables := make([]string, len(in.Tables))
+	for i := range in.Tables {
+		tables[i] = in.Tables[i].Name()
+	}
+	var id uuid.UUID
+	err = pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+		l, err := lockRun(ctx, tx, runID, component)
+		if err != nil {
+			return err
+		}
+		if err := l.lockState(ctx, tx); err != nil {
+			return err
+		}
+		done, err := getCommit(ctx, tx, runID, component)
+		if err != nil {
+			return err
+		}
+		if done != nil {
+			return ErrAlreadyCommitted
+		}
+		if err := l.checkEpoch(epoch); err != nil {
+			return err
+		}
+
+		var (
+			storedEpoch   int64
+			blocked, same bool
+		)
+		err = tx.QueryRow(ctx,
+			`SELECT id, epoch, status = 'blocked', payload::text = $3
+			   FROM commit_intents WHERE pipeline_id = $1 AND component = $2`,
+			l.pipelineID, component, string(payload)).Scan(&id, &storedEpoch, &blocked, &same)
+		switch {
+		case errors.Is(err, pgx.ErrNoRows):
+		case err != nil:
+			return fmt.Errorf("select intent: %w", err)
+		case blocked:
+			return ErrIntentBlocked
+		case storedEpoch != epoch:
+			return fmt.Errorf("%w: carry out intent %s first", ErrIntentUnresolved, id)
+		case !same:
+			return ErrIntentMismatch
+		default:
+			return nil
+		}
+
+		if l.finished {
+			return ErrRunFinished
+		}
+		if !l.inPipeline {
+			return fmt.Errorf("%w: %q", ErrUnknownComponent, component)
+		}
+		if err := tx.QueryRow(ctx,
+			`INSERT INTO commit_intents(pipeline_id, component, run_id, epoch, tables, payload)
+			 VALUES ($1, $2, $3, $4, $5, $6) RETURNING id`,
+			l.pipelineID, component, runID, epoch, tables, payload).Scan(&id); err != nil {
+			return fmt.Errorf("insert intent: %w", err)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return commitproto.NewPreparedIntent(id, runID, epoch, in), nil
+}
+
+// CompleteCommit resolves an intent whose tables are all committed: it advances
+// the checkpoints, stores the state, records the commit under the run that
+// prepared it and drops the intent. runID and epoch are the caller's, which may
+// be recovering another run's intent. The caller's run may be finished: a cancel
+// does not undo a prepared commit. A repeated call is a no-op.
+func CompleteCommit(ctx context.Context, pool *pgxpool.Pool, runID uuid.UUID, component string, epoch int64, intentID uuid.UUID, results []commitproto.TableResult) error {
+	return pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+		l, err := lockRun(ctx, tx, runID, component)
+		if err != nil {
+			return err
+		}
+		if err := l.lockState(ctx, tx); err != nil {
+			return err
+		}
+		intent, err := getIntent(ctx, tx, l.pipelineID, component)
+		if err != nil {
+			return err
+		}
+		if intent == nil || intent.IntentID != intentID {
+			var completed bool
+			if err := tx.QueryRow(ctx,
+				`SELECT EXISTS (SELECT 1 FROM component_commits c JOIN runs r ON r.id = c.run_id
+				  WHERE c.intent_id = $1 AND c.component = $2 AND r.pipeline_id = $3)`,
+				intentID, component, l.pipelineID).Scan(&completed); err != nil {
+				return fmt.Errorf("select component commit: %w", err)
+			}
+			if !completed {
+				return ErrIntentNotFound
+			}
+			return nil
+		}
+		if err := l.checkEpoch(epoch); err != nil {
+			return err
+		}
+		if intent.Blocked {
+			return blockedError(intent)
+		}
+		if err := intent.Intent.ValidateResults(results); err != nil {
+			return fmt.Errorf("%w: %w", ErrInvalidResults, err)
+		}
+
+		advance := map[string]commitproto.Checkpoint{}
+		for _, in := range intent.Intent.Inputs {
+			advance[in.Name] = commitproto.Checkpoint{Table: in.Table, TableUUID: in.TableUUID, SnapshotID: in.ToSnapshotID}
+		}
+		var state *string
+		if len(intent.Intent.State) > 0 {
+			s := string(intent.Intent.State)
+			state = &s
+		}
+		record, err := json.Marshal(commitproto.CommitRecord{IntentID: intentID, Inputs: intent.Intent.Inputs, Tables: results})
+		if err != nil {
+			return fmt.Errorf("encode commit record: %w", err)
+		}
+		if _, err := tx.Exec(ctx,
+			`UPDATE component_state
+			    SET checkpoints = checkpoints || $3::jsonb, state = COALESCE($4::json, state),
+			        version = version + 1, updated_at = now()
+			  WHERE pipeline_id = $1 AND component = $2`,
+			l.pipelineID, component, advance, state); err != nil {
+			return fmt.Errorf("advance component state: %w", err)
+		}
+		if _, err := tx.Exec(ctx,
+			`INSERT INTO component_commits(run_id, component, intent_id, result) VALUES ($1, $2, $3, $4)`,
+			intent.RunID, component, intentID, record); err != nil {
+			return fmt.Errorf("insert component commit: %w", err)
+		}
+		return deleteIntent(ctx, tx, intentID)
+	})
+}
+
+// BlockIntent marks an intent that cannot be carried out. Only an operator
+// resolves it, with AbandonIntent. A repeated call keeps the first reason.
+func BlockIntent(ctx context.Context, pool *pgxpool.Pool, runID uuid.UUID, component string, epoch int64, intentID uuid.UUID, reason string) error {
+	return pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+		l, err := lockRun(ctx, tx, runID, component)
+		if err != nil {
+			return err
+		}
+		if err := l.lockState(ctx, tx); err != nil {
+			return err
+		}
+		if err := l.checkEpoch(epoch); err != nil {
+			return err
+		}
+		if l.finished {
+			return ErrRunFinished
+		}
+		tag, err := tx.Exec(ctx,
+			`UPDATE commit_intents
+			    SET blocked_reason = CASE status WHEN 'blocked' THEN blocked_reason ELSE $4 END,
+			        status = 'blocked', updated_at = now()
+			  WHERE id = $1 AND pipeline_id = $2 AND component = $3`,
+			intentID, l.pipelineID, component, reason)
+		if err != nil {
+			return fmt.Errorf("block intent: %w", err)
+		}
+		if tag.RowsAffected() == 0 {
+			return ErrIntentNotFound
+		}
+		return nil
+	})
+}
+
+// AbandonIntent drops an unresolved intent, prepared or blocked, without
+// advancing anything, and returns it. Tables of it that were committed stay
+// committed. It refuses while the run that holds the component is unfinished,
+// since its gateway may be committing. The new epoch fences that gateway.
+func AbandonIntent(ctx context.Context, pool *pgxpool.Pool, pipelineID, intentID uuid.UUID) (*UnresolvedIntent, error) {
+	var intent *UnresolvedIntent
+	err := pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+		var (
+			component string
+			holder    *uuid.UUID
+		)
+		err := tx.QueryRow(ctx,
+			`SELECT s.component, s.run_id
+			   FROM component_state s JOIN commit_intents i USING (pipeline_id, component)
+			  WHERE i.id = $1 AND i.pipeline_id = $2
+			    FOR UPDATE OF s`, intentID, pipelineID).Scan(&component, &holder)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrIntentNotFound
+		}
+		if err != nil {
+			return fmt.Errorf("lock component state: %w", err)
+		}
+		if intent, err = getIntent(ctx, tx, pipelineID, component); err != nil {
+			return err
+		}
+		if intent == nil || intent.IntentID != intentID {
+			return ErrIntentNotFound
+		}
+		if holder != nil {
+			if err := checkRunFinished(ctx, tx, *holder, component); err != nil {
+				return err
+			}
+		}
+		if _, err := tx.Exec(ctx,
+			`UPDATE component_state SET epoch = epoch + 1, updated_at = now()
+			  WHERE pipeline_id = $1 AND component = $2`, pipelineID, component); err != nil {
+			return fmt.Errorf("fence component: %w", err)
+		}
+		return deleteIntent(ctx, tx, intentID)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return intent, nil
+}
+
+// ResetComponentState clears the checkpoints and the state of a pipeline's
+// component, or of all of them when component is empty, and returns how many it
+// reset. It refuses while one of them has an unresolved intent. An attempt that
+// is running keeps reading, but the new epoch refuses its prepare.
+func ResetComponentState(ctx context.Context, pool *pgxpool.Pool, pipelineID uuid.UUID, component string) (int64, error) {
+	var n int64
+	err := pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx,
+			`SELECT 1 FROM component_state WHERE pipeline_id = $1 AND ($2 = '' OR component = $2)
+			  ORDER BY component FOR UPDATE`, pipelineID, component); err != nil {
+			return fmt.Errorf("lock component state: %w", err)
+		}
+		unresolved, err := unresolvedComponents(ctx, tx, pipelineID)
+		if err != nil {
+			return err
+		}
+		for _, c := range unresolved {
+			if component == "" || c == component {
+				return unresolvedError(c)
+			}
+		}
+		tag, err := tx.Exec(ctx,
+			`UPDATE component_state
+			    SET checkpoints = '{}', state = '{}', version = version + 1, epoch = epoch + 1, updated_at = now()
+			  WHERE pipeline_id = $1 AND ($2 = '' OR component = $2)`, pipelineID, component)
+		if err != nil {
+			return fmt.Errorf("reset component state: %w", err)
+		}
+		n = tag.RowsAffected()
+		return nil
+	})
+	return n, err
+}
+
+// ListUnresolvedIntents returns the unresolved intents of a pipeline, blocked
+// ones included, by component name.
+func ListUnresolvedIntents(ctx context.Context, pool *pgxpool.Pool, pipelineID uuid.UUID) ([]*UnresolvedIntent, error) {
+	return queryIntents(ctx, pool, `WHERE i.pipeline_id = $1 ORDER BY i.component`, pipelineID)
+}
+
+// UnresolvedIntentsForTable returns the unresolved intents, blocked ones
+// included, that write a table of the project.
+func UnresolvedIntentsForTable(ctx context.Context, pool *pgxpool.Pool, projectID uuid.UUID, namespace, table string) ([]*UnresolvedIntent, error) {
+	return queryIntents(ctx, pool, `WHERE pl.project_id = $1 AND $2 = ANY(i.tables) ORDER BY i.created_at, i.id`,
+		projectID, namespace+"."+table)
+}
+
+type querier interface {
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+}
+
+func queryIntents(ctx context.Context, q querier, where string, args ...any) ([]*UnresolvedIntent, error) {
+	rows, err := q.Query(ctx,
+		`SELECT i.id, i.pipeline_id, pl.name, i.component, i.run_id, i.epoch, i.status = 'blocked',
+		        i.blocked_reason, i.created_at, i.payload
+		   FROM commit_intents i JOIN pipelines pl ON pl.id = i.pipeline_id `+where, args...)
+	if err != nil {
+		return nil, fmt.Errorf("query intents: %w", err)
+	}
+	defer rows.Close()
+	var out []*UnresolvedIntent
+	for rows.Next() {
+		var (
+			u         UnresolvedIntent
+			id, runID uuid.UUID
+			epoch     int64
+			payload   []byte
+			in        commitproto.Intent
+		)
+		if err := rows.Scan(&id, &u.PipelineID, &u.PipelineName, &u.Component, &runID, &epoch, &u.Blocked,
+			&u.BlockedReason, &u.CreatedAt, &payload); err != nil {
+			return nil, fmt.Errorf("scan intent: %w", err)
+		}
+		if err := json.Unmarshal(payload, &in); err != nil {
+			return nil, fmt.Errorf("decode intent %s: %w", id, err)
+		}
+		u.PreparedIntent = *commitproto.NewPreparedIntent(id, runID, epoch, in)
+		out = append(out, &u)
+	}
+	return out, rows.Err()
+}
+
+// getIntent returns the component's unresolved intent, or nil.
+func getIntent(ctx context.Context, tx pgx.Tx, pipelineID uuid.UUID, component string) (*UnresolvedIntent, error) {
+	found, err := queryIntents(ctx, tx, `WHERE i.pipeline_id = $1 AND i.component = $2`, pipelineID, component)
+	if err != nil || len(found) == 0 {
+		return nil, err
+	}
+	return found[0], nil
+}
+
+func deleteIntent(ctx context.Context, tx pgx.Tx, id uuid.UUID) error {
+	if _, err := tx.Exec(ctx, `DELETE FROM commit_intents WHERE id = $1`, id); err != nil {
+		return fmt.Errorf("delete intent: %w", err)
+	}
+	return nil
+}
+
+// getCommit returns what the run's component committed, or nil.
+func getCommit(ctx context.Context, tx pgx.Tx, runID uuid.UUID, component string) (*commitproto.CommitRecord, error) {
+	var raw []byte
+	err := tx.QueryRow(ctx,
+		`SELECT result FROM component_commits WHERE run_id = $1 AND component = $2`, runID, component).Scan(&raw)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("select component commit: %w", err)
+	}
+	rec := &commitproto.CommitRecord{}
+	if err := json.Unmarshal(raw, rec); err != nil {
+		return nil, fmt.Errorf("decode component commit: %w", err)
+	}
+	return rec, nil
+}
+
+// unresolvedComponents returns the components of a pipeline that have an
+// unresolved intent.
+func unresolvedComponents(ctx context.Context, tx pgx.Tx, pipelineID uuid.UUID) ([]string, error) {
+	rows, err := tx.Query(ctx,
+		`SELECT component FROM commit_intents WHERE pipeline_id = $1 ORDER BY component`, pipelineID)
+	if err != nil {
+		return nil, fmt.Errorf("query unresolved components: %w", err)
+	}
+	names, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return nil, fmt.Errorf("query unresolved components: %w", err)
+	}
+	return names, nil
+}
+
+func unresolvedError(component string) error {
+	return fmt.Errorf("%w: component %q prepared a commit that is not carried out yet; run the pipeline once, or abandon it with `datuplet pipeline state <name> --abandon`",
+		ErrIntentUnresolved, component)
+}
+
+func blockedError(i *UnresolvedIntent) error {
+	return fmt.Errorf("%w: component %q, run %s: %s; resolve it with `datuplet pipeline state %s --abandon`",
+		ErrIntentBlocked, i.Component, i.RunID, i.BlockedReason, i.PipelineName)
+}
