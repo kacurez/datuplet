@@ -1,16 +1,16 @@
 # Plan: incremental processing, one I/O model, partitioning and clustering
 
 Design: [2026-12-27-incremental-io-design.md](../specs/2026-12-27-incremental-io-design.md).
-Status: not started. Execution begins only on the maintainer's explicit go,
-and after the decisions in section 11 of the design.
+Status: phase 0 (spike) started 2026-12-31 on the maintainer's go. Decisions
+in section 11 of the design are made. Later phases start on a further go.
 
 ## Rules
 
 - One subagent per task, with the model in the table. Codex reviews each
   task; Important findings go to the maintainer before any fix; fixes get a
   narrow Codex re-review of the fix commits.
-- One pull request per phase (design decision 5). Each leaves `main` working.
-  If the maintainer prefers one pull request, the phases become its commits.
+- One pull request for the whole plan (decided); the phases are its commit
+  groups, and each phase ends with the tree building and tests green.
 - No migration or compatibility code. Old spellings are rejected.
 - **No new inert settings.** A mode or field is accepted by the validator
   only from the phase that implements it. Until then it is rejected with
@@ -27,7 +27,7 @@ and after the decisions in section 11 of the design.
 
 | # | Task | Model |
 |---|---|---|
-| 0.1 | Against a real Lakekeeper v0.15.3 with the pinned iceberg-go: run design section 9 items 1 to 5 and 7; investigate item 6 (upsert mechanism, cost, memory). No product code. Append results to the design (section 9 table, and a final section 5.4). | opus |
+| 0.1 | Against a real Lakekeeper v0.15.3 with the pinned iceberg-go: run design section 9 items 1 to 5 and 7; investigate item 6: upsert by equality deletes and by copy-on-write, both, since the strategy is configurable (cost, memory, effect on every reader and on compaction). No product code. Append results to the design (section 9 table, and a final section 5.4). | opus |
 
 Exit: every row of section 9 is "run" with a result, or the design is
 changed. Phase F does not start before section 5.4 is final.
@@ -106,7 +106,7 @@ checkpoint matching the data.
 | F2 | Validator (key required, partition columns in key), gateway key collection, UI, docs. | sonnet |
 | F3 | Integration tests on real Lakekeeper, including a concurrent append and compaction during an upsert; e2e; memory measurement at the key cap. | opus |
 
-## Final gate, per pull request
+## Final gate
 
 `make lint`; integration-tagged tests; green PR CI including the kind e2e
 job; pull request description with risk tier and what was not run. Phases B,

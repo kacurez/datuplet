@@ -105,8 +105,8 @@ Rules:
   A bucket entry on the output side is today's "dynamic" output; on the input
   side it allows reading any table in the bucket. `partitionBy`, `clusterBy`,
   `columns`, `alias` and `read` belong to table entries only.
-- `write.mode` defaults to `append`, everywhere. `read.mode` defaults to
-  `all`.
+- `write.mode` defaults to `replace`, everywhere (decided, section 11).
+  `read.mode` defaults to `all`.
 - One table-name pattern, `^[a-z_][a-z0-9_]*$`, in the validator, the CRD and
   the built-in component schemas. Bucket names keep their pattern.
 - Removed outright: `inputs.tables/buckets`, `outputs.defaultBucket`,
@@ -547,6 +547,24 @@ After B, stateless incremental pipelines work. After D, checkpointed ones.
    crash delays its data, it does not undo it. The alternative, dropping an
    intent when no table was committed yet, cannot be made safe against a
    commit that lands late. Recommended: as written.
+
+**Decided 2026-12-31** (maintainer):
+
+1. Remove `outputs.processors`. Accepted.
+2. **The default write mode is `replace`** (full load), everywhere. This
+   overrides "defaults to `append`" in section 3: a rerun is then idempotent
+   by default, and appending is an explicit choice.
+3. **Upsert is configurable**: `write.strategy: equality_delete |
+   copy_on_write`. Equality deletes are preferred as the default, because
+   upsert matters most on very large tables where rewriting files is
+   expensive. The spike compares both and may argue for the other default.
+   This overrides the single-mechanism text in section 5.4, which is
+   rewritten after the spike.
+4. pipeline-api at commit time. Accepted.
+5. **One pull request** for the whole plan, with the phases as its commits;
+   there is no production install and iteration speed matters more.
+6. `onRewrite` defaults to `fail`. Accepted.
+7. Prepare is final. Accepted.
 
 ## 12. Out of scope
 
