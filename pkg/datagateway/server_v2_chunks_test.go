@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -107,7 +108,7 @@ func zeroRowChunks(t *testing.T) []zeroRowChunk {
 		{"parquet with an empty row group", pb.DataFormat_FORMAT_PARQUET, oneGroup, cols},
 		{"ipc without batches", pb.DataFormat_FORMAT_ARROW_IPC, noBatch.Bytes(), cols},
 		{"ipc with an empty batch", pb.DataFormat_FORMAT_ARROW_IPC, ipcPayload(t, empty), cols},
-		{"csv header", pb.DataFormat_FORMAT_CSV, []byte("id,name\n"), cols},
+		{"csv header", pb.DataFormat_FORMAT_CSV, []byte("id,name\n"), nil},
 		{"jsonl", pb.DataFormat_FORMAT_JSONL, nil, nil},
 		{"jsonl blank line", pb.DataFormat_FORMAT_JSONL, []byte("\n"), nil},
 		{"json", pb.DataFormat_FORMAT_JSON, []byte("[]"), nil},
@@ -123,7 +124,7 @@ func openFormat(t *testing.T, s *ServerV2, table string, f pb.DataFormat, sch *p
 	return open.WriterId
 }
 
-// A chunk without rows is valid. It creates a missing table when it names the
+// A chunk without rows is valid. It creates a missing table when it has typed
 // columns, and writes nothing: replace empties the table, append does nothing.
 func TestZeroRowChunk(t *testing.T) {
 	ctx := context.Background()
@@ -391,52 +392,75 @@ func within[T any](t *testing.T, what string, c <-chan T) (v T) {
 // A client that stalls in the body of a chunk blocks no other chunk, and a
 // failed Commit, the cancel of the run and Close end its request.
 func TestStalledUpload(t *testing.T) {
-	for _, first := range []bool{true, false} {
-		for _, end := range []string{"commit", "close"} {
-			t.Run(fmt.Sprintf("first=%v/%s", first, end), func(t *testing.T) {
-				s, _, commits := barrierServer(t)
-				id := openFormat(t, s, "append", pb.DataFormat_FORMAT_JSONL, nil)
-				url := chunkServer(t, s, id)
-				row := []byte("{\"id\":1}\n")
-				if !first {
-					if w := httpWrite(s, id, row); w.Code != http.StatusOK {
-						t.Fatal(w.Body)
-					}
+	type stallCase struct {
+		first, big bool // big: the client stalls past what is read before waiting for the schema
+		end        string
+	}
+	var cases []stallCase
+	for _, end := range []string{"commit", "close", "cancel"} {
+		cases = append(cases, stallCase{true, false, end}, stallCase{true, true, end}, stallCase{false, false, end})
+	}
+	for _, tc := range cases {
+		first, end := tc.first, tc.end
+		t.Run(fmt.Sprintf("first=%v/big=%v/%s", first, tc.big, end), func(t *testing.T) {
+			annotations := filepath.Join(t.TempDir(), "annotations")
+			s, _ := newWriteTestServer(t, &Config{Outputs: barrierOutputs(), PodAnnotationsPath: annotations, CancelPollInterval: 5 * time.Millisecond})
+			commits := recordCommits(s)
+			id := openFormat(t, s, "append", pb.DataFormat_FORMAT_JSONL, nil)
+			url := chunkServer(t, s, id)
+			row := []byte("{\"id\":1}\n")
+			if !first {
+				if w := httpWrite(s, id, row); w.Code != http.StatusOK {
+					t.Fatal(w.Body)
 				}
-				stalled := stall(t, url, []byte(`{"id":`))
-				waitPending(t, s, id, 1)
+			}
+			start := []byte(`{"id":`)
+			if tc.big {
+				start = append(slices.Clone(bigJSONL), start...)
+			}
+			stalled := stall(t, url, start)
+			waitPending(t, s, id, 1)
 
-				other := make(chan int, 1)
-				go func() { other <- httpWrite(s, id, row).Code }()
-				if code := within(t, "a chunk beside the stalled one", other); code != http.StatusOK {
-					t.Errorf("chunk beside the stalled one = %d", code)
-				}
+			other := make(chan int, 1)
+			go func() { other <- httpWrite(s, id, row).Code }()
+			if code := within(t, "a chunk beside the stalled one", other); code != http.StatusOK {
+				t.Errorf("chunk beside the stalled one = %d", code)
+			}
 
-				ended := make(chan error, 1)
-				want := "Commit of this session failed"
-				go func() {
-					if end == "close" {
-						ended <- s.Close()
-						return
+			ended := make(chan error, 1)
+			want := "Commit of this session failed"
+			go func() {
+				switch end {
+				case "close":
+					ended <- s.Close()
+				case "cancel": // as the kubelet projects it; s's own watcher sees it
+					err := os.WriteFile(annotations, []byte(CancelAnnotationKey+"=\"true\"\n"), 0o644)
+					if err == nil {
+						<-s.cancelCtx.Done()
 					}
+					ended <- err
+				default:
 					_, err := commit(s)
 					ended <- err
-				}()
-				err := within(t, end, ended)
-				if end == "close" {
-					want = "shutting down"
-				} else if status.Code(err) != codes.FailedPrecondition {
-					t.Errorf("Commit = %v, want FailedPrecondition", err)
 				}
-				if body := within(t, "the stalled request", stalled); !strings.Contains(body, want) {
-					t.Errorf("stalled request: %q, want %q", body, want)
-				}
-				waitPending(t, s, id, 0)
-				if got := commits(); len(got) != 0 {
-					t.Errorf("commits = %q", got)
-				}
-			})
-		}
+			}()
+			err := within(t, end, ended)
+			switch {
+			case end == "close":
+				want = "shutting down"
+			case end == "cancel":
+				want = errRunCancelled.Error()
+			case status.Code(err) != codes.FailedPrecondition:
+				t.Errorf("Commit = %v, want FailedPrecondition", err)
+			}
+			if body := within(t, "the stalled request", stalled); !strings.Contains(body, want) {
+				t.Errorf("stalled request: %q, want %q", body, want)
+			}
+			waitPending(t, s, id, 0)
+			if got := commits(); len(got) != 0 {
+				t.Errorf("commits = %q", got)
+			}
+		})
 	}
 }
 

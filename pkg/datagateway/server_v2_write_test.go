@@ -573,8 +573,8 @@ func TestFirstChunkTypeRejectedBeforeWriterOpen(t *testing.T) {
 
 			id := openIPCWriter(t, s, "t")
 			resp := httpWrite(s, id, ipcPayload(t, rec))
-			if resp.Code != http.StatusInternalServerError {
-				t.Fatalf("status = %d, want 500", resp.Code)
+			if resp.Code != http.StatusBadRequest {
+				t.Fatalf("status = %d, want 400", resp.Code)
 			}
 			if e := decodeHTTPError(t, resp); errorClass(e.Error) != "buffer error" || !strings.Contains(e.Error, "unsupported Arrow type") {
 				t.Errorf("error = %q, want the buffer error class naming the unsupported type", e.Error)

@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"sort"
-	"strings"
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
@@ -58,6 +57,19 @@ func (a *JSONAdapter) Parse(data []byte, s *schema.Schema) (arrow.Record, *schem
 	if err := decodeJSON(data, &objects); err != nil {
 		return nil, nil, fmt.Errorf("failed to parse JSON array: %w", err)
 	}
+	if objects == nil {
+		return nil, nil, errors.New("JSON is null, want an array of objects")
+	}
+	keys := 0
+	for i, obj := range objects {
+		if obj == nil {
+			return nil, nil, fmt.Errorf("row %d is null, want an object", i)
+		}
+		keys += len(obj)
+	}
+	if err := checkKeys(data, 2, keys); err != nil {
+		return nil, nil, err
+	}
 
 	return a.parseObjects(objects, s)
 }
@@ -78,6 +90,72 @@ func decodeJSON(data []byte, v any) error {
 		return errors.New("invalid character after top-level value")
 	}
 	return nil
+}
+
+// decodeLine decodes one line of JSON Lines.
+func decodeLine(line []byte) (obj map[string]any, err error) {
+	if err := decodeJSON(line, &obj); err != nil {
+		return nil, fmt.Errorf("failed to parse JSON: %w", err)
+	}
+	if obj == nil {
+		return nil, errors.New("the line is null, want an object")
+	}
+	return obj, checkKeys(line, 1, len(obj))
+}
+
+// checkKeys fails when the objects at depth in data, which is valid JSON, have
+// more than the keys that were decoded: a map keeps only the last value of a
+// repeated key. Counting costs much less than decoding key by key.
+func checkKeys(data []byte, depth, decoded int) error {
+	n, at := 0, 0
+	for i := 0; i < len(data); i++ {
+		switch data[i] {
+		case '"':
+			for i++; data[i] != '"'; i++ {
+				if data[i] == '\\' {
+					i++
+				}
+			}
+		case '{', '[':
+			at++
+		case '}', ']':
+			at--
+		case ':':
+			if at == depth {
+				n++
+			}
+		}
+	}
+	if n == decoded {
+		return nil
+	}
+	return fmt.Errorf("%w: %q", schema.ErrDuplicateColumn, repeatedKey(data))
+}
+
+// repeatedKey returns the first key an object of data, an object or an array of
+// objects, has twice.
+func repeatedKey(data []byte) string {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	seen := map[string]bool{}
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			return ""
+		}
+		key, ok := tok.(string)
+		if !ok { // the start or end of an object
+			clear(seen)
+			continue
+		}
+		if seen[key] {
+			return key
+		}
+		seen[key] = true
+		var value json.RawMessage
+		if err := dec.Decode(&value); err != nil {
+			return ""
+		}
+	}
 }
 
 // parseObjects converts a slice of JSON objects to an Arrow RecordBatch.
@@ -273,18 +351,18 @@ func (a *JSONLAdapter) Parse(data []byte, s *schema.Schema) (arrow.Record, *sche
 	// lifetime takes this path.
 	var objects []map[string]any
 
-	scanner := bufio.NewScanner(bytes.NewReader(data))
+	scanner := newLineScanner(bytes.NewReader(data))
 	lineNum := 0
 	for scanner.Scan() {
 		lineNum++
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
+		line := scanner.Bytes()
+		if len(bytes.TrimSpace(line)) == 0 {
 			continue
 		}
 
-		var obj map[string]any
-		if err := decodeJSON([]byte(line), &obj); err != nil {
-			return nil, nil, fmt.Errorf("failed to parse JSON at line %d: %w", lineNum, err)
+		obj, err := decodeLine(line)
+		if err != nil {
+			return nil, nil, fmt.Errorf("line %d: %w", lineNum, err)
 		}
 		objects = append(objects, obj)
 	}
@@ -334,6 +412,16 @@ func (a *JSONLAdapter) ParseReader(r io.Reader, s *schema.Schema) (arrow.Record,
 	return a.Parse(data, nil)
 }
 
+func newLineScanner(r io.Reader) *bufio.Scanner {
+	scanner := bufio.NewScanner(r)
+	// Default bufio.Scanner line buffer is 64 KiB. Very wide JSONL rows
+	// (long strings, many columns) can exceed that; bump the cap to
+	// 16 MiB so we don't reject legitimate inputs. The initial buffer
+	// stays small — bufio grows on demand within the cap.
+	scanner.Buffer(make([]byte, 64*1024), 16*1024*1024)
+	return scanner
+}
+
 // parseWithKnownSchema is the streaming-direct JSONL decoder used when
 // the gateway already has the writer's schema cached. It avoids
 // building a []map[string]any of all rows: each line allocates a
@@ -345,13 +433,7 @@ func (a *JSONLAdapter) parseWithKnownSchema(r io.Reader, s *schema.Schema) (arro
 	builder := array.NewRecordBuilder(a.allocator, s.ArrowSchema())
 	defer builder.Release()
 
-	scanner := bufio.NewScanner(r)
-	// Default bufio.Scanner line buffer is 64 KiB. Very wide JSONL rows
-	// (long strings, many columns) can exceed that; bump the cap to
-	// 16 MiB so we don't reject legitimate inputs. The initial buffer
-	// stays small — bufio grows on demand within the cap.
-	scanner.Buffer(make([]byte, 64*1024), 16*1024*1024)
-
+	scanner := newLineScanner(r)
 	lineNum := 0
 	for scanner.Scan() {
 		lineNum++
@@ -362,9 +444,9 @@ func (a *JSONLAdapter) parseWithKnownSchema(r io.Reader, s *schema.Schema) (arro
 		// One transient map per line. Without buffering across rows the
 		// allocator can reuse the same memory arena for each — Go's
 		// runtime hits this pattern hard but cheaply.
-		var obj map[string]any
-		if err := decodeJSON(line, &obj); err != nil {
-			return nil, nil, fmt.Errorf("failed to parse JSON at line %d: %w", lineNum, err)
+		obj, err := decodeLine(line)
+		if err != nil {
+			return nil, nil, fmt.Errorf("line %d: %w", lineNum, err)
 		}
 		for colIdx := 0; colIdx < s.NumColumns(); colIdx++ {
 			col := s.Column(colIdx)

@@ -103,6 +103,8 @@ type FormatAdapter interface {
 	// JSON without rows tells no schema: with s nil, a nil schema is returned.
 	// With a schema, columns are matched to it by name; ErrColumns is returned
 	// when they are not the same (JSON: absent ones are null, others ignored).
+	// A column name twice is schema.ErrDuplicateColumn or ErrColumns. Every
+	// error is the fault of the data.
 	// The caller is responsible for calling Release() on the returned record.
 	Parse(data []byte, s *schema.Schema) (arrow.Record, *schema.Schema, error)
 

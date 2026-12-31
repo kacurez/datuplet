@@ -2,6 +2,7 @@
 package schema
 
 import (
+	"errors"
 	"fmt"
 	"strconv"
 
@@ -88,6 +89,22 @@ func ParseDataType(s string) DataType {
 	}
 }
 
+// ErrDuplicateColumn marks columns of which two have the same name. Names that
+// differ in case are different columns, as they are in the catalog.
+var ErrDuplicateColumn = errors.New("duplicate column name")
+
+func checkUnique[T any](columns []T, name func(T) string) error {
+	seen := make(map[string]bool, len(columns))
+	for _, c := range columns {
+		n := name(c)
+		if seen[n] {
+			return fmt.Errorf("%w: %q", ErrDuplicateColumn, n)
+		}
+		seen[n] = true
+	}
+	return nil
+}
+
 // ColumnDef defines a single column in a schema.
 type ColumnDef struct {
 	Name     string
@@ -106,6 +123,9 @@ type Schema struct {
 func NewSchema(columns []ColumnDef) (*Schema, error) {
 	if len(columns) == 0 {
 		return nil, fmt.Errorf("schema must have at least one column")
+	}
+	if err := checkUnique(columns, func(c ColumnDef) string { return c.Name }); err != nil {
+		return nil, err
 	}
 
 	fields := make([]arrow.Field, len(columns))
@@ -140,6 +160,9 @@ func NewSchema(columns []ColumnDef) (*Schema, error) {
 func NewSchemaFromArrow(arrowSchema *arrow.Schema) (*Schema, error) {
 	if arrowSchema == nil {
 		return nil, fmt.Errorf("arrow schema cannot be nil")
+	}
+	if err := checkUnique(arrowSchema.Fields(), func(f arrow.Field) string { return f.Name }); err != nil {
+		return nil, err
 	}
 
 	columns := make([]ColumnDef, arrowSchema.NumFields())

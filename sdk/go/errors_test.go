@@ -1,8 +1,12 @@
 package sdk
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"google.golang.org/grpc/codes"
@@ -22,5 +26,35 @@ func TestIsUserError(t *testing.T) {
 	}
 	if IsUserError(nil) || IsUserError(errors.New("x")) {
 		t.Error("an error without a gRPC status is a user error")
+	}
+}
+
+// A chunk the gateway refuses with HTTP 400 is a user error, as it is with the
+// matching gRPC status; an upload that was cut off is not.
+func TestHTTPWriteUserError(t *testing.T) {
+	for _, tc := range []struct {
+		status int
+		body   string
+		want   bool
+	}{
+		{http.StatusBadRequest, `{"error":"column \"id\": want int64","code":"INVALID_ARGUMENT"}`, true},
+		{http.StatusBadRequest, `{"error":"layout","code":"FAILED_PRECONDITION"}`, true},
+		{http.StatusBadRequest, "bad", true},
+		{http.StatusBadRequest, `{"error":"failed to read body","code":"READ_ERROR"}`, false},
+		{http.StatusInternalServerError, `{"error":"x","code":"PROCESS_ERROR"}`, false},
+		{http.StatusNotFound, `{"error":"x","code":"WRITER_NOT_FOUND"}`, false},
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(tc.status)
+			fmt.Fprint(w, tc.body)
+		}))
+		_, err := newTestWriter(srv, 0).WriteChunk(context.Background(), []byte("x"))
+		srv.Close()
+		if got := IsUserError(fmt.Errorf("table t: %w", err)); err == nil || got != tc.want {
+			t.Errorf("IsUserError(%v) = %v, want %v", err, got, tc.want)
+		}
+		if !strings.Contains(fmt.Sprint(err), tc.body) {
+			t.Errorf("error %v does not have the answer %s", err, tc.body)
+		}
 	}
 }

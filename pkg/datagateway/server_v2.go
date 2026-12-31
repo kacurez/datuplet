@@ -223,6 +223,10 @@ type writerState struct {
 	// channel, so that waiting for it ends with the request; never held while
 	// a body is read. Taken before initMu.
 	inferring chan struct{}
+	// reading holds an element while the one chunk that may be buffered before
+	// the schema is known is read and processed. Taken before inferring; the
+	// chunks waiting for it go on when opened is closed, with tw set.
+	reading, opened chan struct{}
 
 	// tw is the plane writer, opened on the first chunk. Set under initMu
 	// and s.mu.

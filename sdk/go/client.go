@@ -516,7 +516,7 @@ func (w *Writer) writeChunkHTTP(ctx context.Context, data []byte) (*WriteResult,
 
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("HTTP write failed: %s - %s", resp.Status, string(body))
+		return nil, fmt.Errorf("HTTP write failed: %w", &refusedChunk{status: resp.StatusCode, text: resp.Status, body: body})
 	}
 
 	// Parse JSON response

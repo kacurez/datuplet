@@ -1,6 +1,7 @@
 package datagateway
 
 import (
+	"bufio"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/apache/arrow-go/v18/arrow"
+	"github.com/apache/iceberg-go"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
@@ -54,24 +56,16 @@ func (s *ServerV2) handleWrite(w http.ResponseWriter, r *http.Request) {
 	// cancellation at the HTTP layer short-circuits the deferred
 	// lakekeeper round-trip.
 	//
-	// Fast path: if the writer's adapter can stream (Arrow IPC, JSONL) and its
-	// schema is known, parse directly off r.Body — no io.ReadAll copy of the
-	// whole chunk.
-	// Otherwise (CSV/Parquet, or any non-streaming adapter) fall back to
-	// buffering the body and calling the []byte path.
-	var readErr error
+	body := &bodyReader{r: r.Body}
 	resp, err := s.writeChunk(r.Context(), writerID, func(ctx context.Context, ws *writerState) (*pb.WriteChunkResponse, error) {
 		defer interruptBody(ctx, w, r)()
-		if sa, ok := ws.adapter.(format.StreamingAdapter); ok {
-			return s.processWriteChunkReader(ctx, ws, r.Body, sa)
+		resp, err := s.processBody(ctx, ws, body)
+		if body.err != nil { // what the parser made of the cut-off body does not matter
+			return nil, fmt.Errorf("failed to read body: %w", cmp.Or(context.Cause(ctx), body.err))
 		}
-		var data []byte
-		if data, readErr = io.ReadAll(r.Body); readErr != nil {
-			return nil, fmt.Errorf("failed to read body: %w", cmp.Or(context.Cause(ctx), readErr))
-		}
-		return s.processWriteChunk(ctx, ws, data)
+		return resp, err
 	})
-	if readErr != nil {
+	if body.err != nil {
 		s.httpError(w, http.StatusBadRequest, err.Error(), "READ_ERROR")
 		return
 	}
@@ -124,11 +118,25 @@ func (s *ServerV2) processWriteChunk(ctx context.Context, ws *writerState, data 
 	defer done()
 	record, inferredSchema, err := parseChunk(ws, data, in)
 	if err != nil {
-		return nil, fmt.Errorf("failed to parse input: %w", err)
+		return nil, invalidInput{fmt.Errorf("failed to parse input: %w", err)}
 	}
 	defer record.Release()
 
 	return s.processParsedRecord(ctx, ws, record, inferredSchema)
+}
+
+// bodyReader keeps the error that ended r before its end.
+type bodyReader struct {
+	r   io.Reader
+	err error
+}
+
+func (b *bodyReader) Read(p []byte) (int, error) {
+	n, err := b.r.Read(p)
+	if err != nil && err != io.EOF {
+		b.err = err
+	}
+	return n, err
 }
 
 // interruptBody makes a blocked read of r's body return when ctx ends. The
@@ -200,35 +208,80 @@ func parseChunk(ws *writerState, data []byte, in *schema.Schema) (arrow.Record, 
 	return ws.adapter.Parse(data, over)
 }
 
-// processWriteChunkReader is the streaming-ingest sibling of
-// processWriteChunk. It parses directly off r (the HTTP request body) via a
-// StreamingAdapter, avoiding the io.ReadAll copy of the whole chunk — the
-// gateway's #1 ingest allocation site (run 40556560 profile).
-func (s *ServerV2) processWriteChunkReader(ctx context.Context, ws *writerState, r io.Reader, sa format.StreamingAdapter) (*pb.WriteChunkResponse, error) {
-	Debugf("processWriteChunkReader: writer=%s format=%s mode=streaming", ws.writerID, ws.inputFormat)
+// unparsedHead is how much of its body a chunk reads before it waits for the
+// writer's schema: enough for a small chunk to be complete, and so to give the
+// schema itself and to notice a client that goes away.
+const unparsedHead = 64 << 10
+
+// processBody processes a chunk off the HTTP request body. Formats that can be
+// parsed from a stream are, without a copy of the whole chunk: Arrow IPC, and
+// JSONL once the schema is known. The others are buffered.
+//
+// Until the schema is known a writer buffers the body of one chunk at a time.
+// Those that arrive meanwhile hold unparsedHead bytes, and the rest stays unread
+// until some chunk gave the schema or it is their turn to.
+func (s *ServerV2) processBody(ctx context.Context, ws *writerState, body io.Reader) (*pb.WriteChunkResponse, error) {
 	in := s.knownSchema(ws)
-	if in == nil {
-		// Read before chunkSchema: a client that stalls in its body must not
-		// keep the writer's other chunks waiting, and net/http ends the ctx of
-		// a waiting request whose client is gone only once its body was read.
-		data, err := io.ReadAll(r)
-		if err != nil {
-			return nil, fmt.Errorf("failed to read body: %w", cmp.Or(context.Cause(ctx), err))
+	if in == nil && ws.inputFormat != format.FormatArrowIPC {
+		buf := bufio.NewReaderSize(body, unparsedHead)
+		head, err := buf.Peek(unparsedHead)
+		if err == io.EOF {
+			return s.processWriteChunk(ctx, ws, head)
 		}
-		return s.processWriteChunk(ctx, ws, data)
+		if err != nil {
+			return nil, err
+		}
+		select {
+		case <-ws.opened:
+		case ws.reading <- struct{}{}:
+			defer func() { <-ws.reading }()
+		case <-ctx.Done():
+			return nil, context.Cause(ctx)
+		}
+		in, body = s.knownSchema(ws), buf
 	}
-
-	record, inferredSchema, err := sa.ParseReader(r, in)
+	sa, ok := ws.adapter.(format.StreamingAdapter)
+	if ok && (in != nil || ws.inputFormat == format.FormatArrowIPC) {
+		return s.processStream(ctx, ws, body, sa, in)
+	}
+	data, err := io.ReadAll(body)
 	if err != nil {
-		return nil, fmt.Errorf("failed to parse input: %w", cmp.Or(context.Cause(ctx), err))
+		return nil, err
 	}
-	defer record.Release()
+	return s.processWriteChunk(ctx, ws, data)
+}
 
-	return s.processParsedRecord(ctx, ws, record, inferredSchema)
+// processStream is the streaming sibling of processWriteChunk. A chunk decoded
+// without the writer's schema, because it was not known yet, has its own; if
+// another chunk gave the writer's meanwhile, it is matched to that afterwards.
+func (s *ServerV2) processStream(ctx context.Context, ws *writerState, r io.Reader, sa format.StreamingAdapter, in *schema.Schema) (*pb.WriteChunkResponse, error) {
+	Debugf("processStream: writer=%s format=%s", ws.writerID, ws.inputFormat)
+	record, parsed, err := sa.ParseReader(r, in)
+	if err != nil {
+		return nil, invalidInput{fmt.Errorf("failed to parse input: %w", err)}
+	}
+	defer func() { record.Release() }()
+	if in == nil {
+		known, done, err := s.chunkSchema(ctx, ws)
+		if err != nil {
+			return nil, err
+		}
+		defer done()
+		if known != nil {
+			record.Retain() // MatchRecord consumes it
+			matched, err := format.MatchRecord(record, known)
+			if err != nil {
+				return nil, invalidInput{fmt.Errorf("failed to parse input: %w", err)}
+			}
+			record.Release()
+			record, parsed = matched, known
+		}
+	}
+	return s.processParsedRecord(ctx, ws, record, parsed)
 }
 
 // processParsedRecord holds the post-parse write path shared by the
-// buffered (processWriteChunk) and streaming (processWriteChunkReader)
+// buffered (processWriteChunk) and streaming (processStream)
 // entry points: first-chunk setup (deferred create, plane writer open),
 // normalizing the record to the destination schema (variant columns, spec
 // C4; date and timestamp columns), today's record-type acceptance check and the
@@ -237,11 +290,13 @@ func (s *ServerV2) processWriteChunkReader(ctx context.Context, ws *writerState,
 func (s *ServerV2) processParsedRecord(ctx context.Context, ws *writerState, record arrow.Record, inferredSchema *schema.Schema) (*pb.WriteChunkResponse, error) {
 	outputRecord := record
 
-	// Without rows a text format tells no types. The first chunk with rows
-	// does, or the table keeps those it has; only a table that does not exist
-	// yet is created from the column names alone.
-	if inferredSchema == nil || record.NumRows() == 0 && isTextFormat(ws.inputFormat) && s.knownSchema(ws) == nil && ws.basePath != "" {
+	// Without rows a text format tells no types, so the chunk neither creates
+	// the table nor fixes the writer's schema; the first one with rows does.
+	if inferredSchema == nil {
 		return &pb.WriteChunkResponse{}, nil
+	}
+	if record.NumRows() == 0 && isTextFormat(ws.inputFormat) && s.knownSchema(ws) == nil {
+		return &pb.WriteChunkResponse{}, checkHeader(inferredSchema, ws.tableSchema)
 	}
 
 	// Preview row cap: decided before the writer opens, so a table that is
@@ -262,11 +317,11 @@ func (s *ServerV2) processParsedRecord(ctx context.Context, ws *writerState, rec
 	}
 	rec, err := normalizeRecord(outputRecord, dest, s.allocator)
 	if err != nil {
-		return nil, fmt.Errorf("write error: %w", err)
+		return nil, invalidInput{fmt.Errorf("write error: %w", err)}
 	}
 	defer rec.Release()
 	if err := acceptRecordTypes(rec.Schema(), dest); err != nil {
-		return nil, fmt.Errorf("buffer error: %w", err)
+		return nil, err
 	}
 	if err := tw.Write(ctx, rec); err != nil {
 		return nil, fmt.Errorf("write error: %w", err)
@@ -285,9 +340,32 @@ func (s *ServerV2) processParsedRecord(ctx context.Context, ws *writerState, rec
 func acceptFirstRecord(recSchema *arrow.Schema, dest *schema.Schema) error {
 	norm, err := normalizedSchema(recSchema, dest.ArrowSchema())
 	if err != nil {
-		return err
+		return invalidInput{fmt.Errorf("buffer error: %w", err)}
 	}
 	return acceptRecordTypes(norm, dest.ArrowSchema())
+}
+
+// checkHeader checks the columns of a chunk without rows against those of the
+// existing table (nil: not known). Only optional ones may be missing.
+func checkHeader(chunk *schema.Schema, table *iceberg.Schema) error {
+	if table == nil {
+		return nil
+	}
+	var problems []string
+	for _, c := range chunk.Columns() {
+		if _, ok := tableColumn(table, c.Name); !ok {
+			problems = append(problems, fmt.Sprintf("unknown: %q", c.Name))
+		}
+	}
+	for _, f := range table.Fields() {
+		if f.Required && chunk.ColumnIndex(f.Name) < 0 {
+			problems = append(problems, fmt.Sprintf("missing: %q", f.Name))
+		}
+	}
+	if len(problems) > 0 {
+		return fmt.Errorf("%w (the existing table): %s", format.ErrColumns, strings.Join(problems, "; "))
+	}
+	return nil
 }
 
 // ensureTableWriter returns ws's plane writer and its (destination) schema,
@@ -323,7 +401,7 @@ func (s *ServerV2) ensureTableWriter(ctx context.Context, ws *writerState, infer
 		return nil, nil, nil, err
 	}
 	if err := acceptFirstRecord(recSchema, dest); err != nil {
-		return nil, nil, nil, fmt.Errorf("buffer error: %w", err)
+		return nil, nil, nil, err
 	}
 	s.mu.RLock()
 	err = s.openRefusal()
@@ -356,7 +434,7 @@ func (s *ServerV2) ensureTableWriter(ctx context.Context, ws *writerState, infer
 			return nil, nil, nil, err
 		}
 		if err := acceptFirstRecord(recSchema, dest); err != nil {
-			return nil, nil, nil, fmt.Errorf("buffer error: %w", err)
+			return nil, nil, nil, err
 		}
 	}
 
@@ -390,6 +468,7 @@ func (s *ServerV2) ensureTableWriter(ctx context.Context, ws *writerState, infer
 	ws.schema = inSchema
 	ws.outputSchema = dest
 	ws.tw = tw
+	close(ws.opened)
 	s.mu.Unlock()
 
 	var responseSchema *pb.Schema

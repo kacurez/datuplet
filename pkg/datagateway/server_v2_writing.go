@@ -68,10 +68,17 @@ func logWriterSchema(ws *writerState, source string) {
 		ws.writerID, ws.bucket, ws.table, source, len(cols), strings.Join(parts, ", "), truncated)
 }
 
-// isInvalidArgument reports whether err is a layout, column name or type
-// failure the caller must fix (gRPC InvalidArgument, HTTP 400).
+// invalidInput marks an error the data of a chunk caused: it does not parse, or
+// has other columns or types than the writer.
+type invalidInput struct{ error }
+
+func (e invalidInput) Unwrap() error { return e.error }
+
+// isInvalidArgument reports whether err is a layout, input data, column name or
+// type failure the caller must fix (gRPC InvalidArgument, HTTP 400).
 func isInvalidArgument(err error) bool {
-	return errors.Is(err, ErrInvalidPartition) || errors.Is(err, ErrInvalidClustering) || errors.Is(err, ErrInvalidVariant) || errors.Is(err, ErrInvalidTemporal) || errors.Is(err, format.ErrColumns)
+	var in invalidInput
+	return errors.As(err, &in) || errors.Is(err, ErrInvalidPartition) || errors.Is(err, ErrInvalidClustering) || errors.Is(err, ErrInvalidVariant) || errors.Is(err, ErrInvalidTemporal) || errors.Is(err, format.ErrColumns)
 }
 
 // partitionStatus returns a partitioning or variant failure as gRPC
@@ -179,7 +186,7 @@ func (s *ServerV2) openWriter(ctx context.Context, req *pb.OpenWriterRequest) (*
 	if req.Schema != nil && len(req.Schema.Columns) > 0 {
 		sch, err = protoToSchema(req.Schema)
 		if err != nil {
-			return nil, fmt.Errorf("invalid schema: %w", err)
+			return nil, status.Errorf(codes.InvalidArgument, "invalid schema: %v", err)
 		}
 	}
 
@@ -274,6 +281,8 @@ func (s *ServerV2) openWriter(ctx context.Context, req *pb.OpenWriterRequest) (*
 		parseCols:      parseCols,
 		parseSchema:    parseSchema,
 		inferring:      make(chan struct{}, 1),
+		reading:        make(chan struct{}, 1),
+		opened:         make(chan struct{}),
 	}
 	if target != nil {
 		adoptTarget(ws, target)
@@ -409,7 +418,7 @@ func (s *ServerV2) CloseWriter(ctx context.Context, req *pb.CloseWriterRequest) 
 	}
 	files, err := s.closeWriter(ctx, req.WriterId)
 	if err != nil {
-		return nil, fmt.Errorf("failed to close writer: %w", err)
+		return nil, partitionStatus(fmt.Errorf("failed to close writer: %w", err))
 	}
 	resp := &pb.CloseWriterResponse{FilesWritten: int32(len(files))}
 	for _, f := range files {
@@ -488,37 +497,22 @@ func filePrefix(runID, writerID string) string {
 	return fmt.Sprintf("part-%s-%s", runID, writerID)
 }
 
-// acceptRecordTypes is today's record-type acceptance check (formerly in
-// BufferManager.Add: structural schema equality, then the column types its
-// copy path supported), applied to the record before the plane sees it. want is the writer's output schema.
+// acceptRecordTypes checks the schema got of a record before the plane sees it:
+// its columns have the types of the writer's output schema want (names,
+// nullability and metadata do not matter), and the plane can write them.
 func acceptRecordTypes(got, want *arrow.Schema) error {
-	if !schemasCompatible(got, want) {
-		return errors.New("record schema does not match buffer manager schema")
+	if got.NumFields() != want.NumFields() {
+		return invalidInput{fmt.Errorf("buffer error: %d columns, want %d", got.NumFields(), want.NumFields())}
 	}
 	for i, f := range got.Fields() {
+		if t := want.Field(i).Type; !arrow.TypeEqual(f.Type, t) {
+			return invalidInput{fmt.Errorf("buffer error: column %q: expected type %s, got %s", f.Name, t, f.Type)}
+		}
 		if !writableArrowType(f.Type) {
-			return fmt.Errorf("col %d (%q): unsupported Arrow type %s", i, f.Name, f.Type)
+			return invalidInput{fmt.Errorf("buffer error: column %q: unsupported Arrow type %s", f.Name, f.Type)}
 		}
 	}
 	return nil
-}
-
-// schemasCompatible reports whether two Arrow schemas have the same field
-// count and structurally equal field types (names, nullability and metadata
-// do not matter).
-func schemasCompatible(a, b *arrow.Schema) bool {
-	if a == nil || b == nil {
-		return a == b
-	}
-	if a.NumFields() != b.NumFields() {
-		return false
-	}
-	for i := 0; i < a.NumFields(); i++ {
-		if !arrow.TypeEqual(a.Field(i).Type, b.Field(i).Type) {
-			return false
-		}
-	}
-	return true
 }
 
 // writableArrowType reports whether today's write path accepted a column of

@@ -272,6 +272,15 @@ kubectl logs -n datuplet <component-pod-name> -c gateway
   between the write and the commit. The files were written for the old one and
   are not committed; re-run the pipeline. This error is not retried. A `replace`
   that declares the changed part does not fail: it sets the declared one again.
+- A chunk fails with InvalidArgument (HTTP 400), and the built-in components end
+  `FailedUser`: it does not parse, names a column twice, has other columns than
+  the writer's schema, or a column or value of another type; the message names
+  the column and the types. JSON must be an array of objects, and a JSONL line
+  an object: `null` is neither. Column names that differ in case are different.
+- A run without rows did not create its table. A CSV header, an empty JSONL body
+  and `[]` tell no column types, so the table is created by the first run with
+  rows, or when the component supplies a schema. Parquet and Arrow IPC without
+  rows do create it.
 - `OpenWriter` or the first chunk fails with InvalidArgument (HTTP 400) and an
   `invalid partitioning` message. An output's `partitionBy` names a column
   the table does not have, uses an unknown transform (`days`, `bucket[-1]`), a

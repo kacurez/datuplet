@@ -21,6 +21,7 @@ import (
 
 	pb "github.com/datuplet/datuplet/pkg/datagateway/proto/v2"
 	"github.com/datuplet/datuplet/pkg/pipeline/iospec"
+	sdk "github.com/datuplet/datuplet/sdk/go"
 )
 
 // aliasGateway serves one Parquet file per input table and keeps what is
@@ -36,6 +37,7 @@ type aliasGateway struct {
 	mu      sync.Mutex
 	written map[string][]byte // <bucket>.<table> -> Parquet
 	reads   []string          // <bucket>/<table> of each OpenReader request
+	refuse  int               // when set, the HTTP status of every chunk
 }
 
 func (g *aliasGateway) GetConfig(context.Context, *pb.GetConfigRequest) (*pb.ComponentConfig, error) {
@@ -83,6 +85,10 @@ func (g *aliasGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if id, ok := strings.CutPrefix(r.URL.Path, "/read/"); ok {
 		w.Header().Set("X-Datuplet-Is-Last", "true")
 		w.Write(g.files[id]) //nolint:errcheck
+		return
+	}
+	if g.refuse != 0 {
+		http.Error(w, "refused", g.refuse)
 		return
 	}
 	body, err := io.ReadAll(r.Body)
@@ -163,5 +169,13 @@ func TestRunNamesTablesByAlias(t *testing.T) {
 	}
 	if e.String != "eu" || a.String != "eu" || u.String != "us" {
 		t.Errorf("row = (%s, %s, %s), want (eu, eu, us)", e.String, a.String, u.String)
+	}
+
+	// main exits with code 1 for a chunk the gateway refuses with HTTP 400.
+	for code, want := range map[int]bool{http.StatusBadRequest: true, http.StatusInternalServerError: false} {
+		g.refuse = code
+		if err := run(ctx); err == nil || sdk.IsUserError(err) != want {
+			t.Errorf("run with HTTP %d for the chunk = %v, want user error = %v", code, err, want)
+		}
 	}
 }

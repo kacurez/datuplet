@@ -194,6 +194,9 @@ func InferSchemaWithConfig(headers []string, sampleRows [][]string, config *Infe
 	if len(headers) == 0 {
 		return nil, fmt.Errorf("headers cannot be empty")
 	}
+	if err := checkUnique(headers, func(h string) string { return h }); err != nil {
+		return nil, err
+	}
 
 	ti := NewTypeInferrer(config)
 

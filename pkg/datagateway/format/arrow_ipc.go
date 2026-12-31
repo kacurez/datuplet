@@ -198,6 +198,17 @@ func matchSchema(expected, actual *arrow.Schema) ([]int, error) {
 	return order, nil
 }
 
+// MatchRecord returns rec with its columns in the order of s, as Parse with s
+// does. It consumes rec.
+func MatchRecord(rec arrow.Record, s *schema.Schema) (arrow.Record, error) {
+	order, err := matchSchema(s.ArrowSchema(), rec.Schema())
+	if err != nil {
+		rec.Release()
+		return nil, fmt.Errorf("schema mismatch: %w", err)
+	}
+	return orderColumns(rec, order), nil
+}
+
 // bothVariant reports whether a and b are both variant types, whatever their
 // layouts: the write path converts every layout to the canonical one.
 func bothVariant(a, b arrow.DataType) bool {

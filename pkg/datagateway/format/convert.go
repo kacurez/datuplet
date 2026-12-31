@@ -153,6 +153,23 @@ func appendValueFromInterface(builder array.Builder, value any) error {
 	}
 }
 
+// typeName names the type of a decoded JSON value as JSON does.
+func typeName(value any) string {
+	switch value.(type) {
+	case bool:
+		return "a boolean"
+	case string:
+		return "a string"
+	case float64, json.Number:
+		return "a number"
+	case map[string]any:
+		return "an object"
+	case []any:
+		return "an array"
+	}
+	return fmt.Sprintf("%T", value)
+}
+
 func appendInt64FromInterface(b *array.Int64Builder, value any) error {
 	switch v := value.(type) {
 	case int64:
@@ -168,7 +185,7 @@ func appendInt64FromInterface(b *array.Int64Builder, value any) error {
 	case string:
 		return appendInt64FromString(b, v)
 	default:
-		return fmt.Errorf("cannot convert %T to int64", value)
+		return fmt.Errorf("cannot convert %s to int64", typeName(value))
 	}
 	return nil
 }
@@ -188,7 +205,7 @@ func appendInt32FromInterface(b *array.Int32Builder, value any) error {
 	case string:
 		return appendInt32FromString(b, v)
 	default:
-		return fmt.Errorf("cannot convert %T to int32", value)
+		return fmt.Errorf("cannot convert %s to int32", typeName(value))
 	}
 	return nil
 }
@@ -208,7 +225,7 @@ func appendFloat64FromInterface(b *array.Float64Builder, value any) error {
 	case string:
 		return appendFloat64FromString(b, v)
 	default:
-		return fmt.Errorf("cannot convert %T to float64", value)
+		return fmt.Errorf("cannot convert %s to float64", typeName(value))
 	}
 	return nil
 }
@@ -228,7 +245,7 @@ func appendFloat32FromInterface(b *array.Float32Builder, value any) error {
 	case string:
 		return appendFloat32FromString(b, v)
 	default:
-		return fmt.Errorf("cannot convert %T to float32", value)
+		return fmt.Errorf("cannot convert %s to float32", typeName(value))
 	}
 	return nil
 }
@@ -267,7 +284,7 @@ func appendBoolFromInterface(b *array.BooleanBuilder, value any) error {
 	case float64:
 		b.Append(v != 0)
 	default:
-		return fmt.Errorf("cannot convert %T to bool", value)
+		return fmt.Errorf("cannot convert %s to bool", typeName(value))
 	}
 	return nil
 }
@@ -285,7 +302,7 @@ func appendTimestampFromInterface(b *array.TimestampBuilder, value any) error {
 		// Assume seconds since epoch
 		b.Append(arrow.Timestamp(int64(v * 1e6)))
 	default:
-		return fmt.Errorf("cannot convert %T to timestamp", value)
+		return fmt.Errorf("cannot convert %s to timestamp", typeName(value))
 	}
 	return nil
 }
@@ -305,7 +322,7 @@ func appendDateFromInterface(b *array.Date32Builder, value any) error {
 	case int64:
 		b.Append(arrow.Date32(v))
 	default:
-		return fmt.Errorf("cannot convert %T to date", value)
+		return fmt.Errorf("cannot convert %s to date", typeName(value))
 	}
 	return nil
 }
@@ -317,7 +334,7 @@ func appendBinaryFromInterface(b *array.BinaryBuilder, value any) error {
 	case string:
 		b.Append([]byte(v))
 	default:
-		return fmt.Errorf("cannot convert %T to binary", value)
+		return fmt.Errorf("cannot convert %s to binary", typeName(value))
 	}
 	return nil
 }
