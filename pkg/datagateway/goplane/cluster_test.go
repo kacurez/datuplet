@@ -439,6 +439,217 @@ func TestClusterRejectsColumnType(t *testing.T) {
 	}
 }
 
+// checkSorts checks every sort of log against the budget, by the bytes and rows
+// actually buffered: all buffers fit one half of it, and what the sort takes
+// beside them, sortRow bytes a row and a copy, the other. Only a buffer of a
+// single row, which cannot be split, may take more, and then it is the only one.
+// The sorts are of rows rows in total. It returns the number of such rows.
+func checkSorts(t *testing.T, log *budgetLog, budget, sortRow, rows int64) (oversized int) {
+	t.Helper()
+	for _, ev := range log.all() {
+		if ev.site != "sort" {
+			continue
+		}
+		rows -= ev.rows
+		if ev.charged != ev.bytes {
+			t.Errorf("a buffer of %d bytes is charged %d", ev.bytes, ev.charged)
+		}
+		others := ev.sum - ev.charged
+		beside := ev.bytes + ev.rows*sortRow
+		if others+ev.bytes <= budget/2 && beside <= budget/2 {
+			continue
+		}
+		if ev.rows == 1 && others == 0 && beside > budget/2 {
+			oversized++
+			continue
+		}
+		t.Errorf("a sort of %d rows takes %d bytes beside its buffer of %d, with %d in others; over the budget %d", ev.rows, beside, ev.bytes, others, budget)
+	}
+	if rows != 0 {
+		t.Errorf("the sorts miss %d rows", rows)
+	}
+	return oversized
+}
+
+// payloadBatch is a row per size: its position, the partition key k and a payload of
+// that size, as a string or binary, null when negative.
+func payloadBatch(at arrow.DataType, k int64, sizes []int) arrow.RecordBatch {
+	b := array.NewRecordBuilder(memory.NewGoAllocator(), arrow.NewSchema([]arrow.Field{
+		{Name: "id", Type: arrow.PrimitiveTypes.Int64, Nullable: true}, {Name: "k", Type: arrow.PrimitiveTypes.Int64, Nullable: true}, {Name: "p", Type: at, Nullable: true}}, nil))
+	defer b.Release()
+	for i, n := range sizes {
+		b.Field(0).(*array.Int64Builder).Append(int64(len(sizes) - i))
+		b.Field(1).(*array.Int64Builder).Append(k)
+		switch p := b.Field(2).(type) {
+		case *array.StringBuilder:
+			if n < 0 {
+				p.AppendNull()
+			} else {
+				p.Append(strings.Repeat("x", n))
+			}
+		case *array.BinaryBuilder:
+			if n < 0 {
+				p.AppendNull()
+			} else {
+				p.Append(make([]byte, n))
+			}
+		}
+	}
+	return b.NewRecordBatch()
+}
+
+func payloadIceberg(it iceberg.Type) *iceberg.Schema {
+	return iceberg.NewSchema(0, iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64},
+		iceberg.NestedField{ID: 2, Name: "k", Type: iceberg.PrimitiveTypes.Int64}, iceberg.NestedField{ID: 3, Name: "p", Type: it})
+}
+
+// A batch is split by what its rows take, not by their average, and a row that
+// alone takes more than the budget is sorted and written alone.
+func TestClusterSplitsByActualBytes(t *testing.T) {
+	const budget, rows = 1 << 20, 4000
+	skewed := make([]int, rows) // nearly all of the payload is in the first quarter
+	for i := range skewed {
+		if i < rows/4 {
+			skewed[i] = 2000
+		} else if i%5 == 0 {
+			skewed[i] = -1
+		}
+	}
+	huge := slices.Clone(skewed)
+	huge[0], huge[500], huge[501], huge[rows-1] = 3*budget, budget, 2*budget, budget
+	for _, typ := range []struct {
+		at arrow.DataType
+		it iceberg.Type
+	}{{arrow.BinaryTypes.String, iceberg.PrimitiveTypes.String}, {arrow.BinaryTypes.Binary, iceberg.PrimitiveTypes.Binary}} {
+		for _, tc := range []struct {
+			name      string
+			sizes     []int
+			oversized int
+			sorts     int // at most
+		}{
+			{"skewed", skewed, 0, 6},
+			{"oversized rows", huge, 4, 14},
+			{"one oversized row", []int{budget}, 1, 1},
+		} {
+			t.Run(typ.at.Name()+"/"+tc.name, func(t *testing.T) {
+				log := &budgetLog{}
+				p := New(Config{PartitionBufferBytes: budget})
+				defer p.Close()
+				p.budgetHook = log.hook
+				files := clusterRun(t, p, payloadIceberg(typ.it), []string{"id"}, nil, payloadBatch(typ.at, 0, tc.sizes))
+				n := int64(len(tc.sizes))
+				if got := checkSorts(t, log, budget, sortRowBytes, n); got != tc.oversized {
+					t.Errorf("%d oversized rows, want %d", got, tc.oversized)
+				}
+				if got := log.count("sort"); got > tc.sorts {
+					t.Errorf("%d sorts, want at most %d", got, tc.sorts)
+				}
+				if len(files) != 1 || files[0].Rows != n {
+					t.Fatalf("files = %+v, want one of %d rows", files, n)
+				}
+				ids := readIDs(t, files[0].Path)
+				slices.Sort(ids)
+				for i, id := range ids {
+					if id != int64(i+1) {
+						t.Fatalf("id %d at %d of %d", id, i, len(ids))
+					}
+				}
+				if int64(len(ids)) != n {
+					t.Fatalf("%d rows, want %d", len(ids), n)
+				}
+			})
+		}
+	}
+}
+
+// The size that rows are planned with is what their copy takes.
+func TestRowsBytes(t *testing.T) {
+	list := arrow.ListOf(arrow.BinaryTypes.String)
+	fields := []arrow.Field{
+		{Name: "b", Type: arrow.FixedWidthTypes.Boolean, Nullable: true}, {Name: "d", Type: &arrow.Decimal128Type{Precision: 20}, Nullable: true},
+		{Name: "s", Type: arrow.BinaryTypes.String, Nullable: true}, {Name: "ls", Type: arrow.BinaryTypes.LargeString, Nullable: true},
+		{Name: "l", Type: list, Nullable: true}, {Name: "f", Type: arrow.FixedSizeListOf(3, arrow.PrimitiveTypes.Int32), Nullable: true},
+		{Name: "m", Type: arrow.MapOf(arrow.BinaryTypes.String, arrow.PrimitiveTypes.Int64), Nullable: true},
+		{Name: "r", Type: arrow.StructOf(arrow.Field{Name: "x", Type: list, Nullable: true}, arrow.Field{Name: "y", Type: arrow.PrimitiveTypes.Int8, Nullable: true}), Nullable: true},
+	}
+	b := array.NewRecordBuilder(memory.NewGoAllocator(), arrow.NewSchema(fields, nil))
+	defer b.Release()
+	for i := range 100 {
+		row := fmt.Sprintf(`{"b": true, "d": "%d", "s": %q, "ls": %q, "l": [%q, "a"], "f": [1, 2, 3], "m": [{"key": %q, "value": 1}], "r": {"x": ["z", %[2]q], "y": 1}}`,
+			i, strings.Repeat("s", i), strings.Repeat("l", 100-i), strings.Repeat("e", i%9), strings.Repeat("k", i%5+1))
+		if i%7 == 3 {
+			row = "{}"
+		}
+		if err := b.UnmarshalJSON([]byte(row)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	all := b.NewRecordBatch()
+	defer all.Release()
+	for _, rec := range []arrow.RecordBatch{all, all.NewSlice(11, 90), variantRowsBatch(t, 0, 50)} {
+		for _, r := range [][2]int64{{0, 1}, {0, rec.NumRows()}, {5, 20}, {3, 1}, {33, 9}} {
+			part, err := copyRows(rec, r[0], r[0]+r[1])
+			if err != nil {
+				t.Fatal(err)
+			}
+			for c, col := range rec.Columns() {
+				if got, want := rangeBytes(col.Data(), r[0], r[1]), dataBytes(part.Column(c).Data()); got != want {
+					t.Errorf("%s: rows %d+%d take %d bytes, planned %d", rec.ColumnName(c), r[0], r[1], want, got)
+				}
+			}
+			part.Release()
+		}
+	}
+}
+
+// A buffer that is sorted while others are open leaves room for them: the bytes
+// of all of them and the memory of the sort stay within the budget.
+func TestClusterSortWithOpenPartitions(t *testing.T) {
+	const budget, others = 1 << 20, 4
+	small := make([]int, 100) // 4 partitions of ~115 KB nearly fill half of the budget
+	for i := range small {
+		small[i] = 1150
+	}
+	large := make([]int, 3000)
+	for i := range large {
+		large[i] = 300
+	}
+	large[1500] = 2 * budget
+	log := &budgetLog{}
+	p := New(Config{PartitionBufferBytes: budget})
+	defer p.Close()
+	p.budgetHook = log.hook
+	recs := []arrow.RecordBatch{}
+	total := int64(0)
+	for range 2 {
+		for k := range int64(others) {
+			recs = append(recs, payloadBatch(arrow.BinaryTypes.String, k, small))
+		}
+		recs = append(recs, payloadBatch(arrow.BinaryTypes.String, others, large))
+		total += int64(others*len(small) + len(large))
+	}
+	sc := payloadIceberg(iceberg.PrimitiveTypes.String)
+	id := 1000
+	spec, err := iceberg.NewPartitionSpecOpts(iceberg.AddPartitionFieldByName("k", "k", iceberg.IdentityTransform{}, sc, &id))
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := clusterRun(t, p, sc, []string{"id"}, func(s *datagateway.WriterSpec) { s.PartitionSpec = &spec }, recs...)
+	if got := checkSorts(t, log, budget, sortRowBytes, total); got != 2 {
+		t.Errorf("%d oversized rows, want 2", got)
+	}
+	rows, shared := int64(0), false
+	for _, f := range files {
+		rows += f.Rows
+	}
+	for _, ev := range log.all() {
+		shared = shared || ev.site == "sort" && ev.sum > ev.charged
+	}
+	if len(files) != others+1 || rows != total || !shared {
+		t.Errorf("%d files of %d rows, a sort beside other buffers: %v; want %d of %d and true", len(files), rows, shared, others+1, total)
+	}
+}
+
 // The rows of one sort are limited by the memory it needs, not only by the
 // bytes of the buffer: a boolean takes a bit, its place in the order 16 bytes.
 func TestClusterSortMemoryWithinBudget(t *testing.T) {
@@ -456,19 +667,22 @@ func TestClusterSortMemoryWithinBudget(t *testing.T) {
 		return b.NewRecordBatch()
 	}
 	for _, tc := range []struct {
-		name   string
-		at     arrow.DataType
-		it     iceberg.Type
-		perRow float64 // a row's value, its copy, the order and the scratch, a float's key
+		name    string
+		at      arrow.DataType
+		it      iceberg.Type
+		value   float64 // bytes of a row's value; its validity bit may come on top
+		sortRow int64   // the order and the scratch, a float's key
 	}{
-		{"boolean", arrow.FixedWidthTypes.Boolean, iceberg.PrimitiveTypes.Bool, 2./8 + 16},
-		{"double", arrow.PrimitiveTypes.Float64, iceberg.PrimitiveTypes.Float64, 2*8 + 16 + 9},
+		{"boolean", arrow.FixedWidthTypes.Boolean, iceberg.PrimitiveTypes.Bool, 1. / 8, 16},
+		{"double", arrow.PrimitiveTypes.Float64, iceberg.PrimitiveTypes.Float64, 8, 16 + 9},
 	} {
 		for _, batches := range []int{1, 100} {
 			t.Run(fmt.Sprintf("%s in %d", tc.name, batches), func(t *testing.T) {
 				const rows = 200_000
+				log := &budgetLog{}
 				p := New(Config{PartitionBufferBytes: budget})
 				defer p.Close()
+				p.budgetHook = log.hook
 				sc := iceberg.NewSchema(0, iceberg.NestedField{ID: 1, Name: "c", Type: tc.it})
 				recs := make([]arrow.RecordBatch, batches)
 				for i := range recs {
@@ -479,12 +693,14 @@ func TestClusterSortMemoryWithinBudget(t *testing.T) {
 					t.Fatalf("files = %+v", files)
 				}
 				groups := readFooter(t, files[0].Path).rowGroups // one per sort: they are below RowGroupRows
-				if most := slices.Max(groups); float64(most)*tc.perRow > budget {
-					t.Fatalf("%d rows sorted at once need %.0f bytes, over the budget %d", most, float64(most)*tc.perRow, budget)
+				perRow := tc.value + float64(tc.sortRow)
+				if most := slices.Max(groups); float64(most)*perRow > budget/2 {
+					t.Fatalf("%d rows sorted at once need %.0f bytes beside the buffer, over half of the budget %d", most, float64(most)*perRow, budget)
 				}
-				if want := int(rows*tc.perRow*2/budget) + 2; len(groups) > want {
+				if want := int(rows*(perRow+1./8)*2/budget) + 2; len(groups) > want {
 					t.Fatalf("%d sorts, want at most %d", len(groups), want)
 				}
+				checkSorts(t, log, budget, tc.sortRow, rows)
 			})
 		}
 	}

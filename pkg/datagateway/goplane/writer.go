@@ -90,14 +90,19 @@ type writer struct {
 // budgetEvent is what the test hook sees of the row-group budget, from
 // inside run: a flush about to happen ("share": the file about to be written
 // holds at least its fair share; "largest": the open files hold more than
-// the budget after a write) or the state after a sub-batch ("enforced").
+// the budget after a write), the state after a sub-batch ("enforced"), or the
+// sort of a clustered table's buffer about to start ("sort").
 type budgetEvent struct {
 	site    string
-	path    string // the file whose row group ends ("share", "largest")
+	path    string // the file whose row group ends ("share", "largest") or whose buffer is sorted
 	writing string // the file the sub-batch went to
-	sum     int64  // buffered page bytes of all open files ("enforced")
+	sum     int64  // buffered bytes of all open files ("enforced", "sort")
 	budget  int64
 	open    int
+
+	// The buffer to sort ("sort"): what it is charged, its batches' buffers and
+	// its rows.
+	charged, bytes, rows int64
 }
 
 func newWriter(parent context.Context, spec datagateway.WriterSpec, local bool, open sinkOpener, part *partitioner, sort *sorter, maxOpen int, budget int64, hook func(budgetEvent)) *writer {
@@ -517,7 +522,7 @@ func (w *writer) writeGroup(rec arrow.RecordBatch, g *rowGroup, parentBytes int6
 			return err
 		}
 	}
-	return w.enforceBudget(f.path)
+	return w.makeRoom(f.path, 0)
 }
 
 // flushShare ends f's row group before a write when f already holds its
@@ -533,11 +538,11 @@ func (w *writer) flushShare(f *dataFile) error {
 	return flushRowGroup(f)
 }
 
-// enforceBudget ends the largest buffered row group, or sorts and writes the
-// largest buffer of a clustered table, while the open files hold more than the
-// budget. Buffered page bytes are an approximate trigger: encoder state and
+// makeRoom ends the largest buffered row group, or sorts and writes the largest
+// buffer of a clustered table, while the open files and extra more bytes take
+// more than the budget and any file has something buffered. Buffered page bytes are an approximate trigger: encoder state and
 // not-yet-paged values are not counted.
-func (w *writer) enforceBudget(writing string) error {
+func (w *writer) makeRoom(writing string, extra int64) error {
 	for {
 		var sum, most int64
 		var largest *dataFile
@@ -551,7 +556,7 @@ func (w *writer) enforceBudget(writing string) error {
 				largest, most = f, n
 			}
 		}
-		if sum <= w.budget || most == 0 {
+		if sum+extra <= w.budget || most == 0 {
 			if w.hook != nil {
 				w.hook(budgetEvent{site: "enforced", writing: writing, sum: sum, budget: w.budget, open: len(w.open)})
 			}

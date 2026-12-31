@@ -126,7 +126,8 @@ func (s *ServerV2) commitJobs(ctx context.Context) ([]CommitJob, error) {
 // commitJob merges the files of the table's writers into one commit. ok is
 // false when there is nothing to commit: no rows, unless a replace empties an
 // existing table. The writers, also those without files, must have written for
-// one layout; the job carries it when an output declares a part of it.
+// one layout; the job carries it when an output declares a part of it, and
+// otherwise the spec id of the files.
 func (t *outputTable) commitJob() (job CommitJob, ok bool, err error) {
 	job = CommitJob{Namespace: t.bucket, Table: t.table, Mode: t.mode}
 	changed := func() (CommitJob, bool, error) {
@@ -163,7 +164,8 @@ func (t *outputTable) commitJob() (job CommitJob, ok bool, err error) {
 	}
 	first := files[0]
 	sorted := slices.ContainsFunc(files, func(f WrittenFile) bool { return f.SortOrderID != 0 })
-	if (first.Partition != nil || sorted) && job.Partition == nil {
+	perFile := job.Partition != nil || first.Partition != nil || sorted
+	if job.Partition == nil {
 		job.Partition = &icebergjob.PartitionedFiles{SpecID: first.SpecID}
 	}
 	for _, f := range files {
@@ -171,7 +173,7 @@ func (t *outputTable) commitJob() (job CommitJob, ok bool, err error) {
 			return changed()
 		}
 		job.DataPaths = append(job.DataPaths, f.Path)
-		if job.Partition != nil {
+		if perFile {
 			job.Partition.Tuples = append(job.Partition.Tuples, f.Partition)
 			if sorted {
 				job.Partition.SortOrderIDs = append(job.Partition.SortOrderIDs, f.SortOrderID)

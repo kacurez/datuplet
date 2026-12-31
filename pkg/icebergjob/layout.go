@@ -73,6 +73,11 @@ func specChanged(from, to iceberg.PartitionSpec) error {
 	return fmt.Errorf("partition spec changed during the run (%s → %s); run it again", specText(from), specText(to))
 }
 
+// specIDChanged is specChanged for files of which only the spec id is known.
+func specIDChanged(from int, tbl *icebergtable.Table) error {
+	return fmt.Errorf("partition spec changed during the run (spec id %d → %d %s); run it again", from, tbl.Metadata().DefaultPartitionSpec(), specText(tbl.Spec()))
+}
+
 // specText is spec on one line, columns by id: [bucket[4](1), day(2)].
 func specText(spec iceberg.PartitionSpec) string {
 	var fields []string
@@ -181,14 +186,31 @@ func (l *Layout) tuplesUnder(spec iceberg.PartitionSpec, tuples []map[int]any) (
 	from, to := specFields(l.PartitionSpec), specFields(spec)
 	out := make([]map[int]any, len(tuples))
 	for i, t := range tuples {
+		if err := checkTuple(l.PartitionSpec, t); err != nil {
+			return nil, err
+		}
 		out[i] = make(map[int]any, len(to))
 		for j, f := range to {
-			v, ok := t[from[j].FieldID]
-			if !ok {
-				return nil, fmt.Errorf("the partition tuple %v of a file has no value for field %d (%s)", t, from[j].FieldID, from[j].Name)
-			}
-			out[i][f.FieldID] = v
+			out[i][f.FieldID] = t[from[j].FieldID]
 		}
 	}
 	return out, nil
+}
+
+// checkTuple fails unless tuple has a value, nil for a null, for every field of
+// spec and no other: a missing one must not be taken for a null.
+func checkTuple(spec iceberg.PartitionSpec, tuple map[int]any) error {
+	known := make(map[int]bool, spec.NumFields())
+	for _, f := range spec.Fields() {
+		known[f.FieldID] = true
+		if _, ok := tuple[f.FieldID]; !ok {
+			return fmt.Errorf("the partition tuple %v of a file has no value for field %d (%s)", tuple, f.FieldID, f.Name)
+		}
+	}
+	for id := range tuple {
+		if !known[id] {
+			return fmt.Errorf("the partition tuple %v of a file has a value for the unknown field %d", tuple, id)
+		}
+	}
+	return nil
 }

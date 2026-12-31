@@ -413,8 +413,10 @@ func TestCommitJobMergesPartitions(t *testing.T) {
 	if job, ok, err := table(sorted).commitJob(); err != nil || !ok || job.Partition == nil || !slices.Equal(job.Partition.SortOrderIDs, []int{3, 0}) || len(job.Partition.Tuples) != 2 {
 		t.Errorf("sorted job = %+v, %v, %v", job, ok, err)
 	}
-	if job, _, _ := table(&writerState{files: []WrittenFile{{Path: "a"}}}).commitJob(); job.Partition != nil {
-		t.Errorf("job without sorted files = %+v", job.Partition)
+	// Files without tuples carry their spec id alone.
+	if job, ok, err := table(file("a", 2, nil), file("b", 2, nil)).commitJob(); err != nil || !ok || job.Partition == nil || job.Partition.SpecID != 2 ||
+		job.Partition.Tuples != nil || job.Partition.SortOrderIDs != nil || job.Partition.Layout != nil {
+		t.Errorf("job of unpartitioned files = %+v, %v, %v", job.Partition, ok, err)
 	}
 
 	// A change of the layout is part of the job, also without rows.

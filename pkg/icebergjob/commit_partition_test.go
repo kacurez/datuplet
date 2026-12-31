@@ -2,6 +2,7 @@ package icebergjob
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -209,7 +210,7 @@ func TestPartitionedCommitSpecChanged(t *testing.T) {
 	part := tuples("a")
 	part.SpecID = 0
 	_, err = CommitTableFiles(context.Background(), fx.cat, ident, []string{a}, part, WriteModeAppend, nil, "key-2")
-	if err == nil || !strings.Contains(err.Error(), "partition spec changed during the run (spec id 0 → 1)") {
+	if err == nil || !strings.Contains(err.Error(), "partition spec changed during the run (spec id 0 → 1 ") {
 		t.Fatalf("err = %v, want the spec-changed error", err)
 	}
 	if got := snapshotFiles(t, fx, ident); len(got) != 0 {
@@ -266,5 +267,84 @@ func TestUnpartitionedStillUsesAddFiles(t *testing.T) {
 	}
 	if len(calls) != 1 {
 		t.Fatalf("partitioned append went through AddFiles: %v", calls)
+	}
+}
+
+// Files of an unpartitioned spec commit only while it is the table's default
+// spec, also when only the spec changes between the attempt and its commit.
+func TestFlatFilesSpecChanged(t *testing.T) {
+	byName := &Layout{PartitionSpec: iceberg.NewPartitionSpec(layoutByName), DeclaresSpec: true}
+	for _, tc := range []struct {
+		name string
+		part *PartitionedFiles
+	}{
+		{"spec id", &PartitionedFiles{}},
+		{"unknown spec id", nil},
+	} {
+		for _, mode := range []WriteMode{WriteModeAppend, WriteModeFullLoad} {
+			for _, when := range []string{"before the commit", "within the commit"} {
+				t.Run(fmt.Sprintf("%s/%s/%s", tc.name, mode, when), func(t *testing.T) {
+					fx := newCommitSharedFixture(t, icebergtable.Identifier{"ns1", "base"})
+					ident := partTable(t, fx, "flat", false, nil)
+					seed := writeRows(t, fx, ident, "seed.parquet", []int64{1}, "a")
+					if _, err := CommitTableFiles(context.Background(), fx.cat, ident, []string{seed}, tc.part, WriteModeAppend, nil, "seed"); err != nil {
+						t.Fatal(err)
+					}
+					cat, commits := &unknownCatalog{Catalog: fx.cat}, 0
+					if when == "before the commit" {
+						evolve(t, fx.cat, ident, byName)
+					} else {
+						commits = 1
+						cat.before = func(n int) {
+							if n == 1 {
+								evolve(t, fx.cat, ident, byName)
+							}
+						}
+					}
+					ours := writeRows(t, fx, ident, "ours.parquet", []int64{2}, "a")
+					_, err := CommitTableFiles(context.Background(), cat, ident, []string{ours}, tc.part, mode, nil, "ours")
+					if err == nil || !strings.Contains(err.Error(), "partition spec changed during the run") || !strings.Contains(err.Error(), "run it again") {
+						t.Fatalf("err = %v, want the spec change", err)
+					}
+					if cat.commits != commits {
+						t.Errorf("%d commits, want %d", cat.commits, commits)
+					}
+					files, _, err := currentSnapshotFiles(context.Background(), mustLoad(t, fx.cat, ident))
+					if err != nil || len(files) != 1 || files[0].FilePath() != seed || files[0].SpecID() != 0 {
+						t.Fatalf("files %v, %v; want only the seed", files, err)
+					}
+				})
+			}
+		}
+	}
+}
+
+// A tuple has a value, maybe null, for exactly the fields of the spec, also when
+// the output declares no layout.
+func TestPartitionTupleFields(t *testing.T) {
+	fx := newCommitSharedFixture(t, icebergtable.Identifier{"ns1", "base"})
+	ident := partTable(t, fx, "tuples", true, nil)
+	seed := writeRows(t, fx, ident, "seed.parquet", []int64{1}, "")
+	if _, err := CommitTableFiles(context.Background(), fx.cat, ident, []string{seed}, tuples(nil), WriteModeAppend, nil, "seed"); err != nil {
+		t.Fatalf("a null: %v", err)
+	}
+	ours := writeRows(t, fx, ident, "ours.parquet", []int64{2}, "a")
+	for name, tc := range map[string]struct {
+		tuple map[int]any
+		want  string
+	}{
+		"other field":   {map[int]any{1001: "a"}, "has no value for field 1000 (name)"},
+		"no tuple":      {nil, "has no value for field 1000 (name)"},
+		"unknown field": {map[int]any{1000: "a", 1001: "a"}, "the unknown field 1001"},
+	} {
+		for _, mode := range []WriteMode{WriteModeAppend, WriteModeFullLoad, WriteModeReplacePartitions} {
+			_, err := CommitTableFiles(context.Background(), fx.cat, ident, []string{ours}, &PartitionedFiles{Tuples: []map[int]any{tc.tuple}}, mode, nil, name)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("%s, %s: err = %v, want %q", name, mode, err, tc.want)
+			}
+			if got := snapshotFiles(t, fx, ident); len(got) != 1 {
+				t.Fatalf("%s, %s: files %v, want only the seed", name, mode, got)
+			}
+		}
 	}
 }
