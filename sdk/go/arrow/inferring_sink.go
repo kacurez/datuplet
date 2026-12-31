@@ -11,6 +11,7 @@ import (
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
+	"github.com/datuplet/datuplet/pkg/lib/temporal"
 	sdk "github.com/datuplet/datuplet/sdk/go"
 )
 
@@ -98,6 +99,7 @@ type InferringSink struct {
 	finished bool
 
 	inferredNames  map[string]struct{} // non-nil only when plan.names came from planFromBatch (nil for WithColumns and for declared mode)
+	appended       int64               // records appended so far (TypeViolationError.Row)
 	unknownKeys    map[string]struct{} // distinct unknown key names, capped at MaxTrackedUnknownKeys
 	unknownRecords int64               // records carrying >=1 unknown key (exact, never capped)
 
@@ -188,12 +190,14 @@ type TypedColumn struct {
 //
 // Recognized, case-sensitively: "int" and "long" both resolve to Int64;
 // "float" and "double" both resolve to Float64; "boolean" resolves to
-// Boolean; "string" resolves to String. This is deliberately narrower than
+// Boolean; "string" resolves to String; "date" to Date32; "timestamp" to a
+// microsecond timestamp without a zone and "timestamptz" to one in UTC (all
+// three take strings only, see declaredValueFits). This is deliberately narrower than
 // data-generator's arrowFieldFor vocabulary
 // (components/data-generator/arrow_writer.go), which additionally accepts
-// "uuid"/"date"/"timestamp"/"now" as String — those are data-generator's
-// own random-value-shape hints, not part of the declared-columns config
-// vocabulary. Any other string returns a non-nil error naming it; this
+// "uuid"/"now", and whose "date"/"timestamp" are String — those are
+// data-generator's own random-value-shape hints, not part of the
+// declared-columns config vocabulary. Any other string returns a non-nil error naming it; this
 // function never panics.
 func ArrowTypeFor(t string) (arrow.DataType, error) {
 	switch t {
@@ -213,8 +217,14 @@ func ArrowTypeFor(t string) (arrow.DataType, error) {
 		return arrow.FixedWidthTypes.Boolean, nil
 	case "string":
 		return arrow.BinaryTypes.String, nil
+	case "date":
+		return arrow.FixedWidthTypes.Date32, nil
+	case "timestamp":
+		return &arrow.TimestampType{Unit: arrow.Microsecond}, nil
+	case "timestamptz":
+		return arrow.FixedWidthTypes.Timestamp_us, nil
 	default:
-		return nil, fmt.Errorf("arrow: unrecognized column type %q (want one of: int, long, float, double, boolean, string)", t)
+		return nil, fmt.Errorf("arrow: unrecognized column type %q (want one of: int, long, float, double, boolean, string, date, timestamp, timestamptz)", t)
 	}
 }
 
@@ -366,13 +376,16 @@ func (s *InferringSink) appendRow(rec map[string]any) error {
 	}
 	for i, v := range values {
 		if !s.fits(v, s.colTypes[i]) {
-			return s.core.fail(newTypeViolationError(s.plan.names[i], s.colTypes[i], v))
+			e := newTypeViolationError(s.plan.names[i], s.colTypes[i], v)
+			e.Row = s.appended
+			return s.core.fail(e)
 		}
 	}
 	b := s.core.Builder()
 	for i, v := range values {
 		appendValueToBuilder(b.Field(i), s.colTypes[i], v)
 	}
+	s.appended++
 	if s.inferredNames != nil {
 		s.trackUnknownKeys(rec)
 	}
@@ -672,7 +685,8 @@ func valueFitsArrowType(v any, t arrow.DataType) bool {
 //   - a Go bool fits ONLY Boolean. In particular — unlike inference mode's
 //     permissive String top type — a bool value does NOT fit a declared
 //     String column; that is a *TypeViolationError.
-//   - a Go string fits ONLY String.
+//   - a Go string fits ONLY String, Date32 (YYYY-MM-DD) and Timestamp (RFC
+//     3339, see package temporal); no other shape fits the last two.
 //   - a nested map[string]any / []any fits ONLY String (rendered as
 //     compact JSON, identical to stringifyValue).
 //   - a defensive float64 (a non-json.UseNumber caller's decoded number)
@@ -723,6 +737,20 @@ func declaredValueFits(v any, t arrow.DataType) bool {
 	case arrow.BOOL:
 		_, ok := v.(bool)
 		return ok
+	case arrow.DATE32:
+		s, ok := v.(string)
+		if !ok {
+			return false
+		}
+		_, err := temporal.Date(s)
+		return err == nil
+	case arrow.TIMESTAMP:
+		s, ok := v.(string)
+		if !ok {
+			return false
+		}
+		_, err := temporal.Timestamp(s)
+		return err == nil
 	default: // arrow.STRING: strict — only these shapes fit, NOT bool.
 		switch v.(type) {
 		case string, json.Number, float64, map[string]any, []any:
@@ -774,6 +802,12 @@ func appendValueToBuilder(b array.Builder, t arrow.DataType, v any) {
 		}
 	case arrow.BOOL:
 		b.(*array.BooleanBuilder).Append(v.(bool))
+	case arrow.DATE32:
+		days, _ := temporal.Date(v.(string)) // pre-validated by declaredValueFits
+		b.(*array.Date32Builder).Append(arrow.Date32(days))
+	case arrow.TIMESTAMP:
+		micros, _ := temporal.Timestamp(v.(string)) // pre-validated
+		b.(*array.TimestampBuilder).Append(arrow.Timestamp(micros))
 	default: // arrow.STRING
 		sb := b.(*array.StringBuilder)
 		cell, isNull := stringifyValue(v)
@@ -811,6 +845,9 @@ const typeViolationPreviewLimit = 80
 type TypeViolationError struct {
 	// Column is the name of the offending column.
 	Column string
+	// Row is the zero-based index of the offending record among all records
+	// added to the sink.
+	Row int64
 	// Type is the column's Arrow type — as fixed by first-batch inference
 	// in Mode 1, or as resolved from the caller's declared type string via
 	// ArrowTypeFor in Mode 2.
@@ -828,8 +865,8 @@ type TypeViolationError struct {
 // Error renders the violation with the column name, the value's Go type,
 // its truncated preview, and the column's fixed Arrow type.
 func (e *TypeViolationError) Error() string {
-	return fmt.Sprintf("arrow: column %q: value of Go type %s (%s) does not fit its type %s",
-		e.Column, e.ValueType, e.ValuePreview, e.Type)
+	return fmt.Sprintf("arrow: column %q, row %d: value of Go type %s (%s) does not fit its type %s",
+		e.Column, e.Row, e.ValueType, e.ValuePreview, e.Type)
 }
 
 // newTypeViolationError builds a TypeViolationError for column/t/v, reusing

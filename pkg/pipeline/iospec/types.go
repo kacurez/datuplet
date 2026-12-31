@@ -76,7 +76,7 @@ type PartitionField struct {
 // Column is one column of an explicit output column mapping.
 type Column struct {
 	Name string `yaml:"name" json:"name"`
-	Type string `yaml:"type" json:"type"` // int, long, float, double, boolean, string, variant
+	Type string `yaml:"type" json:"type"` // int, long, float, double, boolean, string, variant, date, timestamp, timestamptz
 }
 
 // IsBucket reports whether the entry names a whole bucket.

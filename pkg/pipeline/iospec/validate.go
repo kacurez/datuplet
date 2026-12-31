@@ -57,13 +57,36 @@ var (
 const supportedTransforms = "identity, year, month, day, hour, void, bucket[N], truncate[W]"
 
 var validColumnTypes = map[string]bool{
-	"int":     true,
-	"long":    true,
-	"float":   true,
-	"double":  true,
-	"boolean": true,
-	"string":  true,
-	"variant": true,
+	"int":         true,
+	"long":        true,
+	"float":       true,
+	"double":      true,
+	"boolean":     true,
+	"string":      true,
+	"variant":     true,
+	"date":        true,
+	"timestamp":   true,
+	"timestamptz": true,
+}
+
+// transformSources reports whether Iceberg applies a transform of the given
+// kind ("time", "identity", "bucket", "truncate" or "void") to a column type.
+func transformSources(kind, columnType string) bool {
+	switch kind {
+	case "time":
+		return columnType == "date" || columnType == "timestamp" || columnType == "timestamptz"
+	case "bucket":
+		switch columnType {
+		case "int", "long", "string", "date", "timestamp", "timestamptz":
+			return true
+		}
+		return false
+	case "truncate":
+		return columnType == "int" || columnType == "long" || columnType == "string"
+	case "identity":
+		return columnType != "variant"
+	}
+	return true
 }
 
 // ValidateInputs checks a component's input entries. path is the path of the
@@ -101,7 +124,7 @@ func ValidateOutputs(path string, outputs []Output) []Finding {
 		if out.IsBucket() && len(out.Columns) > 0 {
 			findings = append(findings, errorf(p+".columns", "columns belongs to table entries, not to bucket entries"))
 		}
-		findings = append(findings, validatePartitionBy(p+".partitionBy", out.PartitionBy)...)
+		findings = append(findings, validatePartitionBy(p+".partitionBy", out.PartitionBy, out.Columns)...)
 		findings = append(findings, validateColumns(p+".columns", out.Columns)...)
 	}
 	return append(findings, validateUnique(refs, true)...)
@@ -255,8 +278,17 @@ func parseTransform(s string) (isTime, ok bool) {
 	return false, err == nil && n >= 1 && strconv.FormatInt(n, 10) == width
 }
 
-func validatePartitionBy(path string, fields []PartitionField) []Finding {
+// validatePartitionBy checks the partition fields. A source column declared
+// in cols must have a type its transform applies to; the type of any other
+// column is known only at run time.
+func validatePartitionBy(path string, fields []PartitionField, cols []Column) []Finding {
 	var findings []Finding
+	declared := make(map[string]string, len(cols))
+	for _, c := range cols {
+		if validColumnTypes[c.Type] {
+			declared[c.Name] = c.Type
+		}
+	}
 	seen := make(map[PartitionField]bool)
 	timeTransform := make(map[string]string) // column -> its time transform
 	for i, f := range fields {
@@ -276,6 +308,13 @@ func validatePartitionBy(path string, fields []PartitionField) []Finding {
 			findings = append(findings, errorf(p, "duplicate partition field %s(%s)", f.Transform, f.Column))
 		}
 		seen[f] = true
+		kind, _, _ := strings.Cut(f.Transform, "[")
+		if isTime {
+			kind = "time"
+		}
+		if typ, ok := declared[f.Column]; ok && (!transformSources(kind, typ) || f.Transform == "hour" && typ == "date") {
+			findings = append(findings, errorf(p+".transform", "transform %s cannot be applied to column %q of type %s", f.Transform, f.Column, typ))
+		}
 		if isTime {
 			// The gateway rejects a spec with two time transforms on a column.
 			if prev, dup := timeTransform[f.Column]; dup && prev != f.Transform {
@@ -298,10 +337,8 @@ func validateColumns(path string, cols []Column) []Finding {
 			findings = append(findings, errorf(p+".name", "duplicate column name %q", col.Name))
 		}
 		seen[col.Name] = true
-		if reservedColumnTypes[col.Type] {
-			findings = append(findings, errorf(p+".type", "type %q is not available yet", col.Type))
-		} else if !validColumnTypes[col.Type] {
-			findings = append(findings, errorf(p+".type", "invalid type %q (supported: int, long, float, double, boolean, string, variant)", col.Type))
+		if !validColumnTypes[col.Type] {
+			findings = append(findings, errorf(p+".type", "invalid type %q (supported: int, long, float, double, boolean, string, variant, date, timestamp, timestamptz)", col.Type))
 		}
 	}
 	return findings

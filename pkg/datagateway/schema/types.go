@@ -13,17 +13,18 @@ import (
 type DataType int
 
 const (
-	TypeUnknown DataType = iota
-	TypeInt64            // 64-bit signed integer
-	TypeInt32            // 32-bit signed integer
-	TypeFloat64          // 64-bit IEEE 754 floating point
-	TypeFloat32          // 32-bit IEEE 754 floating point
-	TypeString           // UTF-8 encoded string
-	TypeBool             // Boolean true/false
-	TypeTimestamp        // Timestamp with microsecond precision, UTC timezone
-	TypeDate             // Date without time component (days since Unix epoch)
-	TypeBinary           // Raw binary data
-	TypeVariant          // Semi-structured Parquet/Iceberg VARIANT
+	TypeUnknown     DataType = iota
+	TypeInt64                // 64-bit signed integer
+	TypeInt32                // 32-bit signed integer
+	TypeFloat64              // 64-bit IEEE 754 floating point
+	TypeFloat32              // 32-bit IEEE 754 floating point
+	TypeString               // UTF-8 encoded string
+	TypeBool                 // Boolean true/false
+	TypeTimestamp            // Timestamp with microsecond precision, no timezone
+	TypeDate                 // Date without time component (days since Unix epoch)
+	TypeBinary               // Raw binary data
+	TypeVariant              // Semi-structured Parquet/Iceberg VARIANT
+	TypeTimestampTz          // Timestamp with microsecond precision, UTC timezone
 )
 
 // String returns the string representation of the DataType.
@@ -43,6 +44,8 @@ func (dt DataType) String() string {
 		return "bool"
 	case TypeTimestamp:
 		return "timestamp"
+	case TypeTimestampTz:
+		return "timestamptz"
 	case TypeDate:
 		return "date"
 	case TypeBinary:
@@ -72,6 +75,8 @@ func ParseDataType(s string) DataType {
 		return TypeBool
 	case "timestamp":
 		return TypeTimestamp
+	case "timestamptz":
+		return TypeTimestampTz
 	case "date":
 		return TypeDate
 	case "binary":
@@ -217,7 +222,8 @@ func ToArrowType(dt DataType) (arrow.DataType, error) {
 	case TypeBool:
 		return arrow.FixedWidthTypes.Boolean, nil
 	case TypeTimestamp:
-		// Microsecond precision, UTC timezone
+		return &arrow.TimestampType{Unit: arrow.Microsecond}, nil
+	case TypeTimestampTz:
 		return arrow.FixedWidthTypes.Timestamp_us, nil
 	case TypeDate:
 		return arrow.FixedWidthTypes.Date32, nil
@@ -257,6 +263,9 @@ func FromArrowType(at arrow.DataType) (DataType, error) {
 	case arrow.BOOL:
 		return TypeBool, nil
 	case arrow.TIMESTAMP:
+		if at.(*arrow.TimestampType).TimeZone != "" {
+			return TypeTimestampTz, nil
+		}
 		return TypeTimestamp, nil
 	case arrow.DATE32, arrow.DATE64:
 		return TypeDate, nil

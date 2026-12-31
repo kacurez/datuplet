@@ -262,7 +262,7 @@ func expectedSDKWire(t *testing.T, s *pb.Schema) *arrow.Schema {
 			typ = arrow.PrimitiveTypes.Int64
 		case "string":
 			typ = arrow.BinaryTypes.String
-		case "timestamp":
+		case "timestamptz":
 			typ = arrow.FixedWidthTypes.Timestamp_us
 		default:
 			t.Fatalf("column %q: unexpected advertised type %q", c.Name, c.Type)

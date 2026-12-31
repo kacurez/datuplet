@@ -53,6 +53,8 @@ func dataTypeToIceberg(dt schema.DataType) (iceberg.Type, error) {
 	case schema.TypeBool:
 		return iceberg.PrimitiveTypes.Bool, nil
 	case schema.TypeTimestamp:
+		return iceberg.PrimitiveTypes.Timestamp, nil
+	case schema.TypeTimestampTz:
 		return iceberg.PrimitiveTypes.TimestampTz, nil
 	case schema.TypeDate:
 		return iceberg.PrimitiveTypes.Date, nil

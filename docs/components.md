@@ -225,13 +225,20 @@ typed inference to fit reliably.
 
 **Declared output columns.** A pipeline doc can declare, for this
 component's output table, an explicit `{name, type}` column mapping under
-the `columns` of its `outputs` entry (`int`/`long`/`float`/`double`/`boolean`/`string`/`variant`
+the `columns` of its `outputs` entry (`int`/`long`/`float`/`double`/`boolean`/`string`/`variant`/`date`/`timestamp`/`timestamptz`
 — see [docs/pipeline-api.md](pipeline-api.md#output-column-mapping-columns); for `variant`, including how scalar values behave, see [Raw JSON into VARIANT](pipeline-api.md#raw-json-into-variant)). When
 present it overrides `schema_inference` and column inference entirely: only
 the mapped columns are written, with the mapped types, from every record —
 no sampling, no inference for that table. `fields` still composes with a
 declared mapping: `fields` selects/renames from the source record first, and
 the mapping then types the resulting (already-renamed) columns by name.
+
+`date`, `timestamp` and `timestamptz` columns take JSON **strings only**
+(`YYYY-MM-DD`; RFC 3339 with or without `Z`/offset); null stays null. A value
+with an offset is converted to UTC (a `timestamp` column then drops the zone),
+and one without a zone is taken as UTC. Epoch numbers and unparseable strings
+fail the run as a user error naming the column, row index and value. Rules:
+[pipeline-api.md](pipeline-api.md#output-column-mapping-columns).
 
 Note `int` is **32-bit** (Iceberg's `int`) and `long` is 64-bit — declare
 `long` for anything that may exceed ±2³¹, such as an epoch-millis timestamp

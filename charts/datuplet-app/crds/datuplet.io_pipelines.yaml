@@ -188,6 +188,9 @@ spec:
                                         - boolean
                                         - string
                                         - variant
+                                        - date
+                                        - timestamp
+                                        - timestamptz
                                         type: string
                                     required:
                                     - name

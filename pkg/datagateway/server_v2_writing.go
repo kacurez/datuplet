@@ -68,7 +68,7 @@ func logWriterSchema(ws *writerState, source string) {
 // isInvalidArgument reports whether err is a partitioning or variant
 // failure the caller must fix (gRPC InvalidArgument, HTTP 400).
 func isInvalidArgument(err error) bool {
-	return errors.Is(err, ErrInvalidPartition) || errors.Is(err, ErrInvalidVariant)
+	return errors.Is(err, ErrInvalidPartition) || errors.Is(err, ErrInvalidVariant) || errors.Is(err, ErrInvalidTemporal)
 }
 
 // partitionStatus returns a partitioning or variant failure as gRPC
@@ -157,13 +157,14 @@ func (s *ServerV2) openWriter(ctx context.Context, req *pb.OpenWriterRequest) (*
 	// Declared variant columns (spec C3a, C3c) are in the created table's
 	// schema; an existing table's types win (C3b).
 	variantCols := configuredVariantColumns(out)
+	temporalCols := configuredTemporalColumns(out)
 	var target *dglakekeeper.WriterTarget
 	var localBase string
 	switch {
 	case s.lakekeeperResolver != nil:
 		var sp dglakekeeper.SchemaProvider
 		if sch != nil {
-			createSchema, schErr := variantDestination(sch, variantCols, nil, 0)
+			createSchema, schErr := destinationSchema(sch, variantCols, temporalCols, nil, 0)
 			if schErr != nil {
 				return nil, schErr
 			}
@@ -189,10 +190,12 @@ func (s *ServerV2) openWriter(ctx context.Context, req *pb.OpenWriterRequest) (*
 		// Writer resolution fails before any upload on a variant column the
 		// table cannot take (spec C2, C3b).
 		if sch != nil {
-			if _, err := variantDestination(sch, variantCols, target.Schema, target.FormatVersion); err != nil {
+			if _, err := destinationSchema(sch, variantCols, temporalCols, target.Schema, target.FormatVersion); err != nil {
 				return nil, err
 			}
 		} else if err := checkVariantTarget(sortedNames(variantCols), target.Schema, target.FormatVersion); err != nil {
+			return nil, err
+		} else if err := checkTemporalTarget(temporalCols, target.Schema); err != nil {
 			return nil, err
 		}
 		addTableVariantColumns(variantCols, target.Schema)
@@ -200,7 +203,7 @@ func (s *ServerV2) openWriter(ctx context.Context, req *pb.OpenWriterRequest) (*
 	// Text formats parse declared variant columns as variant, so JSON keeps
 	// its JSON-native values (spec C4).
 	if sch != nil && isTextFormat(inputFormat) {
-		if sch, _, err = overlayVariant(sch, variantCols); err != nil {
+		if sch, _, err = overlayColumns(sch, variantCols, nil); err != nil {
 			return nil, fmt.Errorf("invalid schema: %w", err)
 		}
 	}
@@ -221,6 +224,7 @@ func (s *ServerV2) openWriter(ctx context.Context, req *pb.OpenWriterRequest) (*
 		schema:         sch,
 		schemaInferred: sch == nil,
 		variantCols:    variantCols,
+		temporalCols:   temporalCols,
 	}
 	ws := s.writers[writerID]
 	if target != nil {

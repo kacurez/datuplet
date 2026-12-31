@@ -53,7 +53,7 @@ func TestTypeInferrer_InferValueType(t *testing.T) {
 		{"timestamp", []string{
 			"2024-01-15T10:30:00Z", "2024-01-15T10:30:00+05:00", "2024-01-15T10:30:00",
 			"2024-01-15 10:30:00", "2024-01-15T10:30:00.000", "2024-01-15 10:30:00.000",
-		}, TypeTimestamp},
+		}, TypeTimestampTz},
 		{"date", []string{"2024-01-15", "2024-1-5", "01/15/2024", "15/01/2024", "2024/01/15"}, TypeDate},
 		{"string", []string{"hello", "Hello World", "foo bar baz", "abc123", "123abc", "user@example.com", "https://example.com"}, TypeString},
 		{"null tokens are unknown", []string{"", "null", "NULL", "NA"}, TypeUnknown},
@@ -121,7 +121,7 @@ func TestInferSchema(t *testing.T) {
 			name:      "timestamp column",
 			headers:   []string{"timestamp"},
 			rows:      [][]string{{"2024-01-01T10:00:00Z"}, {"2024-06-15T12:30:00Z"}, {"2024-12-31T23:59:59Z"}},
-			wantTypes: []DataType{TypeTimestamp},
+			wantTypes: []DataType{TypeTimestampTz},
 		},
 		{
 			name:      "mixed int/string falls back to string",
@@ -197,7 +197,7 @@ func TestInferSchema_RealWorldCSV(t *testing.T) {
 		"price":      TypeFloat64,
 		"quantity":   TypeInt64,
 		"active":     TypeBool,
-		"created_at": TypeTimestamp,
+		"created_at": TypeTimestampTz,
 	}
 
 	for name, expectedType := range expectedTypes {

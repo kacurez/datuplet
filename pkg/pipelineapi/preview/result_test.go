@@ -22,7 +22,7 @@ import (
 
 func TestColumnsHint(t *testing.T) {
 	hint, warns := ColumnsHint([]Column{
-		{Name: "id", Type: "long"}, {Name: "ts", Type: "timestamptz"}, {Name: "v", Type: "variant"},
+		{Name: "id", Type: "long"}, {Name: "ts", Type: "binary"}, {Name: "v", Type: "variant"},
 	})
 	want := []ColumnHint{{Name: "id", Type: "long"}, {Name: "ts", Type: "string"}, {Name: "v", Type: "variant"}}
 	if !reflect.DeepEqual(hint, want) {

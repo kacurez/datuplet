@@ -149,14 +149,35 @@ func TestValidateOutputs(t *testing.T) {
 }
 
 func TestValidateColumnTypes(t *testing.T) {
-	for _, typ := range []string{"int", "long", "float", "double", "boolean", "string", "variant"} {
+	for _, typ := range []string{"int", "long", "float", "double", "boolean", "string", "variant", "date", "timestamp", "timestamptz"} {
 		checkFindings(t, validateColumns("io", []Column{{Name: "c", Type: typ}}), nil)
 	}
-	for _, typ := range []string{"date", "timestamp", "timestamptz"} {
-		checkFindings(t, validateColumns("io", []Column{{Name: "c", Type: typ}}),
-			[]want{{"[0].type", `type "` + typ + `" is not available yet`}})
-	}
 	checkFindings(t, validateColumns("io", []Column{{Name: "c"}}), []want{{"[0].type", `invalid type ""`}})
+}
+
+func TestValidatePartitionByColumnTypes(t *testing.T) {
+	for _, tc := range []struct {
+		transform, typ string
+		ok             bool
+	}{
+		{"day", "timestamptz", true},
+		{"hour", "timestamp", true},
+		{"month", "date", true},
+		{"hour", "date", false},
+		{"day", "string", false},
+		{"bucket[4]", "date", true},
+		{"bucket[4]", "double", false},
+		{"truncate[4]", "string", true},
+		{"truncate[4]", "timestamp", false},
+		{"identity", "variant", false},
+		{"identity", "boolean", true},
+		{"void", "variant", true},
+	} {
+		got := validatePartitionBy("io", []PartitionField{{Column: "c", Transform: tc.transform}}, []Column{{Name: "c", Type: tc.typ}})
+		if (len(got) == 0) != tc.ok {
+			t.Errorf("%s(%s): findings %v, want ok=%v", tc.transform, tc.typ, got, tc.ok)
+		}
+	}
 }
 
 func TestValidatePartitionBy(t *testing.T) {
@@ -182,7 +203,7 @@ func TestValidatePartitionBy(t *testing.T) {
 		{"default repeats identity", pf("c", "", "c", "identity"), []want{{"[1]", "duplicate partition field identity(c)"}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			checkFindings(t, validatePartitionBy("io", tc.fields), tc.wants)
+			checkFindings(t, validatePartitionBy("io", tc.fields, nil), tc.wants)
 		})
 	}
 }

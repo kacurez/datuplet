@@ -198,6 +198,8 @@ func sdkWireSchema(s *pb.Schema) (*arrow.Schema, error) {
 		case "binary":
 			t = arrow.BinaryTypes.Binary
 		case "timestamp":
+			t = &arrow.TimestampType{Unit: arrow.Microsecond}
+		case "timestamptz":
 			t = arrow.FixedWidthTypes.Timestamp_us
 		case "date":
 			t = arrow.FixedWidthTypes.Date32

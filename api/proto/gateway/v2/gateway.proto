@@ -71,7 +71,7 @@ message Schema {
 // ColumnDef defines a single column.
 message ColumnDef {
   string name = 1;
-  string type = 2;      // int64, float64, string, bool, timestamp, date, binary
+  string type = 2;      // int64, float64, string, bool, timestamp, timestamptz, date, binary
   bool nullable = 3;
   int32 field_id = 4;   // Iceberg field ID (required for Parquet compatibility)
 }

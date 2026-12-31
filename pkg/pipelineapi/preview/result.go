@@ -95,6 +95,7 @@ type cachedResult struct {
 
 var hintTypes = map[string]bool{
 	"int": true, "long": true, "float": true, "double": true, "boolean": true, "string": true, "variant": true,
+	"date": true, "timestamp": true, "timestamptz": true,
 }
 
 // ColumnsHint maps Iceberg column types onto PipelineDoc column types; an

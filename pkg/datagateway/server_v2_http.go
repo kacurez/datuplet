@@ -131,7 +131,7 @@ func parseChunk(ws *writerState, data []byte) (arrow.Record, *schema.Schema, err
 	if err != nil || in != nil || inferred == nil || !isTextFormat(ws.inputFormat) {
 		return record, inferred, err
 	}
-	over, changed, err := overlayVariant(inferred, ws.variantCols)
+	over, changed, err := overlayColumns(inferred, ws.variantCols, ws.temporalCols)
 	if err != nil || !changed {
 		if err != nil {
 			record.Release()
@@ -149,7 +149,7 @@ func parseChunk(ws *writerState, data []byte) (arrow.Record, *schema.Schema, err
 // gateway's #1 ingest allocation site (run 40556560 profile).
 func (s *ServerV2) processWriteChunkReader(ctx context.Context, ws *writerState, r io.Reader, sa format.StreamingAdapter) (*pb.WriteChunkResponse, error) {
 	Debugf("processWriteChunkReader: writer=%s format=%s mode=streaming", ws.writerID, ws.inputFormat)
-	if ws.schema == nil && len(ws.variantCols) > 0 && isTextFormat(ws.inputFormat) {
+	if ws.schema == nil && len(ws.variantCols)+len(ws.temporalCols) > 0 && isTextFormat(ws.inputFormat) {
 		// The schema-less first chunk may be parsed twice (parseChunk).
 		data, err := io.ReadAll(r)
 		if err != nil {
@@ -171,7 +171,7 @@ func (s *ServerV2) processWriteChunkReader(ctx context.Context, ws *writerState,
 // buffered (processWriteChunk) and streaming (processWriteChunkReader)
 // entry points: first-chunk setup (deferred create, plane writer open),
 // normalizing the record to the destination schema (variant columns, spec
-// C4), today's record-type acceptance check and the
+// C4; date and timestamp columns), today's record-type acceptance check and the
 // plane Write. The first chunk's types are checked before any create or
 // open, so a rejected first chunk fails with the "buffer error" class.
 func (s *ServerV2) processParsedRecord(ctx context.Context, ws *writerState, record arrow.Record, inferredSchema *schema.Schema) (*pb.WriteChunkResponse, error) {
@@ -248,7 +248,7 @@ func (s *ServerV2) ensureTableWriter(ctx context.Context, ws *writerState, infer
 	if inSchema == nil {
 		return nil, nil, nil, fmt.Errorf("cannot create table %s.%s: no schema (request didn't supply one and inference failed)", ws.bucket, ws.table)
 	}
-	dest, err := variantDestination(inSchema, ws.variantCols, ws.tableSchema, ws.formatVersion)
+	dest, err := destinationSchema(inSchema, ws.variantCols, ws.temporalCols, ws.tableSchema, ws.formatVersion)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -273,7 +273,7 @@ func (s *ServerV2) ensureTableWriter(ctx context.Context, ws *writerState, infer
 			return nil, nil, nil, fmt.Errorf("lakekeeper deferred create %s.%s: %w", ws.bucket, ws.table, lkErr)
 		}
 		adoptTarget(ws, target)
-		if dest, err = variantDestination(inSchema, ws.variantCols, ws.tableSchema, ws.formatVersion); err != nil {
+		if dest, err = destinationSchema(inSchema, ws.variantCols, ws.temporalCols, ws.tableSchema, ws.formatVersion); err != nil {
 			return nil, nil, nil, err
 		}
 		if err := checkUndeclaredVariant(ws, inSchema, dest); err != nil {

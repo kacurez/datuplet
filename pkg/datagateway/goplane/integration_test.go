@@ -88,12 +88,9 @@ func resolver(t *testing.T, f *fixture) *lakekeeper.Resolver {
 // addFilesRejects are accepted golden types iceberg-go v0.7.0 AddFiles
 // refuses, with the expected error (pinned by TestIntegrationAddFilesPerType).
 // The Parquet types equal main's golden, so this is not a writer difference:
-// the gateway creates every timestamp column as Iceberg timestamptz, which a
-// non-UTC-adjusted or nanosecond Parquet timestamp does not match.
+// the gateway creates timestamp columns with microsecond precision, which a
+// nanosecond Parquet timestamp does not match.
 var addFilesRejects = map[string]string{
-	"timestamp_s":         "mismatch in fields",
-	"timestamp_ms":        "mismatch in fields",
-	"timestamp_us":        "mismatch in fields",
 	"timestamp_ns":        "mismatch in fields",
 	"timestamp_ns_tz_utc": "mismatch in fields",
 }

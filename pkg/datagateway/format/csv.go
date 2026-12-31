@@ -154,7 +154,7 @@ func appendCSVValue(builder array.Builder, dataType schema.DataType, value strin
 		return nil
 	case schema.TypeBool:
 		return appendBoolFromString(builder.(*array.BooleanBuilder), value)
-	case schema.TypeTimestamp:
+	case schema.TypeTimestamp, schema.TypeTimestampTz:
 		return appendTimestampFromString(builder.(*array.TimestampBuilder), value)
 	case schema.TypeDate:
 		return appendDateFromString(builder.(*array.Date32Builder), value)

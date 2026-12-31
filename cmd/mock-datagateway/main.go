@@ -164,7 +164,8 @@ func (g *mockGateway) Log(ctx context.Context, req *pb.LogRequest) (*pb.LogRespo
 
 // mockArrowTypeFor mirrors sdk/go/arrow.ArrowTypeFor's canonical
 // config-type-string -> Arrow-type vocabulary (int -> Int32, long -> Int64,
-// float/double -> Float64, boolean -> Boolean, string -> String), so
+// float/double -> Float64, boolean -> Boolean, string -> String, date ->
+// Date32, timestamp/timestamptz -> microseconds without/with UTC), so
 // validateAgainstMapping can check a declared output_columns mapping's
 // types against what a real writer actually emits. Duplicated rather than
 // imported: this mock deliberately depends on neither sdk/go nor
@@ -183,6 +184,12 @@ func mockArrowTypeFor(t string) (arrow.DataType, bool) {
 		return arrow.FixedWidthTypes.Boolean, true
 	case "string":
 		return arrow.BinaryTypes.String, true
+	case "date":
+		return arrow.FixedWidthTypes.Date32, true
+	case "timestamp":
+		return &arrow.TimestampType{Unit: arrow.Microsecond}, true
+	case "timestamptz":
+		return arrow.FixedWidthTypes.Timestamp_us, true
 	default:
 		return nil, false
 	}
@@ -226,7 +233,7 @@ func validateAgainstMapping(sch *arrow.Schema, mapping []*pb.ColumnConfig) error
 		if !ok {
 			// A bug in the fixture's own output_columns, not the component's
 			// output — still fail loudly rather than silently accept anything.
-			return fmt.Errorf("schema violation: declared column %q has unrecognized config type %q (want one of int, long, float, double, boolean, string)", want.Name, want.Type)
+			return fmt.Errorf("schema violation: declared column %q has unrecognized config type %q (want one of int, long, float, double, boolean, string, date, timestamp, timestamptz)", want.Name, want.Type)
 		}
 		if got.Type.ID() != wantType.ID() {
 			return fmt.Errorf("schema violation: declared-columns mismatch: column %q is %s, want %s (declared type %q)", want.Name, got.Type, wantType, want.Type)

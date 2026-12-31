@@ -363,7 +363,7 @@ longer returned.
 
 **No incremental processing yet.** Every input is read in full (`read.mode: all`
 is the only mode), the write modes are `replace` and `append`, and there is no
-clustering, date or timestamp column type, or stored component state. These are
+clustering or stored component state. These are
 planned: see the
 [design](superpowers/specs/2026-12-27-incremental-io-design.md).
 

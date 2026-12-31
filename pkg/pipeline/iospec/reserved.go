@@ -9,11 +9,9 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// reservedColumnTypes and the reserved fields below are designed but not
-// implemented. They are rejected as "not available yet"; the change that
-// implements one removes it from here.
-var reservedColumnTypes = map[string]bool{"date": true, "timestamp": true, "timestamptz": true}
-
+// The reserved fields below are designed but not implemented. They are
+// rejected as "not available yet"; the change that implements one removes it
+// from here.
 const windowHint = `was removed; reading a time window (read.mode "window") is not available yet`
 
 // fieldHints explains the fields that a type (outer key, the Go type name)

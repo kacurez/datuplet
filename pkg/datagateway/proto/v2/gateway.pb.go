@@ -233,7 +233,7 @@ func (x *Schema) GetColumns() []*ColumnDef {
 type ColumnDef struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Name          string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
-	Type          string                 `protobuf:"bytes,2,opt,name=type,proto3" json:"type,omitempty"` // int64, float64, string, bool, timestamp, date, binary
+	Type          string                 `protobuf:"bytes,2,opt,name=type,proto3" json:"type,omitempty"` // int64, float64, string, bool, timestamp, timestamptz, date, binary
 	Nullable      bool                   `protobuf:"varint,3,opt,name=nullable,proto3" json:"nullable,omitempty"`
 	FieldId       int32                  `protobuf:"varint,4,opt,name=field_id,json=fieldId,proto3" json:"field_id,omitempty"` // Iceberg field ID (required for Parquet compatibility)
 	unknownFields protoimpl.UnknownFields

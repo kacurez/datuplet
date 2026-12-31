@@ -148,6 +148,8 @@ type writerState struct {
 	// C3c) and the table's variant columns when it existed at OpenWriter.
 	// Read-only once the writer is published.
 	variantCols map[string]bool
+	// temporalCols are the columns declared date, timestamp or timestamptz.
+	temporalCols map[string]schema.DataType
 
 	// Input format for Content-Type validation
 	inputFormat format.DataFormat

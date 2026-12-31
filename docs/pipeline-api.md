@@ -151,7 +151,8 @@ outputs:
 `columns` is `[]{name, type}` (`pkg/pipeline/iospec.Column`, carried
 through the CRD and the Data Gateway's `ComponentConfig.OutputConfig` to the
 SDK as `sdk.OutputTableRef.Columns`); `type` is one of `int`, `long`,
-`float`, `double`, `boolean`, `string`, `variant` — the vocabulary
+`float`, `double`, `boolean`, `string`, `variant`, `date`, `timestamp`,
+`timestamptz` — the vocabulary
 `sdk/go/arrow.ArrowTypeFor` resolves as follows (all nullable):
 
 | declared | Arrow / Iceberg | notes |
@@ -161,7 +162,25 @@ SDK as `sdk.OutputTableRef.Columns`); `type` is one of `int`, `long`,
 | `float`, `double` | Float64 | |
 | `boolean` | Boolean | |
 | `string` | String (utf8) | keeps the value's exact source text |
+| `date` | Date32 / date | `YYYY-MM-DD` strings |
+| `timestamp` | Timestamp (µs, no zone) / timestamp | RFC 3339 strings |
+| `timestamptz` | Timestamp (µs, UTC) / timestamptz | RFC 3339 strings |
 | `variant` | Iceberg v3 VARIANT | the gateway stores the column as VARIANT (the table is created as format v3). The component is told the column is `string` and sends JSON text, which the gateway parses; invalid JSON fails the write naming the row and column. Scalar caveat for components told `string`: see [Raw JSON into VARIANT](#raw-json-into-variant) |
+
+**Date and timestamp parsing.** Text for these columns is strict: `date` is
+`YYYY-MM-DD`; `timestamp` and `timestamptz` are RFC 3339 (`2026-01-02T12:00:00`,
+with optional fraction, `Z` or `±hh:mm`). A value without a zone is taken as
+UTC; a value with an offset is converted to UTC, and `timestamp` then drops
+the zone. Null stays null. Numbers (epoch seconds) are not accepted, and any
+other value fails the run naming the column, row and value. Arrow or Parquet
+dates and timestamps in another unit are converted to the declared type. A
+declared type that differs from the existing table's column type fails the
+write. An undeclared DuckDB `DATE`, `TIMESTAMP` or `TIMESTAMPTZ` column from
+`sql-transform` creates `date`, `timestamp` or `timestamptz`.
+
+A partition source column that is declared here must have a type its transform
+applies to (`year`/`month`/`day` need a date or timestamp type, `hour` a
+timestamp type).
 
 Narrowing to 32-bit is only offered for a **declared** `int` because the
 declaration is your assertion about the range; type *inference* never chooses
@@ -177,7 +196,7 @@ component's docs, e.g.
 
 `columns`' **shape** is validated at `PUT`/`validate` time by the pipeline-doc
 layer (`pkg/pipeline/iospec/validate.go`): an empty
-or duplicate `name`, or a `type` outside the seven-value vocabulary, is a
+or duplicate `name`, or a `type` outside this vocabulary, is a
 `severity: "error"` finding — the same 400-blocks-the-save contract as any
 other PUT-time validation failure (see [API contract](#api-contract) above).
 The CRD's own OpenAPI schema carries the identical `type` enum as a second

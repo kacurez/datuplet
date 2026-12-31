@@ -55,7 +55,7 @@ func partitionBatch(rows []partitionEvent) arrow.RecordBatch {
 
 // startPartitionServer boots a real ServerV2 on the Go plane whose output
 // table ns.tbl is configured with partition fields.
-func startPartitionServer(t *testing.T, fx *fixture, runID, ns, tbl string, fields []iospec.PartitionField) *datagateway.ServerV2 {
+func startPartitionServer(t *testing.T, fx *fixture, runID, ns, tbl string, fields []iospec.PartitionField, cols ...iospec.Column) *datagateway.ServerV2 {
 	t.Helper()
 	iss := newRunTokenIssuer(t)
 	tokenPath := filepath.Join(t.TempDir(), "token")
@@ -68,7 +68,7 @@ func startPartitionServer(t *testing.T, fx *fixture, runID, ns, tbl string, fiel
 		RunID:              runID,
 		ComponentName:      "gw-it",
 		Inputs:             []iospec.Input{{Bucket: ns}},
-		Outputs:            []iospec.Output{{Bucket: ns, Write: &iospec.Write{Mode: "append"}}, {Table: ns + "." + tbl, Write: &iospec.Write{Mode: "append"}, PartitionBy: fields}},
+		Outputs:            []iospec.Output{{Bucket: ns, Write: &iospec.Write{Mode: "append"}}, {Table: ns + "." + tbl, Write: &iospec.Write{Mode: "append"}, PartitionBy: fields, Columns: cols}},
 		LakekeeperURL:      fx.catalogURL(),
 		PipelineAPIJWKSURL: iss.jwks.URL,
 		RunTokenPath:       tokenPath,
@@ -308,5 +308,86 @@ func TestIntegrationServerPartitionTypePairError(t *testing.T) {
 	tb, err := cat.LoadTable(ctx, catalog.ToIdentifier(ns, tbl))
 	if err != nil || tb.CurrentSnapshot() != nil {
 		t.Fatalf("table after the rejected writes: snapshot %v, err %v; want none", tb.CurrentSnapshot(), err)
+	}
+}
+
+// TestIntegrationServerTemporalColumns: declared date, timestamp and
+// timestamptz columns written as CSV text create those Iceberg types, a
+// day(timestamptz) partition spec and UTC values; a second writer appends to
+// the same table and the gateway reads every row.
+func TestIntegrationServerTemporalColumns(t *testing.T) {
+	fx := sharedFixture(t)
+	const ns, tbl = "gw_part", "temporal"
+	ctx := context.Background()
+	srv := startPartitionServer(t, fx, "0123456789abcdef-server-temporal", ns, tbl,
+		[]iospec.PartitionField{{Column: "at", Transform: "day"}},
+		iospec.Column{Name: "id", Type: "long"},
+		iospec.Column{Name: "d", Type: "date"},
+		iospec.Column{Name: "local", Type: "timestamp"},
+		iospec.Column{Name: "at", Type: "timestamptz"})
+
+	for _, csv := range []string{
+		"id,d,local,at\n0,2026-01-02,2026-01-02T12:00:00,2026-01-02T01:00:00+02:00\n",
+		"id,d,local,at\n1,2026-01-03,2026-01-03T12:00:00+01:00,2026-01-03T12:00:00\n",
+	} {
+		open, err := srv.OpenWriter(ctx, &pb.OpenWriterRequest{Bucket: ns, Table: tbl, InputFormat: pb.DataFormat_FORMAT_CSV})
+		if err != nil {
+			t.Fatalf("OpenWriter: %v", err)
+		}
+		if _, err := srv.WriteChunk(ctx, &pb.WriteChunkRequest{WriterId: open.WriterId, Data: []byte(csv)}); err != nil {
+			t.Fatalf("WriteChunk: %v", err)
+		}
+		if _, err := srv.CloseWriter(ctx, &pb.CloseWriterRequest{WriterId: open.WriterId}); err != nil {
+			t.Fatalf("CloseWriter: %v", err)
+		}
+		if commit, err := srv.Commit(ctx, &pb.CommitRequest{}); err != nil || !commit.Success {
+			t.Fatalf("Commit = %+v, %v", commit, err)
+		}
+	}
+
+	cat, err := resolver(t, fx).Catalog(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tb, err := cat.LoadTable(ctx, catalog.ToIdentifier(ns, tbl))
+	if err != nil {
+		t.Fatalf("LoadTable: %v", err)
+	}
+	var types []string
+	for _, f := range tb.Schema().Fields() {
+		types = append(types, f.Name+":"+f.Type.String())
+	}
+	if got := strings.Join(types, " "); got != "id:long d:date local:timestamp at:timestamptz" {
+		t.Errorf("schema = %s", got)
+	}
+	if spec := tb.Spec(); spec.NumFields() != 1 || spec.Field(0).Name != "at_day" || spec.Field(0).Transform.String() != "day" {
+		t.Errorf("table spec = %v, want day(at)", spec)
+	}
+
+	rows, err := tb.Scan().ToArrowTable(ctx)
+	if err != nil {
+		t.Fatalf("scan: %v", err)
+	}
+	defer rows.Release()
+	got := map[int64]string{}
+	tr := array.NewTableReader(rows, -1)
+	defer tr.Release()
+	for tr.Next() {
+		rec := tr.RecordBatch()
+		for i := range int(rec.NumRows()) {
+			got[rec.Column(0).(*array.Int64).Value(i)] = rec.Column(1).ValueStr(i) + " " +
+				rec.Column(2).(*array.Timestamp).Value(i).ToTime(arrow.Microsecond).Format(time.RFC3339) + " " +
+				rec.Column(3).(*array.Timestamp).Value(i).ToTime(arrow.Microsecond).Format(time.RFC3339)
+		}
+	}
+	want := map[int64]string{
+		0: "2026-01-02 2026-01-02T12:00:00Z 2026-01-01T23:00:00Z",
+		1: "2026-01-03 2026-01-03T11:00:00Z 2026-01-03T12:00:00Z",
+	}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Errorf("rows = %v, want %v", got, want)
+	}
+	if read := serverReadIDs(t, srv, ns, tbl); read[0] != 1 || read[1] != 1 {
+		t.Errorf("gateway read = %v", read)
 	}
 }

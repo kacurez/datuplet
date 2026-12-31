@@ -160,7 +160,7 @@ func (ti *TypeInferrer) InferValueType(value string) DataType {
 	// Check for timestamp (before date, as timestamp is more specific)
 	for _, format := range ti.config.TimestampFormats {
 		if _, err := time.Parse(format, value); err == nil {
-			return TypeTimestamp
+			return TypeTimestampTz
 		}
 	}
 
@@ -259,8 +259,8 @@ func resolveColumnType(state *columnInferenceState) DataType {
 	}
 
 	// Check for timestamp/date (if ALL non-null values are timestamp/date, use it)
-	if counts[TypeTimestamp] > 0 && counts[TypeTimestamp] == state.totalNonNull {
-		return TypeTimestamp
+	if counts[TypeTimestampTz] > 0 && counts[TypeTimestampTz] == state.totalNonNull {
+		return TypeTimestampTz
 	}
 	if counts[TypeDate] > 0 && counts[TypeDate] == state.totalNonNull {
 		return TypeDate
@@ -274,7 +274,7 @@ func resolveColumnType(state *columnInferenceState) DataType {
 	}
 
 	// If timestamp/date mixed with other types, use string
-	if counts[TypeTimestamp] > 0 || counts[TypeDate] > 0 {
+	if counts[TypeTimestampTz] > 0 || counts[TypeDate] > 0 {
 		return TypeString
 	}
 

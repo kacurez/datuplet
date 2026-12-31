@@ -25,7 +25,7 @@ func TestCSVAdapterParseInferredTypes(t *testing.T) {
 		{
 			name:      "timestamps",
 			csv:       "id,created_at\n1,2024-01-15T10:30:00Z\n2,2024-02-20T15:45:00Z",
-			wantTypes: map[int]schema.DataType{1: schema.TypeTimestamp},
+			wantTypes: map[int]schema.DataType{1: schema.TypeTimestampTz},
 			wantCols:  2,
 			wantRows:  2,
 		},
