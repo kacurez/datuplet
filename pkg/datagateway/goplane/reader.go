@@ -40,6 +40,7 @@ type reader struct {
 	schema      *arrow.Schema // current schema, SchemaToArrowSchema(sc, nil, false, false)
 	tableSchema *iceberg.Schema
 	nameMapping iceberg.NameMapping
+	window      *rowWindow // nil reads every row
 
 	// Owned by the NextPart caller (parts are requested sequentially).
 	tasks []table.FileScanTask // coalesced, in planning order
@@ -113,7 +114,14 @@ func (r *reader) init(ctx context.Context, loader TableLoader) error {
 	if r.schema, err = table.SchemaToArrowSchema(r.tableSchema, nil, false, false); err != nil {
 		return fmt.Errorf("goplane: arrow schema of %s.%s: %w", r.spec.Namespace, r.spec.Table, err)
 	}
-	r.scan = tbl.Scan(table.WithMaxConcurrency(1))
+	opts := []table.ScanOption{table.WithMaxConcurrency(1)}
+	if r.spec.Window != nil {
+		if r.window, err = newRowWindow(r.tableSchema, *r.spec.Window); err != nil {
+			return err
+		}
+		opts = append(opts, table.WithRowFilter(r.window.filter()))
+	}
+	r.scan = tbl.Scan(opts...)
 	planned, err := r.scan.PlanFiles(cctx)
 	if err != nil {
 		return fmt.Errorf("goplane: plan %s.%s: %w", r.spec.Namespace, r.spec.Table, err)

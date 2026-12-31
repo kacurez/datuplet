@@ -269,6 +269,16 @@ func TestCRDEntryRulesMatchValidator(t *testing.T) {
 		if list == "inputs" {
 			entries[`{table: raw.a, read: {mode: all}}`] = true
 			entries[`{table: raw.a, read: {}}`] = true
+			entries[`{table: raw.a, read: {mode: window, column: ts, last: 7d}}`] = true
+			entries[`{table: raw.a, read: {mode: window, column: ts}}`] = false
+			entries[`{table: raw.a, read: {mode: window, last: 7d}}`] = false
+			entries[`{table: raw.a, read: {mode: window, column: a.ts, last: 7d}}`] = false
+			entries[`{table: raw.a, read: {column: ts, last: 7d}}`] = false
+			entries[`{table: raw.a, read: {mode: all, column: ts}}`] = false
+			entries[`{table: raw.a, read: {mode: all, last: 7d}}`] = false
+			for last, ok := range lastSpellings {
+				entries[`{table: raw.a, read: {mode: window, column: ts, last: "`+last+`"}}`] = ok
+			}
 			entries[`{table: raw.a, bucket: raw, read: {mode: all}}`] = false
 			entries[`{bucket: raw, read: {mode: all}}`] = false
 			entries[`{bucket: raw, read: {}}`] = false

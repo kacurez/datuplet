@@ -361,11 +361,20 @@ longer returned.
 
 ## Pipeline config (schema-first, RFC 027)
 
-**No incremental processing yet.** Every input is read in full (`read.mode: all`
-is the only mode), the write modes are `replace` and `append`, and there is no
-clustering or stored component state. These are
-planned: see the
+**Incremental processing is limited to time windows.** An input is read in full
+(`read.mode: all`) or by a window over a time column (`read.mode: window`). The
+write modes are `replace` and `append`, and there are no checkpoints ("only rows
+added since the last run"), no clustering and no stored component state. These
+are planned: see the
 [design](superpowers/specs/2026-12-27-incremental-io-design.md).
+
+**`window` with `append` writes the whole window again on every run.** A 7-day
+window that runs daily appends each row about seven times. With `replace` the
+output holds only the current window. A mode that replaces just the partitions a
+run writes (`replace_partitions`) comes next.
+
+**A window never returns rows whose column is null,** and it only filters on
+top-level `date`, `timestamp` and `timestamptz` columns.
 
 **The old `inputs`/`outputs` shape is rejected, with no migration shim.** Stored
 pipelines in the old shape have to be rewritten as entry lists
@@ -567,8 +576,8 @@ deletes data permanently, so its safety rests on these assumptions.
 ## Previews
 
 - **Input reads are not capped.** `row_limit` caps what components write per
-  output table; inputs read from real tables are read in full, so a preview over
-  a large table still costs a full read.
+  output table; inputs read from real tables are read as the pipeline declares
+  them, so a preview over a large table with `read.mode: all` costs a full read.
 - **`append` vs `replace` is not observable** in a preview: scratch tables
   start empty.
 - **Log tails are short-lived.** A failed component's `log_tail` /

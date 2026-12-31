@@ -26,6 +26,7 @@ func checkFindings(t *testing.T, got []Finding, wants []want) {
 
 func TestValidateInputs(t *testing.T) {
 	read := func(mode string) *Read { return &Read{Mode: mode} }
+	window := func(column, last string) *Read { return &Read{Mode: "window", Column: column, Last: last} }
 	for _, tc := range []struct {
 		name  string
 		in    []Input
@@ -51,13 +52,23 @@ func TestValidateInputs(t *testing.T) {
 		{"default read on bucket", []Input{{Bucket: "raw", Read: read("all")}}, []want{{"[0].read", "belongs to table entries"}}},
 		{"empty read on bucket", []Input{{Bucket: "raw", Read: &Read{}}}, []want{{"[0].read", "belongs to table entries"}}},
 		{"other read on bucket", []Input{{Bucket: "raw", Read: read("window")}}, []want{
-			{"[0].read.mode", "not available yet"},
 			{"[0].read", "belongs to table entries"},
 		}},
 
-		{"window", []Input{{Table: "raw.a", Read: read("window")}}, []want{{"[0].read.mode", `read.mode "window" is not available yet`}}},
+		{"window", []Input{{Table: "raw.a", Read: window("ts", "7d")}, {Table: "raw.b", Read: window("ts", "36h")}}, nil},
+		{"window without fields", []Input{{Table: "raw.a", Read: read("window")}}, []want{
+			{"[0].read.column", "read.column is required with read.mode window"},
+			{"[0].read.last", "read.last is required with read.mode window"},
+		}},
+		{"window on a nested column", []Input{{Table: "raw.a", Read: window("meta.ts", "7d")}}, []want{{"[0].read.column", `read.column "meta.ts" must be a top-level column`}}},
+		{"window without unit", []Input{{Table: "raw.a", Read: window("ts", "7")}}, []want{{"[0].read.last", `invalid read.last "7"`}}},
+		{"window fields with all", []Input{{Table: "raw.a", Read: &Read{Mode: "all", Column: "ts", Last: "7d"}}}, []want{
+			{"[0].read.column", "read.column belongs to read.mode window"},
+			{"[0].read.last", "read.last belongs to read.mode window"},
+		}},
+		{"window fields with the default mode", []Input{{Table: "raw.a", Read: &Read{Last: "7d"}}}, []want{{"[0].read.last", "read.last belongs to read.mode window"}}},
 		{"new", []Input{{Table: "raw.a", Read: read("new")}}, []want{{"[0].read.mode", `read.mode "new" is not available yet`}}},
-		{"unknown mode", []Input{{Table: "raw.a", Read: read("ALL")}}, []want{{"[0].read.mode", `invalid read.mode "ALL" (supported: all)`}}},
+		{"unknown mode", []Input{{Table: "raw.a", Read: read("ALL")}}, []want{{"[0].read.mode", `invalid read.mode "ALL" (supported: all, window)`}}},
 
 		{"duplicate alias", []Input{{Table: "raw.a", Alias: "x"}, {Table: "raw.b", Alias: "x"}},
 			[]want{{"[1].alias", `name "x" is already used at io[0]`}}},

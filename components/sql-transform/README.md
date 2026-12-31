@@ -177,6 +177,6 @@ config:
 ## Limitations (POC)
 
 - No upsert.
-- No incremental reads.
+- No incremental reads other than a time window (`read.mode: window` on the input).
 - Schema evolution: an output `CREATE TABLE` whose schema diverges from the existing iceberg target's schema fails the commit. No auto-evolve.
 - Memory: input parquet chunks are staged on the component's ephemeral disk (not held in RAM), and DuckDB's spill (configurable via `temp_directory`) shares that disk; only one HTTP read buffer is resident for input data. Each output, however, is read back whole (`os.ReadFile`) before its single `WriteChunk`, so budget RAM for the largest compressed output on top of `memory`. POC posture; size pod resource requests and ephemeral storage accordingly.

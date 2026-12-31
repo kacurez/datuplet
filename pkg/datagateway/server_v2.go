@@ -217,6 +217,12 @@ func NewServerV2(cfg *Config, newPlane DataPlaneFactory) (*ServerV2, error) {
 		return nil, errors.New("data gateway: a local data dir must not be set when LakekeeperURL is configured")
 	}
 
+	for i := range cfg.Inputs {
+		if _, err := readWindow(&cfg.Inputs[i], cfg.RunTime); err != nil {
+			return nil, fmt.Errorf("data gateway: input %s: %w", cfg.Inputs[i].Table, err)
+		}
+	}
+
 	httpAddr := cfg.HTTPListenAddr()
 	// Validate the mounted run-token JWT against pipeline-api's JWKS.
 	// Soft-degrade preserved for tests without a mounted token — caller

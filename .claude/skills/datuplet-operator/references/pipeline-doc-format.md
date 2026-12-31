@@ -74,8 +74,10 @@ outputs:
     write: {mode: append}
 ```
 
-`alias`, `partitionBy` and `columns` belong to `table` entries only. The only
-read mode is `all` (the whole table). Table names and aliases match
+`alias`, `partitionBy` and `columns` belong to `table` entries only. An
+input table is read whole unless its entry sets a time window, e.g.
+`read: {mode: window, column: order_ts, last: 7d}` (whole days `d` or hours `h`;
+a `date`, `timestamp` or `timestamptz` column). Table names and aliases match
 `^[a-z_][a-z0-9_]{0,127}$`.
 
 The gateway refuses a table no entry covers. A component may use an alias or

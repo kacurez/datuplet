@@ -15,10 +15,14 @@ import (
 // rawEligible reports whether task may be served as the data file's bytes
 // (spec, Read path 2): a whole-file Parquet task without delete files whose
 // footer schema equals the table's current schema in names, Arrow types and
-// field identity. The footer is read through IO built from current
+// field identity. A read with a window also needs every row of the file to be
+// in it. The footer is read through IO built from current
 // credentials.
 func (r *reader) rawEligible(ctx context.Context, task table.FileScanTask) (bool, error) {
 	if !wholeFileTask(task) || hasDeletes(task) || task.File.FileFormat() != iceberg.ParquetFile {
+		return false, nil
+	}
+	if r.window != nil && !r.window.coversFile(task) {
 		return false, nil
 	}
 	fileSchema, err := r.footerSchema(ctx, task.File.FilePath())

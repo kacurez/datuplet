@@ -384,8 +384,10 @@ or names a removed field, for example `"writeMode" was replaced by write.mode`.
 | `logicalName`, `as` | `alias` |
 | `partitionSpec: [{source_column, transform}]` | `partitionBy: [{column, transform}]` |
 
-`outputs.processors`, `since*`, `timestampColumn`, `gateway.bufferSize` and
-`gateway.rowGroupSize` have no replacement; delete them. To drop columns, use
+`sinceDays`, `since` and `timestampColumn` became
+`read: {mode: window, column: order_ts, last: 7d}`. `outputs.processors`,
+`sinceSnapshot`, `gateway.bufferSize` and `gateway.rowGroupSize` have no
+replacement; delete them. To drop columns, use
 `sql-transform`. An entry without `write.mode` now replaces the table, so set
 `append` where you relied on appending. On an existing cluster, run
 `make k8s-reload-crds` (helm does not upgrade CRDs).

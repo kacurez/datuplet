@@ -18,7 +18,7 @@ func TestDocCRDocRoundTripLossless(t *testing.T) {
 			Name: "c", Component: "sql-transform", Version: "1.2.3",
 			Config: map[string]any{"sql": "SELECT 1"},
 			Inputs: []iospec.Input{
-				{Table: "raw.t", Alias: "alias", Read: &iospec.Read{Mode: "all"}},
+				{Table: "raw.t", Alias: "alias", Read: &iospec.Read{Mode: "window", Column: "ts", Last: "7d"}},
 				{Bucket: "ref"},
 			},
 			Outputs: []iospec.Output{

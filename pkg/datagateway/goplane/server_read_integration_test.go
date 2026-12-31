@@ -60,6 +60,7 @@ func startReadServer(t *testing.T, fx *fixture, runID string, in iospec.Input, o
 	grpcAddr := fmt.Sprintf("127.0.0.1:%d", freePort(t))
 	srv, err := datagateway.NewServerV2(&datagateway.Config{
 		RunID:              runID,
+		RunTime:            jan(10, 15),
 		ComponentName:      "gw-it",
 		Inputs:             []iospec.Input{in},
 		Outputs:            []iospec.Output{out},

@@ -17,7 +17,8 @@ import (
 
 // Read modes.
 const (
-	ReadModeAll = "all"
+	ReadModeAll    = "all"
+	ReadModeWindow = "window"
 
 	DefaultReadMode = ReadModeAll
 )
@@ -45,6 +46,11 @@ type Input struct {
 // Read says how much of an input is read.
 type Read struct {
 	Mode string `yaml:"mode,omitempty" json:"mode,omitempty"`
+
+	// Column and Last belong to mode window: only rows whose Column is at or
+	// after a cutoff are read. See Cutoff.
+	Column string `yaml:"column,omitempty" json:"column,omitempty"`
+	Last   string `yaml:"last,omitempty" json:"last,omitempty"` // whole days or hours: 7d, 36h
 }
 
 // Output is one entry of a component's outputs. It names either a table or a

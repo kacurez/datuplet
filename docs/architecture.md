@@ -194,15 +194,18 @@ and `outputs` cover. Entry types, validation and name resolution live in
 
 Responsibilities per read:
 - Loads the table through Lakekeeper and plans the current snapshot with
-  iceberg-go (`Scan.PlanFiles`).
+  iceberg-go (`Scan.PlanFiles`). For `read.mode: window` the plan has a row
+  filter, so files outside the window are skipped by partition and by column
+  statistics. The cutoff comes from the run's trigger time (`run_time_ms` in the
+  gateway config).
 - Serves each data file either **raw** or **decoded**. A file is raw (its bytes
   are the `FORMAT_PARQUET` chunk, streamed straight from storage over HTTP)
   only when Iceberg semantics would not change it: whole file, no delete files
   or deletion vectors, Parquet, the same Arrow schema as the table's current
-  schema, and the same field ids. Everything else (deletes, added, dropped or
-  renamed columns, widened types, split ranges, non-Parquet) is decoded by
-  iceberg-go (`Scan.ReadTasks`) and re-encoded per chunk. Non-Parquet request
-  formats (Arrow IPC, CSV, JSON) always decode.
+  schema, and the same field ids. Everything else (files partly outside a read
+  window, deletes, added, dropped or renamed columns, widened types, split
+  ranges, non-Parquet) is decoded by iceberg-go (`Scan.ReadTasks`) and re-encoded
+  per chunk. Non-Parquet request formats (Arrow IPC, CSV, JSON) always decode.
 
 **Compaction.** The gateway also serves a `CompactTable` RPC that bin-packs a
 table's small data files with iceberg-go's compaction library (scan
@@ -347,4 +350,5 @@ Gateway passes these verbatim. Only Lakekeeper interprets them.
 - Non-Kubernetes deployments. The four-chart Helm install is the only supported
   surface.
 - EKS or AKS deployments. Only GKE is validated for v0.1.
-- Incremental processing. Every read returns the whole table.
+- Incremental processing beyond time windows. A read returns the whole table or
+  the rows of a time window; nothing remembers what an earlier run read.

@@ -11,13 +11,13 @@ import (
 const inputsYAML = `
 - table: staging.orders
   alias: orders
-  read: { mode: all }
+  read: { mode: window, column: order_ts, last: 7d }
 - table: staging.customers
 - bucket: raw
 `
 
 const inputsJSON = `[
-  {"table": "staging.orders", "alias": "orders", "read": {"mode": "all"}},
+  {"table": "staging.orders", "alias": "orders", "read": {"mode": "window", "column": "order_ts", "last": "7d"}},
   {"table": "staging.customers"},
   {"bucket": "raw"}
 ]`
@@ -44,7 +44,7 @@ const outputsJSON = `[
 
 var (
 	wantInputs = []Input{
-		{Table: "staging.orders", Alias: "orders", Read: &Read{Mode: "all"}},
+		{Table: "staging.orders", Alias: "orders", Read: &Read{Mode: "window", Column: "order_ts", Last: "7d"}},
 		{Table: "staging.customers"},
 		{Bucket: "raw"},
 	}
@@ -96,7 +96,7 @@ func TestParseRejectsUnknownFields(t *testing.T) {
 		_, jsonErr = ParseJSON[Output]([]byte(doc))
 		return
 	}
-	const window = ` was removed; reading a time window (read.mode "window") is not available yet`
+	const window = ` was replaced by read: {mode: window, column: <column>, last: <N>d or <N>h}`
 	for _, tc := range []struct {
 		parse func(string) (error, error)
 		doc   string // JSON, which is also YAML
@@ -121,8 +121,7 @@ func TestParseRejectsUnknownFields(t *testing.T) {
 		{parseOut, `[{"table": "raw.a", "partitionBy": [{"sourceColumn": "c"}]}]`, `"sourceColumn" was replaced by column`},
 
 		// Reserved names are "not available yet" only where they will belong.
-		{parseIn, `[{"table": "raw.a", "read": {"column": "ts"}}]`, `"column" is not available yet`},
-		{parseIn, `[{"table": "raw.a", "read": {"last": "7d"}}]`, `"last" is not available yet`},
+		{parseIn, `[{"table": "raw.a", "sinceSnapshot": 1}]`, `"sinceSnapshot" is not available yet`},
 		{parseIn, `[{"table": "raw.a", "read": {"onRewrite": "fail"}}]`, `"onRewrite" is not available yet`},
 		{parseOut, `[{"table": "raw.a", "clusterBy": ["c"]}]`, `"clusterBy" is not available yet`},
 		{parseOut, `[{"table": "raw.a", "write": {"key": ["id"]}}]`, `"key" is not available yet`},

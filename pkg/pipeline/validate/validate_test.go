@@ -327,9 +327,9 @@ spec:
           inputs:
             - table: raw.orders
               read:
-                mode: window
+                mode: new
 `,
-			msgContains: `component extractor: read.mode "window" is not available yet`,
+			msgContains: `component extractor: read.mode "new" is not available yet`,
 		},
 		{
 			name: "duplicate component name in same stage",

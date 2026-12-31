@@ -43,7 +43,7 @@ type mode struct {
 var (
 	readModes = []mode{
 		{ReadModeAll, true},
-		{"window", false},
+		{ReadModeWindow, true},
 		{"new", false},
 	}
 	writeModes = []mode{
@@ -100,7 +100,9 @@ func ValidateInputs(path string, inputs []Input) []Finding {
 		refs[i] = ref{path: p, table: in.Table, bucket: in.Bucket, alias: in.Alias}
 		findings = append(findings, validateRef(refs[i])...)
 		findings = append(findings, validateMode(p, "read.mode", in.ReadMode(), readModes)...)
-		if in.IsBucket() && in.Read != nil {
+		if !in.IsBucket() {
+			findings = append(findings, validateWindow(p+".read", in.Read, in.ReadMode())...)
+		} else if in.Read != nil {
 			findings = append(findings, errorf(p+".read", "read belongs to table entries, not to bucket entries"))
 		}
 	}

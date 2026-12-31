@@ -12,7 +12,7 @@ import (
 // The reserved fields below are designed but not implemented. They are
 // rejected as "not available yet"; the change that implements one removes it
 // from here.
-const windowHint = `was removed; reading a time window (read.mode "window") is not available yet`
+const windowHint = `was replaced by read: {mode: window, column: <column>, last: <N>d or <N>h}`
 
 // fieldHints explains the fields that a type (outer key, the Go type name)
 // does not have but that are reserved for it or belonged to the old shape.
@@ -26,12 +26,10 @@ var fieldHints = map[string]map[string]string{
 		"logicalName":     "was replaced by alias",
 		"since":           windowHint,
 		"sinceDays":       windowHint,
-		"sinceSnapshot":   windowHint,
+		"sinceSnapshot":   notAvailable,
 		"timestampColumn": windowHint,
 	},
 	"Read": {
-		"column":    notAvailable,
-		"last":      notAvailable,
 		"onRewrite": notAvailable,
 	},
 	"Output": {

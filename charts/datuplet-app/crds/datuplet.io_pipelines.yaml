@@ -116,12 +116,40 @@ spec:
                                   pattern: ^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$
                                   type: string
                                 read:
+                                  anyOf:
+                                  - not:
+                                      anyOf:
+                                      - required:
+                                        - column
+                                      - required:
+                                        - last
+                                    properties:
+                                      mode:
+                                        enum:
+                                        - all
+                                  - properties:
+                                      mode:
+                                        enum:
+                                        - window
+                                    required:
+                                    - mode
+                                    - column
+                                    - last
                                   description: Read says how the table is read
                                   properties:
+                                    column:
+                                      description: Column is the date, timestamp or timestamptz column that window filters on
+                                      pattern: ^[^.]+$
+                                      type: string
+                                    last:
+                                      description: Last is the length of the window in whole days or hours, e.g. 7d or 36h
+                                      pattern: ^[1-9][0-9]{0,4}[dh]$
+                                      type: string
                                     mode:
-                                      description: Mode is all (the default), every row
+                                      description: Mode is all (the default), every row; or window, the rows whose column is at or after the run's trigger time (rounded down to the UTC day or hour) minus last
                                       enum:
                                       - all
+                                      - window
                                       type: string
                                   type: object
                                 table:

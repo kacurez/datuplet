@@ -2,8 +2,10 @@ package datagateway
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"time"
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/iceberg-go"
@@ -15,6 +17,10 @@ import (
 // ErrInvalidPartition marks a partitioning the gateway cannot write; it is
 // returned as gRPC InvalidArgument (HTTP 400).
 var ErrInvalidPartition = dglakekeeper.ErrInvalidPartition
+
+// ErrInvalidWindow marks a read window the table cannot serve; it is returned
+// as gRPC InvalidArgument.
+var ErrInvalidWindow = errors.New("invalid read window")
 
 // BootInfo is what the data plane needs from boot validation; it is built by
 // NewServerV2 after validateRunTokenForBoot.
@@ -90,7 +96,16 @@ type TableWriter interface {
 // ReaderSpec identifies the table a TableReader scans.
 type ReaderSpec struct {
 	Namespace, Table string
-	RawParquet       bool // request format is FORMAT_PARQUET: raw-eligible data files may come back as RawFile parts
+	RawParquet       bool        // request format is FORMAT_PARQUET: raw-eligible data files may come back as RawFile parts
+	Window           *ReadWindow // nil reads every row
+}
+
+// ReadWindow limits a read to the rows whose Column is at or after From; a
+// null is never in the window. Column must be a top-level date, timestamp or
+// timestamptz column; a date is compared with the UTC day of From.
+type ReadWindow struct {
+	Column string
+	From   time.Time
 }
 
 // RecordStream yields the Arrow batches of one table (or one part of it).

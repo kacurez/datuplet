@@ -373,7 +373,8 @@ component.
 **Limitations:**
 
 - No UPSERT (delete support deferred).
-- Every input is read in full.
+- Every input is read in full, unless its entry sets `read: {mode: window, ...}`;
+  the SQL then sees only the rows of the window.
 - Schema evolution: if your SQL creates an output table with a different schema than
   the existing Iceberg target, the commit fails with `FailedUser`.
 

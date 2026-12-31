@@ -7,6 +7,7 @@ import (
 	"io"
 	"log"
 	"sync"
+	"time"
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/memory"
@@ -84,7 +85,7 @@ func (s *ServerV2) OpenReader(ctx context.Context, req *pb.OpenReaderRequest) (*
 	if req.Table == "" {
 		return nil, status.Error(codes.InvalidArgument, "table is required for reads")
 	}
-	_, bucket, table, err := iospec.ResolveInput(s.config.Inputs, req.Bucket, req.Table)
+	in, bucket, table, err := iospec.ResolveInput(s.config.Inputs, req.Bucket, req.Table)
 	if err != nil {
 		return nil, resolveStatus(err)
 	}
@@ -102,6 +103,11 @@ func (s *ServerV2) OpenReader(ctx context.Context, req *pb.OpenReaderRequest) (*
 		}
 	}
 
+	window, err := readWindow(in, s.config.RunTime)
+	if err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+
 	if s.isCancelled() {
 		return nil, errRunCancelled
 	}
@@ -109,9 +115,16 @@ func (s *ServerV2) OpenReader(ctx context.Context, req *pb.OpenReaderRequest) (*
 		Namespace:  bucket,
 		Table:      table,
 		RawParquet: outputFormat == format.FormatParquet,
+		Window:     window,
 	})
+	if errors.Is(err, ErrInvalidWindow) {
+		return nil, status.Errorf(codes.InvalidArgument, "table %s.%s: %v", bucket, table, err)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("failed to open reader for %s.%s: %w", bucket, table, err)
+	}
+	if window != nil {
+		log.Printf("Reading %s.%s where %s >= %s", bucket, table, window.Column, window.From.Format(time.RFC3339))
 	}
 	sch := tr.Schema()
 	protoSchema := arrowSchemaToProto(sch)
@@ -164,6 +177,23 @@ func (s *ServerV2) OpenReader(ctx context.Context, req *pb.OpenReaderRequest) (*
 		Bucket:       bucket,
 		Table:        table,
 	}, nil
+}
+
+// readWindow returns the window of an input entry, or nil if it reads every
+// row. The cutoff depends only on the run's trigger time, so every stage and
+// every retry of a run reads the same window.
+func readWindow(in *iospec.Input, runTime time.Time) (*ReadWindow, error) {
+	if in.ReadMode() != iospec.ReadModeWindow {
+		return nil, nil
+	}
+	if runTime.IsZero() {
+		return nil, errors.New("read.mode window needs the run's trigger time (run_time_ms), which the gateway config does not have")
+	}
+	from, err := in.Read.Cutoff(runTime)
+	if err != nil {
+		return nil, err
+	}
+	return &ReadWindow{Column: in.Read.Column, From: from}, nil
 }
 
 // arrowSchemaToProto describes a plane reader's schema; a column whose Arrow

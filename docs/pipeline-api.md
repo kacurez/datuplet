@@ -101,7 +101,8 @@ stages:
 | `table` | inputs, outputs | table | `<bucket>.<table>`. |
 | `bucket` | inputs, outputs | bucket | Any table in the bucket. Set `table` or `bucket`, not both. |
 | `alias` | inputs, outputs | table | Name the component sees. Default: the table name. |
-| `read.mode` | inputs | table | Only `all` (the default): the whole table is read. |
+| `read.mode` | inputs | table | `all` (the default) reads the whole table; `window` reads the rows of a time window. |
+| `read.column`, `read.last` | inputs | table | The window, see below. Required with `window`, not allowed with `all`. |
 | `write.mode` | outputs | both | `replace` (the default) or `append`. |
 | `partitionBy` | outputs | table | Partition spec, see [Output partitioning](#output-partitioning-partitionby). |
 | `columns` | outputs | table | Column mapping, see [Output column mapping](#output-column-mapping-columns). |
@@ -109,6 +110,26 @@ stages:
 **Write modes.** `replace` replaces the table's data with what this run writes.
 `append` adds to it. **Appending is an explicit choice:** an entry without
 `write.mode` replaces.
+
+**Read modes.** `window` reads only the rows whose `column` is at or after a
+cutoff:
+
+```yaml
+inputs:
+  - table: staging.orders
+    read: {mode: window, column: order_ts, last: 7d}
+```
+
+- `last` is a whole number of days or hours, 1 to 99999: `7d`, `36h`.
+- The cutoff is the run's trigger time, rounded down to the start of the UTC day
+  (`d`) or UTC hour (`h`), minus `last`. A run triggered on January 10 at 15:04
+  UTC with `last: 7d` reads from January 3, 00:00 UTC. Every stage and every
+  retry of a run uses the same cutoff.
+- `column` is a top-level `date`, `timestamp` or `timestamptz` column. Any other
+  column fails the read. A `date` is compared with the UTC day of the cutoff.
+- Rows with a null in `column` are not read. There is no upper bound, so rows
+  dated after the trigger time are.
+- With `write.mode: append` each run appends its whole window again.
 
 **Names.** Table names and aliases match `^[a-z_][a-z0-9_]{0,127}$`. Bucket
 names are 3-63 lowercase letters, digits or hyphens, starting and ending with a

@@ -389,7 +389,7 @@ func TestGenerateGatewayConfig_InputsOutputs(t *testing.T) {
 		Name:      "c1",
 		Component: "comp-a",
 		Inputs: []iospec.Input{
-			{Table: "raw.orders", Alias: "o", Read: &iospec.Read{Mode: "all"}},
+			{Table: "raw.orders", Alias: "o", Read: &iospec.Read{Mode: "window", Column: "ts", Last: "7d"}},
 			{Bucket: "ref"},
 		},
 		Outputs: []iospec.Output{
