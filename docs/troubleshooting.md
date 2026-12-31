@@ -483,3 +483,32 @@ eviction. The retry does no work, so nothing is written twice. Nothing to fix.
   own table; if those rows may go, run once with `write.mode: replace` on it.
 
 What counts as a rewrite: [incremental.md](incremental.md#only-new-rows-readmode-new).
+
+## 17. State and cursor errors
+
+**Symptom.** A component that keeps state (`http-json-extractor` with `cursor`,
+or your own using `SetState`) fails with `FailedUser`:
+
+- `config.cursor needs an explicit write mode …` or `the component keeps state,
+  so every output needs an explicit write.mode …`: set
+  `write: {mode: append}` (or another mode) on the outputs it names. The default,
+  `replace`, would wipe what earlier runs wrote.
+- `state: <n> bytes, the limit is 65536`: the whole state object of a component
+  is limited to 64 KiB. Store a position (a cursor, a watermark), not data.
+  `Commit` then fails with `nothing was committed: SetState was refused: …`.
+- `cursor field "<f>": a record has <value>, want a number or an RFC 3339
+  timestamp` (`<nil>`: the record has no such field), or `… is neither a number
+  nor an RFC 3339 timestamp`: point `cursor.field` at a field every record has.
+- `cannot compare …: one is a number, the other a timestamp`: the field changed
+  kind, or `cursor.initial` or the stored value is of the other kind. If it is
+  the stored value, reset the component:
+  `datuplet pipeline state <pipeline> --component <c> --reset`.
+- `cursor: the run stopped at max_records or max_pages, and the records are not
+  in ascending order of "<f>" …`: going on would skip the records not fetched.
+  Ask the API to sort ascending, or remove the limit.
+
+Nothing is committed and the stored state is unchanged.
+
+**Rows appear twice after `--full-refresh`.** A full refresh ignores the stored
+state, so a cursor extractor fetches everything again and `append` adds it to
+what is there. See [known-limitations.md](known-limitations.md#http-json-extractor).

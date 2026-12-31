@@ -172,7 +172,9 @@ the `message` usually tells you what to fix; go back to step 2.
 
 `--full-refresh` reads every `read.mode: new` input in full again and replaces
 the `append` outputs of those components. It replaces data: use it only when the
-user asks.
+user asks. Components also start without their state: an `http-json-extractor`
+with a `cursor` and `write.mode: append` then **appends** rows it loaded before
+again.
 
 ### 6. Observe the run
 

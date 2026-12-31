@@ -140,3 +140,32 @@ func (k *K8sBackend) WaitRunSucceeded(ctx context.Context, runID string) error {
 		}
 	}
 }
+
+// ComponentState returns the stored state of one component of a pipeline this
+// backend has run.
+func (k *K8sBackend) ComponentState(ctx context.Context, pipeline, component string) (json.RawMessage, error) {
+	u := fmt.Sprintf("%s/api/v1/projects/%s/pipelines/%s/state",
+		strings.TrimRight(PipelineAPIBaseURL(), "/"), k.DatupletProjectID, pipeline)
+	status, body, err := apiDo(ctx, http.MethodGet, u, k.apiSession, "", nil)
+	if err != nil {
+		return nil, err
+	}
+	if status != http.StatusOK {
+		return nil, fmt.Errorf("get state of pipeline %s: status=%d body=%s", pipeline, status, truncate(body, 512))
+	}
+	var resp struct {
+		Components []struct {
+			Component string          `json:"component"`
+			State     json.RawMessage `json:"state"`
+		} `json:"components"`
+	}
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return nil, fmt.Errorf("get state of pipeline %s: %w", pipeline, err)
+	}
+	for _, c := range resp.Components {
+		if c.Component == component {
+			return c.State, nil
+		}
+	}
+	return nil, fmt.Errorf("pipeline %s has no component %q: %s", pipeline, component, truncate(body, 512))
+}

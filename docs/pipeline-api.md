@@ -717,8 +717,10 @@ The body may be empty. Its only field is `fullRefresh` (boolean, default
 `false`); an unknown field or anything after the object is a `400`. With
 `{"fullRefresh": true}` every component reads its `read.mode: new` inputs in
 full again and its `append` outputs are replaced
-([incremental.md](incremental.md#full-refresh)). If no input of the pipeline has
-`read.mode: new`, the run starts all the same and the answer has a `warning`.
+([incremental.md](incremental.md#full-refresh)). Every component also starts
+from no [state](incremental.md#cursors-and-component-state). If no input of the
+pipeline has `read.mode: new` and no component has stored state, the run starts
+all the same and the answer has a `warning`.
 Run objects of such a run have `"full_refresh": true`.
 
 What happens behind the scenes (see `K8sBackend.TriggerRun`):

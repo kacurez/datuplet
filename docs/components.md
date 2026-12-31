@@ -223,7 +223,8 @@ committed run saw.
   instant), and are sent back as the API wrote them. A record without the field,
   or with another kind of value, fails the run. Changing `field` starts again from
   `initial`.
-- The API should return records *strictly* newer than `param`. An inclusive
+- The API does the filtering: the component writes every record it gets back.
+  The API should return records *strictly* newer than `param`. An inclusive
   filter returns the last record again, which `append` duplicates. With an
   exclusive one, a record that arrives later with the same value as the last one
   is missed.
@@ -234,6 +235,10 @@ committed run saw.
   **appended to**, so rows loaded before are written again.
 - `write.mode: replace` keeps only the latest run's records (none, if nothing is
   new).
+- A preview sends the stored value of the saved pipeline, so it shows what the
+  next run would fetch, and stores nothing.
+- The stored value is [component state](incremental.md#cursors-and-component-state):
+  `datuplet pipeline state <name>` shows it and `--reset` clears it.
 
 To try two runs locally:
 

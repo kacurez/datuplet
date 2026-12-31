@@ -190,6 +190,15 @@ Responsibilities per write:
 - Writes no `files.json` or other marker object; the commit carries the audit
   properties.
 
+Component state:
+- `GetState` returns the JSON object `begin` answered, with what `SetState`
+  changed since; empty in a full refresh. `SetState` sets one key, up to 64 KiB
+  for the whole object, and is refused when an output has no explicit
+  `write.mode` (the `Commit` then fails too).
+- The state is not written on its own. `Commit` puts it into the intent, and
+  `complete` stores it in the transaction that advances the checkpoints. A
+  preview never prepares, so it stores nothing.
+
 Responsibilities per commit (RFC 021 — inline, no separate Job):
 - Nothing is committed before the session `Commit` RPC. `CloseWriter` finishes
   the uploads and records the writer's files.

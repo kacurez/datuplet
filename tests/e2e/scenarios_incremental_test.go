@@ -2,6 +2,7 @@ package e2e
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -17,6 +18,13 @@ import (
 
 // ioSuite is the backend and query target of one scenario below.
 func ioSuite(t *testing.T) (run func(fixture string, opts ...func(*framework.RunOpts)) *framework.RunResult, target framework.QueryTarget) {
+	t.Helper()
+	_, run, target = ioSuiteBackend(t)
+	return run, target
+}
+
+// ioSuiteBackend is ioSuite for a scenario that also asks pipeline-api.
+func ioSuiteBackend(t *testing.T) (kb *framework.K8sBackend, run func(fixture string, opts ...func(*framework.RunOpts)) *framework.RunResult, target framework.QueryTarget) {
 	t.Helper()
 	h := framework.SharedHarness()
 	if h == nil {
@@ -50,7 +58,7 @@ func ioSuite(t *testing.T) (run func(fixture string, opts ...func(*framework.Run
 		}
 		return res
 	}
-	return run, target
+	return kb, run, target
 }
 
 func mustSucceed(t *testing.T, fixture string, res *framework.RunResult) {
@@ -152,6 +160,60 @@ func TestIncremental_NewReadsOnlyNewRows(t *testing.T) {
 
 	transform(func(o *framework.RunOpts) { o.FullRefresh = true })
 	check("full refresh", all, map[string]int{"true": 8})
+}
+
+// TestIncremental_ExtractorCursorRequestsOnlyNewer runs an http-json-extractor
+// with a cursor on id and an append output three times against /cursor-events,
+// which answers ids 1-5 without since, 6-8 with since=5 and nothing otherwise.
+// A run that did not send the stored value would append ids 1-5 again.
+func TestIncremental_ExtractorCursorRequestsOnlyNewer(t *testing.T) {
+	kb, run, target := ioSuiteBackend(t)
+	ns := runPrefix + "-cursor"
+	const fixture = "cursor-extract.yaml"
+
+	steps := []struct {
+		request string // the query the run's requests end in
+		rows    int
+		cursor  string // the stored value after the run
+	}{
+		{"/cursor-events", 5, "5"},
+		{"/cursor-events?since=5", 8, "8"},
+		{"/cursor-events?since=8", 8, "8"}, // nothing new keeps the value
+	}
+	for i, step := range steps {
+		res := run(fixture)
+		mustSucceed(t, fixture, res)
+		if want := "Fetching JSON from: http://e2e-http-fixture.datuplet-e2e.svc.cluster.local" + step.request; !strings.Contains(res.Logs, want+"\n") {
+			t.Errorf("run %d: logs lack %q:\n%s", i+1, want, res.Logs)
+		}
+
+		var ids, want []string
+		for _, r := range framework.QueryRows(t, target, ns, "cursor_events", "SELECT id::VARCHAR AS id FROM {{TABLE}} ORDER BY id::BIGINT") {
+			ids = append(ids, r["id"].(string))
+		}
+		for id := 1; id <= step.rows; id++ {
+			want = append(want, strconv.Itoa(id))
+		}
+		if !reflect.DeepEqual(ids, want) {
+			t.Fatalf("run %d: cursor_events ids = %v, want %v", i+1, ids, want)
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		state, err := kb.ComponentState(ctx, runPrefix+"-cursor-extract", "events")
+		cancel()
+		if err != nil {
+			t.Fatalf("run %d: %v", i+1, err)
+		}
+		var got struct {
+			Cursor struct{ Field, Value string }
+		}
+		if err := json.Unmarshal(state, &got); err != nil {
+			t.Fatalf("run %d: state %s: %v", i+1, state, err)
+		}
+		if got.Cursor.Field != "id" || got.Cursor.Value != step.cursor {
+			t.Fatalf("run %d: state = %s, want the cursor on id at %s", i+1, state, step.cursor)
+		}
+	}
 }
 
 // TestWrite_ReplaceWithZeroRowsEmptiesTable fills two tables, then writes zero

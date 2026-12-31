@@ -740,6 +740,28 @@ produced. Check with `datuplet storage schema <ns>.<table>`:
 The failure surfaces as an Iceberg schema error under both `append` and
 `replace`, in the component's status message and the gateway sidecar log.
 
+**A cursor can miss records that tie with the stored value.** The component
+sends the largest `cursor.field` it has seen and leaves the filtering to the API.
+If the API returns only records *strictly* greater, one that appears later with
+that same value is never fetched. If it returns greater *or equal*, nothing is
+missed, but the records at that value are fetched and, under `append`, written
+again on every run. The same holds for a record that appears later with a
+smaller value, for example a late update stamped in the past.
+
+**A full refresh of a cursor extractor duplicates `append` output.** `datuplet
+trigger --full-refresh` ignores the stored cursor (the request carries
+`cursor.initial`, or no parameter), but it replaces the `append` outputs only of
+components with a `read.mode: new` input, which an extractor has not. The rows
+are appended again. A full refresh that fetches no record keeps the old cursor.
+To load the table afresh, delete it, reset the component's state and run again.
+
+## Component state
+
+**Keys cannot be deleted.** A component can set a key, also to `null`, but not
+remove it. `datuplet pipeline state <pipeline> --component <c> --reset` clears
+all of its state, together with its checkpoints. A full refresh that sets any key
+replaces the whole stored object.
+
 ---
 
 ## Validated deployment targets
