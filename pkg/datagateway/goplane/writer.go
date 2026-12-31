@@ -47,11 +47,12 @@ type writer struct {
 	specID      int
 	part        *partitioner // nil: unpartitioned, one file at a time (cur)
 	sorter      *sorter      // nil: not clustered
+	keys        *keyColumns  // nil: not an upsert
 	maxOpen     int
 	local       bool
 	openSink    sinkOpener
 	upload      *blob.WriterOptions // nil: the IO's default upload buffers
-	writeSchema *arrow.Schema       // spec.Schema without PARQUET:field_id metadata
+	writeSchema *arrow.Schema       // see fileSchema
 	props       *parquet.WriterProperties
 	arrowProps  pqarrow.ArrowWriterProperties
 
@@ -105,18 +106,19 @@ type budgetEvent struct {
 	charged, bytes, rows int64
 }
 
-func newWriter(parent context.Context, spec datagateway.WriterSpec, local bool, open sinkOpener, part *partitioner, sort *sorter, maxOpen int, budget int64, hook func(budgetEvent)) *writer {
+func newWriter(parent context.Context, spec datagateway.WriterSpec, writeSchema *arrow.Schema, local bool, open sinkOpener, part *partitioner, sort *sorter, keys *keyColumns, maxOpen int, budget int64, hook func(budgetEvent)) *writer {
 	ctx, cancel := context.WithCancelCause(parent)
 	w := &writer{
 		spec:        spec,
 		part:        part,
 		sorter:      sort,
+		keys:        keys,
 		maxOpen:     maxOpen,
 		budget:      budget,
 		hook:        hook,
 		local:       local,
 		openSink:    open,
-		writeSchema: stripFieldIDMetadata(spec.Schema),
+		writeSchema: writeSchema,
 		props: parquet.NewWriterProperties(
 			writerProps(spec, part != nil)...,
 		),
@@ -284,10 +286,10 @@ func (w *writer) checkRecord(rec arrow.RecordBatch) error {
 	if rec == nil {
 		return errors.New("goplane: nil record")
 	}
-	if int(rec.NumCols()) != w.writeSchema.NumFields() {
-		return fmt.Errorf("goplane: record has %d columns, writer schema %d", rec.NumCols(), w.writeSchema.NumFields())
+	if int(rec.NumCols()) != w.spec.Schema.NumFields() {
+		return fmt.Errorf("goplane: record has %d columns, writer schema %d", rec.NumCols(), w.spec.Schema.NumFields())
 	}
-	for i, f := range w.writeSchema.Fields() {
+	for i, f := range w.spec.Schema.Fields() {
 		if got := rec.Column(i).DataType(); !arrow.TypeEqual(got, f.Type) {
 			return fmt.Errorf("goplane: record column %d has type %s, writer schema %s", i, got, f.Type)
 		}
@@ -395,8 +397,20 @@ func (w *writer) writeRecord(rec arrow.RecordBatch) error {
 	if rec.NumRows() == 0 {
 		return nil
 	}
+	if w.keys != nil {
+		var err error
+		if rec, err = w.keys.normalize(rec, w.writeSchema); err != nil {
+			return err
+		}
+		defer rec.Release()
+	}
 	if w.part != nil {
 		return w.writePartitioned(rec)
+	}
+	if w.keys != nil {
+		if err := w.keys.add(rec, nil, nil); err != nil {
+			return err
+		}
 	}
 	if w.cur == nil {
 		f, err := w.openFile(len(w.files))
@@ -479,6 +493,13 @@ func (w *writer) writePartitioned(rec arrow.RecordBatch) error {
 	groups, err := w.part.split(rec)
 	if err != nil {
 		return err
+	}
+	if w.keys != nil {
+		for _, g := range groups {
+			if err := w.keys.add(rec, g, w.part); err != nil {
+				return err
+			}
+		}
 	}
 	out := rec
 	if !rec.Schema().Equal(w.writeSchema) {
@@ -818,6 +839,18 @@ func dataBytes(d arrow.ArrayData) int64 {
 		n += dataBytes(c)
 	}
 	return n
+}
+
+// fileSchema is the schema the files of a writer of spec have: with the table's
+// field ids if spec asks for them, else without any.
+func fileSchema(spec datagateway.WriterSpec, columns *arrow.Schema) (*arrow.Schema, error) {
+	if !spec.FieldIDs && spec.Keys == nil {
+		return stripFieldIDMetadata(columns), nil
+	}
+	if spec.TableSchema == nil {
+		return nil, errors.New("goplane: field ids need a table schema")
+	}
+	return withFieldIDs(columns, spec.TableSchema)
 }
 
 // stripFieldIDMetadata returns s without PARQUET:field_id field metadata

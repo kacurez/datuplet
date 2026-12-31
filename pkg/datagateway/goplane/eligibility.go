@@ -3,6 +3,7 @@ package goplane
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strconv"
 
 	"github.com/apache/arrow-go/v18/arrow"
@@ -199,4 +200,63 @@ func sameNestedIDs(a, b iceberg.Type) bool {
 		return false
 	}
 	return true
+}
+
+// checkEqualityKeys fails a task whose equality deletes iceberg-go cannot match
+// with its rows: it compares the stored forms of the key values, so a file with
+// ints, from before the column became a long or written by an append of ints,
+// would keep the rows that a delete of longs replaced.
+func (r *reader) checkEqualityKeys(ctx context.Context, task table.FileScanTask) error {
+	for _, d := range task.EqualityDeleteFiles {
+		ids := d.EqualityFieldIDs()
+		for _, path := range []string{task.File.FilePath(), d.FilePath()} {
+			checked := fmt.Sprint(path, ids)
+			if _, ok := r.keyFiles.Load(checked); ok {
+				continue
+			}
+			if err := r.checkKeyTypes(ctx, path, ids); err != nil {
+				return err
+			}
+			r.keyFiles.Store(checked, nil)
+		}
+	}
+	return nil
+}
+
+func (r *reader) checkKeyTypes(ctx context.Context, path string, ids []int) error {
+	fileSchema, err := r.footerSchema(ctx, path)
+	if err != nil {
+		return err
+	}
+	opts := table.ArrowToIcebergOptions{}
+	if !allFieldIDs(fileSchema.Fields()) {
+		opts.NameMapping = r.nameMapping
+		if opts.NameMapping == nil {
+			opts.NameMapping = r.tableSchema.NameMapping()
+		}
+	}
+	resolved, ok := resolveIDs(fileSchema, opts)
+	if !ok {
+		return fmt.Errorf("goplane: read %s: its columns cannot be matched with the table's, and the table has equality deletes", path)
+	}
+	for i, f := range resolved.Fields() {
+		if !slices.Contains(ids, f.ID) {
+			continue
+		}
+		at := slices.IndexFunc(r.tableSchema.Fields(), func(c iceberg.NestedField) bool { return c.ID == f.ID })
+		if at < 0 || !sameStoredValues(fileSchema.Field(i).Type, r.schema.Field(at).Type) {
+			return fmt.Errorf("goplane: read %s: its key column %q has type %s, not that of the table: rows that an upsert replaced could not be told from current ones; load the table again with write.mode replace",
+				path, f.Name, fileSchema.Field(i).Type)
+		}
+	}
+	return nil
+}
+
+// sameStoredValues reports whether equal values of the types are stored alike.
+func sameStoredValues(a, b arrow.DataType) bool {
+	if ta, ok := a.(*arrow.TimestampType); ok {
+		tb, ok := b.(*arrow.TimestampType)
+		return ok && ta.Unit == tb.Unit
+	}
+	return arrow.TypeEqual(a, b)
 }

@@ -187,14 +187,25 @@ func (p *Plane) OpenTableWriter(_ context.Context, spec datagateway.WriterSpec) 
 	if spec.RowGroupRows <= 0 {
 		spec.RowGroupRows = defaultRowGroupRows
 	}
+	columns := spec.Schema // as they are written
+	var keys *keyColumns
+	if spec.Keys != nil {
+		var err error
+		if keys, columns, err = newKeyColumns(spec.Keys.(*keySet), spec.Schema); err != nil {
+			return nil, fmt.Errorf("goplane: %w", err)
+		}
+	}
+	writeSchema, err := fileSchema(spec, columns)
+	if err != nil {
+		return nil, err
+	}
 	var part *partitioner
 	if spec.PartitionSpec != nil && spec.PartitionSpec.NumFields() > 0 {
-		var err error
-		if part, err = newPartitioner(*spec.PartitionSpec, spec.TableSchema, spec.Schema); err != nil {
+		if part, err = newPartitioner(*spec.PartitionSpec, spec.TableSchema, columns); err != nil {
 			return nil, fmt.Errorf("goplane: table %s: %w", spec.Table, err)
 		}
 	}
-	sort, err := newSorter(spec)
+	sort, err := newSorter(spec, columns)
 	if err != nil {
 		return nil, fmt.Errorf("goplane: table %s: %w", spec.Table, err)
 	}
@@ -216,7 +227,7 @@ func (p *Plane) OpenTableWriter(_ context.Context, spec datagateway.WriterSpec) 
 	if err := p.ctx.Err(); err != nil {
 		return nil, fmt.Errorf("goplane: plane closed: %w", err)
 	}
-	w := newWriter(p.ctx, spec, local, p.openSink, part, sort, p.cfg.MaxOpenPartitions, p.cfg.PartitionBufferBytes, p.budgetHook)
+	w := newWriter(p.ctx, spec, writeSchema, local, p.openSink, part, sort, keys, p.cfg.MaxOpenPartitions, p.cfg.PartitionBufferBytes, p.budgetHook)
 	p.writers.Add(1)
 	go func() {
 		<-w.done

@@ -58,7 +58,7 @@ var (
 		{WriteModeAppend, true},
 		{WriteModeReplace, true},
 		{WriteModeReplacePartitions, true},
-		{"upsert", false},
+		{WriteModeUpsert, false},
 	}
 )
 
@@ -129,6 +129,7 @@ func ValidateOutputs(path string, outputs []Output) []Finding {
 		refs[i] = ref{path: p, table: out.Table, bucket: out.Bucket, alias: out.Alias}
 		findings = append(findings, validateRef(refs[i])...)
 		findings = append(findings, validateMode(p, "write.mode", out.WriteMode(), writeModes)...)
+		findings = append(findings, validateUpsert(p+".write", out.Write)...)
 		if out.IsBucket() && len(out.PartitionBy) > 0 {
 			findings = append(findings, errorf(p+".partitionBy", "partitionBy belongs to table entries, not to bucket entries"))
 		}
@@ -150,6 +151,19 @@ func ValidateOutputs(path string, outputs []Output) []Finding {
 		findings = append(findings, validateColumns(p+".columns", out.Columns)...)
 	}
 	return append(findings, validateUnique(refs, true)...)
+}
+
+// validateUpsert rejects the fields of write.mode upsert, which is not available
+// yet.
+func validateUpsert(path string, w *Write) []Finding {
+	var findings []Finding
+	if w != nil && w.Key != nil {
+		findings = append(findings, errorf(path+".key", "write.key is not available yet"))
+	}
+	if w != nil && w.Strategy != "" {
+		findings = append(findings, errorf(path+".strategy", "write.strategy is not available yet"))
+	}
+	return findings
 }
 
 // ValidateComponent checks a component's input entries against its output

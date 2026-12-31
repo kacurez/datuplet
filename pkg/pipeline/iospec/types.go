@@ -38,8 +38,17 @@ const (
 	WriteModeAppend            = "append"
 	WriteModeReplace           = "replace"
 	WriteModeReplacePartitions = "replace_partitions"
+	WriteModeUpsert            = "upsert"
 
 	DefaultWriteMode = WriteModeReplace
+)
+
+// Strategies of write.mode upsert.
+const (
+	StrategyEqualityDelete = "equality_delete"
+	StrategyCopyOnWrite    = "copy_on_write"
+
+	DefaultStrategy = StrategyEqualityDelete
 )
 
 // TransformIdentity is the partition transform used when none is set.
@@ -87,6 +96,11 @@ type Output struct {
 // Write says how an output is written.
 type Write struct {
 	Mode string `yaml:"mode,omitempty" json:"mode,omitempty"`
+
+	// Key and Strategy belong to mode upsert: a row replaces the rows of the
+	// table with the same values in the Key columns.
+	Key      []string `yaml:"key,omitempty" json:"key,omitempty"`
+	Strategy string   `yaml:"strategy,omitempty" json:"strategy,omitempty"` // equality_delete (default), copy_on_write
 }
 
 // PartitionField is one field of an output table's partition spec.
@@ -159,6 +173,22 @@ func (out *Output) WriteMode() string {
 // set the mode on every output, because a defaulted replace would wipe what
 // earlier increments wrote.
 func (out *Output) ModeExplicit() bool { return out.Write != nil && out.Write.Mode != "" }
+
+// Key returns the columns of write.key.
+func (out *Output) Key() []string {
+	if out.Write == nil {
+		return nil
+	}
+	return out.Write.Key
+}
+
+// Strategy returns write.strategy with the default applied.
+func (out *Output) Strategy() string {
+	if out.Write == nil || out.Write.Strategy == "" {
+		return DefaultStrategy
+	}
+	return out.Write.Strategy
+}
 
 // DeclaresPartitions reports whether partitionBy has a field that is not void:
 // a table with void fields only is unpartitioned.

@@ -159,6 +159,14 @@ func (p *fakeDataPlane) OpenTableWriter(_ context.Context, spec WriterSpec) (Tab
 	return w, nil
 }
 
+// OpenKeySet returns a set that is always empty.
+func (p *fakeDataPlane) OpenKeySet(KeySetSpec) (KeySet, error) { return fakeKeySet{}, nil }
+
+type fakeKeySet struct{}
+
+func (fakeKeySet) Len() int64                                          { return 0 }
+func (fakeKeySet) WriteDeletes(context.Context) ([]WrittenFile, error) { return nil, nil }
+
 func (p *fakeDataPlane) OpenTableReader(_ context.Context, spec ReaderSpec) (TableReader, error) {
 	if p.beforeOpenReader != nil {
 		p.beforeOpenReader()

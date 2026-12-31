@@ -139,6 +139,11 @@ func TestValidateOutputs(t *testing.T) {
 			[]want{{"[0].write.mode", "replace_partitions belongs to table entries"}}},
 		{"upsert", []Output{{Table: "raw.a", Write: write("upsert")}},
 			[]want{{"[0].write.mode", `write.mode "upsert" is not available yet`}}},
+		{"key and strategy", []Output{{Table: "raw.a", Write: &Write{Mode: "append", Key: []string{"id"}, Strategy: "copy_on_write"}}},
+			[]want{
+				{"[0].write.key", "write.key is not available yet"},
+				{"[0].write.strategy", "write.strategy is not available yet"},
+			}},
 		{"old mode name", []Output{{Bucket: "raw", Write: write("FULL_LOAD")}},
 			[]want{{"[0].write.mode", `invalid write.mode "FULL_LOAD" (supported: append, replace, replace_partitions)`}}},
 

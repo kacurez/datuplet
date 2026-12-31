@@ -40,6 +40,7 @@ type reader struct {
 	schema      *arrow.Schema // current schema, SchemaToArrowSchema(sc, nil, false, false)
 	tableSchema *iceberg.Schema
 	nameMapping iceberg.NameMapping
+	keyFiles    sync.Map   // files that checkEqualityKeys accepted, by path and key
 	window      *rowWindow // nil reads every row
 
 	// Owned by the NextPart caller (parts are requested sequentially).
@@ -445,6 +446,9 @@ func (s *taskStream) Next(ctx context.Context) (arrow.RecordBatch, error) {
 			task.Residual = nil // a row filter; the window is applied below
 			s.i++
 			s.started.Add(1)
+			if err := s.r.checkEqualityKeys(s.ctx, task); err != nil {
+				return nil, s.fail(err, ctx)
+			}
 			_, seq, err := s.r.scan.ReadTasks(s.ctx, []table.FileScanTask{task})
 			if err != nil {
 				return nil, s.fail(fmt.Errorf("goplane: read %s: %w", task.File.FilePath(), err), ctx)

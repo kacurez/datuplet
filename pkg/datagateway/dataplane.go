@@ -23,6 +23,10 @@ var ErrInvalidPartition = dglakekeeper.ErrInvalidPartition
 // returned as ErrInvalidPartition is.
 var ErrInvalidClustering = dglakekeeper.ErrInvalidClustering
 
+// ErrInvalidKey marks an upsert key the table cannot have, or rows whose values
+// in it are null or not unique; it is returned as ErrInvalidPartition is.
+var ErrInvalidKey = errors.New("invalid upsert key")
+
 // ErrInvalidWindow marks a read window the table cannot serve; it is returned
 // as gRPC InvalidArgument.
 var ErrInvalidWindow = errors.New("invalid read window")
@@ -82,6 +86,14 @@ type WriterSpec struct {
 	ClusterBy   []string
 	SortOrderID int
 
+	// Keys, if set, makes this a writer of an upsert: Keys gets the key of every
+	// row, and the files carry the field ids of TableSchema and have the key
+	// columns in the table's types.
+	Keys KeySet
+	// FieldIDs has the files carry the field ids of TableSchema. Without them
+	// they are read by the table's name mapping.
+	FieldIDs bool
+
 	// OnFile, if set, is called with every file once it is uploaded. Its error
 	// fails the writer.
 	OnFile func(WrittenFile) error
@@ -100,6 +112,45 @@ type WrittenFile struct {
 	// SortOrderID is WriterSpec.SortOrderID when the whole file is sorted by
 	// it: all its rows came from one buffer. Otherwise 0.
 	SortOrderID int
+	// EqualityIDs are the field ids of the key columns of an equality delete
+	// file; nil for a data file.
+	EqualityIDs []int
+}
+
+// KeyType reports whether a column of type t can be in the key of an upsert.
+// Equality of floats is not that of their values, and the rest has no use as a
+// key.
+func KeyType(t iceberg.Type) bool {
+	switch t.(type) {
+	case iceberg.Int32Type, iceberg.Int64Type, iceberg.StringType, iceberg.BooleanType,
+		iceberg.DateType, iceberg.TimestampType, iceberg.TimestampTzType:
+		return true
+	}
+	return false
+}
+
+// KeySetSpec describes the keys that the writers of one upserted table write.
+type KeySetSpec struct {
+	Key     []string // top-level columns of TableSchema
+	MaxKeys int64    // more keys fail the write
+
+	// As in WriterSpec, for the delete files.
+	DataPrefix    string
+	FilePrefix    string
+	Creds         CredsSource
+	Table         string
+	PartitionSpec *iceberg.PartitionSpec
+	TableSchema   *iceberg.Schema
+}
+
+// KeySet holds the distinct keys written to a table in a session. A writer
+// whose rows have a null or a repeated key, or that exceeds the limit, fails
+// with ErrInvalidKey.
+type KeySet interface {
+	Len() int64
+	// WriteDeletes writes one equality delete file per partition, with the keys
+	// written to it. It is called once, after every writer of the set is closed.
+	WriteDeletes(ctx context.Context) ([]WrittenFile, error)
 }
 
 // TableWriter accepts Arrow batches and produces Parquet files under
@@ -193,6 +244,7 @@ type TableReader interface {
 // failure.
 type DataPlane interface {
 	OpenTableWriter(ctx context.Context, spec WriterSpec) (TableWriter, error)
+	OpenKeySet(spec KeySetSpec) (KeySet, error)
 	OpenTableReader(ctx context.Context, spec ReaderSpec) (TableReader, error)
 	PinTable(ctx context.Context, namespace, table string) (PinnedTable, error)
 	// Interrupt aborts every in-flight statement (cancel annotation).

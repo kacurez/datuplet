@@ -51,7 +51,10 @@ func (in *Output) DeepCopy() *Output {
 }
 
 // DeepCopyInto copies in into out.
-func (in *Write) DeepCopyInto(out *Write) { *out = *in }
+func (in *Write) DeepCopyInto(out *Write) {
+	*out = *in
+	out.Key = slices.Clone(in.Key)
+}
 
 // DeepCopy returns a deep copy of in.
 func (in *Write) DeepCopy() *Write {

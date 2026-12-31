@@ -26,6 +26,9 @@ import (
 // nopPlane is a data plane that only records Close.
 type nopPlane struct{ closed atomic.Bool }
 
+func (p *nopPlane) OpenKeySet(datagateway.KeySetSpec) (datagateway.KeySet, error) {
+	return nil, errors.New("nopPlane")
+}
 func (p *nopPlane) OpenTableWriter(context.Context, datagateway.WriterSpec) (datagateway.TableWriter, error) {
 	return nil, errors.New("nopPlane")
 }

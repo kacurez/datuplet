@@ -37,10 +37,10 @@ const (
 	sortFloatKeyBytes = 9
 )
 
-// newSorter resolves spec.ClusterBy, or returns nil for a table that is not
+// newSorter resolves spec.ClusterBy against the columns that are written, or returns nil for a table that is not
 // clustered. A column the writer does not have is null in every row and has no
 // effect on the order.
-func newSorter(spec datagateway.WriterSpec) (*sorter, error) {
+func newSorter(spec datagateway.WriterSpec, columns *arrow.Schema) (*sorter, error) {
 	if len(spec.ClusterBy) == 0 {
 		return nil, nil
 	}
@@ -49,11 +49,11 @@ func newSorter(spec datagateway.WriterSpec) (*sorter, error) {
 	}
 	s := &sorter{}
 	for _, name := range spec.ClusterBy {
-		idx := spec.Schema.FieldIndices(name)
+		idx := columns.FieldIndices(name)
 		if len(idx) == 0 {
 			continue
 		}
-		at := spec.Schema.Field(idx[0]).Type
+		at := columns.Field(idx[0]).Type
 		column, ok := spec.TableSchema.FindFieldByName(name)
 		if !ok || converter(at, column.Type) == nil {
 			return nil, fmt.Errorf("%w: cannot cluster by column %q: the writer has Arrow type %s, the table type %s", datagateway.ErrInvalidClustering, name, at, column.Type)

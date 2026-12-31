@@ -149,6 +149,7 @@ func TestCRDEnumsMatchValidator(t *testing.T) {
 		{"read.mode", sortedEnum(prop(t, in, "read", "mode")), available(readModes)},
 		{"read.onRewrite", sortedEnum(prop(t, in, "read", "onRewrite")), []string{OnRewriteFail, OnRewriteRebuild}},
 		{"write.mode", sortedEnum(prop(t, out, "write", "mode")), available(writeModes)},
+		{"write.strategy", sortedEnum(prop(t, out, "write", "strategy")), []string{StrategyCopyOnWrite, StrategyEqualityDelete}},
 		{"columns.type", sortedEnum(prop(t, out, "columns", "type")), types},
 	} {
 		if !slices.Equal(tc.got, tc.want) {
@@ -294,6 +295,8 @@ func TestCRDEntryRulesMatchValidator(t *testing.T) {
 		} else {
 			entries[`{table: raw.a, write: {mode: append}, partitionBy: [{column: c}], columns: [{name: c, type: long}]}`] = true
 			entries[`{bucket: raw, write: {mode: append}}`] = true
+			entries[`{table: raw.a, write: {mode: append, key: [id]}}`] = false
+			entries[`{table: raw.a, write: {mode: append, strategy: copy_on_write}}`] = false
 			entries[`{table: raw.a, bucket: raw, columns: [{name: c, type: long}]}`] = false
 			entries[`{bucket: raw, partitionBy: [{column: c}]}`] = false
 			entries[`{bucket: raw, columns: [{name: c, type: long}]}`] = false

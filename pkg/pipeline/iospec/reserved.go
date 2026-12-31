@@ -9,13 +9,10 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// The reserved fields below are designed but not implemented. They are
-// rejected as "not available yet"; the change that implements one removes it
-// from here.
 const windowHint = `was replaced by read: {mode: window, column: <column>, last: <N>d or <N>h}`
 
 // fieldHints explains the fields that a type (outer key, the Go type name)
-// does not have but that are reserved for it or belonged to the old shape.
+// does not have but that belonged to the old shape.
 var fieldHints = map[string]map[string]string{
 	"Input": {
 		"as":              "was replaced by alias",
@@ -33,17 +30,11 @@ var fieldHints = map[string]map[string]string{
 		"partitionSpec":   "was replaced by partitionBy",
 		"partitionFields": "was replaced by partitionBy",
 	},
-	"Write": {
-		"key":      notAvailable,
-		"strategy": notAvailable,
-	},
 	"PartitionField": {
 		"source_column": "was replaced by column",
 		"sourceColumn":  "was replaced by column",
 	},
 }
-
-const notAvailable = "is not available yet"
 
 func unknownFieldError(typeName, field string) string {
 	if hint, ok := fieldHints[typeName][field]; ok {

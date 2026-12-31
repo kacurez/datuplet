@@ -297,7 +297,20 @@ spec:
                                   type: array
                                 write:
                                   description: Write says how the tables are written
+                                  not:
+                                    anyOf:
+                                    - required:
+                                      - key
+                                    - required:
+                                      - strategy
                                   properties:
+                                    key:
+                                      description: Key are the columns whose values identify a
+                                        row for mode upsert; not available yet
+                                      items:
+                                        pattern: ^[^.]+$
+                                        type: string
+                                      type: array
                                     mode:
                                       description: 'Mode is replace (the default), new contents for
                                         the table, append, or replace_partitions, new contents for
@@ -306,6 +319,13 @@ spec:
                                       - append
                                       - replace
                                       - replace_partitions
+                                      type: string
+                                    strategy:
+                                      description: Strategy says how mode upsert replaces rows;
+                                        not available yet
+                                      enum:
+                                      - copy_on_write
+                                      - equality_delete
                                       type: string
                                   type: object
                                 table:
