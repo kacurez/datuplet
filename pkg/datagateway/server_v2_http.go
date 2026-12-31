@@ -169,24 +169,13 @@ func (s *ServerV2) processWriteChunkReader(ctx context.Context, ws *writerState,
 
 // processParsedRecord holds the post-parse write path shared by the
 // buffered (processWriteChunk) and streaming (processWriteChunkReader)
-// entry points: the drop pipeline, first-chunk setup (deferred create, plane
-// writer open), normalizing the post-drop record to the destination schema
-// (variant columns, spec C4), today's record-type acceptance check and the
+// entry points: first-chunk setup (deferred create, plane writer open),
+// normalizing the record to the destination schema (variant columns, spec
+// C4), today's record-type acceptance check and the
 // plane Write. The first chunk's types are checked before any create or
 // open, so a rejected first chunk fails with the "buffer error" class.
 func (s *ServerV2) processParsedRecord(ctx context.Context, ws *writerState, record arrow.Record, inferredSchema *schema.Schema) (*pb.WriteChunkResponse, error) {
-	// Apply transforms if configured
 	outputRecord := record
-	if ws.pipeline != nil {
-		var err error
-		outputRecord, err = ws.pipeline.Apply(record, s.allocator)
-		if err != nil {
-			return nil, fmt.Errorf("transform failed: %w", err)
-		}
-		if outputRecord != record {
-			defer outputRecord.Release()
-		}
-	}
 
 	// Preview row cap: decided before the writer opens, so a table that is
 	// already full is never created by a later writer.
@@ -224,7 +213,7 @@ func (s *ServerV2) processParsedRecord(ctx context.Context, ws *writerState, rec
 	}, nil
 }
 
-// acceptFirstRecord checks the first chunk's post-drop schema recSchema,
+// acceptFirstRecord checks the first chunk's schema recSchema,
 // normalized, against the destination schema dest.
 func acceptFirstRecord(recSchema *arrow.Schema, dest *schema.Schema) error {
 	norm, err := normalizedSchema(recSchema, dest.ArrowSchema())
@@ -236,12 +225,11 @@ func acceptFirstRecord(recSchema *arrow.Schema, dest *schema.Schema) error {
 
 // ensureTableWriter returns ws's plane writer and its (destination) schema,
 // opening it on the first chunk: the input schema is the component's or the
-// first chunk's inferred one; the destination schema is its post-drop form
-// with the declared and the table's variant columns (spec C4); the table
+// first chunk's inferred one; the destination schema is that schema with the declared and the table's variant columns (spec C4); the table
 // (when not created at OpenWriter) is created with the destination schema,
 // which is then re-resolved against the table as the catalog returned it (an
 // existing table, or one a concurrent create won the race with); the writer
-// is opened with that destination schema. The first chunk's post-drop
+// is opened with that destination schema. The first chunk's
 // schema recSchema is checked before any create or open. Serialized under
 // ws.initMu so parallel first chunks open one writer. Fails once the run is
 // cancelled; a writer opened across the cancel is aborted. The inferred
@@ -260,15 +248,11 @@ func (s *ServerV2) ensureTableWriter(ctx context.Context, ws *writerState, infer
 	if inSchema == nil {
 		return nil, nil, nil, fmt.Errorf("cannot create table %s.%s: no schema (request didn't supply one and inference failed)", ws.bucket, ws.table)
 	}
-	outSchema, err := outputSchemaFor(inSchema, ws.pipeline)
-	if err != nil {
-		return nil, nil, nil, fmt.Errorf("failed to compute output schema: %w", err)
-	}
-	dest, err := variantDestination(outSchema, ws.variantCols, ws.tableSchema, ws.formatVersion)
+	dest, err := variantDestination(inSchema, ws.variantCols, ws.tableSchema, ws.formatVersion)
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	if err := checkUndeclaredVariant(ws, outSchema, dest); err != nil {
+	if err := checkUndeclaredVariant(ws, inSchema, dest); err != nil {
 		return nil, nil, nil, err
 	}
 	if err := acceptFirstRecord(recSchema, dest); err != nil {
@@ -289,10 +273,10 @@ func (s *ServerV2) ensureTableWriter(ctx context.Context, ws *writerState, infer
 			return nil, nil, nil, fmt.Errorf("lakekeeper deferred create %s.%s: %w", ws.bucket, ws.table, lkErr)
 		}
 		adoptTarget(ws, target)
-		if dest, err = variantDestination(outSchema, ws.variantCols, ws.tableSchema, ws.formatVersion); err != nil {
+		if dest, err = variantDestination(inSchema, ws.variantCols, ws.tableSchema, ws.formatVersion); err != nil {
 			return nil, nil, nil, err
 		}
-		if err := checkUndeclaredVariant(ws, outSchema, dest); err != nil {
+		if err := checkUndeclaredVariant(ws, inSchema, dest); err != nil {
 			return nil, nil, nil, err
 		}
 		if err := acceptFirstRecord(recSchema, dest); err != nil {

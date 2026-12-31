@@ -47,7 +47,7 @@ type CredsSource interface {
 type WriterSpec struct {
 	DataPrefix      string        // opaque "<table-location>/data/" incl. trailing slash
 	FilePrefix      string        // "part-<run8>-<writerID>"
-	Schema          *arrow.Schema // post-drop schema; every Write must match it
+	Schema          *arrow.Schema // destination schema; every Write must match it
 	Creds           CredsSource   // nil only for local-path prefixes (tests)
 	TargetFileBytes int64         // <=0 → 128 MiB
 	RowGroupRows    int64         // <=0 → 229376

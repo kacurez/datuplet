@@ -89,10 +89,6 @@ func (s *ServerV2) OpenReader(ctx context.Context, req *pb.OpenReaderRequest) (*
 		return nil, resolveStatus(err)
 	}
 
-	if req.Incremental != nil {
-		return nil, status.Errorf(codes.InvalidArgument, "read %s.%s: incremental reads are not available yet", bucket, table)
-	}
-
 	outputFormat := protoToDataFormat(req.OutputFormat)
 	if outputFormat == format.FormatUnknown {
 		outputFormat = format.FormatCSV
@@ -505,14 +501,4 @@ func (s *ServerV2) CloseReader(ctx context.Context, req *pb.CloseReaderRequest) 
 		rs.close()
 	}
 	return &pb.CloseReaderResponse{}, nil
-}
-
-// GetSchema is not supported: OpenReader returns the table schema.
-func (s *ServerV2) GetSchema(ctx context.Context, req *pb.GetSchemaRequest) (*pb.SchemaResponse, error) {
-	return nil, status.Error(codes.Unimplemented, "GetSchema is not supported; OpenReader returns the table schema")
-}
-
-// GetSample is not supported: read the table with OpenReader.
-func (s *ServerV2) GetSample(ctx context.Context, req *pb.GetSampleRequest) (*pb.SampleResponse, error) {
-	return nil, status.Error(codes.Unimplemented, "GetSample is not supported; read the table with OpenReader")
 }

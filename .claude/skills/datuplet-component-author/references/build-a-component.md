@@ -34,7 +34,7 @@ tables, write output tables, log, and signal status.
 - **Read an input table:**
   `r, err := client.OpenReader(ctx, bucket, table, opts...)`; loop
   `chunk, err := r.NextChunk()` until EOF; `r.Schema()` / `r.ColumnNames()`
-  describe it. `sdk.WithIncrementalSince(snapshotID)` supports delta reads.
+  describe it.
 - `client.Log(ctx, "INFO", "...")` — structured logs.
 - **Status / exit (critical):**
   - success → return normally / `os.Exit(0)`.

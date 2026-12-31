@@ -32,7 +32,7 @@ func invalidPartition(format string, args ...any) error {
 }
 
 // LoadOrCreateTable loads (ns, tbl) from cat or, when it is missing, creates
-// it from the schema provider's (post-drop) schema partitioned by fields. It
+// it from the schema provider's schema partitioned by fields. It
 // returns the table as the catalog has it (the catalog may reassign field
 // ids) and checks that table's current spec for writing. warning is non-empty
 // when fields differ from an existing table's spec (the table's spec wins).
@@ -95,7 +95,7 @@ func LoadOrCreateTable(ctx context.Context, cat catalog.Catalog, ns, tbl string,
 }
 
 // BuildPartitionSpec builds the spec a new table is created with from the
-// configured fields, bound to sc (the post-drop schema). Field names follow
+// configured fields, bound to sc (the destination schema). Field names follow
 // iceberg.GeneratePartitionFieldName; partition field ids start at 1000 as
 // Iceberg assigns them. Every error wraps ErrInvalidPartition.
 func BuildPartitionSpec(fields []PartitionField, sc *iceberg.Schema) (iceberg.PartitionSpec, error) {

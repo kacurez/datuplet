@@ -32,7 +32,6 @@ import (
 	"github.com/datuplet/datuplet/pkg/datagateway/format"
 	"github.com/datuplet/datuplet/pkg/datagateway/jwks"
 	dglakekeeper "github.com/datuplet/datuplet/pkg/datagateway/lakekeeper"
-	"github.com/datuplet/datuplet/pkg/datagateway/processor"
 	pb "github.com/datuplet/datuplet/pkg/datagateway/proto/v2"
 	runtokenpkg "github.com/datuplet/datuplet/pkg/datagateway/runtoken"
 	"github.com/datuplet/datuplet/pkg/datagateway/schema"
@@ -156,16 +155,12 @@ type writerState struct {
 	// Format adapter for parsing input
 	adapter format.FormatAdapter
 
-	// Transform pipeline (optional)
-	pipeline *processor.Pipeline
-
-	// schema is the input (pre-drop) schema records are parsed with:
+	// schema is the input schema records are parsed with:
 	// component-supplied, or inferred from the first chunk.
 	schema *schema.Schema
-	// outputSchema is the destination schema: schema after the drop
-	// processors with its variant columns (spec C4) in the canonical
-	// layout. It is the table schema, the plane writer's schema, and what
-	// every normalized record must match.
+	// outputSchema is the destination schema: schema with its variant
+	// columns (spec C4) in the canonical layout. It is the table schema, the
+	// plane writer's schema, and what every normalized record must match.
 	outputSchema   *schema.Schema
 	schemaInferred bool
 
@@ -600,14 +595,6 @@ func (s *ServerV2) GetConfig(ctx context.Context, req *pb.GetConfigRequest) (*pb
 		})
 	}
 
-	// Add processors
-	for _, p := range s.config.Processors {
-		outputConfig.Processors = append(outputConfig.Processors, &pb.ProcessorConfig{
-			Type:    p.Type,
-			Columns: p.Columns,
-		})
-	}
-
 	// StorageBootstrap (direct storage access for native components) is no
 	// longer built: all component data flows through the gateway.
 	var previewRowLimit int64
@@ -796,25 +783,4 @@ func schemaToProto(s *schema.Schema) *pb.Schema {
 	}
 
 	return &pb.Schema{Columns: columns}
-}
-
-// buildPipelineFromProcessors builds a transform pipeline from config processors.
-func buildPipelineFromProcessors(processors []ProcessorConfig) *processor.Pipeline {
-	if len(processors) == 0 {
-		return nil
-	}
-
-	p := processor.NewPipeline()
-	for _, proc := range processors {
-		switch proc.Type {
-		case "drop":
-			p.Add(processor.NewDropOp(proc.Columns))
-			// Add more processor types here as needed
-		}
-	}
-
-	if len(p.Operations) == 0 {
-		return nil
-	}
-	return p
 }

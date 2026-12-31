@@ -4,7 +4,7 @@ package datuplet.gateway.v2;
 option go_package = "github.com/datuplet/datuplet/pkg/datagateway/proto/v2;gatewaypb";
 
 // DataGateway is the v2 gRPC service that components use to access the data lake.
-// This version supports bucket-based access, format conversion, transformations, and optimized Parquet output.
+// This version supports bucket-based access, format conversion, and optimized Parquet output.
 //
 // Key concepts:
 // - Tables are identified as bucket.table (e.g., "raw.orders")
@@ -40,10 +40,6 @@ service DataGateway {
   rpc RewriteManifests(RewriteManifestsRequest) returns (RewriteManifestsResponse);
   rpc ExpireSnapshots(ExpireSnapshotsRequest) returns (ExpireSnapshotsResponse);
   rpc DeleteOrphanFiles(DeleteOrphanFilesRequest) returns (DeleteOrphanFilesResponse);
-
-  // Schema/Sampling (for discovery)
-  rpc GetSchema(GetSchemaRequest) returns (SchemaResponse);
-  rpc GetSample(GetSampleRequest) returns (SampleResponse);
 
   // Logging
   rpc Log(LogRequest) returns (LogResponse);
@@ -131,8 +127,7 @@ message OutputConfig {
   // Explicit table outputs (for fixed table names)
   repeated TableOutputConfig tables = 4;
 
-  // Processors apply transformations to all outputs
-  repeated ProcessorConfig processors = 5;
+  reserved 5;
 }
 
 // BucketOutputConfig defines a bucket output with dynamic table creation.
@@ -150,12 +145,6 @@ message TableOutputConfig {
   repeated ColumnConfig columns = 5;       // Optional explicit column mapping; empty = producer infers
 }
 
-// ProcessorConfig defines a data processor operation.
-message ProcessorConfig {
-  string type = 1;                        // Processor type: "drop"
-  repeated string columns = 2;            // For drop: columns to remove
-}
-
 // ============================================================================
 // Writing
 // ============================================================================
@@ -169,10 +158,8 @@ message OpenWriterRequest {
   string bucket = 2;                      // Bucket name (optional)
   DataFormat input_format = 3;            // Format of chunks component will send
   Schema schema = 4;                      // Optional - inferred from first chunk if not provided
-  TransformSpec transforms = 5;           // Optional write-time transforms
 
-  // Legacy field (deprecated)
-  string output_name = 10;                // References config.outputs key (deprecated)
+  reserved 5, 10;
 }
 
 message OpenWriterResponse {
@@ -227,28 +214,8 @@ message OpenReaderRequest {
   string bucket = 1;                      // Bucket name (optional)
   string table = 2;                       // Alias, table name, or <bucket>.<table> (required)
   DataFormat output_format = 3;           // Format component wants to receive
-  int64 chunk_size_bytes = 4;             // Target chunk size (0 = default)
-  TransformSpec transforms = 5;           // Optional read-time transforms
-  IncrementalReadSpec incremental = 6;    // Optional incremental read
 
-  // Legacy field (deprecated)
-  string input_name = 10;                 // References config.inputs key (deprecated)
-}
-
-// IncrementalReadSpec specifies the base snapshot for incremental (delta) reads.
-message IncrementalReadSpec {
-  oneof base_selector {
-    int64 from_snapshot_id = 1;           // Read data added after this snapshot
-    int64 from_timestamp_ms = 2;          // Read data added after this point in time (epoch ms)
-  }
-}
-
-// DeltaInfo contains metadata about a delta read response.
-message DeltaInfo {
-  int64 base_snapshot_id = 1;             // Base snapshot ID
-  int64 target_snapshot_id = 2;           // Target snapshot ID
-  string kind = 3;                        // "APPEND_ONLY" or "REQUIRES_FULL_REFRESH"
-  int32 snapshots_in_range = 4;           // Number of snapshots in delta range
+  reserved 4, 5, 6, 10;
 }
 
 message OpenReaderResponse {
@@ -259,7 +226,8 @@ message OpenReaderResponse {
   string http_endpoint = 5;               // HTTP endpoint for data transfer
   string bucket = 6;                      // Bucket name
   string table = 7;                       // Table name
-  DeltaInfo delta_info = 8;               // Populated when incremental read
+
+  reserved 8;
 }
 
 message ReadChunkRequest {
@@ -281,64 +249,11 @@ message CloseReaderRequest {
 message CloseReaderResponse {}
 
 // ============================================================================
-// Transforms
-// ============================================================================
-
-// TransformSpec defines a sequence of transformations to apply.
-message TransformSpec {
-  repeated TransformOp operations = 1;
-}
-
-// TransformOp defines a single transformation operation.
-message TransformOp {
-  oneof op {
-    FilterOp filter = 1;
-    SelectOp select = 2;
-    DropOp drop = 3;
-    RenameOp rename = 4;
-    ComputeOp compute = 5;
-    CastOp cast = 6;
-    ReorderOp reorder = 7;
-  }
-}
-
-message FilterOp {
-  string condition = 1;                   // SQL-like expression: "price > 100 AND status = 'active'"
-}
-
-message SelectOp {
-  repeated string columns = 1;            // Columns to keep
-}
-
-message DropOp {
-  repeated string columns = 1;            // Columns to remove
-}
-
-message RenameOp {
-  map<string, string> mapping = 1;        // old_name -> new_name
-}
-
-message ComputeOp {
-  string column = 1;                      // New column name
-  string expression = 2;                  // SQL-like expression: "price * quantity"
-  bool replace = 3;                       // Replace existing column if true
-}
-
-message CastOp {
-  string column = 1;
-  string target_type = 2;                 // int64, float64, string, bool, timestamp, date
-}
-
-message ReorderOp {
-  repeated string columns = 1;            // Column order (first columns listed, rest appended)
-}
-
-// ============================================================================
 // Commit
 // ============================================================================
 
 message CommitRequest {
-  bool best_effort = 1;                   // Continue on individual bucket failures
+  reserved 1;
 }
 
 message CommitResponse {
@@ -483,38 +398,6 @@ message DeleteOrphanFilesResponse {
   int64 orphan_bytes = 3;
   int32 files_deleted = 4;
   int64 duration_ms = 5;
-}
-
-// ============================================================================
-// Schema/Sampling
-// ============================================================================
-
-message GetSchemaRequest {
-  string bucket = 1;                      // Bucket name
-  string table = 2;                       // Table name
-
-  // Legacy field (deprecated)
-  string input_name = 10;
-}
-
-message SchemaResponse {
-  Schema schema = 1;
-}
-
-message GetSampleRequest {
-  string bucket = 1;                      // Bucket name
-  string table = 2;                       // Table name
-  int32 limit = 3;
-  DataFormat format = 4;                  // Format for sample rows (default: JSON)
-
-  // Legacy field (deprecated)
-  string input_name = 10;
-}
-
-message SampleResponse {
-  Schema schema = 1;
-  repeated bytes rows = 2;                // Rows in requested format
-  int64 total_estimate = 3;
 }
 
 // ============================================================================

@@ -32,8 +32,6 @@ const (
 	DataGateway_RewriteManifests_FullMethodName  = "/datuplet.gateway.v2.DataGateway/RewriteManifests"
 	DataGateway_ExpireSnapshots_FullMethodName   = "/datuplet.gateway.v2.DataGateway/ExpireSnapshots"
 	DataGateway_DeleteOrphanFiles_FullMethodName = "/datuplet.gateway.v2.DataGateway/DeleteOrphanFiles"
-	DataGateway_GetSchema_FullMethodName         = "/datuplet.gateway.v2.DataGateway/GetSchema"
-	DataGateway_GetSample_FullMethodName         = "/datuplet.gateway.v2.DataGateway/GetSample"
 	DataGateway_Log_FullMethodName               = "/datuplet.gateway.v2.DataGateway/Log"
 )
 
@@ -42,7 +40,7 @@ const (
 // For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
 //
 // DataGateway is the v2 gRPC service that components use to access the data lake.
-// This version supports bucket-based access, format conversion, transformations, and optimized Parquet output.
+// This version supports bucket-based access, format conversion, and optimized Parquet output.
 //
 // Key concepts:
 // - Tables are identified as bucket.table (e.g., "raw.orders")
@@ -73,9 +71,6 @@ type DataGatewayClient interface {
 	RewriteManifests(ctx context.Context, in *RewriteManifestsRequest, opts ...grpc.CallOption) (*RewriteManifestsResponse, error)
 	ExpireSnapshots(ctx context.Context, in *ExpireSnapshotsRequest, opts ...grpc.CallOption) (*ExpireSnapshotsResponse, error)
 	DeleteOrphanFiles(ctx context.Context, in *DeleteOrphanFilesRequest, opts ...grpc.CallOption) (*DeleteOrphanFilesResponse, error)
-	// Schema/Sampling (for discovery)
-	GetSchema(ctx context.Context, in *GetSchemaRequest, opts ...grpc.CallOption) (*SchemaResponse, error)
-	GetSample(ctx context.Context, in *GetSampleRequest, opts ...grpc.CallOption) (*SampleResponse, error)
 	// Logging
 	Log(ctx context.Context, in *LogRequest, opts ...grpc.CallOption) (*LogResponse, error)
 }
@@ -227,26 +222,6 @@ func (c *dataGatewayClient) DeleteOrphanFiles(ctx context.Context, in *DeleteOrp
 	return out, nil
 }
 
-func (c *dataGatewayClient) GetSchema(ctx context.Context, in *GetSchemaRequest, opts ...grpc.CallOption) (*SchemaResponse, error) {
-	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	out := new(SchemaResponse)
-	err := c.cc.Invoke(ctx, DataGateway_GetSchema_FullMethodName, in, out, cOpts...)
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
-func (c *dataGatewayClient) GetSample(ctx context.Context, in *GetSampleRequest, opts ...grpc.CallOption) (*SampleResponse, error) {
-	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	out := new(SampleResponse)
-	err := c.cc.Invoke(ctx, DataGateway_GetSample_FullMethodName, in, out, cOpts...)
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
 func (c *dataGatewayClient) Log(ctx context.Context, in *LogRequest, opts ...grpc.CallOption) (*LogResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(LogResponse)
@@ -262,7 +237,7 @@ func (c *dataGatewayClient) Log(ctx context.Context, in *LogRequest, opts ...grp
 // for forward compatibility.
 //
 // DataGateway is the v2 gRPC service that components use to access the data lake.
-// This version supports bucket-based access, format conversion, transformations, and optimized Parquet output.
+// This version supports bucket-based access, format conversion, and optimized Parquet output.
 //
 // Key concepts:
 // - Tables are identified as bucket.table (e.g., "raw.orders")
@@ -293,9 +268,6 @@ type DataGatewayServer interface {
 	RewriteManifests(context.Context, *RewriteManifestsRequest) (*RewriteManifestsResponse, error)
 	ExpireSnapshots(context.Context, *ExpireSnapshotsRequest) (*ExpireSnapshotsResponse, error)
 	DeleteOrphanFiles(context.Context, *DeleteOrphanFilesRequest) (*DeleteOrphanFilesResponse, error)
-	// Schema/Sampling (for discovery)
-	GetSchema(context.Context, *GetSchemaRequest) (*SchemaResponse, error)
-	GetSample(context.Context, *GetSampleRequest) (*SampleResponse, error)
 	// Logging
 	Log(context.Context, *LogRequest) (*LogResponse, error)
 	mustEmbedUnimplementedDataGatewayServer()
@@ -346,12 +318,6 @@ func (UnimplementedDataGatewayServer) ExpireSnapshots(context.Context, *ExpireSn
 }
 func (UnimplementedDataGatewayServer) DeleteOrphanFiles(context.Context, *DeleteOrphanFilesRequest) (*DeleteOrphanFilesResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method DeleteOrphanFiles not implemented")
-}
-func (UnimplementedDataGatewayServer) GetSchema(context.Context, *GetSchemaRequest) (*SchemaResponse, error) {
-	return nil, status.Error(codes.Unimplemented, "method GetSchema not implemented")
-}
-func (UnimplementedDataGatewayServer) GetSample(context.Context, *GetSampleRequest) (*SampleResponse, error) {
-	return nil, status.Error(codes.Unimplemented, "method GetSample not implemented")
 }
 func (UnimplementedDataGatewayServer) Log(context.Context, *LogRequest) (*LogResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method Log not implemented")
@@ -604,42 +570,6 @@ func _DataGateway_DeleteOrphanFiles_Handler(srv interface{}, ctx context.Context
 	return interceptor(ctx, in, info, handler)
 }
 
-func _DataGateway_GetSchema_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
-	in := new(GetSchemaRequest)
-	if err := dec(in); err != nil {
-		return nil, err
-	}
-	if interceptor == nil {
-		return srv.(DataGatewayServer).GetSchema(ctx, in)
-	}
-	info := &grpc.UnaryServerInfo{
-		Server:     srv,
-		FullMethod: DataGateway_GetSchema_FullMethodName,
-	}
-	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
-		return srv.(DataGatewayServer).GetSchema(ctx, req.(*GetSchemaRequest))
-	}
-	return interceptor(ctx, in, info, handler)
-}
-
-func _DataGateway_GetSample_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
-	in := new(GetSampleRequest)
-	if err := dec(in); err != nil {
-		return nil, err
-	}
-	if interceptor == nil {
-		return srv.(DataGatewayServer).GetSample(ctx, in)
-	}
-	info := &grpc.UnaryServerInfo{
-		Server:     srv,
-		FullMethod: DataGateway_GetSample_FullMethodName,
-	}
-	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
-		return srv.(DataGatewayServer).GetSample(ctx, req.(*GetSampleRequest))
-	}
-	return interceptor(ctx, in, info, handler)
-}
-
 func _DataGateway_Log_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(LogRequest)
 	if err := dec(in); err != nil {
@@ -712,14 +642,6 @@ var DataGateway_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "DeleteOrphanFiles",
 			Handler:    _DataGateway_DeleteOrphanFiles_Handler,
-		},
-		{
-			MethodName: "GetSchema",
-			Handler:    _DataGateway_GetSchema_Handler,
-		},
-		{
-			MethodName: "GetSample",
-			Handler:    _DataGateway_GetSample_Handler,
 		},
 		{
 			MethodName: "Log",

@@ -23,9 +23,6 @@ type Config struct {
 	Inputs  []iospec.Input  `yaml:"inputs,omitempty"`
 	Outputs []iospec.Output `yaml:"outputs,omitempty"`
 
-	// Processors apply to all outputs
-	Processors []ProcessorConfig `yaml:"processors,omitempty"`
-
 	// Preview is set only for a preview run; RowLimit caps rows kept per
 	// output table.
 	Preview *PreviewConfig `yaml:"preview,omitempty"`
@@ -119,12 +116,6 @@ func (c *Config) defaultBucket() string {
 		bucket = c.Outputs[i].Bucket
 	}
 	return bucket
-}
-
-// ProcessorConfig defines a processor operation.
-type ProcessorConfig struct {
-	Type    string   `yaml:"type"`    // Processor type: "drop"
-	Columns []string `yaml:"columns"` // For drop: columns to remove
 }
 
 // PreviewConfig marks a preview run and carries its per-table row cap.

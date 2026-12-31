@@ -118,7 +118,6 @@ If YES to all 4, it belongs in `pkg/lib/`.
 
 ❌ **Bad candidates** (domain logic, stay at pkg/ top-level):
 - `pkg/iceberg/` - Iceberg operations (use `pkg/icebergjob`)
-- `pkg/datagateway/processor/` - Data transformations (use `pkg/datagateway/processor`)
 - `pkg/catalog/` - Table catalog (Datuplet-specific)
 
 ## Related Documentation

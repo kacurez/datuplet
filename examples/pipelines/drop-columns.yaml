@@ -6,11 +6,11 @@
 # Prerequisites: running Datuplet install (lakekeeper + pipeline-api), see docs/install.md
 #
 # Run it:
-#   CLI:   datuplet pipeline put -f examples/pipelines/processors-drop.yaml
-#          datuplet trigger processors-drop
+#   CLI:   datuplet pipeline put -f examples/pipelines/drop-columns.yaml
+#          datuplet trigger drop-columns
 #   UI:    Pipelines → New → paste this YAML → Save → Trigger
-#   REST:  PUT /api/v1/projects/{pid}/pipelines/processors-drop (see docs/pipeline-api.md)
-name: processors-drop
+#   REST:  PUT /api/v1/projects/{pid}/pipelines/drop-columns (see docs/pipeline-api.md)
+name: drop-columns
 gateway:
   chunkSize: 33554432       # 32MB
   targetFileSize: 134217728 # 128MB

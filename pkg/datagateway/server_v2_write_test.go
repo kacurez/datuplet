@@ -142,27 +142,6 @@ func decodeHTTPError(t *testing.T, rec *httptest.ResponseRecorder) httpErrorResp
 	return e
 }
 
-// twoColumnBatch builds id:int64 plus a second column of the given type.
-func twoColumnBatch(t *testing.T, second arrow.DataType, secondJSON string) arrow.RecordBatch {
-	t.Helper()
-	mem := memory.NewGoAllocator()
-	ids, _, err := array.FromJSON(mem, arrow.PrimitiveTypes.Int64, strings.NewReader(`[1, 2, 3]`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ids.Release()
-	other, _, err := array.FromJSON(mem, second, strings.NewReader(secondJSON))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer other.Release()
-	sch := arrow.NewSchema([]arrow.Field{
-		{Name: "id", Type: arrow.PrimitiveTypes.Int64, Nullable: true},
-		{Name: "discard", Type: second, Nullable: true},
-	}, nil)
-	return array.NewRecordBatch(sch, []arrow.Array{ids, other}, 3)
-}
-
 func openIPCWriter(t *testing.T, s *ServerV2, table string) string {
 	t.Helper()
 	resp, err := s.OpenWriter(context.Background(), &pb.OpenWriterRequest{
@@ -174,63 +153,10 @@ func openIPCWriter(t *testing.T, s *ServerV2, table string) string {
 	return resp.WriterId
 }
 
-// A type the plane would refuse (int8 is not the canonical gateway type of
-// its column once a drop pipeline rebuilds the schema) in a DROPPED column is
-// accepted, and the plane receives only the retained column. The same type in
-// a retained column is rejected with today's BufferManager error text, before
-// the plane sees the record.
-func TestNonCanonicalTypeInDroppedColumnAccepted(t *testing.T) {
-	s, p := newWriteTestServer(t, &Config{
-		Outputs:    []iospec.Output{{Bucket: "raw"}},
-		Processors: []ProcessorConfig{{Type: "drop", Columns: []string{"discard"}}},
-	})
-	rec := twoColumnBatch(t, arrow.PrimitiveTypes.Int8, `[1, 2, 3]`)
-	defer rec.Release()
-
-	id := openIPCWriter(t, s, "t")
-	if resp := httpWrite(s, id, ipcPayload(t, rec)); resp.Code != http.StatusOK {
-		t.Fatalf("write = %d %s, want 200", resp.Code, resp.Body.String())
-	}
-	got := p.writers[0].recorded()
-	if len(got) != 1 {
-		t.Fatalf("plane received %d batches, want 1", len(got))
-	}
-	if names := columnNames(got[0].Schema()); len(names) != 1 || names[0] != "id" {
-		t.Errorf("plane batch columns = %v, want [id]", names)
-	}
-	if !arrow.TypeEqual(got[0].Schema().Field(0).Type, arrow.PrimitiveTypes.Int64) || got[0].NumRows() != 3 {
-		t.Errorf("plane batch = %s rows=%d", got[0].Schema(), got[0].NumRows())
-	}
-	if names := columnNames(p.writers[0].spec.Schema); len(names) != 1 || names[0] != "id" {
-		t.Errorf("writer schema columns = %v, want [id]", names)
-	}
-
-	// Retained int8 next to a drop: the post-drop schema is canonical (int32),
-	// so the record is rejected as today and the plane gets nothing.
-	s2, p2 := newWriteTestServer(t, &Config{
-		Outputs:    []iospec.Output{{Bucket: "raw"}},
-		Processors: []ProcessorConfig{{Type: "drop", Columns: []string{"id"}}},
-	})
-	id2 := openIPCWriter(t, s2, "t")
-	resp := httpWrite(s2, id2, ipcPayload(t, rec))
-	if resp.Code != http.StatusInternalServerError {
-		t.Fatalf("retained int8 write = %d, want 500", resp.Code)
-	}
-	if e := decodeHTTPError(t, resp); !strings.Contains(e.Error, "buffer error: record schema does not match buffer manager schema") {
-		t.Errorf("error = %q, want today's schema-mismatch text", e.Error)
-	}
-	for _, w := range p2.writers {
-		if n := len(w.recorded()); n != 0 {
-			t.Errorf("plane received %d batches for a rejected record", n)
-		}
-	}
-}
-
-// The deferred table create (no component schema) uses the post-drop schema.
-func TestWritePathUsesPostDropSchemaForCreate(t *testing.T) {
+// The deferred table create (no component schema) uses the inferred schema.
+func TestWritePathUsesInferredSchemaForCreate(t *testing.T) {
 	s, p := newWriteTestServer(t, &Config{
 		Outputs:      []iospec.Output{{Bucket: "raw"}},
-		Processors:   []ProcessorConfig{{Type: "drop", Columns: []string{"secret"}}},
 		LocalDataDir: "unused-with-resolver",
 	})
 	fr := &fakeResolver{}
@@ -246,20 +172,20 @@ func TestWritePathUsesPostDropSchemaForCreate(t *testing.T) {
 		t.Fatalf("table created before the first chunk: %v", got)
 	}
 	if _, err := s.WriteChunk(context.Background(), &pb.WriteChunkRequest{
-		WriterId: resp.WriterId, Data: []byte("id,secret\n1,x\n2,y\n"),
+		WriterId: resp.WriterId, Data: []byte("id,name\n1,x\n2,y\n"),
 	}); err != nil {
 		t.Fatalf("WriteChunk: %v", err)
 	}
 	created := fr.createdColumns()
-	if len(created) != 1 || strings.Join(created[0], ",") != "id" {
-		t.Fatalf("created table columns = %v, want [[id]]", created)
+	if len(created) != 1 || strings.Join(created[0], ",") != "id,name" {
+		t.Fatalf("created table columns = %v, want [[id name]]", created)
 	}
 	w := p.writers[0]
 	if w.spec.DataPrefix != "s3://warehouse/raw/orders/data/" {
 		t.Errorf("DataPrefix = %q", w.spec.DataPrefix)
 	}
-	if names := columnNames(w.spec.Schema); strings.Join(names, ",") != "id" {
-		t.Errorf("writer schema = %v, want [id]", names)
+	if names := columnNames(w.spec.Schema); strings.Join(names, ",") != "id,name" {
+		t.Errorf("writer schema = %v, want [id name]", names)
 	}
 }
 
@@ -303,13 +229,9 @@ func TestSuppliedSchemaStillWritesData(t *testing.T) {
 	}
 }
 
-// Supplied schema + drop: the eager create at OpenWriter gets the post-drop
-// schema, and the batches the plane receives lack the dropped column too.
-func TestSuppliedSchemaWithDropCreatesPostDropTable(t *testing.T) {
-	s, p := newWriteTestServer(t, &Config{
-		Outputs:    []iospec.Output{{Bucket: "raw"}},
-		Processors: []ProcessorConfig{{Type: "drop", Columns: []string{"secret"}}},
-	})
+// A supplied schema creates the table eagerly at OpenWriter, once.
+func TestSuppliedSchemaCreatesTableEagerly(t *testing.T) {
+	s, p := newWriteTestServer(t, &Config{Outputs: []iospec.Output{{Bucket: "raw"}}})
 	fr := &fakeResolver{}
 	s.lakekeeperResolver = fr
 	ctx := context.Background()
@@ -318,25 +240,25 @@ func TestSuppliedSchemaWithDropCreatesPostDropTable(t *testing.T) {
 		Bucket: "raw", Table: "orders", InputFormat: pb.DataFormat_FORMAT_CSV,
 		Schema: &pb.Schema{Columns: []*pb.ColumnDef{
 			{Name: "id", Type: "int64", Nullable: true},
-			{Name: "secret", Type: "string", Nullable: true},
+			{Name: "name", Type: "string", Nullable: true},
 		}},
 	})
 	if err != nil {
 		t.Fatalf("OpenWriter: %v", err)
 	}
 	created := fr.createdColumns()
-	if len(created) != 1 || strings.Join(created[0], ",") != "id" {
-		t.Fatalf("eager create columns = %v, want [[id]]", created)
+	if len(created) != 1 || strings.Join(created[0], ",") != "id,name" {
+		t.Fatalf("eager create columns = %v, want [[id name]]", created)
 	}
-	if _, err := s.WriteChunk(ctx, &pb.WriteChunkRequest{WriterId: open.WriterId, Data: []byte("id,secret\n1,x\n")}); err != nil {
+	if _, err := s.WriteChunk(ctx, &pb.WriteChunkRequest{WriterId: open.WriterId, Data: []byte("id,name\n1,x\n")}); err != nil {
 		t.Fatalf("WriteChunk: %v", err)
 	}
 	if fr.calls != 1 {
 		t.Errorf("resolver calls = %d, want 1 (no second create on the first chunk)", fr.calls)
 	}
 	got := p.writers[0].recorded()
-	if len(got) != 1 || strings.Join(columnNames(got[0].Schema()), ",") != "id" {
-		t.Fatalf("plane batches = %v, want one batch with [id]", got)
+	if len(got) != 1 || strings.Join(columnNames(got[0].Schema()), ",") != "id,name" {
+		t.Fatalf("plane batches = %v, want one batch with [id name]", got)
 	}
 	if p.writers[0].spec.DataPrefix != "s3://warehouse/raw/orders/data/" {
 		t.Errorf("DataPrefix = %q", p.writers[0].spec.DataPrefix)

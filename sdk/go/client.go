@@ -243,10 +243,9 @@ func (c *Client) fixHTTPEndpoint(endpoint string) string {
 type WriterOption func(*writerOptions)
 
 type writerOptions struct {
-	format     pb.DataFormat
-	schema     *pb.Schema
-	transforms *pb.TransformSpec
-	batchSize  int64 // 0 = use defaultBatchSize; <0 = disable batching
+	format    pb.DataFormat
+	schema    *pb.Schema
+	batchSize int64 // 0 = use defaultBatchSize; <0 = disable batching
 }
 
 // defaultBatchSize is the Write-call accumulator threshold. Sized so a
@@ -268,13 +267,6 @@ func WithFormat(f pb.DataFormat) WriterOption {
 func WithSchema(s *pb.Schema) WriterOption {
 	return func(o *writerOptions) {
 		o.schema = s
-	}
-}
-
-// WithTransforms sets write-time transforms.
-func WithTransforms(spec *pb.TransformSpec) WriterOption {
-	return func(o *writerOptions) {
-		o.transforms = spec
 	}
 }
 
@@ -414,7 +406,6 @@ func (c *Client) OpenWriterToBucket(ctx context.Context, bucket, table string, o
 		Table:       table,
 		InputFormat: options.format,
 		Schema:      options.schema,
-		Transforms:  options.transforms,
 	}
 
 	resp, err := c.client.OpenWriter(ctx, req)
@@ -736,10 +727,7 @@ func (w *Writer) Schema() *pb.Schema {
 type ReaderOption func(*readerOptions)
 
 type readerOptions struct {
-	format      pb.DataFormat
-	chunkSize   int64
-	transforms  *pb.TransformSpec
-	incremental *pb.IncrementalReadSpec
+	format pb.DataFormat
 }
 
 // WithOutputFormat sets the output format for the reader.
@@ -747,40 +735,6 @@ type readerOptions struct {
 func WithOutputFormat(f pb.DataFormat) ReaderOption {
 	return func(o *readerOptions) {
 		o.format = f
-	}
-}
-
-// WithChunkSize sets the target chunk size in bytes.
-func WithChunkSize(bytes int64) ReaderOption {
-	return func(o *readerOptions) {
-		o.chunkSize = bytes
-	}
-}
-
-// WithReadTransforms sets read-time transforms.
-func WithReadTransforms(spec *pb.TransformSpec) ReaderOption {
-	return func(o *readerOptions) {
-		o.transforms = spec
-	}
-}
-
-// WithIncrementalSince configures the reader to only return data added
-// after the given snapshot ID (incremental/delta read).
-func WithIncrementalSince(snapshotID int64) ReaderOption {
-	return func(o *readerOptions) {
-		o.incremental = &pb.IncrementalReadSpec{
-			BaseSelector: &pb.IncrementalReadSpec_FromSnapshotId{FromSnapshotId: snapshotID},
-		}
-	}
-}
-
-// WithIncrementalSinceTime configures the reader to only return data added
-// after the given timestamp in milliseconds (incremental/delta read).
-func WithIncrementalSinceTime(timestampMs int64) ReaderOption {
-	return func(o *readerOptions) {
-		o.incremental = &pb.IncrementalReadSpec{
-			BaseSelector: &pb.IncrementalReadSpec_FromTimestampMs{FromTimestampMs: timestampMs},
-		}
 	}
 }
 
@@ -798,8 +752,7 @@ type Reader struct {
 	table        string // Table name
 	stream       pb.DataGateway_ReadChunkClient
 	schema       *pb.Schema
-	deltaInfo    *pb.DeltaInfo // Populated for incremental reads
-	isLast       bool          // Track if last chunk received via HTTP
+	isLast       bool // Track if last chunk received via HTTP
 }
 
 // OpenReader opens a reader for a declared input table. With an empty bucket,
@@ -815,12 +768,9 @@ func (c *Client) OpenReader(ctx context.Context, bucket, table string, opts ...R
 	}
 
 	req := &pb.OpenReaderRequest{
-		Bucket:         bucket,
-		Table:          table,
-		OutputFormat:   options.format,
-		ChunkSizeBytes: options.chunkSize,
-		Transforms:     options.transforms,
-		Incremental:    options.incremental,
+		Bucket:       bucket,
+		Table:        table,
+		OutputFormat: options.format,
 	}
 
 	resp, err := c.client.OpenReader(ctx, req)
@@ -837,7 +787,6 @@ func (c *Client) OpenReader(ctx context.Context, bucket, table string, opts ...R
 		bucket:       resp.Bucket,
 		table:        resp.Table,
 		schema:       resp.Schema,
-		deltaInfo:    resp.DeltaInfo,
 	}
 
 	// Only start gRPC stream if no HTTP endpoint available
@@ -874,11 +823,6 @@ func (r *Reader) HTTPEndpoint() string {
 // Schema returns the data schema.
 func (r *Reader) Schema() *pb.Schema {
 	return r.schema
-}
-
-// DeltaInfo returns metadata about the incremental read, or nil for non-incremental reads.
-func (r *Reader) DeltaInfo() *pb.DeltaInfo {
-	return r.deltaInfo
 }
 
 // ColumnNames returns the column names for convenience.
@@ -1052,30 +996,9 @@ func (r *CommitResult) FailureDetail() string {
 	return strings.Join(parts, "; ")
 }
 
-// CommitOption configures a commit operation.
-type CommitOption func(*commitOptions)
-
-type commitOptions struct {
-	bestEffort bool
-}
-
-// WithBestEffort continues commit even if individual buckets fail.
-func WithBestEffort() CommitOption {
-	return func(o *commitOptions) {
-		o.bestEffort = true
-	}
-}
-
 // Commit commits all outputs atomically (per-bucket).
-func (c *Client) Commit(ctx context.Context, opts ...CommitOption) (*CommitResult, error) {
-	options := &commitOptions{}
-	for _, opt := range opts {
-		opt(options)
-	}
-
-	resp, err := c.client.Commit(ctx, &pb.CommitRequest{
-		BestEffort: options.bestEffort,
-	})
+func (c *Client) Commit(ctx context.Context) (*CommitResult, error) {
+	resp, err := c.client.Commit(ctx, &pb.CommitRequest{})
 	if err != nil {
 		return nil, fmt.Errorf("commit failed: %w", err)
 	}
@@ -1286,47 +1209,6 @@ func (c *Client) DeleteOrphanFiles(ctx context.Context, bucket, table string, op
 		OrphanBytes:  resp.OrphanBytes,
 		FilesDeleted: int(resp.FilesDeleted),
 		Duration:     time.Duration(resp.DurationMs) * time.Millisecond,
-	}, nil
-}
-
-// =============================================================================
-// Schema & Sample
-// =============================================================================
-
-// GetSchema returns the schema for a table.
-func (c *Client) GetSchema(ctx context.Context, bucket, table string) (*pb.Schema, error) {
-	resp, err := c.client.GetSchema(ctx, &pb.GetSchemaRequest{
-		Bucket: bucket,
-		Table:  table,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("get schema failed: %w", err)
-	}
-	return resp.Schema, nil
-}
-
-// SampleResult holds sample data from a table.
-type SampleResult struct {
-	Schema        *pb.Schema
-	Rows          [][]byte
-	TotalEstimate int64
-}
-
-// GetSample returns sample rows from a table.
-func (c *Client) GetSample(ctx context.Context, bucket, table string, limit int, format pb.DataFormat) (*SampleResult, error) {
-	resp, err := c.client.GetSample(ctx, &pb.GetSampleRequest{
-		Bucket: bucket,
-		Table:  table,
-		Limit:  int32(limit),
-		Format: format,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("get sample failed: %w", err)
-	}
-	return &SampleResult{
-		Schema:        resp.Schema,
-		Rows:          resp.Rows,
-		TotalEstimate: resp.TotalEstimate,
 	}, nil
 }
 

@@ -14,7 +14,6 @@ import (
 	"github.com/datuplet/datuplet/pkg/catalogwriter"
 	"github.com/datuplet/datuplet/pkg/datagateway/format"
 	dglakekeeper "github.com/datuplet/datuplet/pkg/datagateway/lakekeeper"
-	"github.com/datuplet/datuplet/pkg/datagateway/processor"
 	pb "github.com/datuplet/datuplet/pkg/datagateway/proto/v2"
 	"github.com/datuplet/datuplet/pkg/datagateway/schema"
 	"github.com/datuplet/datuplet/pkg/icebergjob"
@@ -137,11 +136,8 @@ func (s *ServerV2) openWriter(ctx context.Context, req *pb.OpenWriterRequest) (*
 		return nil, fmt.Errorf("unsupported input format: %s", inputFormat)
 	}
 
-	// Build transform pipeline from config processors (if any configured globally)
-	pipeline := buildPipelineFromProcessors(s.config.Processors)
-
-	// Convert proto schema if provided. Records are parsed with it; the
-	// table is created with its post-drop form.
+	// Convert proto schema if provided. Records are parsed with it, and the
+	// table is created with it.
 	var sch *schema.Schema
 	if req.Schema != nil && len(req.Schema.Columns) > 0 {
 		sch, err = protoToSchema(req.Schema)
@@ -154,26 +150,20 @@ func (s *ServerV2) openWriter(ctx context.Context, req *pb.OpenWriterRequest) (*
 	//
 	//   1. Lakekeeper resolver (production): ask lakekeeper for the
 	//      writable target. The resolver creates the table now when the
-	//      component supplied a schema (with the drop processors applied),
-	//      otherwise on the first chunk from the inferred schema.
+	//      component supplied a schema, otherwise on the first chunk from the
+	//      inferred schema.
 	//   2. LocalDataDir (tests): <LocalDataDir>/<bucket>/<table>/data/.
 	//
 	// Declared variant columns (spec C3a, C3c) are in the created table's
 	// schema; an existing table's types win (C3b).
 	variantCols := configuredVariantColumns(out)
-	var outSchema *schema.Schema
-	if sch != nil {
-		if outSchema, err = outputSchemaFor(sch, pipeline); err != nil {
-			return nil, fmt.Errorf("failed to compute output schema: %w", err)
-		}
-	}
 	var target *dglakekeeper.WriterTarget
 	var localBase string
 	switch {
 	case s.lakekeeperResolver != nil:
 		var sp dglakekeeper.SchemaProvider
-		if outSchema != nil {
-			createSchema, schErr := variantDestination(outSchema, variantCols, nil, 0)
+		if sch != nil {
+			createSchema, schErr := variantDestination(sch, variantCols, nil, 0)
 			if schErr != nil {
 				return nil, schErr
 			}
@@ -198,8 +188,8 @@ func (s *ServerV2) openWriter(ctx context.Context, req *pb.OpenWriterRequest) (*
 	if target != nil {
 		// Writer resolution fails before any upload on a variant column the
 		// table cannot take (spec C2, C3b).
-		if outSchema != nil {
-			if _, err := variantDestination(outSchema, variantCols, target.Schema, target.FormatVersion); err != nil {
+		if sch != nil {
+			if _, err := variantDestination(sch, variantCols, target.Schema, target.FormatVersion); err != nil {
 				return nil, err
 			}
 		} else if err := checkVariantTarget(sortedNames(variantCols), target.Schema, target.FormatVersion); err != nil {
@@ -228,7 +218,6 @@ func (s *ServerV2) openWriter(ctx context.Context, req *pb.OpenWriterRequest) (*
 		basePath:       localBase,
 		inputFormat:    inputFormat,
 		adapter:        adapter,
-		pipeline:       pipeline,
 		schema:         sch,
 		schemaInferred: sch == nil,
 		variantCols:    variantCols,
@@ -367,14 +356,6 @@ func (s *ServerV2) finalizeAndDispatch(ctx context.Context, ws *writerState, run
 	return nil
 }
 
-// outputSchemaFor applies the drop pipeline (if any) to an input schema.
-func outputSchemaFor(in *schema.Schema, pipeline *processor.Pipeline) (*schema.Schema, error) {
-	if pipeline == nil {
-		return in, nil
-	}
-	return pipeline.TransformSchema(in)
-}
-
 // credsSource keeps a nil *VendedCreds (file:// prefixes) from becoming a
 // non-nil CredsSource interface.
 func credsSource(vc *catalogwriter.VendedCreds) CredsSource {
@@ -395,8 +376,7 @@ func filePrefix(runID, writerID string) string {
 
 // acceptRecordTypes is today's record-type acceptance check (formerly in
 // BufferManager.Add: structural schema equality, then the column types its
-// copy path supported), applied to the post-drop record before the plane
-// sees it. want is the writer's output schema.
+// copy path supported), applied to the record before the plane sees it. want is the writer's output schema.
 func acceptRecordTypes(got, want *arrow.Schema) error {
 	if !schemasCompatible(got, want) {
 		return errors.New("record schema does not match buffer manager schema")

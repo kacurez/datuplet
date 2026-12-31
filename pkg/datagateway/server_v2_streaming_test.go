@@ -16,9 +16,7 @@ import (
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/memory"
-	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
-	"google.golang.org/grpc/status"
 
 	pb "github.com/datuplet/datuplet/pkg/datagateway/proto/v2"
 )
@@ -356,18 +354,6 @@ func TestReadPlaneErrorSurfaces(t *testing.T) {
 	}
 }
 
-func TestGetSchemaUnimplemented(t *testing.T) {
-	s, _ := newWriteTestServer(t, &Config{})
-	_, err := s.GetSchema(context.Background(), &pb.GetSchemaRequest{InputName: "input"})
-	if status.Code(err) != codes.Unimplemented {
-		t.Errorf("GetSchema = %v, want codes.Unimplemented", err)
-	}
-	_, err = s.GetSample(context.Background(), &pb.GetSampleRequest{InputName: "input", Limit: 5})
-	if status.Code(err) != codes.Unimplemented {
-		t.Errorf("GetSample = %v, want codes.Unimplemented", err)
-	}
-}
-
 // The reader outlives the OpenReader RPC: once that call's ctx is cancelled,
 // later GETs still drain every chunk (Next never runs on the RPC ctx).
 func TestReadSurvivesOpenReaderCtxCancel(t *testing.T) {
@@ -500,14 +486,5 @@ func TestCancelInterruptsReaders(t *testing.T) {
 	}
 	if got := len(p.readers()); got != 2 {
 		t.Errorf("plane streams after a post-cancel OpenReader = %d, want 2 (none opened)", got)
-	}
-}
-
-// An incremental read is refused, never silently served as a full one.
-func TestOpenReaderRejectsIncremental(t *testing.T) {
-	s, _ := newWriteTestServer(t, &Config{})
-	_, err := s.OpenReader(context.Background(), &pb.OpenReaderRequest{Bucket: "raw", Table: "orders", Incremental: &pb.IncrementalReadSpec{}})
-	if status.Code(err) != codes.InvalidArgument || !strings.Contains(err.Error(), "incremental reads are not available yet") {
-		t.Errorf("OpenReader = %v, want InvalidArgument", err)
 	}
 }

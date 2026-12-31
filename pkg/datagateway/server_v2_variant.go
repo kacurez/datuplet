@@ -85,8 +85,8 @@ func checkVariantTarget(names []string, table *iceberg.Schema, formatVersion int
 	return nil
 }
 
-// variantDestination returns the destination schema of the post-drop input
-// schema out (spec C4): a column is variant when out has it as variant
+// variantDestination returns the destination schema of the input schema
+// out (spec C4): a column is variant when out has it as variant
 // (C3a), it is in declared (C3c) or the table has it as variant (C3b). Every
 // other column keeps its input type. Variant columns use the canonical
 // layout.
