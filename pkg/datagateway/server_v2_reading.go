@@ -34,6 +34,7 @@ var errReaderClosed = errors.New("reader is closed")
 // of about chunk_size uncompressed bytes. A chunk never spans two parts.
 type readerState struct {
 	inputName string
+	increment bool // the input is in read.mode new, so Commit checks acked
 	reader    TableReader
 	schema    *arrow.Schema // the table's current schema
 	wire      *arrow.Schema // SDK wire schema (FORMAT_ARROW_IPC only)
@@ -47,11 +48,13 @@ type readerState struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	// serveMu serializes whole chunk deliveries (including streaming a raw
-	// body after nextChunk returned), so chunks reach the client in order.
-	// close does not take it. An acknowledgement does, so it waits for the
-	// delivery in progress. It is taken before ServerV2.mu, and that before mu.
-	serveMu sync.Mutex
+	// serving, held by lockServe, serializes whole chunk deliveries (including
+	// streaming a raw body after nextChunk returned), so chunks reach the client
+	// in order. close does not take it. An acknowledgement does, so it waits for
+	// the delivery in progress. It is taken before ServerV2.mu, and that before
+	// mu. A client that stops receiving holds it until its connection is closed.
+	serving chan struct{}
+	waiting func() // tests: called before lockServe waits
 
 	// acked is set, under ServerV2.mu, when the component said that it processed
 	// every row the reader has. That a chunk was sent does not say that it was
@@ -166,6 +169,7 @@ func (s *ServerV2) OpenReader(ctx context.Context, req *pb.OpenReaderRequest) (*
 	rctx, cancel := context.WithCancel(context.Background())
 	rs := &readerState{
 		inputName: bucket + "." + table,
+		increment: inc != nil,
 		reader:    tr,
 		schema:    sch,
 		wire:      wire,
@@ -174,6 +178,7 @@ func (s *ServerV2) OpenReader(ctx context.Context, req *pb.OpenReaderRequest) (*
 		stats:     newReadStats(bucket, table, outputFormat.String()),
 		ctx:       rctx,
 		cancel:    cancel,
+		serving:   make(chan struct{}, 1),
 	}
 
 	// Publish under s.mu, the lock the cancel watcher sets s.cancelled and
@@ -287,6 +292,29 @@ func (s *ServerV2) readChunkSize() int64 {
 	}
 	return defaultReadChunkBytes
 }
+
+// lockServe takes rs.serving. It waits for the delivery in progress, but not
+// longer than ctx or the reader lasts.
+func (rs *readerState) lockServe(ctx context.Context) error {
+	select {
+	case rs.serving <- struct{}{}:
+		return nil
+	default:
+	}
+	if rs.waiting != nil {
+		rs.waiting()
+	}
+	select {
+	case rs.serving <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-rs.ctx.Done():
+		return errReaderClosed
+	}
+}
+
+func (rs *readerState) unlockServe() { <-rs.serving }
 
 // nextChunk produces the next chunk. A raw part is one chunk whose body is
 // opened here (the receiver streams and closes it); a decoded part yields
@@ -474,7 +502,7 @@ func (rs *readerState) failOutcome() string {
 }
 
 // finishOK ends the read after the last chunk was delivered whole. The caller
-// holds rs.serveMu.
+// holds rs.serving.
 func (rs *readerState) finishOK() {
 	rs.mu.Lock()
 	defer rs.mu.Unlock()
@@ -483,7 +511,7 @@ func (rs *readerState) finishOK() {
 }
 
 // acknowledge records that the component processed the whole read, in which it
-// counted rows rows. The caller holds rs.serveMu and ServerV2.mu. The error does
+// counted rows rows. The caller holds rs.serving and ServerV2.mu. The error does
 // not tell the right count, which would only help to send it without the rows.
 func (rs *readerState) acknowledge(rows int64) error {
 	rs.mu.Lock()
@@ -571,8 +599,10 @@ func (s *ServerV2) ReadChunk(req *pb.ReadChunkRequest, stream pb.DataGateway_Rea
 // sendNextChunk sends one chunk over gRPC; last is true when there is
 // nothing more to send.
 func (s *ServerV2) sendNextChunk(rs *readerState, stream pb.DataGateway_ReadChunkServer) (bool, error) {
-	rs.serveMu.Lock()
-	defer rs.serveMu.Unlock()
+	if err := rs.lockServe(stream.Context()); err != nil {
+		return true, fmt.Errorf("read error: %w", err)
+	}
+	defer rs.unlockServe()
 	chunk, err := rs.nextChunk(s.readChunkSize(), s.allocator)
 	if err != nil {
 		return true, fmt.Errorf("read error: %w", err)
@@ -604,21 +634,35 @@ func (s *ServerV2) sendNextChunk(rs *readerState, stream pb.DataGateway_ReadChun
 
 // AckReader records that the component processed everything a reader has. It
 // waits for a chunk that is being delivered: the client may have all of it
-// before the gateway knows. Like a write call it is admitted only until Commit.
-func (s *ServerV2) AckReader(_ context.Context, req *pb.AckReaderRequest) (*pb.AckReaderResponse, error) {
+// before the gateway knows. The wait ends with the call or the reader, and then
+// nothing is recorded. For an input in read.mode new it is admitted only until
+// Commit, like a write call.
+func (s *ServerV2) AckReader(ctx context.Context, req *pb.AckReaderRequest) (*pb.AckReaderResponse, error) {
 	rs, ok := s.lookupReader(req.ReaderId)
 	if !ok {
 		return nil, status.Errorf(codes.NotFound, "unknown reader: %s", req.ReaderId)
 	}
-	rs.serveMu.Lock()
-	defer rs.serveMu.Unlock()
+	switch err := rs.lockServe(ctx); {
+	case err == nil:
+		defer rs.unlockServe()
+	case !errors.Is(err, errReaderClosed): // that is told below
+		return nil, status.FromContextError(err).Err()
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.readers[req.ReaderId] != rs {
+	if err := ctx.Err(); err != nil {
+		return nil, status.FromContextError(err).Err()
+	}
+	if s.cancelled {
+		return nil, status.Error(codes.Canceled, errRunCancelled.Error())
+	}
+	if s.readers[req.ReaderId] != rs || rs.ctx.Err() != nil {
 		return nil, status.Errorf(codes.NotFound, "reader %s was closed", req.ReaderId)
 	}
-	if err := s.readRefusal(rs.inputName); err != nil {
-		return nil, err
+	if rs.increment {
+		if err := s.readRefusal(rs.inputName); err != nil {
+			return nil, err
+		}
 	}
 	if err := rs.acknowledge(req.Rows); err != nil {
 		return nil, status.Error(codes.FailedPrecondition, err.Error())

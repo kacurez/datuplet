@@ -106,6 +106,10 @@ type ServerV2 struct {
 	cancelCtx  context.Context
 	cancelStop context.CancelFunc
 
+	// grpcStopWait and httpStopWait are how long stopServers waits for the
+	// requests in progress of each server.
+	grpcStopWait, httpStopWait time.Duration
+
 	// cancelled is set (under mu) by the cancel watcher before it snapshots
 	// the open writers and readers; one published afterwards is aborted or
 	// closed instead.
@@ -347,6 +351,8 @@ func NewServerV2(cfg *Config, newPlane DataPlaneFactory) (*ServerV2, error) {
 		log.Printf("data gateway: run-token validated; routing to warehouse=%q project_id=%q", validatedClaims.Warehouse, validatedClaims.ProjectID)
 	}
 	s := &ServerV2{
+		grpcStopWait:    10 * time.Second,
+		httpStopWait:    5 * time.Second,
 		config:          cfg,
 		allocator:       memory.NewGoAllocator(),
 		registry:        format.DefaultRegistry(),
@@ -613,8 +619,8 @@ func resolveSecretRefsInConfig(cfg *Config) error {
 }
 
 // stopServersOnCancel reacts to in-band cancellation: when the cancel
-// watcher fires, the cancelCtx becomes Done and we initiate GracefulStop on
-// the gRPC server AND shut down the HTTP data plane, so a cancel that arrives
+// watcher fires, the cancelCtx becomes Done and we stop the gRPC server
+// AND shut down the HTTP data plane, so a cancel that arrives
 // while serving still causes a clean exit without requiring the orchestrator
 // to call Close explicitly.
 //
@@ -629,18 +635,28 @@ func (s *ServerV2) stopServersOnCancel(grpcServer *grpc.Server) {
 	go func() {
 		<-s.cancelCtx.Done()
 		log.Printf("data gateway: cancel context fired; stopping gRPC server")
-		grpcServer.GracefulStop()
-		s.mu.Lock()
-		httpSrv := s.httpServer
-		s.mu.Unlock()
-		if httpSrv != nil {
-			shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			if err := httpSrv.Shutdown(shutdownCtx); err != nil {
-				log.Printf("data gateway: HTTP server shutdown after cancel: %v", err)
-			}
-		}
+		s.mu.RLock()
+		httpServer := s.httpServer
+		s.mu.RUnlock()
+		s.stopServers(grpcServer, httpServer)
 	}()
+}
+
+// stopServers stops the servers that are not nil, gRPC first. A client that
+// stopped receiving would keep a graceful stop waiting for ever, so each is
+// forced after its wait: the connections are closed, which ends their handlers.
+func (s *ServerV2) stopServers(grpcServer *grpc.Server, httpServer *http.Server) {
+	if grpcServer != nil {
+		stopGRPC(grpcServer, s.grpcStopWait)
+	}
+	if httpServer != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), s.httpStopWait)
+		defer cancel()
+		if err := httpServer.Shutdown(ctx); err != nil {
+			log.Printf("Warning: HTTP server shutdown: %v; closing its connections", err)
+			_ = httpServer.Close()
+		}
+	}
 }
 
 // ServeWithHTTP binds the HTTP data plane (Config.HTTPAddr) and gRPC
@@ -776,22 +792,10 @@ func (s *ServerV2) Close() error {
 		s.stopWrites(errClosing)
 	}
 
-	// Gracefully stop gRPC server if running; force-stop if drain exceeds the timeout.
 	s.mu.RLock()
 	grpcServer, httpServer := s.grpcServer, s.httpServer
 	s.mu.RUnlock()
-	if grpcServer != nil {
-		stopGRPC(grpcServer, 10*time.Second)
-	}
-
-	// Shut down HTTP data plane with a short deadline.
-	if httpServer != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if err := httpServer.Shutdown(ctx); err != nil {
-			log.Printf("Warning: HTTP server shutdown error: %v", err)
-		}
-	}
+	s.stopServers(grpcServer, httpServer)
 
 	// Commits in flight end before the catalog connection goes away.
 	if s.commitPool != nil {

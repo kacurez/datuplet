@@ -11,12 +11,14 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/apache/iceberg-go"
 	iceio "github.com/apache/iceberg-go/io"
 	"github.com/apache/iceberg-go/table"
 
+	"github.com/datuplet/datuplet/pkg/catalogwriter"
 	"github.com/datuplet/datuplet/pkg/datagateway"
 )
 
@@ -70,7 +72,7 @@ func TestCheckIncrement(t *testing.T) {
 				byID[l.id], last = s, l.id
 			}
 			err, failed := checkIncrement(tc.from, tc.to, func(id int64) *table.Snapshot { return byID[id] },
-				func() (iceio.IO, error) { return nil, errors.New("the summaries tell") })
+				nil) // the summaries tell
 			if failed != nil {
 				t.Fatal(failed)
 			}
@@ -81,11 +83,30 @@ func TestCheckIncrement(t *testing.T) {
 	}
 }
 
+// uncountedManifest writes a manifest of snapshot by with one entry. Its list
+// entry has no counts.
+func uncountedManifest(t *testing.T, name string, by int64, status iceberg.ManifestEntryStatus) iceberg.ManifestFile {
+	t.Helper()
+	spec := *iceberg.UnpartitionedSpec
+	df, err := iceberg.NewDataFileBuilder(spec, iceberg.EntryContentData, "a.parquet", iceberg.ParquetFile, nil, nil, nil, 1, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	if _, err := iceberg.WriteManifest(name, &buf, 1, spec, readSchema, by,
+		[]iceberg.ManifestEntry{iceberg.NewManifestEntry(status, &by, nil, nil, df.Build())}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(name, buf.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return iceberg.NewManifestFile(1, name, int64(buf.Len()), 0, by).AddedFiles(-1).ExistingFiles(-1).DeletedFiles(-1).Build()
+}
+
 // An append whose summary has no counters is checked by its manifests.
 func TestCheckIncrementWithoutCounters(t *testing.T) {
 	const parent, self = int64(1), int64(2)
 	fsys := iceio.LocalFS{}
-	spec := *iceberg.UnpartitionedSpec
 	seq := int64(2)
 	path := func(t *testing.T) string { return filepath.Join(t.TempDir(), "m.avro") }
 	manifest := func(content iceberg.ManifestContent, by int64, added, deleted int32) func(*testing.T) iceberg.ManifestFile {
@@ -94,25 +115,8 @@ func TestCheckIncrementWithoutCounters(t *testing.T) {
 				AddedFiles(added).ExistingFiles(1).DeletedFiles(deleted).SequenceNum(seq, seq).Build()
 		}
 	}
-	// uncounted is a manifest whose list entry has no counts, with one entry.
 	uncounted := func(status iceberg.ManifestEntryStatus) func(*testing.T) iceberg.ManifestFile {
-		return func(t *testing.T) iceberg.ManifestFile {
-			df, err := iceberg.NewDataFileBuilder(spec, iceberg.EntryContentData, "a.parquet", iceberg.ParquetFile, nil, nil, nil, 1, 1)
-			if err != nil {
-				t.Fatal(err)
-			}
-			id := self
-			var buf bytes.Buffer
-			name := path(t)
-			if _, err := iceberg.WriteManifest(name, &buf, 1, spec, readSchema, self,
-				[]iceberg.ManifestEntry{iceberg.NewManifestEntry(status, &id, nil, nil, df.Build())}); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(name, buf.Bytes(), 0o600); err != nil {
-				t.Fatal(err)
-			}
-			return iceberg.NewManifestFile(1, name, int64(buf.Len()), 0, self).AddedFiles(-1).ExistingFiles(-1).DeletedFiles(-1).Build()
-		}
+		return func(t *testing.T) iceberg.ManifestFile { return uncountedManifest(t, path(t), self, status) }
 	}
 	for _, tc := range []struct {
 		name     string
@@ -141,9 +145,8 @@ func TestCheckIncrementWithoutCounters(t *testing.T) {
 				parent: {SnapshotID: parent, Summary: &table.Summary{Operation: table.OpAppend}},
 				self:   {SnapshotID: self, ParentSnapshotID: &from, ManifestList: list, Summary: &table.Summary{Operation: table.OpAppend}},
 			}
-			open := func() (iceio.IO, error) { return fsys, nil }
 			lookup := func(id int64) *table.Snapshot { return log[id] }
-			unusable, err := checkIncrement(parent, self, lookup, open)
+			unusable, err := checkIncrement(parent, self, lookup, fsys)
 			if err != nil || (unusable == nil) != (tc.want == "") || tc.want != "" && !strings.Contains(unusable.Error(), tc.want) {
 				t.Errorf("checkIncrement = %v, %v; want %q", unusable, err, tc.want)
 			}
@@ -151,7 +154,7 @@ func TestCheckIncrementWithoutCounters(t *testing.T) {
 			if err := os.Remove(list); err != nil {
 				t.Fatal(err)
 			}
-			if unusable, err := checkIncrement(parent, self, lookup, open); unusable != nil || err == nil {
+			if unusable, err := checkIncrement(parent, self, lookup, fsys); unusable != nil || err == nil {
 				t.Errorf("without the manifest list: %v, %v", unusable, err)
 			}
 		})
@@ -219,6 +222,97 @@ func TestCheckIncrementLongRange(t *testing.T) {
 	cancel()
 	if unusable, err := pt.CheckIncrement(ctx, 1); unusable != nil || !errors.Is(err, context.Canceled) {
 		t.Errorf("cancelled: %v, %v", unusable, err)
+	}
+}
+
+// slowIO takes as long as slow says to open a file, and checks that the
+// credentials were valid for minCredsValidity when it began to.
+type slowIO struct {
+	iceio.LocalFS
+	t       *testing.T
+	expires time.Time
+	slow    func(name string) time.Duration
+}
+
+func (s slowIO) Open(name string) (iceio.File, error) {
+	if left := time.Until(s.expires); left < minCredsValidity {
+		s.t.Errorf("%s opened with credentials valid for %s", filepath.Base(name), left)
+	}
+	time.Sleep(s.slow(name))
+	return s.LocalFS.Open(name)
+}
+
+// ttlCreds vends credentials valid for ttl, and the same until Invalidate.
+type ttlCreds struct {
+	ttl time.Duration
+	cur catalogwriter.Creds
+}
+
+func (c *ttlCreds) Get(context.Context) (catalogwriter.Creds, error) {
+	if c.cur == nil {
+		c.cur = s3creds("k", time.Time{}, time.Now().Add(c.ttl))
+	}
+	return c.cur, nil
+}
+
+func (c *ttlCreds) Invalidate() { c.cur = nil }
+
+// Every manifest list and manifest is opened with credentials that are valid
+// long enough, and an IO is reused while its are.
+func TestCheckIncrementCredsValidity(t *testing.T) {
+	for _, tc := range []struct {
+		name                string
+		ttl, list, manifest time.Duration // validity; how long a list and a manifest take
+		snapshots           int64
+		ios                 int
+	}{
+		{"121 s left, then 59 s later", 121 * time.Second, 0, 59 * time.Second, 2, 2},
+		{"slow list before its manifest", 5 * time.Minute, 4 * time.Minute, 0, 1, 2},
+		{"slow manifest before the next", 5 * time.Minute, 0, 4 * time.Minute, 2, 2},
+		{"long valid", time.Hour, time.Minute, time.Minute, 5, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				// Appends without counts anywhere: each has a list and a manifest to open.
+				dir := t.TempDir()
+				log := map[int64]*table.Snapshot{1: {SnapshotID: 1, Summary: &table.Summary{Operation: table.OpAppend}}}
+				for id := int64(2); id <= tc.snapshots+1; id++ {
+					parent, seq := id-1, id
+					m := uncountedManifest(t, fmt.Sprintf("%s/m%d.avro", dir, id), id, iceberg.EntryStatusADDED)
+					var buf bytes.Buffer
+					if err := iceberg.WriteManifestList(1, &buf, id, &parent, &seq, 0, []iceberg.ManifestFile{m}); err != nil {
+						t.Fatal(err)
+					}
+					list := fmt.Sprintf("%s/l%d.avro", dir, id)
+					if err := os.WriteFile(list, buf.Bytes(), 0o600); err != nil {
+						t.Fatal(err)
+					}
+					log[id] = &table.Snapshot{SnapshotID: id, ParentSnapshotID: &parent, ManifestList: list, Summary: &table.Summary{Operation: table.OpAppend}}
+				}
+				creds := &ttlCreds{ttl: tc.ttl}
+				ios, opens := 0, 0
+				fsys := &walkIO{ctx: context.Background(), creds: creds, location: dir, load: func(context.Context, map[string]string, string) (iceio.IO, error) {
+					ios++
+					return slowIO{t: t, expires: creds.cur.ExpiresAt(), slow: func(name string) time.Duration {
+						opens++
+						if strings.HasPrefix(filepath.Base(name), "l") {
+							return tc.list
+						}
+						return tc.manifest
+					}}, nil
+				}}
+				unusable, err := checkIncrement(1, tc.snapshots+1, func(id int64) *table.Snapshot { return log[id] }, fsys)
+				if unusable != nil || err != nil {
+					t.Fatalf("checkIncrement = %v, %v", unusable, err)
+				}
+				if want := int(2 * tc.snapshots); opens != want {
+					t.Errorf("%d files opened, want %d", opens, want)
+				}
+				if ios != tc.ios {
+					t.Errorf("%d IOs opened, want %d", ios, tc.ios)
+				}
+			})
+		})
 	}
 }
 

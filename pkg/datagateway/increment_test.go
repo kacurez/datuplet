@@ -481,9 +481,10 @@ func TestCommitFreezesReaders(t *testing.T) {
 }
 
 // An acknowledgement that found its reader before Commit, but is recorded after
-// it, is refused.
+// it, is refused; not that of an input in another mode, which Commit does not
+// look at.
 func TestCommitFreezesAcknowledgements(t *testing.T) {
-	for _, opened := range []bool{false, true} { // an input in mode new was left unacknowledged
+	for want, opened := range map[codes.Code]bool{codes.OK: false, codes.FailedPrecondition: true} { // an input in mode new was left unacknowledged
 		f := newIncrementFixture(t)
 		f.inputs = append(f.inputs, iospec.Input{Table: "raw.orders", Alias: "every", Read: &iospec.Read{Mode: "all"}})
 		f.begin()
@@ -493,24 +494,50 @@ func TestCommitFreezesAcknowledgements(t *testing.T) {
 		}
 		drainHTTP(t, f.s, resp.ReaderId)
 		rs, _ := f.s.lookupReader(resp.ReaderId)
-		rs.serveMu.Lock() // holds the acknowledgement up
+		waiting := make(chan struct{})
+		rs.waiting = func() { close(waiting) }
+		rs.serving <- struct{}{} // holds the acknowledgement up
 		ack := func() error {
 			_, err := f.s.AckReader(context.Background(), &pb.AckReaderRequest{ReaderId: resp.ReaderId, Rows: 2})
 			return err
 		}
 		acked := make(chan error, 1)
 		go func() { acked <- ack() }()
-		time.Sleep(10 * time.Millisecond) // most likely it found the reader
+		<-waiting // it found the reader
 		if opened {
 			f.refused(`input "orders"`)
 		} else {
 			f.commit()
 		}
-		rs.serveMu.Unlock()
+		rs.unlockServe()
 		for _, err := range []error{<-acked, ack()} {
-			if status.Code(err) != codes.FailedPrecondition {
-				t.Errorf("ack after Commit = %v, want FailedPrecondition", err)
+			if status.Code(err) != want {
+				t.Errorf("ack after Commit = %v, want %s", err, want)
 			}
+		}
+	}
+}
+
+// An input that is not in mode new can be opened, read and acknowledged after
+// Commit, by gRPC and by HTTP.
+func TestReadAfterCommit(t *testing.T) {
+	f := newIncrementFixture(t)
+	f.inputs = append(f.inputs, iospec.Input{Table: "raw.orders", Alias: "every", Read: &iospec.Read{Mode: "all"}}, iospec.Input{Table: "raw.append"})
+	f.set("raw.append", func(*fakePin) {})
+	f.begin()
+	f.commit()
+	for _, table := range []string{"every", "append"} {
+		resp, err := f.open(table)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := f.finish(resp.ReaderId); err != nil {
+			t.Errorf("%s: ack after Commit = %v", table, err)
+		}
+		rec := httptest.NewRecorder()
+		f.s.httpHandler().ServeHTTP(rec, httptest.NewRequest("POST", "/data/read/"+resp.ReaderId+"/ack", strings.NewReader(`{"rows": 2}`)))
+		if rec.Code != 204 {
+			t.Errorf("%s: HTTP ack after Commit = %d %s", table, rec.Code, rec.Body)
 		}
 	}
 }

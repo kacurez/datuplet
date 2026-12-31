@@ -11,6 +11,7 @@ import (
 	"github.com/apache/iceberg-go/table"
 	"github.com/google/uuid"
 
+	"github.com/datuplet/datuplet/pkg/catalogwriter"
 	"github.com/datuplet/datuplet/pkg/datagateway"
 	"github.com/datuplet/datuplet/pkg/pipeline/iospec"
 )
@@ -48,34 +49,50 @@ func (pt *pinnedTable) SnapshotID() int64 {
 func (pt *pinnedTable) CheckIncrement(ctx context.Context, from int64) (unusable, err error) {
 	cctx, stop := callContext(ctx, pt.p.ctx)
 	defer stop()
-	return checkIncrement(from, pt.SnapshotID(), pt.t.SnapshotByID, reuseIO(cctx, func() (iceio.IO, error) {
-		return openIO(cctx, pt.p.loadIO, pt.creds, pt.t.Location())
-	}))
+	return checkIncrement(from, pt.SnapshotID(), pt.t.SnapshotByID, &walkIO{ctx: cctx, load: pt.p.loadIO, creds: pt.creds, location: pt.t.Location()})
 }
 
-// ioReuse is how long an IO is reused. Its credentials are valid for at least
-// minCredsValidity when it is opened.
-const ioReuse = minCredsValidity / 2
+// walkIO opens the files of a walk over snapshots with one IO, which it replaces
+// when its credentials would not outlast one more file. It opens nothing once ctx
+// is done.
+type walkIO struct {
+	iceio.IO // nil until the first Open
+	ctx      context.Context
+	load     ioLoader
+	creds    datagateway.CredsSource // nil for a local table
+	location string
+	used     catalogwriter.Creds // of IO
+}
 
-// reuseIO returns a func that opens an IO when it is first called, and again only
-// when that has become old. It fails once ctx is done.
-func reuseIO(ctx context.Context, open func() (iceio.IO, error)) func() (iceio.IO, error) {
-	var fsys iceio.IO
-	var opened time.Time
-	return func() (iceio.IO, error) {
-		if err := ctx.Err(); err != nil {
+func (w *walkIO) Open(name string) (iceio.File, error) {
+	if err := w.ctx.Err(); err != nil {
+		return nil, err
+	}
+	if w.IO == nil || w.used != nil && !validFor(w.used, time.Now()) {
+		var src datagateway.CredsSource
+		used := &usedCreds{CredsSource: w.creds}
+		if w.creds != nil {
+			src = used
+		}
+		fsys, err := openIO(w.ctx, w.load, src, w.location)
+		if err != nil {
 			return nil, err
 		}
-		if fsys == nil || time.Since(opened) > ioReuse {
-			now := time.Now()
-			f, err := open()
-			if err != nil {
-				return nil, err
-			}
-			fsys, opened = f, now
-		}
-		return fsys, nil
+		w.IO, w.used = fsys, used.last
 	}
+	return w.IO.Open(name)
+}
+
+// usedCreds keeps the credentials that Get returned last.
+type usedCreds struct {
+	datagateway.CredsSource
+	last catalogwriter.Creds
+}
+
+func (u *usedCreds) Get(ctx context.Context) (catalogwriter.Creds, error) {
+	c, err := u.CredsSource.Get(ctx)
+	u.last = c
+	return c, err
 }
 
 func (pt *pinnedTable) OtherWriter(pipeline, component string) string {
@@ -98,8 +115,8 @@ func (pt *pinnedTable) OpenReader(ctx context.Context, spec datagateway.ReaderSp
 // 0, so every append of a gateway needs its manifest list read, and a consumer
 // that runs once a day after a producer that runs every minute has over a
 // thousand of them. To take that for a rewrite would fail the input. The caller's
-// context ends the walk between two snapshots.
-func checkIncrement(from, to int64, lookup table.SnapshotLookup, openFS func() (iceio.IO, error)) (unusable, err error) {
+// context ends the walk between two files.
+func checkIncrement(from, to int64, lookup table.SnapshotLookup, fsys iceio.IO) (unusable, err error) {
 	if to == 0 {
 		return fmt.Errorf("it was read up to snapshot %d, and now has no snapshot", from), nil
 	}
@@ -111,7 +128,7 @@ func checkIncrement(from, to int64, lookup table.SnapshotLookup, openFS func() (
 		return fmt.Errorf("snapshot %d, up to which it was read, is not in the history of the current snapshot %d: the table was rolled back, or snapshots in between are expired", from, to), nil
 	}
 	for i := len(between) - 1; i >= 0; i-- {
-		if unusable, err := checkAppends(&between[i], openFS); unusable != nil || err != nil {
+		if unusable, err := checkAppends(&between[i], fsys); unusable != nil || err != nil {
 			return unusable, err
 		}
 	}
@@ -121,7 +138,7 @@ func checkIncrement(from, to int64, lookup table.SnapshotLookup, openFS func() (
 // checkAppends returns why the snapshot is not one that only adds rows, or
 // replaces files with others that hold the same rows (operation replace:
 // compaction, a rewrite of manifests).
-func checkAppends(s *table.Snapshot, openFS func() (iceio.IO, error)) (unusable, err error) {
+func checkAppends(s *table.Snapshot, fsys iceio.IO) (unusable, err error) {
 	if s.Summary == nil {
 		return fmt.Errorf("snapshot %d does not say what it did", s.SnapshotID), nil
 	}
@@ -141,10 +158,6 @@ func checkAppends(s *table.Snapshot, openFS func() (iceio.IO, error)) (unusable,
 		}
 		if counted {
 			return nil, nil
-		}
-		fsys, err := openFS()
-		if err != nil {
-			return nil, err
 		}
 		return checkManifests(s, fsys)
 	default:

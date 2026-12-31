@@ -529,8 +529,11 @@ func (s *ServerV2) handleRead(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	rs.serveMu.Lock()
-	defer rs.serveMu.Unlock()
+	if err := rs.lockServe(r.Context()); err != nil {
+		s.httpError(w, http.StatusInternalServerError, fmt.Sprintf("read error: %v", err), "READ_ERROR")
+		return
+	}
+	defer rs.unlockServe()
 	chunk, err := rs.nextChunk(s.readChunkSize(), s.allocator)
 	if err != nil {
 		s.httpError(w, http.StatusInternalServerError, fmt.Sprintf("read error: %v", err), "READ_ERROR")
