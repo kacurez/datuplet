@@ -2,6 +2,7 @@ package goplane
 
 import (
 	"context"
+	"errors"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -10,10 +11,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/apache/iceberg-go/io/gocloud/blobfs"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/smithy-go/middleware"
+	"github.com/google/uuid"
+	"gocloud.dev/blob"
+	"gocloud.dev/blob/memblob"
 
 	"github.com/datuplet/datuplet/pkg/catalogwriter"
 )
@@ -176,6 +181,67 @@ func TestCredsValidity(t *testing.T) {
 		c := catalogwriter.S3Creds{Issued: tc.issued, Expires: tc.expires}
 		if got := validFor(c, now); got != tc.want {
 			t.Errorf("%s: validFor = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+// The names of a rewriter's files have a whole UUID of its own.
+func TestRewriterNames(t *testing.T) {
+	seen := map[string]bool{}
+	for range 2 {
+		prefix := New(Config{}).OpenRewriter("ns", "tbl").(*rewriter).prefix
+		id, ok := strings.CutPrefix(prefix, "part-cow-")
+		if _, err := uuid.Parse(id); !ok || err != nil || len(id) != 36 {
+			t.Errorf("prefix %q does not end in a whole UUID", prefix)
+		}
+		if seen[prefix] {
+			t.Errorf("prefix %q twice", prefix)
+		}
+		seen[prefix] = true
+	}
+}
+
+// A survivor file is created, never overwritten; other files are as before.
+func TestCreateUploadSurvivorOnce(t *testing.T) {
+	bucket := memblob.OpenBucket(nil)
+	defer bucket.Close()
+	fsys := blobfs.New(context.Background(), bucket, blobfs.DefaultObjectLocationExtractor("b", "s3"))
+	write := func(path, content string, opts *blob.WriterOptions) error {
+		w, err := createUpload(context.Background(), fsys, path, opts)
+		if err != nil {
+			return err
+		}
+		if _, err := w.Write([]byte(content)); err != nil {
+			return errors.Join(err, w.Close())
+		}
+		return w.Close()
+	}
+	for _, tc := range []struct {
+		key  string
+		opts *blob.WriterOptions
+		once bool
+	}{
+		{"t/data/part-cow-x-00000.parquet", nil, true},
+		{"t/data/k=a/part-cow-x-00000.parquet", partitionUploadOptions(), true},
+		{"t/data/part-run-x-00000.parquet", nil, false},
+	} {
+		if err := write("s3://b/"+tc.key, "first", tc.opts); err != nil {
+			t.Fatal(err)
+		}
+		err := write("s3://b/"+tc.key, "second", tc.opts)
+		got, rerr := bucket.ReadAll(context.Background(), tc.key)
+		if rerr != nil {
+			t.Fatal(rerr)
+		}
+		want := "second"
+		if tc.once {
+			want = "first"
+		}
+		if (err != nil) != tc.once || string(got) != want {
+			t.Errorf("%s: second create: %v, content %q", tc.key, err, got)
+		}
+		if tc.opts != nil && tc.opts.IfNotExist {
+			t.Errorf("%s: the caller's options changed", tc.key)
 		}
 	}
 }

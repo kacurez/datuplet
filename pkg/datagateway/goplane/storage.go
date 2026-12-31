@@ -27,6 +27,10 @@ import (
 // (spec, Write path 7).
 const minCredsValidity = 2 * time.Minute
 
+// survivorPrefix starts the names of the files a copy-on-write rewrite makes.
+// Such a file is only ever created: overwriting one would change a snapshot.
+const survivorPrefix = "part-cow-"
+
 var errCredsExpireTooSoon = errors.New("goplane: vended credentials expire too soon")
 
 // sinkOpener opens the upload sink of one data file. ctx is the file's own
@@ -72,9 +76,20 @@ func openIOSink(ctx context.Context, props map[string]string, path string, opts 
 
 // createUpload creates the file at path on fsys. An S3 path on a gocloud
 // blob IO is opened with opts when given (with ctx, the context the IO was
-// loaded with, as Create does); anything else uses Create.
+// loaded with, as Create does); anything else uses Create. A survivor file on
+// such an S3 IO is written on the condition that no object has its name
+// (If-None-Match: *), which fails the upload's last request if one has.
 func createUpload(ctx context.Context, fsys iceio.IO, path string, opts *blob.WriterOptions) (io.WriteCloser, error) {
-	if bfs, ok := fsys.(*blobfs.FileIO); ok && opts != nil && strings.HasPrefix(path, "s3://") {
+	bfs, ok := fsys.(*blobfs.FileIO)
+	ok = ok && strings.HasPrefix(path, "s3://")
+	if ok && strings.HasPrefix(path[strings.LastIndexByte(path, '/')+1:], survivorPrefix) {
+		once := blob.WriterOptions{}
+		if opts != nil {
+			once = *opts
+		}
+		once.IfNotExist, opts = true, &once
+	}
+	if ok && opts != nil {
 		fw, err := bfs.NewWriter(ctx, path, true, opts)
 		if err != nil {
 			return nil, fmt.Errorf("goplane: create %s: %w", path, err)

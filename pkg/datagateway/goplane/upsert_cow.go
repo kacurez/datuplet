@@ -50,7 +50,7 @@ type rewriter struct {
 
 // OpenRewriter returns the rewriter of one commit.
 func (p *Plane) OpenRewriter(namespace, table string) icebergjob.Rewriter {
-	return &rewriter{p: p, namespace: namespace, table: table, prefix: "part-cow-" + uuid.NewString()[:13]}
+	return &rewriter{p: p, namespace: namespace, table: table, prefix: survivorPrefix + uuid.NewString()}
 }
 
 func (w *rewriter) Rewrite(ctx context.Context, tbl *table.Table, keyFiles []iceberg.DataFile) ([]icebergjob.Rewritten, error) {

@@ -3,18 +3,25 @@
 package goplane
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"slices"
 	"strings"
 	"testing"
 
+	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/iceberg-go/catalog"
 	"github.com/google/uuid"
+	"github.com/minio/minio-go/v7"
 
 	"github.com/datuplet/datuplet/pkg/commitproto"
 	"github.com/datuplet/datuplet/pkg/datagateway"
+	"github.com/datuplet/datuplet/pkg/datagateway/lakekeeper"
 	pb "github.com/datuplet/datuplet/pkg/datagateway/proto/v2"
+	dgschema "github.com/datuplet/datuplet/pkg/datagateway/schema"
 	"github.com/datuplet/datuplet/pkg/icebergjob"
 	"github.com/datuplet/datuplet/pkg/pipeline/iospec"
 )
@@ -173,5 +180,66 @@ func TestIntegrationCopyOnWrite(t *testing.T) {
 				t.Errorf("rows %v, were %v", got, before)
 			}
 		})
+	}
+}
+
+// The store refuses a second create of a survivor file, in one request and in
+// parts, and keeps the first.
+func TestIntegrationCopyOnWriteSurvivorOnce(t *testing.T) {
+	fx := sharedFixture(t)
+	ctx := context.Background()
+	sch := arrow.NewSchema([]arrow.Field{{Name: "k", Type: arrow.BinaryTypes.String, Nullable: true}}, nil)
+	gw, err := dgschema.NewSchemaFromArrow(sch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target, err := resolver(t, fx).LoadOrCreateForWrite(ctx, "gw-it", "survivor_once",
+		func(context.Context) (*dgschema.Schema, error) { return gw, nil }, lakekeeper.Layout{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	creds, err := currentCreds(ctx, target.VendedCreds)
+	if err != nil {
+		t.Fatal(err)
+	}
+	props, err := ioProps(creds)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, size := range []int{1 << 10, 11 << 20} {
+		path := fmt.Sprintf("%s%s%s-%d.parquet", target.BasePath, survivorPrefix, uuid.NewString(), size)
+		write := func(b byte) error {
+			w, err := openIOSink(ctx, props, path, partitionUploadOptions())
+			if err != nil {
+				return err
+			}
+			_, err = w.Write(bytes.Repeat([]byte{b}, size))
+			return errors.Join(err, w.Close())
+		}
+		if err := write('a'); err != nil {
+			t.Fatalf("%d bytes: first create: %v", size, err)
+		}
+		if err := write('b'); err == nil || !strings.Contains(err.Error(), "PreconditionFailed") {
+			t.Errorf("%d bytes: second create: %v", size, err)
+		}
+		key := strings.TrimPrefix(path, "s3://"+siloBucket+"/")
+		obj, _, _, err := fx.siloCore(t).GetObject(ctx, siloBucket, key, minio.GetObjectOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := io.ReadAll(obj)
+		obj.Close()
+		if err != nil || !bytes.Equal(got, bytes.Repeat([]byte{'a'}, size)) {
+			t.Errorf("%d bytes: the object changed: %d bytes, %v", size, len(got), err)
+		}
+	}
+	uploads, err := fx.siloCore(t).ListMultipartUploads(ctx, siloBucket, "", "", "", "", 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, u := range uploads.Uploads {
+		if strings.Contains(u.Key, survivorPrefix) {
+			t.Errorf("upload left open: %s", u.Key)
+		}
 	}
 }
