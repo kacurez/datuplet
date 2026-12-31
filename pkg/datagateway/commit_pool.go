@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"os"
 	"slices"
 	"strings"
 	"time"
@@ -28,7 +29,32 @@ import (
 // in flight.
 const commitGrace = 30 * time.Second
 
-// errCommitUnknown is the result of a commit that outlived the grace.
+// Time one commit may take, all its catalog and storage requests and conflict
+// retries together: default and the bounds of DATUPLET_GATEWAY_COMMIT_TIMEOUT.
+const (
+	defaultCommitTimeout = 5 * time.Minute
+	minCommitTimeout     = 10 * time.Second
+	maxCommitTimeout     = time.Hour
+	commitTimeoutEnv     = "DATUPLET_GATEWAY_COMMIT_TIMEOUT"
+)
+
+// commitTimeoutFromEnv reads DATUPLET_GATEWAY_COMMIT_TIMEOUT: a Go duration in
+// 10s-1h; unset means the default, anything else the default and a warning.
+func commitTimeoutFromEnv() time.Duration {
+	v := strings.TrimSpace(os.Getenv(commitTimeoutEnv))
+	if v == "" {
+		return defaultCommitTimeout
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil || d < minCommitTimeout || d > maxCommitTimeout {
+		log.Printf("warning: %s=%q is not a duration in %s-%s; using %s", commitTimeoutEnv, v, minCommitTimeout, maxCommitTimeout, defaultCommitTimeout)
+		return defaultCommitTimeout
+	}
+	return d
+}
+
+// errCommitUnknown is the result of a commit that was cancelled in flight, or
+// outlived the grace or its timeout: the catalog may have made it.
 var errCommitUnknown = errors.New("the outcome of the commit is unknown")
 
 // CommitJob is the one commit of a physical table.
@@ -60,6 +86,7 @@ type CommitFunc func(ctx context.Context, cat catalog.Catalog,
 type CommitPoolConfig struct {
 	Workers   int           // <=0 → 4
 	Grace     time.Duration // <=0 → commitGrace
+	Timeout   time.Duration // of one commit; <=0 → defaultCommitTimeout
 	CatalogFn func(ctx context.Context) (catalog.Catalog, error)
 	CommitFn  CommitFunc
 }
@@ -78,6 +105,9 @@ func NewCommitPool(cfg CommitPoolConfig) *CommitPool {
 	}
 	if cfg.Grace <= 0 {
 		cfg.Grace = commitGrace
+	}
+	if cfg.Timeout <= 0 {
+		cfg.Timeout = defaultCommitTimeout
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &CommitPool{cfg: cfg, ctx: ctx, cancel: cancel, workers: make(chan struct{}, cfg.Workers)}
@@ -158,15 +188,28 @@ func (p *CommitPool) commit(ctx context.Context, j CommitJob) CommitResult {
 	key := ComputeIdempotencyKey(j.RunID, j.Component, j.Namespace, j.Table, j.DataPaths)
 	cr := CommitResult{Namespace: j.Namespace, Table: j.Table, IdempotencyKey: key}
 
-	cat, err := p.cfg.CatalogFn(p.ctx)
+	// Not derived from ctx: a cancelled Commit waits for the commits in flight.
+	jobCtx, cancel := context.WithTimeout(p.ctx, p.cfg.Timeout)
+	defer cancel()
+	cat, err := p.cfg.CatalogFn(jobCtx)
 	if err == nil {
-		err = p.stopped(ctx) // CatalogFn may have blocked
+		err = cmp.Or(p.stopped(ctx), jobCtx.Err()) // CatalogFn may have blocked
+	}
+	if err != nil {
+		err = fmt.Errorf("the commit was not started: %w", err)
 	}
 	var res *icebergjob.CommitResult
 	if err == nil {
-		res, err = p.cfg.CommitFn(p.ctx, cat, icebergtable.Identifier{j.Namespace, j.Table}, j.DataPaths, j.Partition, j.Mode, key)
+		res, err = p.cfg.CommitFn(jobCtx, cat, icebergtable.Identifier{j.Namespace, j.Table}, j.DataPaths, j.Partition, j.Mode, key)
 		if err != nil {
 			logCatalogSchemaOnMismatch(p.ctx, cat, j.Namespace, j.Table, err)
+			// Its last request may have reached the catalog.
+			switch {
+			case errors.Is(jobCtx.Err(), context.DeadlineExceeded):
+				err = fmt.Errorf("%w: it did not end within %s (%s): %w", errCommitUnknown, p.cfg.Timeout, commitTimeoutEnv, err)
+			case jobCtx.Err() != nil:
+				err = fmt.Errorf("%w: it was cancelled: %w", errCommitUnknown, err)
+			}
 		}
 	}
 	cr.Duration = time.Since(start)

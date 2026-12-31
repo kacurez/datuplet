@@ -1,6 +1,7 @@
 package datagateway
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -113,8 +114,13 @@ func (s *ServerV2) processWriteChunk(ctx context.Context, ws *writerState, data 
 	// row-at-a-time calls deliver tens of bytes. Gated by DATUPLET_GATEWAY_DEBUG.
 	Debugf("processWriteChunk: writer=%s bytes=%d format=%s", ws.writerID, len(data), ws.inputFormat)
 
-	// Parse input data to Arrow
-	record, inferredSchema, err := parseChunk(ws, data)
+	in, done := s.chunkSchema(ws)
+	defer done()
+	return s.processChunkBytes(ctx, ws, data, in)
+}
+
+func (s *ServerV2) processChunkBytes(ctx context.Context, ws *writerState, data []byte, in *schema.Schema) (*pb.WriteChunkResponse, error) {
+	record, inferredSchema, err := parseChunk(ws, data, in)
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse input: %w", err)
 	}
@@ -123,20 +129,27 @@ func (s *ServerV2) processWriteChunk(ctx context.Context, ws *writerState, data 
 	return s.processParsedRecord(ctx, ws, record, inferredSchema)
 }
 
-// inputSchema is the schema ws's next chunk is parsed with, nil to infer it.
-func inputSchema(ws *writerState) *schema.Schema {
-	if ws.parseSchema != nil {
-		return ws.parseSchema
+// chunkSchema returns the schema ws's next chunk is parsed with, nil to infer
+// it. The caller calls done when the chunk is processed: until then a chunk
+// whose schema is inferred keeps the writer's other chunks waiting. Inferred in
+// parallel, their schemas could differ, and records are matched to the table by
+// position, not by name.
+func (s *ServerV2) chunkSchema(ws *writerState) (in *schema.Schema, done func()) {
+	ws.inferMu.Lock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if in = cmp.Or(ws.parseSchema, ws.schema); in == nil {
+		return nil, ws.inferMu.Unlock
 	}
-	return ws.schema
+	ws.inferMu.Unlock()
+	return in, func() {}
 }
 
-// parseChunk parses data with ws's input schema. A first chunk of a text
+// parseChunk parses data with the input schema in. A first chunk of a text
 // format whose inferred schema does not type a variant, date or timestamp
 // column as the writer needs it is parsed again with it, so JSON keeps its
 // JSON-native values (spec C4) and dates are parsed strictly.
-func parseChunk(ws *writerState, data []byte) (arrow.Record, *schema.Schema, error) {
-	in := inputSchema(ws)
+func parseChunk(ws *writerState, data []byte, in *schema.Schema) (arrow.Record, *schema.Schema, error) {
 	record, inferred, err := ws.adapter.Parse(data, in)
 	if err != nil || in != nil || inferred == nil || !isTextFormat(ws.inputFormat) {
 		return record, inferred, err
@@ -159,16 +172,18 @@ func parseChunk(ws *writerState, data []byte) (arrow.Record, *schema.Schema, err
 // gateway's #1 ingest allocation site (run 40556560 profile).
 func (s *ServerV2) processWriteChunkReader(ctx context.Context, ws *writerState, r io.Reader, sa format.StreamingAdapter) (*pb.WriteChunkResponse, error) {
 	Debugf("processWriteChunkReader: writer=%s format=%s mode=streaming", ws.writerID, ws.inputFormat)
-	if ws.schema == nil && len(ws.variantCols)+len(ws.parseCols) > 0 && isTextFormat(ws.inputFormat) {
+	in, done := s.chunkSchema(ws)
+	defer done()
+	if in == nil && len(ws.variantCols)+len(ws.parseCols) > 0 && isTextFormat(ws.inputFormat) {
 		// The schema-less first chunk may be parsed twice (parseChunk).
 		data, err := io.ReadAll(r)
 		if err != nil {
 			return nil, fmt.Errorf("failed to read body: %w", err)
 		}
-		return s.processWriteChunk(ctx, ws, data)
+		return s.processChunkBytes(ctx, ws, data, nil)
 	}
 
-	record, inferredSchema, err := sa.ParseReader(r, inputSchema(ws))
+	record, inferredSchema, err := sa.ParseReader(r, in)
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse input: %w", err)
 	}
@@ -242,7 +257,7 @@ func acceptFirstRecord(recSchema *arrow.Schema, dest *schema.Schema) error {
 // is opened with that destination schema. The first chunk's
 // schema recSchema is checked before any create or open. Serialized under
 // ws.initMu so parallel first chunks open one writer. Fails once the run is
-// cancelled; a writer opened across the cancel is aborted. The inferred
+// cancelled or the Commit failed; a writer opened across that is aborted. The inferred
 // schema is returned (for the response) only by the call that adopted it.
 func (s *ServerV2) ensureTableWriter(ctx context.Context, ws *writerState, inferred *schema.Schema, recSchema *arrow.Schema) (TableWriter, *arrow.Schema, *pb.Schema, error) {
 	ws.initMu.Lock()
@@ -268,8 +283,11 @@ func (s *ServerV2) ensureTableWriter(ctx context.Context, ws *writerState, infer
 	if err := acceptFirstRecord(recSchema, dest); err != nil {
 		return nil, nil, nil, fmt.Errorf("buffer error: %w", err)
 	}
-	if s.isCancelled() {
-		return nil, nil, nil, errRunCancelled
+	s.mu.RLock()
+	err = s.openRefusal()
+	s.mu.RUnlock()
+	if err != nil {
+		return nil, nil, nil, err
 	}
 
 	if ws.basePath == "" {
@@ -314,14 +332,14 @@ func (s *ServerV2) ensureTableWriter(ctx context.Context, ws *writerState, infer
 		return nil, nil, nil, fmt.Errorf("open table writer %s.%s: %w", ws.bucket, ws.table, err)
 	}
 
-	// Publish under s.mu, the lock the cancel watcher sets s.cancelled and
-	// snapshots open writers under: either the watcher sees this writer and
-	// aborts it, or this sees the cancel and aborts it here.
+	// Publish under s.mu, the lock the cancel watcher and a failing Commit end
+	// the session and snapshot the unfinished writers under: either they see
+	// this writer and abort it, or this sees the refusal and aborts it here.
 	s.mu.Lock()
-	if s.cancelled {
+	if err := s.openRefusal(); err != nil {
 		s.mu.Unlock()
 		tw.Abort()
-		return nil, nil, nil, errRunCancelled
+		return nil, nil, nil, err
 	}
 	ws.schema = inSchema
 	ws.outputSchema = dest

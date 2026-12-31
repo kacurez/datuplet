@@ -521,3 +521,18 @@ func TestOpenWriter_ResolvesDeclaredOutputs(t *testing.T) {
 		t.Errorf("OpenWriter(mart.posts) = %v, want PermissionDenied", err)
 	}
 }
+
+// Like the gateway, the mock commits nothing while a writer is open.
+func TestCommit_RefusesUnclosedWriter(t *testing.T) {
+	g := newTestGateway()
+	ctx := context.Background()
+	if resp, err := g.Commit(ctx, &pb.CommitRequest{}); status.Code(err) != codes.FailedPrecondition {
+		t.Errorf("Commit with an open writer = %+v, %v; want FailedPrecondition", resp, err)
+	}
+	if _, err := g.CloseWriter(ctx, &pb.CloseWriterRequest{WriterId: "w1"}); err != nil {
+		t.Fatal(err)
+	}
+	if resp, err := g.Commit(ctx, &pb.CommitRequest{}); err != nil || !resp.Success {
+		t.Errorf("Commit = %+v, %v", resp, err)
+	}
+}

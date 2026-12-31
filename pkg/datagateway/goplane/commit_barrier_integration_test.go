@@ -4,11 +4,14 @@ package goplane
 
 import (
 	"context"
+	"slices"
 	"testing"
 
 	"github.com/apache/iceberg-go/catalog"
 
+	"github.com/datuplet/datuplet/pkg/datagateway/lakekeeper"
 	pb "github.com/datuplet/datuplet/pkg/datagateway/proto/v2"
+	"github.com/datuplet/datuplet/pkg/pipeline/iospec"
 )
 
 // TestIntegrationCommitBarrier: closed writers commit nothing; Commit makes one
@@ -55,5 +58,47 @@ func TestIntegrationCommitBarrier(t *testing.T) {
 	}
 	if _, ids := lkScan(t, tb, nil); len(ids) != 2 || ids[0] != 0 || ids[1] != 2 {
 		t.Errorf("kept ids = %v, want [0 2]", ids)
+	}
+}
+
+// TestIntegrationReplacePartitionsTwoWriters: two writers of a table replace
+// the partitions they cover together, in one snapshot: neither replaces the
+// other's rows in the partition both wrote, and the rest of the table stays.
+func TestIntegrationReplacePartitionsTwoWriters(t *testing.T) {
+	fx := sharedFixture(t)
+	r := resolver(t, fx)
+	p := New(Config{})
+	defer p.Close()
+	const ns, tbl = "gw_barrier", "two_writers"
+	old := lkAppend(t, r, p, ns, tbl, []lakekeeper.PartitionField{{SourceColumn: "ts", Transform: "day"}},
+		windowRow{10, jan(1, 0)}, windowRow{20, jan(2, 0)}, windowRow{30, jan(3, 0)}, windowRow{40, jan(4, 0)})
+	before := len(loadLK(t, r, ns, tbl).Metadata().Snapshots())
+
+	srv, _ := startReadServer(t, fx, "0123456789abcdef-two-writers", iospec.Input{Table: ns + "." + tbl},
+		iospec.Output{Table: ns + "." + tbl, Write: &iospec.Write{Mode: iospec.WriteModeReplacePartitions},
+			PartitionBy: []iospec.PartitionField{{Column: "ts", Transform: "day"}}})
+	uploadThroughServer(t, srv, tbl, windowBatch(windowRow{11, jan(1, 1)}, windowRow{21, jan(2, 1)}))
+	uploadThroughServer(t, srv, tbl, windowBatch(windowRow{22, jan(2, 2)}, windowRow{31, jan(3, 1)}))
+	resp, err := srv.Commit(context.Background(), &pb.CommitRequest{})
+	if err != nil || !resp.Success || resp.Buckets[0].Tables[0].RowsAdded != 4 {
+		t.Fatalf("Commit = %+v, %v; want 4 rows committed", resp, err)
+	}
+
+	if n := len(loadLK(t, r, ns, tbl).Metadata().Snapshots()); n != before+1 {
+		t.Errorf("%d snapshots after %d, want one more", n, before)
+	}
+	want := formatRows(windowRow{11, jan(1, 1)}, windowRow{21, jan(2, 1)}, windowRow{22, jan(2, 2)}, windowRow{31, jan(3, 1)}, windowRow{40, jan(4, 0)})
+	if got := tableRows(t, r, ns, tbl); !slices.Equal(got, want) {
+		t.Errorf("rows %v, want %v", got, want)
+	}
+	live := livePaths(t, r, ns, tbl)
+	kept := 0
+	for _, f := range old {
+		if live[f.Path] {
+			kept++
+		}
+	}
+	if len(live) != 5 || kept != 1 {
+		t.Errorf("%d live files, %d of them old; want 5 and 1", len(live), kept)
 	}
 }

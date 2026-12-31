@@ -1,6 +1,7 @@
 package datagateway
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -307,6 +308,15 @@ func (s *ServerV2) refusal() error {
 	return status.Error(codes.FailedPrecondition, "Commit was already called; open, write and close every writer before it")
 }
 
+// openRefusal returns why no plane writer may be opened or published any more,
+// nil while it may. The caller holds s.mu.
+func (s *ServerV2) openRefusal() error {
+	if s.cancelled {
+		return errRunCancelled
+	}
+	return s.refusal()
+}
+
 // registerWriter gives ws its id and adds it to the session. The writers of
 // one table, whichever output entry they came from, share its commit and so
 // its write mode.
@@ -424,10 +434,8 @@ func (s *ServerV2) closeWriter(ctx context.Context, writerID string) ([]WrittenF
 	if ws.err != nil { // a chunk was refused meanwhile
 		return nil, ws.err
 	}
-	if err == nil {
-		err = s.refusal() // a Commit found the writer open and failed
-	}
-	if err != nil {
+	// A Commit that found the writer open failed, and aborted it.
+	if err = cmp.Or(s.refusal(), err); err != nil {
 		ws.err = err
 		return nil, err
 	}

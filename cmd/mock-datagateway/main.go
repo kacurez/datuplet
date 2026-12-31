@@ -54,6 +54,7 @@ type writerState struct {
 	rows          int64
 	batches       int64
 	bytes         int64
+	closed        bool
 	schema        string   // "name:type[?], ..." label of the first payload (logging)
 	schemaFields  []string // first payload's per-column "name:type[?]" signature (name+type+nullability) — later payloads must match exactly
 }
@@ -125,6 +126,7 @@ func (g *mockGateway) CloseWriter(ctx context.Context, req *pb.CloseWriterReques
 	if !ok {
 		return nil, fmt.Errorf("unknown writer: %s", req.WriterId)
 	}
+	ws.closed = true
 	log.Printf("mock-dg: CloseWriter id=%s table=%s.%s rows=%d batches=%d bytes=%d",
 		req.WriterId, ws.bucket, ws.table, ws.rows, ws.batches, ws.bytes)
 	return &pb.CloseWriterResponse{TotalRows: ws.rows, TotalBytes: ws.bytes}, nil
@@ -133,6 +135,11 @@ func (g *mockGateway) CloseWriter(ctx context.Context, req *pb.CloseWriterReques
 func (g *mockGateway) Commit(ctx context.Context, _ *pb.CommitRequest) (*pb.CommitResponse, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	for id, ws := range g.writers {
+		if !ws.closed {
+			return nil, status.Errorf(codes.FailedPrecondition, "nothing was committed: table %s.%s: writer %s was not closed", ws.bucket, ws.table, id)
+		}
+	}
 	byBucket := map[string]*pb.BucketCommitResult{}
 	for _, ws := range g.writers {
 		b, ok := byBucket[ws.bucket]

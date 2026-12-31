@@ -193,7 +193,8 @@ type writerState struct {
 	adapter format.FormatAdapter
 
 	// schema is the input schema records are parsed with:
-	// component-supplied, or inferred from the first chunk.
+	// component-supplied, or inferred from the first chunk and then set
+	// under s.mu.
 	schema *schema.Schema
 	// outputSchema is the destination schema: schema with its variant
 	// columns (spec C4) in the canonical layout. It is the table schema, the
@@ -205,6 +206,11 @@ type writerState struct {
 	// writer open) and the writer Close, so two parallel chunk requests for
 	// the same writerID cannot open two plane writers.
 	initMu sync.Mutex
+
+	// inferMu is held while a chunk is processed whose schema is inferred:
+	// the later chunks are parsed with the schema it publishes. Taken before
+	// initMu.
+	inferMu sync.Mutex
 
 	// tw is the plane writer, opened on the first chunk. Set under initMu
 	// and s.mu.
@@ -319,6 +325,7 @@ func NewServerV2(cfg *Config, newPlane DataPlaneFactory) (*ServerV2, error) {
 		auditProps := icebergjob.BuildSnapshotSummary(runToken, cfg.GetRunID())
 
 		s.commitPool = NewCommitPool(CommitPoolConfig{
+			Timeout:   commitTimeoutFromEnv(),
 			CatalogFn: res.Catalog,
 			CommitFn: func(ctx context.Context, cat catalog.Catalog, ident icebergtable.Identifier, paths []string, part *icebergjob.PartitionedFiles, mode icebergjob.WriteMode, key string) (*icebergjob.CommitResult, error) {
 				return icebergjob.CommitTableFiles(ctx, cat, ident, paths, part, mode, auditProps, key)
@@ -424,22 +431,37 @@ func (s *ServerV2) watchCancel(ctx context.Context, stop context.CancelFunc) {
 	}
 	s.mu.Lock()
 	s.cancelled = true
-	open := make([]TableWriter, 0, len(s.writers))
-	for _, ws := range s.writers {
-		if ws.tw != nil {
-			open = append(open, ws.tw)
-		}
-	}
+	open := s.unfinishedWriters()
 	readers := s.openReadersLocked()
 	s.mu.Unlock()
 	s.plane.Interrupt()
-	for _, tw := range open {
-		tw.Abort()
-	}
+	abortWriters(open)
 	for _, rs := range readers {
 		rs.close()
 	}
 	stop()
+}
+
+// unfinishedWriters returns the plane writers that were not closed; the caller
+// holds s.mu, and aborts them after releasing it.
+func (s *ServerV2) unfinishedWriters() []TableWriter {
+	var out []TableWriter
+	for _, ws := range s.writers {
+		if ws.tw != nil && !ws.closed {
+			out = append(out, ws.tw)
+		}
+	}
+	return out
+}
+
+// abortWriters aborts writers concurrently, as each may wait for the abort of
+// its upload, and returns when all have ended.
+func abortWriters(writers []TableWriter) {
+	var wg sync.WaitGroup
+	for _, tw := range writers {
+		wg.Go(tw.Abort)
+	}
+	wg.Wait()
 }
 
 // openReadersLocked returns the open readers; the caller holds s.mu.

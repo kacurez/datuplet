@@ -121,9 +121,9 @@ func TestCommitPool_Cancel(t *testing.T) {
 			<-ctx.Done()
 			return ctx.Err()
 		})
-		for _, r := range pool.Run(context.Background(), poolJobs("a", "b", "c")) {
-			if r.Err == nil {
-				t.Errorf("job %s of a cancelled pool succeeded", r.Table)
+		for i, r := range pool.Run(context.Background(), poolJobs("a", "b", "c")) {
+			if r.Err == nil || errors.Is(r.Err, errCommitUnknown) != (i == 0) {
+				t.Errorf("job %s of a cancelled pool: %v; only the outcome of the one in flight is unknown", r.Table, r.Err)
 			}
 		}
 		if res := pool.Run(context.Background(), poolJobs("d")); res[0].Err == nil {
@@ -154,5 +154,31 @@ func TestComputeIdempotencyKey(t *testing.T) {
 			t.Error("key collision")
 		}
 		seen[k] = true
+	}
+}
+
+// Every request of a commit has a deadline. One that expires before the commit
+// starts leaves no doubt about the outcome.
+func TestCommitPool_Timeout(t *testing.T) {
+	pool := testPool(t, 1, func(context.Context, string) error { t.Error("commit started"); return nil })
+	pool.cfg.Timeout = 10 * time.Millisecond
+	pool.cfg.CatalogFn = func(ctx context.Context) (catalog.Catalog, error) { <-ctx.Done(); return nil, ctx.Err() }
+	res := pool.Run(context.Background(), poolJobs("a", "b"))
+	for _, r := range res {
+		if !errors.Is(r.Err, context.DeadlineExceeded) || errors.Is(r.Err, errCommitUnknown) {
+			t.Errorf("result = %+v, want a deadline error with a known outcome", r)
+		}
+	}
+}
+
+func TestCommitTimeoutFromEnv(t *testing.T) {
+	for v, want := range map[string]time.Duration{
+		"": defaultCommitTimeout, "90s": 90 * time.Second, " 10m ": 10 * time.Minute,
+		"300": defaultCommitTimeout, "1s": defaultCommitTimeout, "2h": defaultCommitTimeout, "x": defaultCommitTimeout,
+	} {
+		t.Setenv(commitTimeoutEnv, v)
+		if got := commitTimeoutFromEnv(); got != want {
+			t.Errorf("%q: %s, want %s", v, got, want)
+		}
 	}
 }

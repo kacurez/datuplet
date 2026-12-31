@@ -2,6 +2,7 @@ package datagateway
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"strconv"
@@ -36,21 +37,28 @@ func (s *ServerV2) Commit(ctx context.Context, _ *pb.CommitRequest) (*pb.CommitR
 	jobs, err := s.commitJobs(ctx)
 	if err != nil {
 		s.failSession(status.Convert(err).Message())
+		unfinished := s.unfinishedWriters()
 		s.mu.Unlock()
+		abortWriters(unfinished)
 		return nil, err
 	}
 	s.session = sessionCommitting
 	outputs := s.outputs // read-only from here on
 	s.mu.Unlock()
 
-	resp := commitResponse(outputs, s.runCommits(ctx, jobs))
+	resp, outcome := commitResponse(outputs, s.runCommits(ctx, jobs))
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if ctx.Err() != nil {
-		err := commitCancelled(ctx.Err(), "tables may or may not be committed")
+		err := commitCancelled(ctx.Err(), outcome)
 		s.failSession(status.Convert(err).Message())
 		return nil, err
+	}
+	// The pool is cancelled with the run, and a commit in flight then may
+	// still have landed.
+	if s.cancelled || s.commitPool != nil && s.commitPool.ctx.Err() != nil {
+		resp.Success, resp.Error = false, "run cancelled; "+outcome
 	}
 	if resp.Success {
 		s.session, s.commitResult = sessionCommitted, resp
@@ -60,7 +68,9 @@ func (s *ServerV2) Commit(ctx context.Context, _ *pb.CommitRequest) (*pb.CommitR
 	return resp, nil
 }
 
-// failSession ends the session as failed. The caller holds s.mu.
+// failSession ends the session as failed. The caller holds s.mu. No plane
+// writer is published after it (see ensureTableWriter); the caller aborts the
+// unfinishedWriters, which nothing else would end before shutdown.
 func (s *ServerV2) failSession(reason string) {
 	s.session, s.commitFailure = sessionFailed, reason
 	log.Printf("ERROR: the session Commit failed: %s", reason)
@@ -157,9 +167,10 @@ func (s *ServerV2) runCommits(ctx context.Context, jobs []CommitJob) []CommitRes
 
 // commitResponse reports every table of the session: those in results, which
 // has one per job, as they ended; the others had nothing to commit and are
-// SKIPPED.
-func commitResponse(outputs []*outputTable, results []CommitResult) *pb.CommitResponse {
-	resp := &pb.CommitResponse{Success: true}
+// SKIPPED. outcome tells which tables are committed; it is the response's error
+// if one failed.
+func commitResponse(outputs []*outputTable, results []CommitResult) (resp *pb.CommitResponse, outcome string) {
+	resp = &pb.CommitResponse{Success: true}
 	ended := make(map[[2]string]CommitResult, len(results))
 	for _, r := range results {
 		ended[[2]string{r.Namespace, r.Table}] = r
@@ -167,7 +178,8 @@ func commitResponse(outputs []*outputTable, results []CommitResult) *pb.CommitRe
 	buckets := make(map[string]*pb.BucketCommitResult)
 	var committed, failed []string
 	for _, t := range outputs {
-		tcr := tableResult(t, ended[[2]string{t.bucket, t.table}])
+		r := ended[[2]string{t.bucket, t.table}]
+		tcr := tableResult(t, r)
 		b := buckets[t.bucket]
 		if b == nil {
 			b = &pb.BucketCommitResult{Bucket: t.bucket, Status: pb.BucketCommitResult_STATUS_COMMITTED}
@@ -179,7 +191,11 @@ func commitResponse(outputs []*outputTable, results []CommitResult) *pb.CommitRe
 		case pb.TableCommitResult_STATUS_COMMITTED:
 			committed = append(committed, t.bucket+"."+t.table)
 		case pb.TableCommitResult_STATUS_FAILED:
-			failed = append(failed, t.bucket+"."+t.table)
+			name := t.bucket + "." + t.table
+			if errors.Is(r.Err, errCommitUnknown) {
+				name += " (outcome unknown)"
+			}
+			failed = append(failed, name)
 			b.Status = pb.BucketCommitResult_STATUS_FAILED
 			resp.Success = false
 		}
@@ -190,8 +206,12 @@ func commitResponse(outputs []*outputTable, results []CommitResult) *pb.CommitRe
 			done = "already committed: " + strings.Join(committed, ", ")
 		}
 		resp.Error = fmt.Sprintf("commit failed for %s; %s", strings.Join(failed, ", "), done)
+		return resp, resp.Error
 	}
-	return resp
+	if len(committed) > 0 {
+		return resp, "tables committed: " + strings.Join(committed, ", ")
+	}
+	return resp, "no table was committed"
 }
 
 // tableResult reports, and logs, the outcome r of t's commit. The log matters:

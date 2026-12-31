@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -219,7 +220,8 @@ func TestCloseAndCommitDuringChunk(t *testing.T) {
 					commitRefused(t, s, commits, "raw.replace")
 				}
 			}
-			if c := write(s, id, ipcPayload(t, rowCapBatch(t, 1))); c != codes.OK {
+			// The failed Commit aborts the writer under the chunk.
+			if c := write(s, id, ipcPayload(t, rowCapBatch(t, 1))); (c == codes.OK) == commitToo {
 				t.Fatalf("%s: chunk: %v", endpoint, c)
 			}
 			if commitToo {
@@ -503,6 +505,163 @@ func TestCancelledCommitNeverSucceeds(t *testing.T) {
 		}
 		if resp, err := s.Commit(ctx, &pb.CommitRequest{}); status.Code(err) != codes.Canceled {
 			t.Errorf("writers %v: Commit = %+v, %v; want Canceled", writers, resp, err)
+		}
+	}
+}
+
+// A run cancelled while the last commit is in flight fails the Commit, which
+// tells what landed.
+func TestRunCancelledDuringLastCommit(t *testing.T) {
+	for _, watcher := range []bool{true, false} {
+		s, _, _ := barrierServer(t)
+		s.setCommitPoolForTest(testPool(t, 1, func(context.Context, string) error {
+			if watcher {
+				s.mu.Lock()
+				s.cancelled = true
+				s.mu.Unlock()
+			} else {
+				s.commitPool.Cancel()
+			}
+			return nil
+		}))
+		writeAndClose(t, s, "append")
+		resp, err := commit(s)
+		if err != nil || resp.Success || resp.Error != "run cancelled; tables committed: raw.append" ||
+			tableStatuses(resp)["raw.append"] != pb.TableCommitResult_STATUS_COMMITTED {
+			t.Errorf("watcher %v: Commit = %+v, %v", watcher, resp, err)
+		}
+		if _, err := commit(s); status.Code(err) != codes.FailedPrecondition {
+			t.Errorf("watcher %v: repeated Commit: %v, want FailedPrecondition", watcher, err)
+		}
+	}
+}
+
+// A Commit that fails before it commits anything aborts the plane writers that
+// were not closed, and only those.
+func TestFailedCommitAbortsUnfinishedWriters(t *testing.T) {
+	for _, tc := range []string{"poisoned", "open", "cancelled"} {
+		t.Run(tc, func(t *testing.T) {
+			s, p, commits := barrierServer(t)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			writeAndClose(t, s, "other")
+			id := writeRows(t, s, "append", 1)
+			writeRows(t, s, "replace", 1)
+			switch tc {
+			case "poisoned":
+				if c := chunkWriters["http"](s, id, []byte("not an ipc stream")); c == codes.OK {
+					t.Fatal("malformed chunk accepted")
+				}
+				if _, err := closeWriter(s, id); err == nil {
+					t.Fatal("CloseWriter after a failed chunk succeeded")
+				}
+			case "cancelled":
+				cancel()
+			}
+			if resp, err := s.Commit(ctx, &pb.CommitRequest{}); err == nil {
+				t.Fatalf("Commit = %+v, want an error", resp)
+			}
+			for i, w := range p.writers {
+				w.mu.Lock()
+				if w.aborted != (i > 0) {
+					t.Errorf("plane writer %d: aborted = %v", i, w.aborted)
+				}
+				w.mu.Unlock()
+			}
+			if got := commits(); len(got) != 0 {
+				t.Errorf("commits = %q, want none", got)
+			}
+		})
+	}
+}
+
+// A first chunk that is still creating its table when the Commit fails leaves
+// no live plane writer.
+func TestFailedCommitDuringFirstChunk(t *testing.T) {
+	s, p, commits := barrierServer(t)
+	fr := &fakeResolver{entered: make(chan struct{}), release: make(chan struct{})}
+	s.lakekeeperResolver = fr
+	id := openIPCWriter(t, s, "append")
+	written := make(chan codes.Code, 1)
+	payload := ipcPayload(t, rowCapBatch(t, 1))
+	go func() { written <- chunkWriters["grpc"](s, id, payload) }()
+	<-fr.entered
+	commitRefused(t, s, commits, "raw.append")
+	close(fr.release)
+	if c := <-written; c != codes.FailedPrecondition {
+		t.Errorf("chunk = %v, want FailedPrecondition", c)
+	}
+	for i, w := range p.writers {
+		w.mu.Lock()
+		if !w.aborted {
+			t.Errorf("plane writer %d is live", i)
+		}
+		w.mu.Unlock()
+	}
+}
+
+// A commit whose catalog request stalls ends the Commit as failed, with the
+// table's outcome unknown.
+func TestStalledCatalogRequestFailsCommit(t *testing.T) {
+	s, _, _ := barrierServer(t)
+	pool := testPool(t, 1, func(ctx context.Context, _ string) error { <-ctx.Done(); return ctx.Err() })
+	pool.cfg.Timeout = 10 * time.Millisecond
+	s.setCommitPoolForTest(pool)
+	writeAndClose(t, s, "append")
+	resp, err := commit(s)
+	if err != nil || resp.Success || resp.Error != "commit failed for raw.append (outcome unknown); no other table was committed" {
+		t.Fatalf("Commit = %+v, %v", resp, err)
+	}
+	if msg := resp.Buckets[0].Tables[0].Error; !strings.Contains(msg, "outcome of the commit is unknown") || !strings.Contains(msg, "10ms") {
+		t.Errorf("table error = %q", msg)
+	}
+}
+
+// Parallel first chunks without a schema: one infers it, and the others are
+// parsed with it, so a chunk with other fields does not land in the wrong
+// column.
+func TestParallelFirstChunksShareTheInferredSchema(t *testing.T) {
+	for range 20 {
+		s, p := newWriteTestServer(t, &Config{})
+		open, err := s.OpenWriter(context.Background(), &pb.OpenWriterRequest{Table: "t", InputFormat: pb.DataFormat_FORMAT_JSONL})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var inferred atomic.Int32
+		var wg sync.WaitGroup
+		for i := range 8 {
+			row := []byte([]string{`{"a":1}`, `{"b":2}`}[i%2] + "\n")
+			wg.Go(func() {
+				if i%4 < 2 {
+					if w := httpWrite(s, open.WriterId, row); w.Code != http.StatusOK {
+						t.Errorf("http chunk %s: %s", row, w.Body)
+					} else if strings.Contains(w.Body.String(), "inferred_schema") {
+						inferred.Add(1)
+					}
+					return
+				}
+				resp, err := s.WriteChunk(context.Background(), &pb.WriteChunkRequest{WriterId: open.WriterId, Data: row})
+				if err != nil {
+					t.Errorf("grpc chunk %s: %v", row, err)
+				} else if resp.InferredSchema != nil {
+					inferred.Add(1)
+				}
+			})
+		}
+		wg.Wait()
+		if n := inferred.Load(); n != 1 || len(p.writers) != 1 {
+			t.Fatalf("%d schemas adopted, %d plane writers; want 1 and 1", n, len(p.writers))
+		}
+		column := p.writers[0].spec.Schema.Field(0).Name
+		values := 0
+		for _, rec := range p.writers[0].recorded() {
+			if got := rec.Schema().Field(0).Name; got != column {
+				t.Errorf("a chunk with column %q was written to column %q", got, column)
+			}
+			values += int(rec.NumRows()) - rec.Column(0).NullN()
+		}
+		if values != 4 {
+			t.Errorf("%d values in column %q, want 4", values, column)
 		}
 	}
 }
