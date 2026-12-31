@@ -62,8 +62,8 @@ type CommitJob struct {
 	Namespace, Table, RunID, Component string
 	DataPaths                          []string
 	// Partition carries the files' spec id and per-file tuples (parallel
-	// to DataPaths) for a partitioned table, and a change of the table's
-	// layout; nil for an unpartitioned table that keeps its layout.
+	// to DataPaths) for a partitioned table, the files' sort order ids and a
+	// change of the table's layout; nil when there is none of these.
 	// It is not part of the idempotency key.
 	Partition *icebergjob.PartitionedFiles
 	Mode      icebergjob.WriteMode

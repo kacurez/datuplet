@@ -46,6 +46,21 @@ type GatewaySpec struct {
 	// +kubebuilder:default=134217728
 	// +optional
 	TargetFileSize int64 `json:"targetFileSize,omitempty"`
+
+	// BufferSize is the number of uncompressed bytes a table writer collects
+	// before it writes them as row groups (default 64 MiB with clusterBy, no
+	// limit without)
+	// +kubebuilder:validation:Minimum=1048576
+	// +kubebuilder:validation:Maximum=1073741824
+	// +optional
+	BufferSize int64 `json:"bufferSize,omitempty"`
+
+	// RowGroupSize is the maximum number of rows of a Parquet row group
+	// (default 229376)
+	// +kubebuilder:validation:Minimum=1024
+	// +kubebuilder:validation:Maximum=1048576
+	// +optional
+	RowGroupSize int64 `json:"rowGroupSize,omitempty"`
 }
 
 // StageSpec defines a pipeline stage

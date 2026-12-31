@@ -13,7 +13,7 @@ import (
 func TestDocCRDocRoundTripLossless(t *testing.T) {
 	doc := &Pipeline{
 		Name: "rt", Description: "d",
-		Gateway: GatewayConfig{ChunkSize: 1024},
+		Gateway: GatewayConfig{ChunkSize: 1024, TargetFileSize: 2048, BufferSize: 4096, RowGroupSize: 8192},
 		Stages: []Stage{{Name: "s", Components: []Component{{
 			Name: "c", Component: "sql-transform", Version: "1.2.3",
 			Config: map[string]any{"sql": "SELECT 1"},
@@ -24,6 +24,7 @@ func TestDocCRDocRoundTripLossless(t *testing.T) {
 			Outputs: []iospec.Output{
 				{Table: "cur.o", Alias: "out", Write: &iospec.Write{Mode: "append"},
 					PartitionBy: []iospec.PartitionField{{Column: "day", Transform: "day"}},
+					ClusterBy:   []string{"note", "id"},
 					Columns:     []iospec.Column{{Name: "id", Type: "int"}, {Name: "note", Type: "string"}}},
 				{Bucket: "dyn", Write: &iospec.Write{Mode: "replace"}},
 			},

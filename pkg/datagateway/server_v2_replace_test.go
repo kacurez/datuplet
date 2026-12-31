@@ -214,6 +214,62 @@ func TestDeclaredPartitionByMustMatchTable(t *testing.T) {
 		}
 	}
 
+	t.Run("clusterBy", func(t *testing.T) {
+		for _, tc := range []struct {
+			mode, table, declared string // comma-separated columns
+			want                  string // error, or the columns the writer sorts by
+			changes               bool
+		}{
+			{mode: "append", table: "id", declared: "id", want: "id"},
+			{mode: "append", table: "id", want: "id"},
+			{mode: "append", table: "", want: ""},
+			{mode: "append", table: "", declared: "id", want: "clusterBy [id] differs from the existing table's sort order []"},
+			{mode: "append", table: "id,ts", declared: "ts,id", want: "clusterBy [ts, id] differs from the existing table's sort order [id asc nulls-first, ts asc nulls-first]"},
+			{mode: "replace", table: "id", declared: "ts,id", want: "ts,id", changes: true},
+			{mode: "replace", table: "", declared: "id", want: "id", changes: true},
+			{mode: "replace", table: "id", want: "id"},
+			{mode: "replace", table: "", declared: "nope", want: `column "nope" is not in the table schema`},
+		} {
+			t.Run(tc.mode+" "+tc.table+" with "+tc.declared, func(t *testing.T) {
+				s, _, cat := partitionedServer(t)
+				columns := func(list string) []string { return strings.FieldsFunc(list, func(r rune) bool { return r == ',' }) }
+				create(t, cat)
+				if tc.table != "" {
+					tbl, err := cat.LoadTable(context.Background(), icebergtable.Identifier{"raw", "orders"})
+					if err != nil {
+						t.Fatal(err)
+					}
+					order, err := dglakekeeper.BuildSortOrder(columns(tc.table), tbl.Schema())
+					if err != nil {
+						t.Fatal(err)
+					}
+					txn := tbl.NewTransaction()
+					if err := txn.ReplaceSortOrder(order); err != nil {
+						t.Fatal(err)
+					}
+					if _, err := txn.Commit(context.Background()); err != nil {
+						t.Fatal(err)
+					}
+				}
+				s.config.Outputs = []iospec.Output{{Table: "raw.orders", Write: &iospec.Write{Mode: tc.mode}, ClusterBy: columns(tc.declared)}}
+				w, err := open(s)
+				if err != nil {
+					want := codes.FailedPrecondition
+					if tc.declared == "nope" {
+						want = codes.InvalidArgument
+					}
+					if status.Code(err) != want || !strings.Contains(err.Error(), tc.want) {
+						t.Fatalf("err = %v, want %s with %q", err, want, tc.want)
+					}
+					return
+				}
+				ws := s.writers[w.WriterId]
+				if got := strings.Join(ws.clusterBy, ","); got != tc.want || (ws.sortOrderID != 0) != (tc.want != "") || (ws.layout != nil) != tc.changes {
+					t.Fatalf("clusterBy %q, order %d, change %v; want %q", got, ws.sortOrderID, ws.layout, tc.want)
+				}
+			})
+		}
+	})
 	t.Run("append to an unpartitioned table", func(t *testing.T) {
 		s, _, cat := partitionedServer(t)
 		s.config.Outputs = []iospec.Output{{Table: "raw.orders", Write: &iospec.Write{Mode: "append"}, PartitionBy: fields{day}}}

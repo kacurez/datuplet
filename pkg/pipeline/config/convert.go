@@ -59,6 +59,8 @@ func gatewayToCRD(g GatewayConfig) datupletv1.GatewaySpec {
 	return datupletv1.GatewaySpec{
 		ChunkSize:      g.ChunkSize,
 		TargetFileSize: g.TargetFileSize,
+		BufferSize:     g.BufferSize,
+		RowGroupSize:   g.RowGroupSize,
 	}
 }
 
@@ -66,6 +68,8 @@ func gatewayFromCRD(g datupletv1.GatewaySpec) GatewayConfig {
 	return GatewayConfig{
 		ChunkSize:      g.ChunkSize,
 		TargetFileSize: g.TargetFileSize,
+		BufferSize:     g.BufferSize,
+		RowGroupSize:   g.RowGroupSize,
 	}
 }
 

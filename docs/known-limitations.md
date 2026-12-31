@@ -167,10 +167,11 @@ of its `bucket`.
 **The default write mode is `replace`.** An output without `write.mode` replaces
 the table's data on every run. Set `write: {mode: append}` to accumulate.
 
-**Only `replace` changes the partitioning of an existing table.** Its commit
-changes the partition spec and replaces the files in one step. Under `append`
-and `replace_partitions` a `partitionBy` that differs from the table's fails the
-write with an error naming both. An output without `partitionBy` takes the
+**Only `replace` changes the partitioning or sort order of an existing table.**
+Its commit changes the table and replaces the files in one step. Under `append`
+and `replace_partitions` a `partitionBy` or `clusterBy` that differs from the
+table's fails the write with an error naming both. A removed `clusterBy` leaves
+the table's sort order, and the gateway keeps sorting by it. An output without `partitionBy` takes the
 table's, so removing `partitionBy` does not unpartition a table; drop it, or
 declare only a `void` field. A format version 1 table keeps its old fields, so
 `replace` refuses to change it too.

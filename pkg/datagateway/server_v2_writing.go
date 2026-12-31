@@ -68,10 +68,10 @@ func logWriterSchema(ws *writerState, source string) {
 		ws.writerID, ws.bucket, ws.table, source, len(cols), strings.Join(parts, ", "), truncated)
 }
 
-// isInvalidArgument reports whether err is a partitioning or variant
+// isInvalidArgument reports whether err is a layout or column type
 // failure the caller must fix (gRPC InvalidArgument, HTTP 400).
 func isInvalidArgument(err error) bool {
-	return errors.Is(err, ErrInvalidPartition) || errors.Is(err, ErrInvalidVariant) || errors.Is(err, ErrInvalidTemporal)
+	return errors.Is(err, ErrInvalidPartition) || errors.Is(err, ErrInvalidClustering) || errors.Is(err, ErrInvalidVariant) || errors.Is(err, ErrInvalidTemporal)
 }
 
 // partitionStatus returns a partitioning or variant failure as gRPC
@@ -93,7 +93,7 @@ func partitionFields(out *iospec.Output) []dglakekeeper.PartitionField {
 }
 
 func declaredLayout(out *iospec.Output) dglakekeeper.Layout {
-	return dglakekeeper.Layout{PartitionBy: partitionFields(out), Replace: out.WriteMode() == iospec.WriteModeReplace}
+	return dglakekeeper.Layout{PartitionBy: partitionFields(out), ClusterBy: out.ClusterBy, Replace: out.WriteMode() == iospec.WriteModeReplace}
 }
 
 // adoptTarget records a resolved write target on ws.
@@ -105,6 +105,7 @@ func adoptTarget(ws *writerState, target *dglakekeeper.WriterTarget) {
 	ws.tableSchema = target.Schema
 	ws.formatVersion = target.FormatVersion
 	ws.layout = target.Diff.Change
+	ws.clusterBy, ws.sortOrderID = target.ClusterBy, target.SortOrderID
 }
 
 // checkLayout fails an output whose layout its table does not have and its

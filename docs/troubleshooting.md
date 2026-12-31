@@ -303,8 +303,9 @@ kubectl logs -n datuplet <component-pod-name> -c gateway
   each open file held ~82 MiB: `bucket[8]` peaked at 1 174 MiB against 517 MiB
   unpartitioned).
 - `OpenWriter` or the first chunk fails with `partitionBy [...] differs from the
-  existing table's partition spec [...]`. `append` and `replace_partitions`
-  cannot change how a table is partitioned: declare the table's spec, or run
+  existing table's partition spec [...]` or `clusterBy [...] differs from the
+  existing table's sort order [...]`. `append` and `replace_partitions`
+  cannot change a table's layout: declare the table's, or run
   once with `write.mode: replace`, which changes it and replaces all data.
 
 ---
@@ -391,9 +392,9 @@ or names a removed field, for example `"writeMode" was replaced by write.mode`.
 | `partitionSpec: [{source_column, transform}]` | `partitionBy: [{column, transform}]` |
 
 `sinceDays`, `since` and `timestampColumn` became
-`read: {mode: window, column: order_ts, last: 7d}`. `outputs.processors`,
-`sinceSnapshot`, `gateway.bufferSize` and `gateway.rowGroupSize` have no
-replacement; delete them. To drop columns, use
-`sql-transform`. An entry without `write.mode` now replaces the table, so set
+`read: {mode: window, column: order_ts, last: 7d}`. `outputs.processors` and
+`sinceSnapshot` have no replacement; delete them. To drop columns, use
+`sql-transform`. `gateway.bufferSize` and `gateway.rowGroupSize` now take
+effect, and `rowGroupSize` counts rows, not bytes. An entry without `write.mode` now replaces the table, so set
 `append` where you relied on appending. On an existing cluster, run
 `make k8s-reload-crds` (helm does not upgrade CRDs).

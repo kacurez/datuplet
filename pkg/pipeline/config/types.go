@@ -22,6 +22,15 @@ type GatewayConfig struct {
 	// TargetFileSize is the target Parquet file size before rotation.
 	// Default: 128MB
 	TargetFileSize int64 `yaml:"targetFileSize,omitempty" json:"targetFileSize,omitempty"`
+
+	// BufferSize is the number of uncompressed bytes a table writer collects
+	// before it writes them as row groups; an output with clusterBy sorts them
+	// together. Default: 64MB with clusterBy, no limit without.
+	BufferSize int64 `yaml:"bufferSize,omitempty" json:"bufferSize,omitempty"`
+
+	// RowGroupSize is the maximum number of rows of a Parquet row group.
+	// Default: 229376
+	RowGroupSize int64 `yaml:"rowGroupSize,omitempty" json:"rowGroupSize,omitempty"`
 }
 
 // Stage represents a pipeline stage containing one or more components.
@@ -59,4 +68,13 @@ type ResourceSpec struct {
 const (
 	DefaultChunkSize      = 32 * 1024 * 1024  // 32MB - component chunk size
 	DefaultTargetFileSize = 128 * 1024 * 1024 // 128MB - Parquet file rotation
+)
+
+// Bounds of the gateway settings that shape Parquet row groups. The CRD has
+// the same.
+const (
+	MinBufferSize   = 1 << 20
+	MaxBufferSize   = 1 << 30
+	MinRowGroupSize = 1024
+	MaxRowGroupSize = 1 << 20
 )

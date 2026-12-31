@@ -408,6 +408,15 @@ func TestCommitJobMergesPartitions(t *testing.T) {
 		}
 	}
 
+	// Sort order ids are part of the job when a file has one.
+	sorted := &writerState{files: []WrittenFile{{Path: "a", SortOrderID: 3}, {Path: "b"}}}
+	if job, ok, err := table(sorted).commitJob(); err != nil || !ok || job.Partition == nil || !slices.Equal(job.Partition.SortOrderIDs, []int{3, 0}) || len(job.Partition.Tuples) != 2 {
+		t.Errorf("sorted job = %+v, %v, %v", job, ok, err)
+	}
+	if job, _, _ := table(&writerState{files: []WrittenFile{{Path: "a"}}}).commitJob(); job.Partition != nil {
+		t.Errorf("job without sorted files = %+v", job.Partition)
+	}
+
 	// A change of the layout is part of the job, also without rows.
 	layout := &icebergjob.Layout{PartitionSpec: iceberg.NewPartitionSpecID(2)}
 	job, ok, err = table(&writerState{basePath: "x", layout: layout}).commitJob()

@@ -52,11 +52,28 @@ spec:
               gateway:
                 description: Gateway configures the data gateway settings
                 properties:
+                  bufferSize:
+                    description: |-
+                      BufferSize is the number of uncompressed bytes a table writer collects
+                      before it writes them as row groups (default 64 MiB with clusterBy, no
+                      limit without)
+                    format: int64
+                    maximum: 1073741824
+                    minimum: 1048576
+                    type: integer
                   chunkSize:
                     default: 33554432
                     description: ChunkSize is the chunk size for component read/write
                       operations
                     format: int64
+                    type: integer
+                  rowGroupSize:
+                    description: |-
+                      RowGroupSize is the maximum number of rows of a Parquet row group
+                      (default 229376)
+                    format: int64
+                    maximum: 1048576
+                    minimum: 1024
                     type: integer
                   targetFileSize:
                     default: 134217728
@@ -178,6 +195,8 @@ spec:
                                   - required:
                                     - alias
                                 properties:
+                                  clusterBy:
+                                    maxItems: 0
                                   columns:
                                     maxItems: 0
                                   partitionBy:
@@ -193,6 +212,13 @@ spec:
                                   description: Bucket covers all tables of the bucket
                                   pattern: ^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$
                                   type: string
+                                clusterBy:
+                                  description: ClusterBy is the sort order of the table, ascending
+                                    with nulls first; the gateway sorts what it writes by it
+                                  items:
+                                    minLength: 1
+                                    type: string
+                                  type: array
                                 columns:
                                   description: |-
                                     Columns is the explicit column mapping of the table. When set, the
@@ -226,8 +252,7 @@ spec:
                                     type: object
                                   type: array
                                 partitionBy:
-                                  description: PartitionBy is the partition spec of the table, used
-                                    when the table is created
+                                  description: PartitionBy is the partition spec of the table
                                   items:
                                     description: PartitionField is a source column and the transform
                                       applied to it

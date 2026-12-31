@@ -36,6 +36,7 @@ func (in *Output) DeepCopyInto(out *Output) {
 	*out = *in
 	out.Write = in.Write.DeepCopy()
 	out.PartitionBy = slices.Clone(in.PartitionBy)
+	out.ClusterBy = slices.Clone(in.ClusterBy)
 	out.Columns = slices.Clone(in.Columns)
 }
 

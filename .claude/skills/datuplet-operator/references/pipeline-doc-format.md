@@ -134,6 +134,9 @@ outputs:
       - {column: created_at, transform: day}
 ```
 
+`clusterBy: [customer_id]` sets the table's sort order in the same way; the
+gateway sorts each write buffer by it.
+
 ## The definitive check
 
 Whatever you write, `datuplet pipeline validate -f <file> --json` is the oracle.

@@ -754,6 +754,33 @@ func TestGenerateGatewayConfig_PreviewBlock(t *testing.T) {
 	}
 }
 
+func TestGenerateGatewayConfig_RowGroupSettings(t *testing.T) {
+	r := &PipelineRunReconciler{}
+	pipeline := minimalPipeline()
+	generate := func() string {
+		y, err := r.generateGatewayConfig(minimalPipelineRun(), pipeline, &pipeline.Spec.Stages[0].Components[0])
+		if err != nil {
+			t.Fatalf("generateGatewayConfig: %v", err)
+		}
+		return y
+	}
+	if y := generate(); strings.Contains(y, "buffer_size") || strings.Contains(y, "row_group_size") {
+		t.Errorf("unset settings are in the config:\n%s", y)
+	}
+	pipeline.Spec.Gateway.BufferSize, pipeline.Spec.Gateway.RowGroupSize = 1<<20, 2048
+	path := filepath.Join(t.TempDir(), "gateway.yaml")
+	if err := os.WriteFile(path, []byte(generate()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := datagateway.LoadConfigFile(path, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.BufferSize != 1<<20 || cfg.RowGroupSize != 2048 {
+		t.Errorf("BufferSize, RowGroupSize = %d, %d", cfg.BufferSize, cfg.RowGroupSize)
+	}
+}
+
 // TestGatewayConfig_CarriesComponentInstanceName: the gateway YAML carries the
 // component's instance name and the gateway loader keeps it (it keys
 // per-component operations such as compaction).

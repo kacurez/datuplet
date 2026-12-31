@@ -3,6 +3,8 @@ package validate
 import (
 	"fmt"
 
+	"github.com/datuplet/datuplet/pkg/pipeline/config"
+
 	datupletv1 "github.com/datuplet/datuplet/pkg/k8s/api/v1"
 	corev1 "k8s.io/api/core/v1"
 )
@@ -79,4 +81,22 @@ func checkGatewayBounds(p *datupletv1.Pipeline, pol *Policy) []Finding {
 	check(p.Spec.Gateway.ChunkSize, pol.Gateway.MaxChunkSize, "chunkSize")
 	check(p.Spec.Gateway.TargetFileSize, pol.Gateway.MaxTargetFileSize, "targetFileSize")
 	return out
+}
+
+// checkRowGroupSettings reports gateway.bufferSize and gateway.rowGroupSize
+// outside their fixed bounds. Zero is unset.
+func checkRowGroupSettings(p *datupletv1.Pipeline) []Finding {
+	var findings []Finding
+	check := func(name string, value, lowest, highest int64) {
+		if value != 0 && (value < lowest || value > highest) {
+			findings = append(findings, Finding{
+				Path:     "gateway." + name,
+				Message:  fmt.Sprintf("gateway.%s=%d is not in %d-%d", name, value, lowest, highest),
+				Severity: severityError,
+			})
+		}
+	}
+	check("bufferSize", p.Spec.Gateway.BufferSize, config.MinBufferSize, config.MaxBufferSize)
+	check("rowGroupSize", p.Spec.Gateway.RowGroupSize, config.MinRowGroupSize, config.MaxRowGroupSize)
+	return findings
 }

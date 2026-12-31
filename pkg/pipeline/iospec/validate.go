@@ -131,6 +131,9 @@ func ValidateOutputs(path string, outputs []Output) []Finding {
 		if out.IsBucket() && len(out.PartitionBy) > 0 {
 			findings = append(findings, errorf(p+".partitionBy", "partitionBy belongs to table entries, not to bucket entries"))
 		}
+		if out.IsBucket() && len(out.ClusterBy) > 0 {
+			findings = append(findings, errorf(p+".clusterBy", "clusterBy belongs to table entries, not to bucket entries"))
+		}
 		if out.IsBucket() && len(out.Columns) > 0 {
 			findings = append(findings, errorf(p+".columns", "columns belongs to table entries, not to bucket entries"))
 		}
@@ -142,6 +145,7 @@ func ValidateOutputs(path string, outputs []Output) []Finding {
 			}
 		}
 		findings = append(findings, validatePartitionBy(p+".partitionBy", out.PartitionBy, out.Columns)...)
+		findings = append(findings, validateClusterBy(p+".clusterBy", out.ClusterBy, out.Columns)...)
 		findings = append(findings, validateColumns(p+".columns", out.Columns)...)
 	}
 	return append(findings, validateUnique(refs, true)...)
@@ -413,6 +417,24 @@ func validatePartitionBy(path string, fields []PartitionField, cols []Column) []
 				findings = append(findings, errorf(p+".transform", "%s(%s) and %s(%s) are redundant; use one time transform per column", prev, f.Column, f.Transform, f.Column))
 			}
 			timeTransform[f.Column] = f.Transform
+		}
+	}
+	return findings
+}
+
+// validateClusterBy checks the cluster columns. Whether an undeclared column
+// exists and can be sorted is known only at run time.
+func validateClusterBy(path string, columns []string, cols []Column) []Finding {
+	var findings []Finding
+	for i, name := range columns {
+		p := fmt.Sprintf("%s[%d]", path, i)
+		switch {
+		case name == "":
+			findings = append(findings, errorf(p, "column is required"))
+		case slices.Contains(columns[:i], name):
+			findings = append(findings, errorf(p, "duplicate cluster column %q", name))
+		case slices.Contains(cols, Column{Name: name, Type: "variant"}):
+			findings = append(findings, errorf(p, "cannot cluster by column %q of type variant", name))
 		}
 	}
 	return findings

@@ -30,6 +30,8 @@ type Config struct {
 	ComponentCfg   []byte `yaml:"config,omitempty"` // Component-specific JSON config
 	ChunkSize      int64  `yaml:"chunk_size,omitempty"`
 	TargetFileSize int64  `yaml:"target_file_size,omitempty"`
+	BufferSize     int64  `yaml:"buffer_size,omitempty"`
+	RowGroupSize   int64  `yaml:"row_group_size,omitempty"`
 	HTTPAddr       string `yaml:"http_addr,omitempty"`
 
 	// LocalDataDir (tests only; not serialized): with no LakekeeperURL,

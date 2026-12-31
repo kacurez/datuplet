@@ -27,7 +27,9 @@ func (r *catalogResolver) LoadOrCreateForWrite(ctx context.Context, ns, tbl stri
 	if err != nil {
 		return nil, err
 	}
+	clusterBy, orderID := dglakekeeper.ClusterColumns(t)
 	return &dglakekeeper.WriterTarget{
+		ClusterBy: clusterBy, SortOrderID: orderID,
 		BasePath: strings.TrimRight(t.Location(), "/") + "/data/", Spec: t.Spec(), Schema: t.Schema(),
 		FormatVersion: t.Metadata().Version(), Diff: diff,
 	}, nil

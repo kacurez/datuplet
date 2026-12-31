@@ -17,10 +17,6 @@ const windowHint = `was replaced by read: {mode: window, column: <column>, last:
 // fieldHints explains the fields that a type (outer key, the Go type name)
 // does not have but that are reserved for it or belonged to the old shape.
 var fieldHints = map[string]map[string]string{
-	"GatewayConfig": {
-		"bufferSize":   notAvailable,
-		"rowGroupSize": notAvailable,
-	},
 	"Input": {
 		"as":              "was replaced by alias",
 		"logicalName":     "was replaced by alias",
@@ -33,7 +29,6 @@ var fieldHints = map[string]map[string]string{
 		"onRewrite": notAvailable,
 	},
 	"Output": {
-		"clusterBy":       notAvailable,
 		"as":              "was replaced by alias",
 		"logicalName":     "was replaced by alias",
 		"name":            "was replaced by table: <bucket>.<table>, or bucket: <name>",

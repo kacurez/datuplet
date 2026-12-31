@@ -173,6 +173,8 @@ type writerState struct {
 	// partSpec is the spec the table will have.
 	partSpec    *iceberg.PartitionSpec
 	layout      *icebergjob.Layout
+	clusterBy   []string // see WriterSpec.ClusterBy
+	sortOrderID int
 	tableSchema *iceberg.Schema
 	// formatVersion is the table's format version once it exists (0 =
 	// unknown).

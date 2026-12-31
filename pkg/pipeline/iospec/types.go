@@ -64,6 +64,7 @@ type Output struct {
 	Alias       string           `yaml:"alias,omitempty" json:"alias,omitempty"` // Name the component sees (default: table name)
 	Write       *Write           `yaml:"write,omitempty" json:"write,omitempty"`
 	PartitionBy []PartitionField `yaml:"partitionBy,omitempty" json:"partitionBy,omitempty"`
+	ClusterBy   []string         `yaml:"clusterBy,omitempty" json:"clusterBy,omitempty"` // Columns of the sort order, ascending, nulls first
 
 	// Columns is an optional explicit column mapping. When set, the producing
 	// component writes exactly these columns; when absent, it infers them.

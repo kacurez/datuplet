@@ -324,9 +324,13 @@ func (s *ServerV2) ensureTableWriter(ctx context.Context, ws *writerState, infer
 		Schema:          dest.ArrowSchema(),
 		Creds:           ws.creds,
 		TargetFileBytes: s.config.TargetFileSize,
+		RowGroupRows:    s.config.RowGroupSize,
+		BufferBytes:     s.config.BufferSize,
 		Table:           ws.bucket + "." + ws.table,
 		PartitionSpec:   ws.partSpec,
 		TableSchema:     ws.tableSchema,
+		ClusterBy:       ws.clusterBy,
+		SortOrderID:     ws.sortOrderID,
 	})
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("open table writer %s.%s: %w", ws.bucket, ws.table, err)

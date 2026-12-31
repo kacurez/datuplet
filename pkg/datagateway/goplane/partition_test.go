@@ -47,14 +47,15 @@ var eventSchema = arrow.NewSchema([]arrow.Field{
 }, nil)
 
 type ptab struct {
-	t     *testing.T
-	cat   *hadoop.Catalog
-	ident table.Identifier
-	sch   *arrow.Schema
-	p     *Plane
-	tbl   *table.Table
-	diff  lakekeeper.LayoutDiff
-	n     int
+	t         *testing.T
+	cat       *hadoop.Catalog
+	ident     table.Identifier
+	sch       *arrow.Schema
+	p         *Plane
+	tbl       *table.Table
+	diff      lakekeeper.LayoutDiff
+	clusterBy []string // of the next resolve
+	n         int
 }
 
 func newPartTable(t *testing.T, sch *arrow.Schema, fields ...lakekeeper.PartitionField) *ptab {
@@ -78,7 +79,7 @@ func (pt *ptab) resolve(fields ...lakekeeper.PartitionField) {
 		pt.t.Fatal(err)
 	}
 	pt.tbl, pt.diff, err = lakekeeper.LoadOrCreateTable(context.Background(), pt.cat, "ns", "tbl",
-		func(context.Context) (*dgschema.Schema, error) { return gw, nil }, lakekeeper.Layout{PartitionBy: fields})
+		func(context.Context) (*dgschema.Schema, error) { return gw, nil }, lakekeeper.Layout{PartitionBy: fields, ClusterBy: pt.clusterBy})
 	if err != nil {
 		pt.t.Fatalf("LoadOrCreateTable: %v", err)
 	}
@@ -96,7 +97,10 @@ func (pt *ptab) reload() *table.Table {
 func (pt *ptab) spec() datagateway.WriterSpec {
 	spec := pt.tbl.Spec()
 	pt.n++
+	clusterBy, orderID := lakekeeper.ClusterColumns(pt.tbl)
 	return datagateway.WriterSpec{
+		ClusterBy:     clusterBy,
+		SortOrderID:   orderID,
 		DataPrefix:    strings.TrimRight(pt.tbl.Location(), "/") + "/data/",
 		FilePrefix:    fmt.Sprintf("part-unit-w%d", pt.n),
 		Schema:        pt.sch,

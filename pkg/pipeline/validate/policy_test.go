@@ -1,12 +1,16 @@
 package validate
 
 import (
+	"os"
 	"strings"
 	"testing"
 
 	datupletv1 "github.com/datuplet/datuplet/pkg/k8s/api/v1"
+	"github.com/datuplet/datuplet/pkg/pipeline/config"
 	corev1 "k8s.io/api/core/v1"
+	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
+	"sigs.k8s.io/yaml"
 )
 
 // TestPolicy_ResourcesAgainstMax exercises the resource-reject rules (RFC 026
@@ -91,6 +95,53 @@ func gatewayFindings(findings []Finding) []Finding {
 		}
 	}
 	return out
+}
+
+// The bounds of bufferSize and rowGroupSize hold without a policy, and the CRD
+// has the same.
+func TestRowGroupSettingsBounds(t *testing.T) {
+	for _, tc := range []struct {
+		gw   datupletv1.GatewaySpec
+		want string // path of the finding
+	}{
+		{datupletv1.GatewaySpec{}, ""},
+		{datupletv1.GatewaySpec{BufferSize: 1 << 20, RowGroupSize: 1024}, ""},
+		{datupletv1.GatewaySpec{BufferSize: 1 << 30, RowGroupSize: 1 << 20}, ""},
+		{datupletv1.GatewaySpec{BufferSize: 1<<20 - 1}, "gateway.bufferSize"},
+		{datupletv1.GatewaySpec{BufferSize: 1<<30 + 1}, "gateway.bufferSize"},
+		{datupletv1.GatewaySpec{BufferSize: -1}, "gateway.bufferSize"},
+		{datupletv1.GatewaySpec{RowGroupSize: 1023}, "gateway.rowGroupSize"},
+		{datupletv1.GatewaySpec{RowGroupSize: 1<<20 + 1}, "gateway.rowGroupSize"},
+	} {
+		p := pipelineWithComponent("c", nil)
+		p.Spec.Gateway = tc.gw
+		got := ""
+		for _, f := range gatewayFindings(ValidateTyped(p, nil, nil)) {
+			got += f.Path
+		}
+		if got != tc.want {
+			t.Errorf("%+v: findings %q, want %q", tc.gw, got, tc.want)
+		}
+	}
+
+	raw, err := os.ReadFile("../../../charts/datuplet-app/crds/datuplet.io_pipelines.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var crd apiextensionsv1.CustomResourceDefinition
+	if err := yaml.UnmarshalStrict(raw, &crd); err != nil {
+		t.Fatal(err)
+	}
+	gateway := crd.Spec.Versions[0].Schema.OpenAPIV3Schema.Properties["spec"].Properties["gateway"].Properties
+	for name, want := range map[string][2]float64{
+		"bufferSize":   {config.MinBufferSize, config.MaxBufferSize},
+		"rowGroupSize": {config.MinRowGroupSize, config.MaxRowGroupSize},
+	} {
+		p, ok := gateway[name]
+		if !ok || p.Minimum == nil || p.Maximum == nil || *p.Minimum != want[0] || *p.Maximum != want[1] {
+			t.Errorf("CRD gateway.%s = %+v, want bounds %v", name, p, want)
+		}
+	}
 }
 
 // TestPolicy_GatewayBounds exercises the gateway-bounds rules (RFC 026 §4.6)

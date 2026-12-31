@@ -76,14 +76,10 @@ stages:
 	}
 }
 
-// gateway settings that are designed but not implemented are refused, not
-// silently ignored.
-func TestParseRejectsUnavailableGatewaySettings(t *testing.T) {
-	for _, key := range []string{"bufferSize", "rowGroupSize"} {
-		_, err := Parse([]byte("name: x\ngateway: {" + key + ": 67108864}\nstages: []\n"))
-		if want := `"` + key + `" is not available yet`; err == nil || !strings.Contains(err.Error(), want) {
-			t.Errorf("error = %v, want %q", err, want)
-		}
+func TestParseGatewaySettings(t *testing.T) {
+	p, err := Parse([]byte("name: x\ngateway: {chunkSize: 1, targetFileSize: 2, bufferSize: 3, rowGroupSize: 4}\nstages: []\n"))
+	if want := (GatewayConfig{ChunkSize: 1, TargetFileSize: 2, BufferSize: 3, RowGroupSize: 4}); err != nil || p.Gateway != want {
+		t.Errorf("gateway = %+v, %v, want %+v", p.Gateway, err, want)
 	}
 }
 

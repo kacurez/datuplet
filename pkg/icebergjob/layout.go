@@ -16,6 +16,8 @@ type Layout struct {
 	// the table it was planned on, and are assigned again on each commit
 	// attempt.
 	PartitionSpec iceberg.PartitionSpec
+	// SortOrder is the table's new sort order; nil leaves the one it has.
+	SortOrder *icebergtable.SortOrder
 }
 
 // Stage returns a transaction on tbl that changes it to l, and tbl as that
@@ -24,6 +26,11 @@ func (l *Layout) Stage(tbl *icebergtable.Table) (*icebergtable.Transaction, *ice
 	txn := tbl.NewTransaction()
 	if err := stageSpec(txn, tbl, l.PartitionSpec); err != nil {
 		return nil, nil, fmt.Errorf("change the partition spec: %w", err)
+	}
+	if l.SortOrder != nil {
+		if err := txn.ReplaceSortOrder(*l.SortOrder); err != nil {
+			return nil, nil, fmt.Errorf("change the sort order: %w", err)
+		}
 	}
 	staged, err := txn.StagedTable()
 	if err != nil {

@@ -172,7 +172,7 @@ Save this as `events-etl.yaml` — the spec §3 example, verbatim:
 ```yaml
 name: events-etl          # optional in body; must equal the URL/CLI name when present
 description: Generate demo events and aggregate revenue per country.  # optional
-gateway:                  # optional: chunkSize, targetFileSize (bytes)
+gateway:                  # optional: chunkSize, targetFileSize, bufferSize (bytes), rowGroupSize (rows)
   chunkSize: 33554432
 stages:                   # sequential; components within a stage run in parallel
   - name: generate

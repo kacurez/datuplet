@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -148,7 +149,8 @@ func (t *outputTable) commitJob() (job CommitJob, ok bool, err error) {
 		return job, exists && t.mode == icebergjob.WriteModeFullLoad, nil
 	}
 	first := files[0]
-	if first.Partition != nil && job.Partition == nil {
+	sorted := slices.ContainsFunc(files, func(f WrittenFile) bool { return f.SortOrderID != 0 })
+	if (first.Partition != nil || sorted) && job.Partition == nil {
 		job.Partition = &icebergjob.PartitionedFiles{SpecID: first.SpecID}
 	}
 	for _, f := range files {
@@ -158,6 +160,9 @@ func (t *outputTable) commitJob() (job CommitJob, ok bool, err error) {
 		job.DataPaths = append(job.DataPaths, f.Path)
 		if job.Partition != nil {
 			job.Partition.Tuples = append(job.Partition.Tuples, f.Partition)
+			if sorted {
+				job.Partition.SortOrderIDs = append(job.Partition.SortOrderIDs, f.SortOrderID)
+			}
 		}
 	}
 	return job, true, nil

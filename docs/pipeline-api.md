@@ -22,7 +22,7 @@ hoisted to the top level. The validated example from the RFC 027 design spec, §
 ```yaml
 name: events-etl          # optional in body; must equal the URL/CLI name when present
 description: Generate demo events and aggregate revenue per country.  # optional
-gateway:                  # optional: chunkSize, targetFileSize (bytes)
+gateway:                  # optional: chunkSize, targetFileSize, bufferSize (bytes), rowGroupSize (rows)
   chunkSize: 33554432
 stages:                   # sequential; components within a stage run in parallel
   - name: generate
@@ -105,6 +105,7 @@ stages:
 | `read.column`, `read.last` | inputs | table | The window, see below. Required with `window`, not allowed with `all`. |
 | `write.mode` | outputs | both | `replace` (the default), `append`, or `replace_partitions` (table entries only). |
 | `partitionBy` | outputs | table | Partition spec, see [Output partitioning](#output-partitioning-partitionby). |
+| `clusterBy` | outputs | table | Sort order, see [Output clustering](#output-clustering-clusterby). |
 | `columns` | outputs | table | Column mapping, see [Output column mapping](#output-column-mapping-columns). |
 
 **Write modes.** `replace` replaces the table's data with what this run writes.
@@ -336,6 +337,18 @@ existing table is partitioned differently, `replace` changes its partitioning
 together with its data, and the other modes fail. An entry without
 `partitionBy` takes the table's; see
 [known-limitations.md](known-limitations.md).
+
+### Output clustering (`clusterBy`)
+
+`clusterBy: [customer_id, order_ts]` on a table entry sets the table's Iceberg
+sort order (ascending, nulls first) and sorts what the gateway writes, so that
+row group statistics can skip data. A column can be of any type but `variant`,
+and `partitionBy` can be set too. Changing it on an existing table follows the
+rules of `partitionBy`. Sorting is per write buffer, not per table: the gateway
+collects `gateway.bufferSize` bytes (uncompressed; default 64 MiB, 1 MiB-1 GiB),
+sorts them and writes row groups of at most `gateway.rowGroupSize` rows (default
+229376, 1024-1048576). Both settings also cut the row groups of other outputs,
+where `bufferSize` has no default.
 
 ### API contract
 

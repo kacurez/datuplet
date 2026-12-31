@@ -123,7 +123,6 @@ func TestParseRejectsUnknownFields(t *testing.T) {
 		// Reserved names are "not available yet" only where they will belong.
 		{parseIn, `[{"table": "raw.a", "sinceSnapshot": 1}]`, `"sinceSnapshot" is not available yet`},
 		{parseIn, `[{"table": "raw.a", "read": {"onRewrite": "fail"}}]`, `"onRewrite" is not available yet`},
-		{parseOut, `[{"table": "raw.a", "clusterBy": ["c"]}]`, `"clusterBy" is not available yet`},
 		{parseOut, `[{"table": "raw.a", "write": {"key": ["id"]}}]`, `"key" is not available yet`},
 		{parseOut, `[{"table": "raw.a", "write": {"strategy": "copy_on_write"}}]`, `"strategy" is not available yet`},
 		{parseIn, `[{"table": "raw.a", "column": "ts"}]`, `unknown field "column"`},
@@ -266,6 +265,7 @@ func TestDeepCopy(t *testing.T) {
 		Table:       "marts.a",
 		Write:       &Write{Mode: "append"},
 		PartitionBy: []PartitionField{{Column: "c", Transform: "day"}},
+		ClusterBy:   []string{"c"},
 		Columns:     []Column{{Name: "c", Type: "string"}},
 	}
 	outCopy := out.DeepCopy()
@@ -274,8 +274,9 @@ func TestDeepCopy(t *testing.T) {
 	}
 	outCopy.Write.Mode = "changed"
 	outCopy.PartitionBy[0].Column = "changed"
+	outCopy.ClusterBy[0] = "changed"
 	outCopy.Columns[0].Name = "changed"
-	if out.Write.Mode != "append" || out.PartitionBy[0].Column != "c" || out.Columns[0].Name != "c" {
+	if out.Write.Mode != "append" || out.PartitionBy[0].Column != "c" || out.ClusterBy[0] != "c" || out.Columns[0].Name != "c" {
 		t.Errorf("changing the copy changed the original: %+v", out)
 	}
 

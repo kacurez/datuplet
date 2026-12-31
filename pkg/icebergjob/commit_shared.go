@@ -26,6 +26,7 @@ import (
 	"io"
 	iofs "io/fs"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -181,6 +182,10 @@ func CommitTable(
 type PartitionedFiles struct {
 	SpecID int
 	Tuples []map[int]any
+	// SortOrderIDs, when set, is parallel to the data paths too: the table's
+	// sort order that all rows of the file follow, 0 for none. With a
+	// Layout.SortOrder it is the id Layout.Stage gave that order.
+	SortOrderIDs []int
 	// Layout, when set, is what a FULL_LOAD changes the table's layout to; the
 	// files are written under its spec. It applies without files too.
 	Layout *Layout
@@ -208,9 +213,11 @@ var assignFirstRowIDs = func(builders []*iceberg.DataFileBuilder, files []iceber
 // FULL_LOAD ReplaceDataFiles. For a partitioned spec the DataFiles are built
 // once from each file's footer plus its explicit tuple, and every attempt
 // checks that the table's default spec is still part.SpecID before
-// AddDataFiles / ReplaceFiles. On a v3 table every attempt then fails,
-// unretried, when the fresh table's commit.retry.num-retries is above 0, and
-// otherwise assigns each file first_row_id from the fresh table's next-row-id.
+// AddDataFiles / ReplaceFiles. On a v3 table every attempt then assigns each
+// file first_row_id from the fresh table's next-row-id; with a partitioned spec
+// it fails, unretried, when the fresh table's commit.retry.num-retries is above
+// 0. Files that carry a sort order id are committed like this for an
+// unpartitioned spec too.
 //
 // FULL_LOAD removes the current snapshot's data and delete files. Only
 // ReplaceFiles removes delete files, and it takes DataFiles, so a table that
@@ -290,11 +297,13 @@ func CommitTableFiles(
 		if spec == nil {
 			return nil, fmt.Errorf("partition spec changed during the run (spec id %d → %d)", part.SpecID, tbl.Metadata().DefaultPartitionSpec())
 		}
-		if dataFiles, builders, err = buildDataFiles(ctx, tbl, *spec, dataPaths, part.Tuples); err != nil {
+		if dataFiles, builders, err = buildDataFiles(ctx, tbl, *spec, dataPaths, part.Tuples, part.SortOrderIDs); err != nil {
 			return nil, err
 		}
 	}
-	var builtSpec *iceberg.PartitionSpec // what dataFiles were built for, with a layout
+	// What dataFiles were built for, with a layout.
+	var builtSpec *iceberg.PartitionSpec
+	var builtOrder int
 
 	runErr := catalogwriter.RetryOnConflict(ctx, catalogwriter.RetryOpts{}, func(ctx context.Context) error {
 		fresh, err := cat.LoadTable(ctx, ident)
@@ -321,7 +330,7 @@ func CommitTableFiles(
 					return fmt.Errorf("partition spec changed during the run (unpartitioned → spec id %d)", spec.ID())
 				}
 				flat := &PartitionedFiles{SpecID: spec.ID(), Tuples: make([]map[int]any, len(dataPaths))}
-				if dataFiles, builders, err = buildDataFiles(ctx, fresh, spec, dataPaths, flat.Tuples); err != nil {
+				if dataFiles, builders, err = buildDataFiles(ctx, fresh, spec, dataPaths, flat.Tuples, nil); err != nil {
 					return err
 				}
 				part = flat
@@ -333,27 +342,37 @@ func CommitTableFiles(
 			if txn, staged, err = layout.Stage(noReplay(fresh, cat)); err != nil {
 				return err
 			}
-			spec := staged.Spec()
-			if builtSpec == nil || !builtSpec.Equals(spec) {
+			spec, orderIDs, orderID := staged.Spec(), part.SortOrderIDs, staged.Metadata().DefaultSortOrder()
+			if builtSpec == nil || !builtSpec.Equals(spec) || builtOrder != orderID {
 				tuples, err := layout.tuplesUnder(spec, part.Tuples)
 				if err != nil {
 					return err
 				}
-				if dataFiles, builders, err = buildDataFiles(ctx, fresh, spec, dataPaths, tuples); err != nil {
+				if layout.SortOrder != nil {
+					orderIDs = slices.Clone(orderIDs)
+					for i, id := range orderIDs {
+						if id != 0 {
+							orderIDs[i] = orderID
+						}
+					}
+				}
+				if dataFiles, builders, err = buildDataFiles(ctx, fresh, spec, dataPaths, tuples, orderIDs); err != nil {
 					return err
 				}
-				builtSpec = &spec
+				builtSpec, builtOrder = &spec, orderID
 			}
 			if fresh.Metadata().Version() >= 3 {
 				assignFirstRowIDs(builders, dataFiles, fresh.Metadata().NextRowID())
 			}
-			result.LayoutChanged = spec.ID() != fresh.Metadata().DefaultPartitionSpec()
+			result.LayoutChanged = spec.ID() != fresh.Metadata().DefaultPartitionSpec() || orderID != fresh.Metadata().DefaultSortOrder()
 		} else if part != nil {
 			if cur := fresh.Metadata().DefaultPartitionSpec(); cur != part.SpecID {
 				return fmt.Errorf("partition spec changed during the run (spec id %d → %d)", part.SpecID, cur)
 			}
 			if fresh.Metadata().Version() >= 3 {
-				if n := fresh.Properties().GetUInt64(icebergtable.CommitNumRetriesKey, icebergtable.CommitNumRetriesDefault); n > 0 {
+				if part.SortOrderIDs != nil && flatSpec(fresh) {
+					fresh = noReplay(fresh, cat)
+				} else if n := fresh.Properties().GetUInt64(icebergtable.CommitNumRetriesKey, icebergtable.CommitNumRetriesDefault); n > 0 {
 					return fmt.Errorf("table %v has %s=%d: this v3 commit assigns explicit first_row_ids, which iceberg-go's internal retry does not re-base; set it to 0",
 						ident, icebergtable.CommitNumRetriesKey, n)
 				}
@@ -530,6 +549,12 @@ func parseFilesManifest(body []byte) (*filesManifest, error) {
 	return m, nil
 }
 
+// flatSpec reports whether tbl's current spec has no fields.
+func flatSpec(tbl *icebergtable.Table) bool {
+	spec := tbl.Spec()
+	return spec.NumFields() == 0
+}
+
 // buildDataFiles builds the DataFile of each path, which the commit attempts
 // share while spec stays the same: metrics from the file's footer
 // (table.FileToDataFile with the unpartitioned spec, as AddFiles computes them)
@@ -537,9 +562,12 @@ func parseFilesManifest(body []byte) (*filesManifest, error) {
 // inferred from statistics (FileToDataFile panics for bucket; truncated
 // string bounds are unsafe). The builders are returned too: Build returns the
 // builder's own DataFile, so a v3 commit sets first_row_id on each attempt.
-func buildDataFiles(ctx context.Context, tbl *icebergtable.Table, spec iceberg.PartitionSpec, paths []string, tuples []map[int]any) ([]iceberg.DataFile, []*iceberg.DataFileBuilder, error) {
+func buildDataFiles(ctx context.Context, tbl *icebergtable.Table, spec iceberg.PartitionSpec, paths []string, tuples []map[int]any, sortOrderIDs []int) ([]iceberg.DataFile, []*iceberg.DataFileBuilder, error) {
 	if len(tuples) != len(paths) {
 		return nil, nil, fmt.Errorf("CommitTableFiles: %d partition tuples for %d files", len(tuples), len(paths))
+	}
+	if sortOrderIDs != nil && len(sortOrderIDs) != len(paths) {
+		return nil, nil, fmt.Errorf("CommitTableFiles: %d sort order ids for %d files", len(sortOrderIDs), len(paths))
 	}
 	sc := tbl.Schema()
 	fs, err := tbl.FS(ctx)
@@ -590,6 +618,9 @@ func buildDataFiles(ctx context.Context, tbl *icebergtable.Table, spec iceberg.P
 			b.ColumnSizes(stats.ColumnSizes()).ValueCounts(stats.ValueCounts()).
 				NullValueCounts(stats.NullValueCounts()).NaNValueCounts(stats.NaNValueCounts()).
 				SplitOffsets(stats.SplitOffsets())
+			if sortOrderIDs != nil && sortOrderIDs[i] != 0 {
+				b.SortOrderID(sortOrderIDs[i])
+			}
 			out[i] = b.Build()
 			builders[i] = b
 		}()

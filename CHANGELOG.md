@@ -27,9 +27,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   chunk. After `Commit` the gateway refuses further writes; all writers of a
   table need the same write mode. `TableCommitResult.snapshot_id` is now filled.
 - **The Data Gateway refuses reads and writes of tables no entry covers.**
-- **`replace` changes an existing table's partitioning to the declared
-  `partitionBy`**, in the same commit as the data. Under `append` a different
-  `partitionBy` now fails the write; it was ignored with a warning.
+- **`replace` changes an existing table's partitioning and sort order to the
+  declared `partitionBy` and `clusterBy`**, in the same commit as the data. Under
+  `append` a different `partitionBy` now fails the write; it was ignored with a
+  warning.
 - Existing clusters need `make k8s-reload-crds` (or the equivalent
   `kubectl apply` of the chart CRDs): helm does not upgrade CRDs.
 
@@ -38,9 +39,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `outputs.defaultBucket`/`defaultWriteMode`, `inputs.tables`/`buckets`,
   `outputs.tables`/`buckets`, `logicalName`, `as`, `partitionSpec`, `since*`,
   `timestampColumn`, the `APPEND`/`FULL_LOAD` spellings,
-  `outputs.processors` (the `drop` processor; use `sql-transform`),
-  `gateway.bufferSize`/`rowGroupSize`, the gateway RPCs `GetSchema` and
-  `GetSample`, the SDK options `WithIncrementalSince*` and
+  `outputs.processors` (the `drop` processor; use `sql-transform`), the gateway
+  RPCs `GetSchema` and `GetSample`, the SDK options `WithIncrementalSince*` and
   `WithReadTransforms`, `DeltaInfo`, and the proto `TransformSpec`.
 
 ### Fixed
@@ -58,6 +58,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **`clusterBy` on table outputs** sets the table's sort order, and the gateway
+  sorts each write buffer by it. `gateway.bufferSize` (bytes) and
+  `gateway.rowGroupSize` now take effect; `rowGroupSize` counts rows, it was
+  documented as bytes.
 - **`write.mode: replace_partitions`.** Replaces the partitions a run writes to
   and leaves the others alone. The component must write each of them whole. With
   a `window` input it gives pipelines that recompute the last days and can be

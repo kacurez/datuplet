@@ -183,6 +183,8 @@ func ValidateTyped(p *datupletv1.Pipeline, reg RegistryView, pol *Policy) []Find
 		}
 	}
 
+	findings = append(findings, checkRowGroupSettings(p)...)
+
 	// Phase 3: gateway-knob bounds are enforced only when a policy is supplied.
 	if pol != nil {
 		findings = append(findings, checkGatewayBounds(p, pol)...)

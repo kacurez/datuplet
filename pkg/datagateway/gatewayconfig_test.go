@@ -22,6 +22,8 @@ config:
 gateway:
   chunk_size: 16777216
   target_file_size: 67108864
+  buffer_size: 1048576
+  row_group_size: 2048
 inputs:
   - table: staging.users
     alias: u
@@ -102,6 +104,9 @@ func TestLoadConfigFile_OperatorShape(t *testing.T) {
 		t.Errorf("Outputs = %+v, want %+v", cfg.Outputs, wantOut)
 	}
 
+	if cfg.BufferSize != 1<<20 || cfg.RowGroupSize != 2048 {
+		t.Errorf("BufferSize, RowGroupSize = %d, %d", cfg.BufferSize, cfg.RowGroupSize)
+	}
 	if cfg.ChunkSize != 16<<20 || cfg.TargetFileSize != 64<<20 {
 		t.Errorf("sizes = chunk %d target %d",
 			cfg.ChunkSize, cfg.TargetFileSize)

@@ -155,6 +155,84 @@ func checkLayoutChange(t *testing.T, cat catalog.Catalog, ident icebergtable.Ide
 	checkLayout(t, mustLoad(t, cat, ident), "append", fields{layoutByTens}, []int64{31, 32, 41})
 }
 
+// checkSortOrderChange changes the sort order of ident, an unpartitioned v3
+// table, with and without the partitioning, against a commit that adds another
+// sort order first.
+func checkSortOrderChange(t *testing.T, cat catalog.Catalog, ident icebergtable.Identifier, write func(file string, ids []int64, name string) string) {
+	t.Helper()
+	ctx := context.Background()
+	by := func(column int) *icebergtable.SortOrder {
+		order, err := icebergtable.NewSortOrder(1, []icebergtable.SortField{{SourceIDs: []int{column}, Transform: iceberg.IdentityTransform{},
+			Direction: icebergtable.SortASC, NullOrder: icebergtable.NullsFirst}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &order
+	}
+	replace := func(cat catalog.Catalog, key string, order *icebergtable.SortOrder, fields []iceberg.PartitionField, files ...layoutRows) {
+		t.Helper()
+		paths, part := layoutJob(t, cat, ident, write, key, fields, files...)
+		part.Layout.SortOrder = order
+		_, staged, err := part.Layout.Stage(mustLoad(t, cat, ident))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := range files { // every second file is not sorted
+			part.SortOrderIDs = append(part.SortOrderIDs, (i+1)%2*staged.Metadata().DefaultSortOrder())
+		}
+		res, err := CommitTableFiles(ctx, cat, ident, paths, part, WriteModeFullLoad, nil, key)
+		if err != nil {
+			t.Fatalf("%s: %v", key, err)
+		}
+		if !res.LayoutChanged {
+			t.Fatalf("%s: LayoutChanged is false", key)
+		}
+	}
+	check := func(step string, column int, fields []iceberg.PartitionField, ids ...int64) {
+		t.Helper()
+		tbl := mustLoad(t, cat, ident)
+		checkLayout(t, tbl, step, fields, ids)
+		order := tbl.SortOrder()
+		if order.Len() != 1 || order.Field(0).SourceID() != column {
+			t.Fatalf("%s: sort order %s, want column %d", step, order, column)
+		}
+		data, _, err := currentSnapshotFiles(ctx, tbl)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, f := range data {
+			want := order.OrderID()
+			if strings.HasSuffix(f.FilePath(), "-1.parquet") {
+				want = 0
+			}
+			got := 0
+			if id := f.SortOrderID(); id != nil {
+				got = *id
+			}
+			if got != want {
+				t.Fatalf("%s: %s has sort order id %d, want %d", step, f.FilePath(), got, want)
+			}
+		}
+	}
+	replace(cat, "order", by(1), nil, layoutRows{"a", []int64{1, 2}}, layoutRows{"a", []int64{4, 3}})
+	check("order", 1, nil, 1, 2, 3, 4)
+	race := &raceCatalog{Catalog: cat, race: func() { replace(cat, "theirs", by(2), nil, layoutRows{"b", []int64{99}}) }}
+	both := []iceberg.PartitionField{layoutByName}
+	replace(race, "both", by(2), both, layoutRows{"a", []int64{5}})
+	check("race for the same order", 2, both, 5)
+	replace(cat, "back", by(1), both, layoutRows{"a", []int64{6}}, layoutRows{"b", []int64{7}})
+	check("an old order", 1, both, 6, 7)
+
+	// An append names the order its files follow.
+	paths, part := layoutJob(t, cat, ident, write, "append", both, layoutRows{"c", []int64{8}})
+	tbl := mustLoad(t, cat, ident)
+	part.Layout, part.SortOrderIDs = nil, []int{tbl.Metadata().DefaultSortOrder()}
+	if _, err := CommitTableFiles(ctx, cat, ident, paths, part, WriteModeAppend, nil, "append"); err != nil {
+		t.Fatal(err)
+	}
+	check("append", 1, both, 6, 7, 8)
+}
+
 // checkLayoutRace changes the layout of ident, which has never been
 // partitioned, against a commit that changes it to another one first. Then the
 // new field gets another id than planned.
@@ -196,12 +274,33 @@ func checkLayoutRace(t *testing.T, cat catalog.Catalog, ident icebergtable.Ident
 func TestLayoutChange(t *testing.T) {
 	fx := newCommitSharedFixture(t, icebergtable.Identifier{"ns1", "base"})
 	for name, check := range map[string]func(*testing.T, catalog.Catalog, icebergtable.Identifier, func(string, []int64, string) string){
-		"chain": checkLayoutChange, "race": checkLayoutRace,
+		"chain": checkLayoutChange, "race": checkLayoutRace, "order": checkSortOrderChange,
 	} {
 		t.Run(name, func(t *testing.T) {
 			ident := partTable(t, fx, name, false, v3Props)
 			check(t, fx.cat, ident, func(file string, ids []int64, name string) string { return writeRows(t, fx, ident, file, ids, name) })
 		})
+	}
+}
+
+// A sorted file of an unpartitioned v3 table commits whatever the table's
+// commit.retry.num-retries: another engine may have created the table.
+func TestSortedAppendUnpartitioned(t *testing.T) {
+	fx := newCommitSharedFixture(t, icebergtable.Identifier{"ns1", "base"})
+	ident := partTable(t, fx, "sorted", false, iceberg.Properties{icebergtable.PropertyFormatVersion: "3", icebergtable.CommitNumRetriesKey: "4"})
+	race := &raceCatalog{Catalog: fx.cat, race: func() {
+		if _, err := CommitTableFiles(context.Background(), fx.cat, ident, []string{writeRows(t, fx, ident, "theirs.parquet", []int64{9}, "b")}, nil, WriteModeAppend, nil, "theirs"); err != nil {
+			t.Fatal(err)
+		}
+	}}
+	part := &PartitionedFiles{Tuples: []map[int]any{nil}, SortOrderIDs: []int{0}}
+	if _, err := CommitTableFiles(context.Background(), race, ident, []string{writeRows(t, fx, ident, "ours.parquet", []int64{1, 2}, "a")}, part, WriteModeAppend, nil, "ours"); err != nil {
+		t.Fatal(err)
+	}
+	tbl := mustLoad(t, fx.cat, ident)
+	checkLineage(t, tbl, 1, 2, 3)
+	if race.commits != 2 {
+		t.Errorf("%d commits, want a retry", race.commits)
 	}
 }
 

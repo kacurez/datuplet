@@ -44,10 +44,13 @@ type GatewayConfig struct {
 	Gateway GatewaySettings `yaml:"gateway"`
 }
 
-// GatewaySettings are the size knobs of the data plane, in bytes.
+// GatewaySettings are the size knobs of the data plane, in bytes unless they
+// say otherwise.
 type GatewaySettings struct {
 	ChunkSize      int64 `yaml:"chunk_size"`       // Component chunk size (default: 32MB)
 	TargetFileSize int64 `yaml:"target_file_size"` // Parquet file rotation size (default: 128MB)
+	BufferSize     int64 `yaml:"buffer_size"`      // see WriterSpec.BufferBytes
+	RowGroupSize   int64 `yaml:"row_group_size"`   // rows, see WriterSpec.RowGroupRows
 }
 
 // LoadGatewayConfigFile strictly parses and validates the gateway YAML at
@@ -113,6 +116,8 @@ func (cfg *GatewayConfig) ToConfig(runTokenPath, podAnnotationsPath string) *Con
 		ComponentCfg:       componentCfgJSON,
 		ChunkSize:          cfg.Gateway.ChunkSize,
 		TargetFileSize:     cfg.Gateway.TargetFileSize,
+		BufferSize:         cfg.Gateway.BufferSize,
+		RowGroupSize:       cfg.Gateway.RowGroupSize,
 		LakekeeperURL:      cfg.LakekeeperURL,
 		PipelineAPIJWKSURL: cfg.PipelineAPIJWKSURL,
 		RunTokenPath:       runTokenPath,

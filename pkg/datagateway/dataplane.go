@@ -18,6 +18,10 @@ import (
 // returned as gRPC InvalidArgument (HTTP 400).
 var ErrInvalidPartition = dglakekeeper.ErrInvalidPartition
 
+// ErrInvalidClustering marks a clustering the gateway cannot write; it is
+// returned as ErrInvalidPartition is.
+var ErrInvalidClustering = dglakekeeper.ErrInvalidClustering
+
 // ErrInvalidWindow marks a read window the table cannot serve; it is returned
 // as gRPC InvalidArgument.
 var ErrInvalidWindow = errors.New("invalid read window")
@@ -57,6 +61,11 @@ type WriterSpec struct {
 	Creds           CredsSource   // nil only for local-path prefixes (tests)
 	TargetFileBytes int64         // <=0 → 128 MiB
 	RowGroupRows    int64         // <=0 → 229376
+	// BufferBytes is how many uncompressed bytes are collected for a file
+	// before they are written as row groups. With ClusterBy they are sorted
+	// together, <=0 → 64 MiB, and the memory budget can lower it; without,
+	// <=0 → row groups end by RowGroupRows only.
+	BufferBytes int64
 
 	// Table ("ns.table") names the table in logs.
 	Table string
@@ -66,6 +75,10 @@ type WriterSpec struct {
 	// tuple of the spec.
 	PartitionSpec *iceberg.PartitionSpec
 	TableSchema   *iceberg.Schema
+	// ClusterBy are the columns of the table's sort order SortOrderID,
+	// ascending with nulls first; empty writes rows as they come.
+	ClusterBy   []string
+	SortOrderID int
 }
 
 // WrittenFile is one Parquet file a TableWriter produced.
@@ -78,6 +91,9 @@ type WrittenFile struct {
 	// every spec field); nil for a file of an unpartitioned spec.
 	SpecID    int
 	Partition map[int]any
+	// SortOrderID is WriterSpec.SortOrderID when the whole file is sorted by
+	// it: all its rows came from one buffer. Otherwise 0.
+	SortOrderID int
 }
 
 // TableWriter accepts Arrow batches and produces Parquet files under

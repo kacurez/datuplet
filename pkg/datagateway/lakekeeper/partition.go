@@ -35,6 +35,7 @@ func invalidPartition(format string, args ...any) error {
 // Layout is the table layout an output entry declares.
 type Layout struct {
 	PartitionBy []PartitionField // empty: whatever the table has
+	ClusterBy   []string         // empty: whatever the table has
 	// Replace: the commit replaces the table's files (write.mode replace), so
 	// it can change the layout of an existing table.
 	Replace bool
@@ -54,8 +55,8 @@ type LayoutDiff struct {
 // it from the schema provider's schema with the declared layout. It
 // returns the table as the catalog has it (the catalog may reassign field
 // ids) and checks that table's current spec for writing. With a diff.Change
-// the table is returned as the change will leave it: files are written under
-// that spec. Spec decisions 3–5.
+// the table is returned as the change will leave it: files are written for
+// that spec and sort order. Spec decisions 3–5.
 func LoadOrCreateTable(ctx context.Context, cat catalog.Catalog, ns, tbl string, sp SchemaProvider, layout Layout) (t *icebergtable.Table, diff LayoutDiff, err error) {
 	ident := catalog.ToIdentifier(ns, tbl)
 	t, err = cat.LoadTable(ctx, ident)
@@ -82,13 +83,17 @@ func LoadOrCreateTable(ctx context.Context, cat catalog.Catalog, ns, tbl string,
 		if specErr != nil {
 			return nil, diff, fmt.Errorf("table %s.%s: %w", ns, tbl, specErr)
 		}
+		order, orderErr := BuildSortOrder(layout.ClusterBy, icSchema)
+		if orderErr != nil {
+			return nil, diff, fmt.Errorf("table %s.%s: %w", ns, tbl, orderErr)
+		}
 		if err := ensureNamespace(ctx, cat, ns); err != nil {
 			return nil, diff, err
 		}
 		// No iceberg-go internal commit retry: it re-bases the snapshot's
 		// first-row-id but not the explicit per-file row ids of a
 		// partitioned v3 commit (spec decision B3).
-		t, err = cat.CreateTable(ctx, ident, icSchema, catalog.WithPartitionSpec(&spec), catalog.WithProperties(iceberg.Properties{
+		t, err = cat.CreateTable(ctx, ident, icSchema, catalog.WithPartitionSpec(&spec), catalog.WithSortOrder(order), catalog.WithProperties(iceberg.Properties{
 			icebergtable.PropertyFormatVersion: "3",
 			icebergtable.CommitNumRetriesKey:   "0",
 		}))
@@ -122,20 +127,38 @@ func LoadOrCreateTable(ctx context.Context, cat catalog.Catalog, ns, tbl string,
 // layoutDiffers names the declared and the table's layout, or returns "" when
 // the table has everything layout declares.
 func layoutDiffers(t *icebergtable.Table, layout Layout) string {
-	if len(layout.PartitionBy) == 0 {
-		return ""
+	var diffs []string
+	if len(layout.PartitionBy) > 0 {
+		if d := SpecDiffers(t.Spec(), t.Schema(), layout.PartitionBy); d != "" {
+			diffs = append(diffs, d)
+		}
 	}
-	return SpecDiffers(t.Spec(), t.Schema(), layout.PartitionBy)
+	if len(layout.ClusterBy) > 0 {
+		if d := orderDiffers(t, layout.ClusterBy); d != "" {
+			diffs = append(diffs, d)
+		}
+	}
+	return strings.Join(diffs, "; ")
 }
 
 // changeLayout returns the change that gives t the declared layout, and t as
-// the change will leave it.
+// the change will leave it. What layout does not declare stays.
 func changeLayout(t *icebergtable.Table, layout Layout) (*icebergtable.Table, *icebergjob.Layout, error) {
-	spec, err := BuildPartitionSpec(layout.PartitionBy, t.Schema())
-	if err != nil {
-		return nil, nil, err
+	change := &icebergjob.Layout{PartitionSpec: t.Spec()}
+	if len(layout.PartitionBy) > 0 {
+		spec, err := BuildPartitionSpec(layout.PartitionBy, t.Schema())
+		if err != nil {
+			return nil, nil, err
+		}
+		change.PartitionSpec = spec
 	}
-	change := &icebergjob.Layout{PartitionSpec: spec}
+	if len(layout.ClusterBy) > 0 {
+		order, err := BuildSortOrder(layout.ClusterBy, t.Schema())
+		if err != nil {
+			return nil, nil, err
+		}
+		change.SortOrder = &order
+	}
 	_, staged, err := change.Stage(t)
 	if err != nil {
 		return nil, nil, fmt.Errorf("%w: %w", ErrInvalidPartition, err)

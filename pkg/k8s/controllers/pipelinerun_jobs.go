@@ -555,10 +555,18 @@ func (r *PipelineRunReconciler) generateGatewayConfig(pr *datupletv1.PipelineRun
 	}
 
 	// Add gateway settings
-	configMap["gateway"] = map[string]int64{
+	settings := map[string]int64{
 		"chunk_size":       chunkSize,
 		"target_file_size": targetFileSize,
 	}
+	// Unset: the gateway's default, which depends on the output.
+	if gw.BufferSize != 0 {
+		settings["buffer_size"] = gw.BufferSize
+	}
+	if gw.RowGroupSize != 0 {
+		settings["row_group_size"] = gw.RowGroupSize
+	}
+	configMap["gateway"] = settings
 
 	// Long-lived S3 credentials (s3_endpoint, s3_access_key,
 	// s3_secret_key, s3_bucket_name) are not injected into the DG

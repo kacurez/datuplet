@@ -155,9 +155,9 @@ Responsibilities at boot:
 Responsibilities per write:
 - Calls Lakekeeper `LoadOrCreate` to get (or create) the table and STS credentials.
   A new table is created with an Iceberg partition spec built from the
-  output's `partitionBy`. When that differs from an existing table's spec,
-  `replace` writes for the declared one and changes the table in its commit; the
-  other modes fail.
+  output's `partitionBy` and a sort order from `clusterBy`. When a declared one
+  differs from an existing table's, `replace` writes for the declared one and
+  changes the table in its commit; the other modes fail.
 - Encodes incoming Arrow records to Parquet (ZSTD) with arrow-go `pqarrow` and
   streams each file to the table's data prefix as a multipart upload through
   iceberg-go IO, using STS-vended credentials (`pkg/datagateway/goplane`). A
@@ -168,6 +168,11 @@ Responsibilities per write:
   `DATUPLET_GATEWAY_MAX_OPEN_PARTITIONS` (default 16) at once, sharing a
   `DATUPLET_GATEWAY_PARTITION_BUFFER_BYTES` (default 256 MiB) row-group budget;
   every file holds exactly one tuple.
+- With a sort order that `clusterBy` can declare, the writer collects rows up to
+  `gateway.bufferSize`, sorts them and writes them as row groups. The buffers of
+  one writer hold at most half of `DATUPLET_GATEWAY_PARTITION_BUFFER_BYTES`,
+  partitioned or not. A file carries the sort order id only when all its rows
+  came from one buffer.
 - Writes no `files.json` or other marker object; the commit carries the audit
   properties.
 
@@ -190,8 +195,8 @@ Responsibilities per commit (RFC 021 — inline, no separate Job):
   `txn.ReplaceFiles`, after checking that the table's spec did not change
   since the write. `replace` also removes the table's delete files (through
   `txn.ReplaceFiles` when there are any), and empties the table when its
-  writers had no rows. When the declared `partitionBy` differs from the
-  table's, the same transaction changes the table's spec.
+  writers had no rows. When the declared `partitionBy` or `clusterBy`
+  differs from the table's, the same transaction changes the table.
   `replace_partitions` uses `txn.ReplaceFiles` with the data and delete files
   of the partitions the new files are in, selected again on every attempt.
 - New tables are created as Iceberg format-version 3 (existing tables keep

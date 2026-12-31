@@ -288,7 +288,10 @@ func TestCRDEntryRulesMatchValidator(t *testing.T) {
 			entries[`{table: raw.a, bucket: raw, columns: [{name: c, type: long}]}`] = false
 			entries[`{bucket: raw, partitionBy: [{column: c}]}`] = false
 			entries[`{bucket: raw, columns: [{name: c, type: long}]}`] = false
-			entries[`{bucket: raw, partitionBy: [], columns: []}`] = true
+			entries[`{table: raw.a, partitionBy: [{column: c}], clusterBy: [c, d]}`] = true
+			entries[`{table: raw.a, clusterBy: [""]}`] = false
+			entries[`{bucket: raw, clusterBy: [c]}`] = false
+			entries[`{bucket: raw, partitionBy: [], clusterBy: [], columns: []}`] = true
 		}
 		for doc, want := range entries {
 			var findings []Finding

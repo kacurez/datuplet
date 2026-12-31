@@ -116,6 +116,10 @@ type WriterTarget struct {
 	Schema        *iceberg.Schema
 	FormatVersion int
 
+	// ClusterBy and SortOrderID are ClusterColumns of the table.
+	ClusterBy   []string
+	SortOrderID int
+
 	// Diff is how the declared layout differs from an existing table's.
 	Diff LayoutDiff
 }
@@ -145,7 +149,8 @@ type SchemaProvider func(ctx context.Context) (*dgschema.Schema, error)
 //     explicit error matches the `OpenWriter` contract: schema is the
 //     load-bearing input.
 //
-// Partitioning errors wrap ErrInvalidPartition.
+// Partitioning errors wrap ErrInvalidPartition, clustering errors
+// ErrInvalidClustering.
 func (r *Resolver) LoadOrCreateForWrite(ctx context.Context, ns, tbl string, schemaProvider SchemaProvider, layout Layout) (*WriterTarget, error) {
 	cli, err := r.newClient(ctx, r.Token)
 	if err != nil {
@@ -169,12 +174,15 @@ func (r *Resolver) LoadOrCreateForWrite(ctx context.Context, ns, tbl string, sch
 	if err != nil {
 		return nil, err
 	}
+	clusterBy, orderID := ClusterColumns(t)
 	return &WriterTarget{
 		BasePath:      dataPrefix,
 		VendedCreds:   vc,
 		Spec:          t.Spec(),
 		Schema:        t.Schema(),
 		FormatVersion: t.Metadata().Version(),
+		ClusterBy:     clusterBy,
+		SortOrderID:   orderID,
 		Diff:          diff,
 	}, nil
 }

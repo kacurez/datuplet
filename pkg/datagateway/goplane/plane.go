@@ -39,7 +39,9 @@ type Config struct {
 	MaxOpenPartitions int
 	// PartitionBufferBytes is the row-group byte budget shared by the open
 	// files of one partitioned table writer (spec decision 9); <=0 means
-	// defaultPartitionBufferBytes.
+	// defaultPartitionBufferBytes. A clustered table's writer, partitioned or
+	// not, buffers rows up to half of it: the other half is for the copies a
+	// sort makes.
 	PartitionBufferBytes int64
 }
 
@@ -192,6 +194,20 @@ func (p *Plane) OpenTableWriter(_ context.Context, spec datagateway.WriterSpec) 
 			return nil, fmt.Errorf("goplane: table %s: %w", spec.Table, err)
 		}
 	}
+	sort, err := newSorter(spec)
+	if err != nil {
+		return nil, fmt.Errorf("goplane: table %s: %w", spec.Table, err)
+	}
+	if sort != nil {
+		if spec.BufferBytes <= 0 {
+			spec.BufferBytes = defaultSortBufferBytes
+		}
+		if most := p.cfg.PartitionBufferBytes / 2; spec.BufferBytes > most {
+			log.Printf("goplane: warning: table %s: sorting %d bytes at a time instead of %d (gateway.bufferSize): a sort buffer is at most half of %s",
+				spec.Table, most, spec.BufferBytes, partitionBufferBytesEnv)
+			spec.BufferBytes = most
+		}
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.closed {
@@ -200,7 +216,7 @@ func (p *Plane) OpenTableWriter(_ context.Context, spec datagateway.WriterSpec) 
 	if err := p.ctx.Err(); err != nil {
 		return nil, fmt.Errorf("goplane: plane closed: %w", err)
 	}
-	w := newWriter(p.ctx, spec, local, p.openSink, part, p.cfg.MaxOpenPartitions, p.cfg.PartitionBufferBytes, p.budgetHook)
+	w := newWriter(p.ctx, spec, local, p.openSink, part, sort, p.cfg.MaxOpenPartitions, p.cfg.PartitionBufferBytes, p.budgetHook)
 	p.writers.Add(1)
 	go func() {
 		<-w.done
