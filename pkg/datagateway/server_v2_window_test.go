@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/apache/arrow-go/v18/arrow"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
@@ -53,5 +54,18 @@ func TestWindowNeedsRunTime(t *testing.T) {
 	cfg := &Config{RunID: "r", Inputs: []iospec.Input{windowInput("raw.orders", "")}, LocalDataDir: t.TempDir()}
 	if _, err := NewServerV2(cfg, fakeFactory(newFakeDataPlane())); err == nil || !strings.Contains(err.Error(), "run_time_ms") {
 		t.Fatalf("NewServerV2 err = %v, want one naming run_time_ms", err)
+	}
+}
+
+func TestWindowCondition(t *testing.T) {
+	sch := arrow.NewSchema([]arrow.Field{
+		{Name: "d", Type: arrow.FixedWidthTypes.Date32},
+		{Name: "ts", Type: arrow.FixedWidthTypes.Timestamp_us},
+	}, nil)
+	from := time.Date(2026, 1, 3, 1, 30, 0, 0, time.FixedZone("", 2*3600))
+	for column, want := range map[string]string{"d": "d >= 2026-01-02", "ts": "ts >= 2026-01-02T23:30:00Z"} {
+		if got := windowCondition(&ReadWindow{Column: column, From: from}, sch); got != want {
+			t.Errorf("windowCondition = %q, want %q", got, want)
+		}
 	}
 }

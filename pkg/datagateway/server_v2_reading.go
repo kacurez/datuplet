@@ -123,10 +123,10 @@ func (s *ServerV2) OpenReader(ctx context.Context, req *pb.OpenReaderRequest) (*
 	if err != nil {
 		return nil, fmt.Errorf("failed to open reader for %s.%s: %w", bucket, table, err)
 	}
-	if window != nil {
-		log.Printf("Reading %s.%s where %s >= %s", bucket, table, window.Column, window.From.Format(time.RFC3339))
-	}
 	sch := tr.Schema()
+	if window != nil {
+		log.Printf("Reading %s.%s where %s", bucket, table, windowCondition(window, sch))
+	}
 	protoSchema := arrowSchemaToProto(sch)
 
 	var wire *arrow.Schema
@@ -194,6 +194,16 @@ func readWindow(in *iospec.Input, runTime time.Time) (*ReadWindow, error) {
 		return nil, err
 	}
 	return &ReadWindow{Column: in.Read.Column, From: from}, nil
+}
+
+// windowCondition renders w as it is compared with its column of sch: a day
+// for a date column.
+func windowCondition(w *ReadWindow, sch *arrow.Schema) string {
+	layout := time.RFC3339Nano
+	if f, ok := sch.FieldsByName(w.Column); ok && f[0].Type.ID() == arrow.DATE32 {
+		layout = time.DateOnly
+	}
+	return w.Column + " >= " + w.From.UTC().Format(layout)
 }
 
 // arrowSchemaToProto describes a plane reader's schema; a column whose Arrow

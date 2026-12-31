@@ -66,6 +66,28 @@ func lkAppend(t *testing.T, r *lakekeeper.Resolver, p *Plane, ns, tbl string, fi
 	return files
 }
 
+// lkAddForeignFile appends one file with Iceberg field ids and a row group per
+// element of rowGroups to the unpartitioned ns.tbl.
+func lkAddForeignFile(t *testing.T, r *lakekeeper.Resolver, ns, tbl string, rowGroups ...[]windowRow) string {
+	t.Helper()
+	ctx := context.Background()
+	cat, err := r.Catalog(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ident := catalog.ToIdentifier(ns, tbl)
+	tb, err := cat.LoadTable(ctx, ident)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := fmt.Sprintf("%s/data/foreign-%d.parquet", strings.TrimRight(tb.Location(), "/"), time.Now().UnixNano())
+	writeWithFieldIDs(t, tb, path, rowGroups...)
+	if _, err := icebergjob.CommitTableFiles(ctx, cat, ident, []string{path}, nil, icebergjob.WriteModeAppend, nil, path); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
 // readWindowParts reads ns.tbl through a fresh plane and returns the parts and
 // the data files opened.
 func readWindowParts(t *testing.T, r *lakekeeper.Resolver, ns, tbl, column string, from time.Time) ([]partSummary, []string) {
@@ -149,14 +171,15 @@ func TestIntegrationReadWindowUnpartitioned(t *testing.T) {
 	inside := lkAppend(t, r, p, ns, tbl, nil, windowRow{3, jan(8, 0)}, windowRow{4, jan(9, 0)})[0].Path
 	lkAppend(t, r, p, ns, tbl, nil, windowRow{5, jan(7, 23)}, windowRow{6, jan(8, 0)}, windowRow{7, jan(8, 1)})
 	lkAppend(t, r, p, ns, tbl, nil, windowRow{8, jan(9, 0)}, windowRow{9, time.Time{}})
-	want := []int64{3, 4, 6, 7, 8}
+	foreign := lkAddForeignFile(t, r, ns, tbl, []windowRow{{10, time.Time{}}, {11, jan(9, 0)}})
+	want := []int64{3, 4, 6, 7, 8, 11}
 
 	for _, column := range windowColumns {
 		parts, opened := readWindowParts(t, r, ns, tbl, column, jan(8, 0))
 		if !slices.Equal(partPaths(parts), []string{inside}) || !equalIDs(allIDs(parts), want) {
 			t.Errorf("%s: parts %s ids %v, want ids %v and only %s raw", column, kinds(parts), allIDs(parts), want, inside)
 		}
-		if len(opened) != 3 || slices.Contains(opened, before) {
+		if len(opened) != 4 || !slices.Contains(opened, foreign) || slices.Contains(opened, before) {
 			t.Errorf("%s: opened %v, want every file but %s", column, opened, before)
 		}
 	}

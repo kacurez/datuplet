@@ -3,6 +3,7 @@ package goplane
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"sync"
@@ -11,7 +12,9 @@ import (
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
+	"github.com/apache/arrow-go/v18/arrow/extensions"
 	"github.com/apache/arrow-go/v18/arrow/memory"
+	"github.com/apache/arrow-go/v18/parquet/pqarrow"
 	"github.com/apache/iceberg-go"
 	iceio "github.com/apache/iceberg-go/io"
 	"github.com/apache/iceberg-go/table"
@@ -257,5 +260,103 @@ func TestOpenReaderWindowColumnError(t *testing.T) {
 		Window: &datagateway.ReadWindow{Column: "name", From: jan(8, 0)}})
 	if !errors.Is(err, datagateway.ErrInvalidWindow) || !strings.Contains(err.Error(), `column "name" has type string`) {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+// writeWithFieldIDs writes one file at path with the table's Iceberg field ids
+// in the Parquet schema, as other engines do (the gateway's writer does not),
+// and one row group per batch.
+func writeWithFieldIDs(t *testing.T, tbl *table.Table, path string, rowGroups ...[]windowRow) {
+	t.Helper()
+	sch, err := table.SchemaToArrowSchema(tbl.Schema(), nil, true, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fsys, err := tbl.FS(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := fsys.(iceio.WriteFileIO).Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, err := pqarrow.NewFileWriter(sch, f, nil, pqarrow.NewArrowWriterProperties(pqarrow.WithStoreSchema()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, rows := range rowGroups {
+		b := windowBatch(rows...)
+		rec := array.NewRecordBatch(sch, b.Columns(), b.NumRows())
+		if err := w.Write(rec); err != nil {
+			t.Fatal(err)
+		}
+		rec.Release()
+		b.Release()
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// iceberg-go's row-group pruning takes a row group with as many nulls as
+// values for an all-null one; a window read must not lose its rows.
+func TestReadWindowRowGroupWithNulls(t *testing.T) {
+	pt := newPartTable(t, windowSchema)
+	p := New(Config{Tables: &testTables{cat: pt.cat}})
+	defer p.Close()
+	path := pt.spec().DataPrefix + "foreign.parquet"
+	writeWithFieldIDs(t, pt.reload(), path,
+		[]windowRow{{1, time.Time{}}, {2, jan(9, 0)}},
+		[]windowRow{{3, time.Time{}}, {4, jan(7, 0)}, {5, time.Time{}}, {6, jan(8, 0)}},
+		[]windowRow{{7, jan(6, 0)}},
+		[]windowRow{{8, time.Time{}}})
+	pt.commit([]datagateway.WrittenFile{{Path: path}}, icebergjob.WriteModeAppend)
+	for _, column := range windowColumns {
+		for _, raw := range []bool{true, false} {
+			tr, err := p.OpenTableReader(context.Background(), datagateway.ReaderSpec{Namespace: "ns", Table: "tbl", RawParquet: raw,
+				Window: &datagateway.ReadWindow{Column: column, From: jan(8, 0)}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			parts := readParts(t, tr)
+			_ = tr.Close()
+			if kinds(parts) != "decoded" || !equalIDs(allIDs(parts), []int64{2, 6}) {
+				t.Errorf("%s, raw=%v: parts %s ids %v, want ids [2 6]", column, raw, kinds(parts), allIDs(parts))
+			}
+		}
+	}
+}
+
+// Every column type goes through the row filter, variant included.
+func TestWindowApply(t *testing.T) {
+	base := variantRowsBatch(t, 0, 4)
+	defer base.Release()
+	db := array.NewDate32Builder(memory.NewGoAllocator())
+	defer db.Release()
+	db.AppendValues([]arrow.Date32{-2, -1, 0, 1}, []bool{true, true, false, true})
+	days := db.NewArray()
+	defer days.Release()
+	sch := arrow.NewSchema(append(variantArrowSchema.Fields(), arrow.Field{Name: "d", Type: arrow.FixedWidthTypes.Date32, Nullable: true}), nil)
+	for from, want := range map[int64][]int64{-3: {0, 1, 3}, -1: {1, 3}, 2: nil} {
+		w := &rowWindow{field: iceberg.NestedField{Name: "d", Type: iceberg.PrimitiveTypes.Date}, index: 2, from: from}
+		got, err := w.apply(context.Background(), array.NewRecordBatch(sch, append(base.Columns(), days), 4))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !got.Schema().Equal(sch) {
+			t.Errorf("from %d: schema %s", from, got.Schema())
+		}
+		for i := range got.Column(1).Len() {
+			v, err := got.Column(1).(*extensions.VariantArray).Value(i)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if js, _ := v.MarshalJSON(); string(js) != fmt.Sprintf(`{"i":%d,"s":"x"}`, want[i]) {
+				t.Errorf("from %d: row %d v = %s, want id %d", from, i, js, want[i])
+			}
+		}
+		if s := summarize(t, "", []arrow.RecordBatch{got}); !equalIDs(s.ids, want) {
+			t.Errorf("from %d: ids %v, want %v", from, s.ids, want)
+		}
 	}
 }

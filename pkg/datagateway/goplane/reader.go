@@ -36,7 +36,7 @@ type reader struct {
 	ctx    context.Context // lifetime: plane ctx child; cancelled by Close, Interrupt, plane Close
 	cancel context.CancelFunc
 
-	scan        *table.Scan
+	scan        *table.Scan   // reads tasks; never carries the window as its filter
 	schema      *arrow.Schema // current schema, SchemaToArrowSchema(sc, nil, false, false)
 	tableSchema *iceberg.Schema
 	nameMapping iceberg.NameMapping
@@ -114,15 +114,16 @@ func (r *reader) init(ctx context.Context, loader TableLoader) error {
 	if r.schema, err = table.SchemaToArrowSchema(r.tableSchema, nil, false, false); err != nil {
 		return fmt.Errorf("goplane: arrow schema of %s.%s: %w", r.spec.Namespace, r.spec.Table, err)
 	}
-	opts := []table.ScanOption{table.WithMaxConcurrency(1)}
+	r.scan = tbl.Scan(table.WithMaxConcurrency(1))
+	plan := r.scan
 	if r.spec.Window != nil {
 		if r.window, err = newRowWindow(r.tableSchema, *r.spec.Window); err != nil {
 			return err
 		}
-		opts = append(opts, table.WithRowFilter(r.window.filter()))
+		plan = tbl.Scan(table.WithMaxConcurrency(1), table.WithRowFilter(r.window.filter()))
+		defer plan.Close()
 	}
-	r.scan = tbl.Scan(opts...)
-	planned, err := r.scan.PlanFiles(cctx)
+	planned, err := plan.PlanFiles(cctx)
 	if err != nil {
 		return fmt.Errorf("goplane: plan %s.%s: %w", r.spec.Namespace, r.spec.Table, err)
 	}
@@ -423,6 +424,7 @@ func (s *taskStream) Next(ctx context.Context) (arrow.RecordBatch, error) {
 				return nil, s.fail(nil, ctx)
 			}
 			task := s.tasks[s.i]
+			task.Residual = nil // a row filter; the window is applied below
 			s.i++
 			s.started.Add(1)
 			_, seq, err := s.r.scan.ReadTasks(s.ctx, []table.FileScanTask{task})
@@ -445,6 +447,15 @@ func (s *taskStream) Next(ctx context.Context) (arrow.RecordBatch, error) {
 		out, err := conform(rec, s.r.schema)
 		if err != nil {
 			return nil, s.fail(err, ctx)
+		}
+		if s.r.window != nil {
+			if out, err = s.r.window.apply(s.ctx, out); err != nil {
+				return nil, s.fail(err, ctx)
+			}
+			if out.NumRows() == 0 {
+				out.Release()
+				continue
+			}
 		}
 		return out, nil
 	}
