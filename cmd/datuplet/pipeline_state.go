@@ -266,7 +266,10 @@ func renderPipelineState(out io.Writer, pipeline string, resp pipelineStateRespo
 	}
 	for _, c := range resp.Components {
 		if s := string(c.State); s != "" && s != "{}" {
-			fmt.Fprintf(out, "\n%s state: %s\n", c.Component, s)
+			if len(s) > 200 {
+				s = "use --json to see it"
+			}
+			fmt.Fprintf(out, "\n%s state (%d bytes): %s\n", c.Component, len(c.State), s)
 		}
 		u := c.Unresolved
 		if u == nil {

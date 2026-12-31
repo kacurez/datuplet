@@ -32,6 +32,13 @@ service DataGateway {
   rpc AckReader(AckReaderRequest) returns (AckReaderResponse);
   rpc CloseReader(CloseReaderRequest) returns (CloseReaderResponse);
 
+  // Component state: a small JSON object the component keeps between runs, such
+  // as a cursor. It is stored together with what Commit commits.
+  rpc GetState(GetStateRequest) returns (GetStateResponse);
+  // SetState sets one key before Commit; the latest set of a key wins. It needs
+  // every output of the component to set write.mode.
+  rpc SetState(SetStateRequest) returns (SetStateResponse);
+
   // Commit
   rpc Commit(CommitRequest) returns (CommitResponse);
 
@@ -108,6 +115,10 @@ message ComponentConfig {
   map<string, string> outputs = 11;       // name -> table_path (deprecated)
 
   int64 preview_row_limit = 16;           // >0 in a preview run: rows per output table the gateway keeps
+
+  // The output entries (bucket or <bucket>.<table>) that leave write.mode to
+  // the default. A component that keeps state must not have any.
+  repeated string defaulted_mode_outputs = 17;
 }
 
 // InputTableConfig defines a specific table input.
@@ -273,6 +284,25 @@ message CloseReaderRequest {
 }
 
 message CloseReaderResponse {}
+
+// ============================================================================
+// Component state
+// ============================================================================
+
+message GetStateRequest {}
+
+message GetStateResponse {
+  // A JSON object: what the last commit stored, with what SetState changed in
+  // this attempt. It is {} on the first run and in a full refresh.
+  bytes state = 1;
+}
+
+message SetStateRequest {
+  string key = 1;                         // Required
+  bytes value = 2;                        // A JSON value
+}
+
+message SetStateResponse {}
 
 // ============================================================================
 // Commit

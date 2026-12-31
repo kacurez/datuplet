@@ -77,8 +77,8 @@ type BeginResponse struct {
 	Checkpoints map[string]Checkpoint `json:"checkpoints"`
 	// State is the component's own key-value state, a JSON object.
 	State json.RawMessage `json:"state"`
-	// FullRefresh asks to ignore Checkpoints and State. pipeline-api does not
-	// set it yet: it comes with `trigger --full-refresh`.
+	// FullRefresh asks to ignore Checkpoints and State: the run was triggered
+	// with `trigger --full-refresh`.
 	FullRefresh      bool            `json:"full_refresh"`
 	Preview          bool            `json:"preview"`
 	AlreadyCommitted *CommitRecord   `json:"already_committed,omitempty"`

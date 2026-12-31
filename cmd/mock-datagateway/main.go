@@ -34,6 +34,11 @@
 // and Commit prepares and completes it. The mock is one run: a component that
 // starts again after a Commit is told that it already committed.
 //
+// It serves GetState and SetState. A state set before a Commit is stored by it
+// and, with -state-file, read again by the next process, so two local runs show
+// a cursor at work. As in the real gateway, SetState needs an explicit write
+// mode: pass -write-mode.
+//
 // Dev/test tool only — NOT a deployment surface.
 package main
 
@@ -94,6 +99,11 @@ type mockGateway struct {
 	protocol     *memproto.Session
 	epoch        int64                   // of the attempt
 	outputTables []*pb.TableOutputConfig // from the config's optional output_columns; empty = no declared mapping served (GetConfig omits OutputConfig.Tables)
+
+	modeDefaulted bool                       // -write-mode was not given
+	state         map[string]json.RawMessage // of the attempt
+	stateChanged  bool
+	stateFile     string
 }
 
 // begin starts an attempt: a component that connects again is a retry.
@@ -108,6 +118,10 @@ func (g *mockGateway) begin(ctx context.Context) error {
 		return status.Errorf(codes.AlreadyExists, "an earlier attempt of this run already committed this component (commit %s)", resp.AlreadyCommitted.IntentID)
 	}
 	g.epoch, g.writers, g.readers = resp.Epoch, map[string]*writerState{}, map[string]*readerState{}
+	g.state, g.stateChanged = map[string]json.RawMessage{}, false
+	if err := json.Unmarshal(resp.State, &g.state); err != nil {
+		return status.Errorf(codes.Internal, "component state: %v", err)
+	}
 	return nil
 }
 
@@ -117,10 +131,13 @@ func (g *mockGateway) GetConfig(ctx context.Context, _ *pb.GetConfigRequest) (*p
 	}
 	return &pb.ComponentConfig{
 		ExecutionId:   "local-mock",
-		ComponentName: "http-json-extractor",
+		ComponentName: mockComponent,
 		Config:        g.cfgBytes,
-		ChunkSize:     32 * 1024 * 1024,
-		InputTables:   g.inputTables(),
+
+		DefaultedModeOutputs: g.defaultedModes(),
+
+		ChunkSize:   32 * 1024 * 1024,
+		InputTables: g.inputTables(),
 		OutputConfig: &pb.OutputConfig{
 			DefaultBucket: g.bucket,
 			Buckets:       []*pb.BucketOutputConfig{{Name: g.bucket, WriteMode: g.writeMode}},
@@ -185,7 +202,11 @@ func (g *mockGateway) Commit(ctx context.Context, _ *pb.CommitRequest) (*pb.Comm
 	if name := g.unread(); name != "" {
 		return nil, status.Errorf(codes.FailedPrecondition, "nothing was committed: input %q has a range and was opened but not read to the end", name)
 	}
-	intent := &commitproto.Intent{}
+	state, err := g.intentState()
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "component state: %v", err)
+	}
+	intent := &commitproto.Intent{State: state}
 	tables := map[string]int{} // index in intent.Tables
 	for _, id := range slices.Sorted(maps.Keys(g.writers)) {
 		ws := g.writers[id]
@@ -229,6 +250,11 @@ func (g *mockGateway) Commit(ctx context.Context, _ *pb.CommitRequest) (*pb.Comm
 	}
 	if err := g.protocol.Complete(ctx, commitproto.CompleteRequest{Epoch: g.epoch, IntentID: prepared.IntentID, Tables: results}); err != nil {
 		return nil, status.Errorf(codes.Unavailable, "the end of the commit was not recorded: %v", err)
+	}
+	if state != nil && g.stateFile != "" {
+		if err := os.WriteFile(g.stateFile, state, 0o600); err != nil {
+			return nil, status.Errorf(codes.Unavailable, "write the state file: %v", err)
+		}
 	}
 	return resp, nil
 }
@@ -498,7 +524,10 @@ func main() {
 	configPath := flag.String("config", "", "path to the component config JSON (required)")
 	bucket := flag.String("bucket", "raw", "default output bucket name")
 	writeMode := flag.String("write-mode", "replace", "write mode of the outputs (append or replace)")
+	stateFile := flag.String("state-file", "", "file the component state is read from and written to by Commit")
 	flag.Parse()
+	modeDefaulted := true
+	flag.Visit(func(f *flag.Flag) { modeDefaulted = modeDefaulted && f.Name != "write-mode" })
 
 	if *configPath == "" {
 		fmt.Fprintln(os.Stderr, "usage: mock-datagateway -config <component-config.json> [-bucket raw]")
@@ -560,13 +589,21 @@ func main() {
 		}
 	}
 
+	store := memproto.New()
+	if err := loadStateFile(store, *stateFile); err != nil {
+		log.Fatalf("read state file: %v", err)
+	}
+
 	g := &mockGateway{
+		modeDefaulted: modeDefaulted,
+		stateFile:     *stateFile,
+
 		cfgBytes:     cfgBytes,
 		bucket:       *bucket,
 		writeMode:    *writeMode,
 		httpBase:     "http://" + *httpAddr,
 		writers:      map[string]*writerState{},
-		protocol:     memproto.New().Session("local-mock", "http-json-extractor", false),
+		protocol:     store.Session("local-mock", mockComponent, false),
 		expectCols:   expectCols,
 		outputTables: outputTables,
 		inputs:       cfgFields.Inputs,

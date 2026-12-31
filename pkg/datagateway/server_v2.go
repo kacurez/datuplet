@@ -130,6 +130,9 @@ type ServerV2 struct {
 	begun    *commitproto.BeginResponse
 	attempt  string
 
+	// state is the component's key-value state in this session, under mu.
+	state componentState
+
 	// auditProps are the snapshot summary entries from the run token: actor,
 	// run-id, run-mode and pipeline-api. nil without one (tests).
 	auditProps iceberg.Properties
@@ -738,6 +741,8 @@ func (s *ServerV2) GetConfig(ctx context.Context, req *pb.GetConfigRequest) (*pb
 		previewRowLimit = s.config.Preview.RowLimit
 	}
 	return &pb.ComponentConfig{
+		DefaultedModeOutputs: s.config.defaultedModeOutputs(),
+
 		PreviewRowLimit: previewRowLimit,
 		ExecutionId:     s.config.RunID,
 		ComponentName:   s.config.ComponentName,

@@ -49,6 +49,21 @@ func (s *Store) FinishRun(run string) {
 	s.finished[run] = true
 }
 
+// State returns the stored state of a component, {} if it has none.
+func (s *Store) State(name string) json.RawMessage {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.component(name).state
+}
+
+// SetState replaces the stored state of a component, to start a store from what
+// an earlier one had.
+func (s *Store) SetState(name string, state json.RawMessage) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.component(name).state = state
+}
+
 // Unresolved returns the unresolved intent of a component, nil if it has none,
 // and why it is blocked, empty if it is not.
 func (s *Store) Unresolved(name string) (*commitproto.PreparedIntent, string) {

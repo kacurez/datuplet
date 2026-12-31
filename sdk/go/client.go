@@ -53,6 +53,10 @@ type Config struct {
 	OutputTables  []OutputTableRef // Specific output tables (declared in CRD)
 	Raw           json.RawMessage  // Component-specific configuration
 
+	// DefaultedModeOutputs names the output entries that leave write.mode to
+	// the default. SetState is refused while there is one.
+	DefaultedModeOutputs []string
+
 	// PreviewRowLimit is the per-output-table row cap of a preview run, 0
 	// outside previews. Producers that know it up front can stop early
 	// instead of waiting for the gateway's Writer.LimitReached signal.
@@ -198,6 +202,8 @@ func (c *Client) Config() Config {
 		InputTables:   inputTables,
 		OutputTables:  outputTables,
 		Raw:           c.config.Config,
+
+		DefaultedModeOutputs: c.config.DefaultedModeOutputs,
 
 		PreviewRowLimit: c.config.PreviewRowLimit,
 		// Legacy fields

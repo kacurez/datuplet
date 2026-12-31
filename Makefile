@@ -117,7 +117,7 @@ build-components-local: build-components ## Build + tag built-in component image
 	  docker tag datuplet/$$c:latest datuplet/$$c:$(COMPONENT_TAG); \
 	done
 
-extractor-local: ## Run http-json-extractor locally against the mock gateway (CONFIG=<component-config.json> [BUCKET=raw] [GRPC_ADDR=localhost:50051] [HTTP_ADDR=localhost:50052]); reports rows + peak RSS (macOS /usr/bin/time -l; on Linux use `command time -v`); aborts fast (no ~20s hang) if GRPC_ADDR is already bound
+extractor-local: ## Run http-json-extractor locally against the mock gateway (CONFIG=<component-config.json> [BUCKET=raw] [WRITE_MODE=append] [STATE_FILE=<path>] [GRPC_ADDR=localhost:50051] [HTTP_ADDR=localhost:50052]); reports rows + peak RSS (macOS /usr/bin/time -l; on Linux use `command time -v`); aborts fast (no ~20s hang) if GRPC_ADDR is already bound
 ifndef CONFIG
 	$(error CONFIG is required, e.g. make extractor-local CONFIG=cmd/mock-datagateway/example-nyc311.json)
 endif
@@ -125,7 +125,8 @@ endif
 	go build -C components/http-json-extractor -o $(CURDIR)/bin/http-json-extractor-local .
 	@GRPC_ADDR=$(or $(GRPC_ADDR),localhost:50051); \
 	HTTP_ADDR=$(or $(HTTP_ADDR),localhost:50052); \
-	./bin/mock-datagateway -grpc-addr $$GRPC_ADDR -http-addr $$HTTP_ADDR -config $(CONFIG) -bucket $(or $(BUCKET),raw) & \
+	./bin/mock-datagateway -grpc-addr $$GRPC_ADDR -http-addr $$HTTP_ADDR -config $(CONFIG) -bucket $(or $(BUCKET),raw) \
+	  $(if $(WRITE_MODE),-write-mode $(WRITE_MODE)) $(if $(STATE_FILE),-state-file $(STATE_FILE)) & \
 	MOCK_PID=$$!; \
 	trap "kill $$MOCK_PID 2>/dev/null" EXIT; \
 	sleep 1; \

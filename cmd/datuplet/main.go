@@ -22,7 +22,7 @@ func main() {
 	triggerWait := triggerCmd.Bool("wait", false, "Block until the run reaches a terminal phase")
 	triggerTimeout := triggerCmd.Duration("timeout", time.Hour, "Hard cap on --wait; cancels the run cluster-side on expiry")
 	triggerJSON := triggerCmd.Bool("json", false, "Structured JSON output")
-	triggerFullRefresh := triggerCmd.Bool("full-refresh", false, "Read every read.mode new input in full again and replace the append outputs of those components")
+	triggerFullRefresh := triggerCmd.Bool("full-refresh", false, "Read every read.mode new input in full again, replace the append outputs of those components, and ignore component state")
 
 	storageCmd := flag.NewFlagSet("storage", flag.ExitOnError)
 	storageRemote := storageCmd.String("remote", "", "pipeline-api URL (required)")
@@ -260,7 +260,8 @@ Options for 'trigger':
   -wait                  Block until the run reaches a terminal phase
   -timeout duration      Hard cap on --wait; cancels the run cluster-side on expiry (default 1h)
   -json                  Structured JSON output
-  -full-refresh          Read every input in read.mode new in full again; append outputs of those components are replaced
+  -full-refresh          Read every input in read.mode new in full again; append outputs of those components are replaced.
+                         Components start from no state (their append outputs without a new input are appended to)
   <pipeline-name>        Pipeline name (positional; flags may come before or after it)
 
 Options for 'storage':

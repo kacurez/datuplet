@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -153,8 +154,8 @@ func (s *Server) handleTriggerRun(w http.ResponseWriter, r *http.Request) {
 		"status": "Pending",
 		"k8s_ns": resp.Namespace,
 	}
-	if req.FullRefresh && !readsNew(doc) {
-		out["warning"] = "no input of the pipeline has read.mode new: the full refresh changes nothing"
+	if req.FullRefresh && !readsNew(doc) && !s.hasState(r.Context(), pipelineID) {
+		out["warning"] = "no input of the pipeline has read.mode new and no component keeps state: the full refresh changes nothing"
 	}
 	writeJSON(w, http.StatusCreated, out)
 }
@@ -191,6 +192,16 @@ func readsNew(p *config.Pipeline) bool {
 		}
 	}
 	return false
+}
+
+// hasState reports whether a component of the pipeline has stored state, which a
+// full refresh ignores. It answers false when the state cannot be read: it only
+// decides about a warning.
+func (s *Server) hasState(ctx context.Context, pipelineID uuid.UUID) bool {
+	states, err := store.PipelineState(ctx, s.db, pipelineID)
+	return err == nil && slices.ContainsFunc(states, func(c *store.ComponentState) bool {
+		return string(c.State) != "{}"
+	})
 }
 
 // setFullRefresh tells the gateway that begins whether its run was triggered

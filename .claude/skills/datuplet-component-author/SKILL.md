@@ -101,6 +101,10 @@ Then, in order:
   model: no S3/GCS/Lakekeeper creds ever touch it. Only hold a credential when
   the *external* system requires one (e.g. an API key) — and take it as a
   `x-datuplet-secret` config field resolved from `$[key]`, never bake it in.
+- **State between runs** (a cursor, a watermark): `client.State(ctx)` and
+  `client.SetState(ctx, key, value)` before `Commit`. It is stored atomically with
+  the outputs, is at most 64 KiB, needs an explicit `write.mode` on every output,
+  and is empty in a full refresh. Never keep it in an output table or a file.
 - **Pod hardening is automatic** — the platform runs every component with dropped
   Linux capabilities, `seccompProfile: RuntimeDefault`, and no service-account
   token. Your Dockerfile should still run as a **non-root** user (see the

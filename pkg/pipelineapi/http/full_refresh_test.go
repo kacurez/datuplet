@@ -22,7 +22,8 @@ func TestTriggerRun_FullRefresh(t *testing.T) {
 	cookie, alice := seedUserAndLogin(t, pool, ts.URL, "a@example.com", "x")
 	proj, _ := store.CreateProject(ctx, pool, "proj")
 	seedProjectAuthz(t, pool, fakeAuthz, alice.ID, proj.ID, "editor")
-	if _, err := store.CreatePipeline(ctx, pool, proj.ID, "etl", "", []byte(validPipelineYAML)); err != nil {
+	pl, err := store.CreatePipeline(ctx, pool, proj.ID, "etl", "", []byte(validPipelineYAML))
+	if err != nil {
 		t.Fatal(err)
 	}
 
@@ -63,6 +64,13 @@ func TestTriggerRun_FullRefresh(t *testing.T) {
 		if status, out := trigger(body); status != 400 {
 			t.Errorf("body %q: status %d %v, want 400", body, status, out)
 		}
+	}
+
+	if _, err := pool.Exec(ctx, `INSERT INTO component_state(pipeline_id, component, state) VALUES ($1, 'c1', '{"cursor":1}')`, pl.ID); err != nil {
+		t.Fatal(err)
+	}
+	if status, out := trigger(`{"fullRefresh":true}`); status != 201 || out["warning"] != "" {
+		t.Errorf("with a component state: status %d, %v, want no warning", status, out)
 	}
 
 	doc := `{"name":"etl","stages":[{"name":"s","components":[{"name":"c1","component":"sql-transform","version":"dev",

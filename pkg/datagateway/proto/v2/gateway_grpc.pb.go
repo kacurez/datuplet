@@ -28,6 +28,8 @@ const (
 	DataGateway_ReadChunk_FullMethodName         = "/datuplet.gateway.v2.DataGateway/ReadChunk"
 	DataGateway_AckReader_FullMethodName         = "/datuplet.gateway.v2.DataGateway/AckReader"
 	DataGateway_CloseReader_FullMethodName       = "/datuplet.gateway.v2.DataGateway/CloseReader"
+	DataGateway_GetState_FullMethodName          = "/datuplet.gateway.v2.DataGateway/GetState"
+	DataGateway_SetState_FullMethodName          = "/datuplet.gateway.v2.DataGateway/SetState"
 	DataGateway_Commit_FullMethodName            = "/datuplet.gateway.v2.DataGateway/Commit"
 	DataGateway_CompactTable_FullMethodName      = "/datuplet.gateway.v2.DataGateway/CompactTable"
 	DataGateway_RewriteManifests_FullMethodName  = "/datuplet.gateway.v2.DataGateway/RewriteManifests"
@@ -66,6 +68,12 @@ type DataGatewayClient interface {
 	// Without it an input in read.mode new does not count as read.
 	AckReader(ctx context.Context, in *AckReaderRequest, opts ...grpc.CallOption) (*AckReaderResponse, error)
 	CloseReader(ctx context.Context, in *CloseReaderRequest, opts ...grpc.CallOption) (*CloseReaderResponse, error)
+	// Component state: a small JSON object the component keeps between runs, such
+	// as a cursor. It is stored together with what Commit commits.
+	GetState(ctx context.Context, in *GetStateRequest, opts ...grpc.CallOption) (*GetStateResponse, error)
+	// SetState sets one key before Commit; the latest set of a key wins. It needs
+	// every output of the component to set write.mode.
+	SetState(ctx context.Context, in *SetStateRequest, opts ...grpc.CallOption) (*SetStateResponse, error)
 	// Commit
 	Commit(ctx context.Context, in *CommitRequest, opts ...grpc.CallOption) (*CommitResponse, error)
 	// Compaction: bin-pack the small data files of one explicitly declared
@@ -186,6 +194,26 @@ func (c *dataGatewayClient) CloseReader(ctx context.Context, in *CloseReaderRequ
 	return out, nil
 }
 
+func (c *dataGatewayClient) GetState(ctx context.Context, in *GetStateRequest, opts ...grpc.CallOption) (*GetStateResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(GetStateResponse)
+	err := c.cc.Invoke(ctx, DataGateway_GetState_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *dataGatewayClient) SetState(ctx context.Context, in *SetStateRequest, opts ...grpc.CallOption) (*SetStateResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(SetStateResponse)
+	err := c.cc.Invoke(ctx, DataGateway_SetState_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *dataGatewayClient) Commit(ctx context.Context, in *CommitRequest, opts ...grpc.CallOption) (*CommitResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(CommitResponse)
@@ -276,6 +304,12 @@ type DataGatewayServer interface {
 	// Without it an input in read.mode new does not count as read.
 	AckReader(context.Context, *AckReaderRequest) (*AckReaderResponse, error)
 	CloseReader(context.Context, *CloseReaderRequest) (*CloseReaderResponse, error)
+	// Component state: a small JSON object the component keeps between runs, such
+	// as a cursor. It is stored together with what Commit commits.
+	GetState(context.Context, *GetStateRequest) (*GetStateResponse, error)
+	// SetState sets one key before Commit; the latest set of a key wins. It needs
+	// every output of the component to set write.mode.
+	SetState(context.Context, *SetStateRequest) (*SetStateResponse, error)
 	// Commit
 	Commit(context.Context, *CommitRequest) (*CommitResponse, error)
 	// Compaction: bin-pack the small data files of one explicitly declared
@@ -323,6 +357,12 @@ func (UnimplementedDataGatewayServer) AckReader(context.Context, *AckReaderReque
 }
 func (UnimplementedDataGatewayServer) CloseReader(context.Context, *CloseReaderRequest) (*CloseReaderResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method CloseReader not implemented")
+}
+func (UnimplementedDataGatewayServer) GetState(context.Context, *GetStateRequest) (*GetStateResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetState not implemented")
+}
+func (UnimplementedDataGatewayServer) SetState(context.Context, *SetStateRequest) (*SetStateResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method SetState not implemented")
 }
 func (UnimplementedDataGatewayServer) Commit(context.Context, *CommitRequest) (*CommitResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method Commit not implemented")
@@ -518,6 +558,42 @@ func _DataGateway_CloseReader_Handler(srv interface{}, ctx context.Context, dec 
 	return interceptor(ctx, in, info, handler)
 }
 
+func _DataGateway_GetState_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetStateRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(DataGatewayServer).GetState(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: DataGateway_GetState_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(DataGatewayServer).GetState(ctx, req.(*GetStateRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _DataGateway_SetState_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(SetStateRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(DataGatewayServer).SetState(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: DataGateway_SetState_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(DataGatewayServer).SetState(ctx, req.(*SetStateRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _DataGateway_Commit_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(CommitRequest)
 	if err := dec(in); err != nil {
@@ -664,6 +740,14 @@ var DataGateway_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "CloseReader",
 			Handler:    _DataGateway_CloseReader_Handler,
+		},
+		{
+			MethodName: "GetState",
+			Handler:    _DataGateway_GetState_Handler,
+		},
+		{
+			MethodName: "SetState",
+			Handler:    _DataGateway_SetState_Handler,
 		},
 		{
 			MethodName: "Commit",

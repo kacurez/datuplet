@@ -519,6 +519,15 @@ input covers, and `Reader.Refresh()` whether the component starts over and has t
 drop what it kept from earlier runs. See
 [incremental.md](incremental.md#only-new-rows-readmode-new).
 
+**Keep what a later run needs in the component state.** `State()` returns a
+small JSON object that is kept per pipeline and component, and
+`SetState(key, value)` changes one key of it, for example a cursor. Set it
+before `Commit`: the state is stored only together with what that call commits,
+so a failed run starts again from the old state. The state is limited to 64 KiB,
+and every output needs an explicit `write.mode` (`SetState` is refused
+otherwise, see `Config().DefaultedModeOutputs`). It is empty in a full refresh
+(`datuplet trigger --full-refresh`), and a preview reads it but stores nothing.
+
 **Always check `Commit`'s result, not just its error.** A per-table commit
 failure (an Iceberg schema conflict, a 409, a credential problem) comes back
 as a *successful* RPC carrying `Success: false` — so `if _, err :=

@@ -125,7 +125,11 @@ func (s *ServerV2) commitIntent(ctx context.Context) (*commitproto.Intent, error
 	if err != nil {
 		return nil, err
 	}
-	intent := &commitproto.Intent{Inputs: inputs}
+	state, err := s.intentState()
+	if err != nil {
+		return nil, err
+	}
+	intent := &commitproto.Intent{Inputs: inputs, State: state}
 	for _, t := range s.outputs {
 		table, ok, err := t.intent()
 		if err != nil {

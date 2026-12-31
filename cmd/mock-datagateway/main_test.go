@@ -542,3 +542,31 @@ func TestCommit_RefusesUnclosedWriter(t *testing.T) {
 		t.Errorf("Commit = %+v, %v", resp, err)
 	}
 }
+
+// A state set before Commit is in the file, and a later process starts from it.
+func TestStateFile(t *testing.T) {
+	ctx := context.Background()
+	path := t.TempDir() + "/state.json"
+	start := func() *mockGateway {
+		store := memproto.New()
+		if err := loadStateFile(store, path); err != nil {
+			t.Fatal(err)
+		}
+		g := &mockGateway{protocol: store.Session("local-mock", mockComponent, false), stateFile: path}
+		if _, err := g.GetConfig(ctx, &pb.GetConfigRequest{}); err != nil {
+			t.Fatal(err)
+		}
+		return g
+	}
+	g := start()
+	if _, err := g.SetState(ctx, &pb.SetStateRequest{Key: "cursor", Value: []byte(`5`)}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := g.Commit(ctx, &pb.CommitRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := start().GetState(ctx, &pb.GetStateRequest{})
+	if err != nil || string(resp.State) != `{"cursor":5}` {
+		t.Errorf("state of the next process = %s, %v", resp.GetState(), err)
+	}
+}
