@@ -53,6 +53,7 @@ jobs:
         run: |
           go test -tags=integration -count=1 -timeout 25m \
             ./pkg/datagateway/goplane/... \
+            ./pkg/icebergjob/... \
             ./pkg/datupleticeio/... \
             ./pkg/pipelineapi/authz/... \
             ./pkg/pipelineapi/preview/...
