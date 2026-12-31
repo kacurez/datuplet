@@ -197,6 +197,50 @@ config:
       name: country
 ```
 
+**Cursor:** `cursor` makes each run fetch only what is newer than the last
+committed run saw.
+
+```yaml
+- name: events
+  component: http-json-extractor
+  config:
+    url: https://api.example.com/events?order=asc
+    table_name: events
+    cursor:
+      field: updated_at              # dot-path in the record
+      param: since                   # query parameter sent with each request
+      initial: "2026-01-01T00:00:00Z"  # optional, used while nothing is stored
+  outputs:
+    - table: raw.events
+      write: { mode: append }        # required: a defaulted mode is refused
+```
+
+- The stored value is the largest `field` among the records written, sent as
+  `param` on every request (every page) of the next run. It is stored together
+  with the rows, so a failed run fetches the same records again. A run without
+  newer records keeps it.
+- Values are numbers (compared by value) or RFC 3339 timestamps (compared by
+  instant), and are sent back as the API wrote them. A record without the field,
+  or with another kind of value, fails the run. Changing `field` starts again from
+  `initial`.
+- The API should return records *strictly* newer than `param`. An inclusive
+  filter returns the last record again, which `append` duplicates. With an
+  exclusive one, a record that arrives later with the same value as the last one
+  is missed.
+- A run that stops at `pagination.max_records` or `max_pages` needs records in
+  ascending order of `field`, else it fails: what it did not fetch would be
+  skipped for good.
+- `datuplet trigger --full-refresh` ignores the stored value. The output is still
+  **appended to**, so rows loaded before are written again.
+- `write.mode: replace` keeps only the latest run's records (none, if nothing is
+  new).
+
+To try two runs locally:
+
+```bash
+make extractor-local CONFIG=cursor.json WRITE_MODE=append STATE_FILE=/tmp/cursor-state.json
+```
+
 **Output format:** the component streams **Arrow IPC** to the Data Gateway —
 not JSONL. The 64 KiB JSONL per-line limit from earlier releases no longer
 applies to this component.
