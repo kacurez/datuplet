@@ -210,7 +210,7 @@ func main() {
 	}
 
 	// Single-request mode.
-	client.Log(ctx, "INFO", fmt.Sprintf("Fetching JSON from: %s", compCfg.URL))
+	client.Log(ctx, "INFO", fmt.Sprintf("Fetching JSON from: %s", cur.redact(compCfg.URL)))
 
 	sink, err := newExtractorSink(ctx, client, outputTable, compCfg.Fields, &cfg, compCfg.SchemaInference)
 	if err != nil {
@@ -222,15 +222,13 @@ func main() {
 	body, err := fetchStream(ctx, compCfg.URL, compCfg.Headers)
 	if err != nil {
 		finishQuietly(sink) // sink may already own an open writer; os.Exit skips defers
-		sdk.ExitUserError(fmt.Sprintf("failed to fetch JSON: %v", err))
+		sdk.ExitUserError(fmt.Sprintf("failed to fetch JSON: %s", cur.redact(err.Error())))
 	}
 	recordCap := effectiveRecordCap(0, cfg.PreviewRowLimit)
 	added := 0
+	add := func(rec map[string]any) error { return cur.hideValue(sink.Add(rec), compCfg.Fields) }
 	_, err = decodeRecords(body, compCfg.ArrayPath, func(rec map[string]any) error {
-		if err := cur.observe(rec); err != nil {
-			return err
-		}
-		if err := sink.Add(rec); err != nil {
+		if err := cur.write(rec, add); err != nil {
 			return err
 		}
 		added++
@@ -259,7 +257,7 @@ func main() {
 	client.Log(ctx, "INFO", fmt.Sprintf("Fetched %d records", n))
 
 	rows, closeResult, err := sink.Finish()
-	if err != nil {
+	if err = cur.hideValue(err, compCfg.Fields); err != nil {
 		// Finish() can replay a buffered pending batch (inference modes) and
 		// discover a *dgarrow.TypeViolationError there for the first time —
 		// that is a user data-shape problem (exit 1), not infrastructure, so
@@ -301,7 +299,7 @@ func main() {
 		}
 		sdk.ExitAppError(err.Error())
 	}
-	if err := commitAndStatus(ctx, client, compCfg.URL); err != nil {
+	if err := commitAndStatus(ctx, client, cur.redact(compCfg.URL)); err != nil {
 		sdk.ExitAppError(err.Error())
 	}
 	client.Log(ctx, "INFO", "HTTP JSON extraction completed successfully")
@@ -329,7 +327,11 @@ func startCursor(ctx context.Context, client *sdk.Client, cfg *Config, sdkCfg *s
 	if cfg.URL, err = cur.requestURL(cfg.URL); err != nil {
 		return nil, err
 	}
-	client.Log(ctx, "INFO", fmt.Sprintf("Cursor on %s: %s=%q", cur.Field, cur.Param, cur.sent))
+	if p := cfg.Pagination; p != nil && p.Type != "" {
+		// A preview's row cap does not count: it stores nothing.
+		cur.limited = (p.MaxRecords > 0 || p.MaxPages > 0) && sdkCfg.PreviewRowLimit == 0
+	}
+	client.Log(ctx, "INFO", cur.String())
 	return cur, nil
 }
 
@@ -398,54 +400,56 @@ func runPaginatedExtraction(ctx context.Context, client *sdk.Client, cfg *Config
 	defer finishQuietly(sink)
 
 	client.Log(ctx, "INFO", fmt.Sprintf("Starting paginated extraction from: %s (type=%s, param=%s, page_size=%d)",
-		cfg.URL, pagination.Type, pagination.Param, pagination.PageSize))
+		cur.redact(cfg.URL), pagination.Type, pagination.Param, pagination.PageSize))
 
 	recordCap := effectiveRecordCap(pagination.MaxRecords, sdkCfg.PreviewRowLimit)
 	totalRecords := 0
 	pageCount := 0
-	limited := false // stopped at max_records or max_pages
+	pageEnd := false // stopped by a limit at the end of a page, with maybe more to come
+	add := func(rec map[string]any) error { return cur.hideValue(sink.Add(rec), cfg.Fields) }
+
+	// fetchPage passes the records of the page at currentValue to fn and returns
+	// their number.
+	fetchPage := func(number int, fn func(map[string]any) error) (int, error) {
+		pageURL, err := buildPaginatedURL(cfg.URL, pagination, currentValue)
+		if err != nil {
+			return 0, fmt.Errorf("failed to build paginated URL: %w", err)
+		}
+		client.Log(ctx, "INFO", fmt.Sprintf("Fetching page %d: %s", number, cur.redact(pageURL)))
+		body, err := fetchStream(ctx, pageURL, cfg.Headers)
+		if err != nil {
+			return 0, fmt.Errorf("failed to fetch page %d: %s", number, cur.redact(err.Error()))
+		}
+		defer body.Close()
+		objects, err := decodeRecords(body, cfg.ArrayPath, fn)
+		if err != nil {
+			return 0, fmt.Errorf("failed to fetch page %d: %w", number, err)
+		}
+		return objects, nil
+	}
 
 	for {
 		// Check max pages limit
 		if pagination.MaxPages > 0 && pageCount >= pagination.MaxPages {
 			client.Log(ctx, "INFO", fmt.Sprintf("Reached max pages limit: %d", pagination.MaxPages))
-			limited = true
+			pageEnd = true
 			break
 		}
-
-		// Build paginated URL
-		pageURL, err := buildPaginatedURL(cfg.URL, pagination, currentValue)
-		if err != nil {
-			return fmt.Errorf("failed to build paginated URL: %w", err)
-		}
-
-		client.Log(ctx, "INFO", fmt.Sprintf("Fetching page %d: %s", pageCount+1, pageURL))
 
 		// Fetch + stream-decode the page, feeding the sink. Every decoded
 		// object counts toward pageObjects (for empty/partial-page detection)
 		// but only records under the max_records cap are written.
-		body, err := fetchStream(ctx, pageURL, cfg.Headers)
-		if err != nil {
-			return fmt.Errorf("failed to fetch page %d: %w", pageCount+1, err)
-		}
 		truncated := false
-		pageObjects, err := decodeRecords(body, cfg.ArrayPath, func(rec map[string]any) error {
+		pageObjects, err := fetchPage(pageCount+1, func(rec map[string]any) error {
 			if recordCap > 0 && totalRecords >= recordCap {
 				truncated = true
-				return nil // keep counting the page; stop writing
-			}
-			if err := cur.observe(rec); err != nil {
-				return err
-			}
-			if err := sink.Add(rec); err != nil {
-				return err
+				return cur.pass(rec) // keep counting the page; stop writing
 			}
 			totalRecords++
-			return nil
+			return cur.write(rec, add)
 		})
-		body.Close()
 		if err != nil {
-			return fmt.Errorf("failed to fetch page %d: %w", pageCount+1, err)
+			return err
 		}
 		if truncated {
 			client.Log(ctx, "INFO", fmt.Sprintf("Truncating to max records limit: %d", recordCap))
@@ -462,15 +466,18 @@ func runPaginatedExtraction(ctx context.Context, client *sdk.Client, cfg *Config
 		pageCount++
 		client.Log(ctx, "INFO", fmt.Sprintf("Page %d: fetched %d records (total: %d)", pageCount, pageObjects, totalRecords))
 
+		partial := pagination.PageSize > 0 && pageObjects < pagination.PageSize
+
 		// Check if we've hit max records
 		if recordCap > 0 && totalRecords >= recordCap {
 			client.Log(ctx, "INFO", fmt.Sprintf("Reached max records limit: %d", recordCap))
-			limited = true
+			pageEnd = !truncated && !partial
+			currentValue += increment
 			break
 		}
 
 		// Stop if this page had fewer records than page_size (likely last page)
-		if pagination.PageSize > 0 && pageObjects < pagination.PageSize {
+		if partial {
 			client.Log(ctx, "INFO", "Received partial page, stopping pagination")
 			break
 		}
@@ -479,9 +486,26 @@ func runPaginatedExtraction(ctx context.Context, client *sdk.Client, cfg *Config
 		currentValue += increment
 	}
 
+	// Whether the cursor may advance to the last record written depends on the
+	// one that follows it, which is on the next page.
+	if pageEnd && cur != nil && cur.limited {
+		client.Log(ctx, "INFO", "Looking for the record after the limit, for the cursor")
+		if _, err := fetchPage(pageCount+1, cur.pass); err != nil {
+			return err
+		}
+	}
+	dropped, err := cur.finish(add)
+	if err != nil {
+		return err
+	}
+	if dropped > 0 {
+		totalRecords -= dropped
+		client.Log(ctx, "INFO", fmt.Sprintf("Left the last %d records within the limit to the next run: more follow with the same %s", dropped, cur.Field))
+	}
+
 	// Flush + close (no writer when zero records, see below).
 	rows, closeResult, err := sink.Finish()
-	if err != nil {
+	if err = cur.hideValue(err, cfg.Fields); err != nil {
 		// Returned unwrapped: main's pagination-branch classifier (in main())
 		// does the same errors.As(*dgarrow.WriteError) check as the
 		// single-request tail, so a *dgarrow.WriteError still exits
@@ -502,16 +526,10 @@ func runPaginatedExtraction(ctx context.Context, client *sdk.Client, cfg *Config
 		client.Log(ctx, "WARN", unknownKeysWarning(dropped, keys))
 	}
 
-	// A preview's cap does not count: it stores nothing.
-	if limited && sdkCfg.PreviewRowLimit == 0 {
-		if err := cur.checkLimited(); err != nil {
-			return err
-		}
-	}
 	if err := cur.save(ctx, client); err != nil {
 		return err
 	}
-	if err := commitAndStatus(ctx, client, cfg.URL); err != nil {
+	if err := commitAndStatus(ctx, client, cur.redact(cfg.URL)); err != nil {
 		return &dgarrow.WriteError{Err: err}
 	}
 	client.Log(ctx, "INFO", fmt.Sprintf("Paginated extraction completed: %d pages, %d total records", pageCount, totalRecords))
@@ -544,7 +562,11 @@ func buildPaginatedURL(baseURL string, pagination *PaginationConfig, value int) 
 // encodeQuery encodes and then unescapes brackets (some APIs like Treasury
 // expect raw brackets).
 func encodeQuery(q url.Values) string {
-	encoded := strings.ReplaceAll(q.Encode(), "%5B", "[")
+	return unescapeBrackets(q.Encode())
+}
+
+func unescapeBrackets(encoded string) string {
+	encoded = strings.ReplaceAll(encoded, "%5B", "[")
 	return strings.ReplaceAll(encoded, "%5D", "]")
 }
 

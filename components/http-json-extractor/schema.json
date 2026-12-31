@@ -72,7 +72,7 @@
       "additionalProperties": false,
       "required": ["field", "param"],
       "description": "Fetches only records newer than the last committed run saw, by sending the largest value seen as a query parameter.",
-      "x-datuplet-doc": "Needs an explicit write.mode on the output (normally append): the run fails with a user error before fetching otherwise. The value is kept in the component state and stored together with the rows, so a failed run fetches the same records again. A run without newer records leaves it unchanged. The API should filter exclusively (strictly newer than the parameter): an inclusive filter returns the last record again, which append then duplicates, and an exclusive one misses a record that arrives later with the same value as the last one. 'datuplet trigger --full-refresh' ignores the stored value, but still appends, so rows already loaded are written again.",
+      "x-datuplet-doc": "Needs an explicit write.mode on the output (normally append): the run fails with a user error before fetching otherwise. The value is kept in the component state and stored together with the rows, so a run that fails before its commit is recorded fetches the same records again. A run without newer records leaves it unchanged. The API should filter exclusively (strictly newer than the parameter): an inclusive filter returns the last record again, which append then duplicates, and an exclusive one misses a record that arrives later with the same value as the last one. 'datuplet trigger --full-refresh' ignores the stored value, fetches everything again and replaces the append output.",
       "properties": {
         "field": {
           "type": "string",
@@ -136,14 +136,14 @@
           "minimum": 0,
           "default": 0,
           "description": "Stop after fetching this many pages (0 = unlimited).",
-          "x-datuplet-doc": "Setting this to a non-zero value also disables the implicit stop_when_empty default (see stop_when_empty)."
+          "x-datuplet-doc": "With a cursor, a run that is cut here needs records in ascending cursor order, else it fails; it requests one page more to see whether the last cursor value continues there, and if so leaves its records to the next run. Setting this to a non-zero value also disables the implicit stop_when_empty default (see stop_when_empty)."
         },
         "max_records": {
           "type": "integer",
           "minimum": 0,
           "default": 0,
           "description": "Stop after this many total records have been fetched (0 = unlimited).",
-          "x-datuplet-doc": "With a cursor, a run that stops here needs records in ascending cursor order, else it fails. The last page's records are truncated, not the whole run rejected, when this limit falls mid-page. Setting this to a non-zero value also disables the implicit stop_when_empty default (see stop_when_empty)."
+          "x-datuplet-doc": "With a cursor, a run that is cut here needs records in ascending cursor order, else it fails, and leaves records whose cursor value continues beyond the limit to the next run. The last page's records are truncated, not the whole run rejected, when this limit falls mid-page. Setting this to a non-zero value also disables the implicit stop_when_empty default (see stop_when_empty)."
         },
         "stop_when_empty": {
           "type": "boolean",

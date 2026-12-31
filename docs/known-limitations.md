@@ -437,8 +437,10 @@ of the snapshot the component last read. There is no `upsert` yet: see the
 
 **A component with a `read.mode: new` input must own its `append` outputs.** A
 rebuild or a full refresh replaces them, which loses rows of any other writer.
-Validation rejects a second writer only within the pipeline. For writers outside
-it, the gateway refuses the replace if the output's snapshots show one, but not if
+The same goes for a full refresh of a component that keeps state, such as an
+extractor with a cursor. Validation rejects a second writer only within the
+pipeline, and only for a component with a `new` input. For the others the gateway
+refuses the replace if the output's snapshots show one, but not if
 those snapshots have expired or if the other commit lands at the same moment
 ([incremental.md](incremental.md#only-new-rows-readmode-new)).
 
@@ -742,25 +744,19 @@ The failure surfaces as an Iceberg schema error under both `append` and
 
 **A cursor can miss records that tie with the stored value.** The component
 sends the largest `cursor.field` it has seen and leaves the filtering to the API.
-If the API returns only records *strictly* greater, one that appears later with
-that same value is never fetched. If it returns greater *or equal*, nothing is
-missed, but the records at that value are fetched and, under `append`, written
-again on every run. The same holds for a record that appears later with a
-smaller value, for example a late update stamped in the past.
-
-**A full refresh of a cursor extractor duplicates `append` output.** `datuplet
-trigger --full-refresh` ignores the stored cursor (the request carries
-`cursor.initial`, or no parameter), but it replaces the `append` outputs only of
-components with a `read.mode: new` input, which an extractor has not. The rows
-are appended again. A full refresh that fetches no record keeps the old cursor.
-To load the table afresh, delete it, reset the component's state and run again.
+If the API returns only records *strictly* greater, one that appears in the source
+later with that same value is never fetched. If it returns greater *or equal*,
+nothing is missed, but the records at that value are fetched and, under `append`,
+written again on every run. A record that appears later with a smaller value, for
+example a late update stamped in the past, is missed either way. Within one run,
+`max_records` and `max_pages` never cut between records of the same value.
 
 ## Component state
 
 **Keys cannot be deleted.** A component can set a key, also to `null`, but not
 remove it. `datuplet pipeline state <pipeline> --component <c> --reset` clears
 all of its state, together with its checkpoints. A full refresh that sets any key
-replaces the whole stored object.
+or replaces an `append` output replaces the whole stored object.
 
 ---
 

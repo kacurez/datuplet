@@ -150,13 +150,14 @@ datuplet trigger daily-orders --full-refresh
 
 The run does for every component what `onRewrite: rebuild` does after a rewrite:
 all its `new` inputs are read in full, it is told so, and its `append` outputs
-are **replaced**. A component without a `new` input writes as usual. Every
-component also starts from no [state](#cursors-and-component-state), so an
-extractor with a cursor fetches from the beginning and, with `append`, adds rows
-it loaded before again. If no input is `new` and no component keeps state, the
-flag changes nothing (the trigger says so). The checkpoints then advance as in
-any run. Previews are never a full refresh. The
-run shows as a full refresh in the UI, as `full_refresh: true` in
+are **replaced**. Every component also starts from no
+[state](#cursors-and-component-state). One that had stored state, such as an
+extractor with a cursor, fetches from the beginning, and its `append` outputs are
+**replaced** too, unless they have rows of [another writer](#only-new-rows-readmode-new):
+then `Commit` fails. A component with neither writes as usual. If no input is
+`new` and no component keeps state, the flag changes nothing (the trigger says
+so). The checkpoints then advance as in any run. Previews are never a full
+refresh. The run shows as a full refresh in the UI, as `full_refresh: true` in
 [the API](pipeline-api.md#trigger-a-run), and its inputs have no
 `from_snapshot_id` in `…/runs/{id}/commits`.
 
@@ -197,10 +198,14 @@ table. `http-json-extractor` does this with its
 ([Writing your own component](components.md#writing-your-own-component)).
 
 - The state is stored with the component's commit, in the same transaction as
-  its checkpoints: a failed run starts again from the old state.
+  its checkpoints. A run that fails before [prepare](#how-a-commit-works) keeps the
+  old state; after it, the recovery completes the commit and the state advances
+  with it.
 - A component that sets state needs an explicit `write.mode` on every output.
-- A full refresh starts from no state. It replaces no output of a component
-  without a `new` input.
+- A full refresh starts from no state. If the component had some, the `append`
+  outputs it writes are replaced, since they were built from that state, and the
+  new state is what the run sets (none, if it sets nothing). An output it does not
+  open keeps its rows.
 - A preview reads the state and stores nothing.
 - It is kept by pipeline and component name; renaming either starts from none.
 

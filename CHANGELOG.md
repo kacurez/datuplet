@@ -70,10 +70,11 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Component state**: a JSON object of at most 64 KiB per pipeline and
   component, stored together with the commit. The SDK has `State` and
   `SetState`; `SetState` needs an explicit `write.mode` on every output. A full
-  refresh starts from no state, a preview stores nothing.
+  refresh starts from no state and replaces the `append` outputs of a component
+  that had some; a preview stores nothing.
 - **`cursor` option of `http-json-extractor`** (`field`, `param`, `initial`):
   each run asks the API only for records newer than the last committed run saw.
-  A full refresh ignores the cursor and appends the rows again.
+  With `max_records` or `max_pages` the records must come in ascending order.
 - `make extractor-local` takes `WRITE_MODE` and `STATE_FILE`, to try state and
   cursors against the mock gateway.
 - **Component checkpoints and `datuplet pipeline state`** (show, `--reset`,

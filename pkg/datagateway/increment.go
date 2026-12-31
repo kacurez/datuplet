@@ -209,8 +209,9 @@ func (p *incrementPlan) log() {
 // again. A table without a snapshot is a position too: a checkpoint of the table
 // it replaced would make every run start over.
 //
-// When the component starts over, its append outputs become replace here. The
-// caller holds s.mu.
+// When the component starts over, its append outputs become replace here: the
+// inputs were read in full again, or a full refresh ignored the state the
+// outputs were built from. The caller holds s.mu.
 func (s *ServerV2) commitIncrements() ([]commitproto.InputRange, error) {
 	refused := func(format string, args ...any) error {
 		return status.Errorf(codes.FailedPrecondition, "nothing was committed: "+format, args...)
@@ -239,7 +240,7 @@ func (s *ServerV2) commitIncrements() ([]commitproto.InputRange, error) {
 		ranges = append(ranges, commitproto.InputRange{Name: in.Name(), Table: inc.name(), TableUUID: inc.pin.UUID(), FromSnapshotID: inc.from, ToSnapshotID: inc.pin.SnapshotID()})
 	}
 	refresh := plan != nil && plan.refresh || plan == nil && unread != "" && s.begun != nil && s.begun.FullRefresh
-	if !refresh {
+	if !refresh && !s.refreshesState() {
 		return ranges, nil
 	}
 	for _, t := range s.outputs {
@@ -249,7 +250,7 @@ func (s *ServerV2) commitIncrements() ([]commitproto.InputRange, error) {
 		if unread != "" {
 			return nil, refused("the component starts over, so its append output %s.%s is replaced, but it did not read input %q (read.mode new), whose earlier rows would be lost", t.bucket, t.table, unread)
 		}
-		log.Printf("table=%s.%s is replaced, not appended to: the inputs in read.mode new were read in full again", t.bucket, t.table)
+		log.Printf("table=%s.%s is replaced, not appended to: the component starts over", t.bucket, t.table)
 		t.mode, t.rebuilt = icebergjob.WriteModeFullLoad, true
 	}
 	return ranges, nil

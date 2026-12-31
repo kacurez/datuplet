@@ -26,12 +26,17 @@ func (c *Client) State(ctx context.Context) (map[string]json.RawMessage, error) 
 }
 
 // SetState stores value, as JSON, under key; the latest set of a key wins. Call
-// it before Commit: the state is stored only together with what Commit commits,
-// so a run that fails keeps the state it started with. A preview stores nothing.
+// it before Commit: the state is stored only together with what Commit commits.
+// A run that fails before its commit is recorded keeps the state it started with;
+// a recorded commit is carried out, by the next attempt or run if need be, and
+// the state advances with it. A preview stores nothing.
 //
 // The whole state is limited to 64 KiB, and every output of the component needs
 // an explicit write.mode; a refusal is a user error (IsUserError) and also fails
-// the Commit.
+// the Commit, whatever is set afterwards.
+//
+// In a full refresh of a component that had state, the append outputs it writes
+// are replaced, and the state becomes what this run sets.
 func (c *Client) SetState(ctx context.Context, key string, value any) error {
 	raw, err := json.Marshal(value)
 	if err != nil {

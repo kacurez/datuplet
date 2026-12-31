@@ -493,22 +493,29 @@ or your own using `SetState`) fails with `FailedUser`:
   so every output needs an explicit write.mode …`: set
   `write: {mode: append}` (or another mode) on the outputs it names. The default,
   `replace`, would wipe what earlier runs wrote.
-- `state: <n> bytes, the limit is 65536`: the whole state object of a component
+- `state: <n> bytes, the limit is 65536` or `state: a key and value of <n>
+  bytes, …`: the whole state object of a component
   is limited to 64 KiB. Store a position (a cursor, a watermark), not data.
   `Commit` then fails with `nothing was committed: SetState was refused: …`.
-- `cursor field "<f>": a record has <value>, want a number or an RFC 3339
-  timestamp` (`<nil>`: the record has no such field), or `… is neither a number
-  nor an RFC 3339 timestamp`: point `cursor.field` at a field every record has.
-- `cannot compare …: one is a number, the other a timestamp`: the field changed
+- `cursor field "<f>": a record has no value, want a number or an RFC 3339
+  timestamp`, or `… a value is neither a number nor an RFC 3339 timestamp`: point
+  `cursor.field` at a field every record has. Messages and logs never show the
+  value itself. Numbers may have 128 characters, timestamps 9 digits after the
+  second.
+- `cursor field "<f>": the values are a mix of numbers and timestamps …`: the field changed
   kind, or `cursor.initial` or the stored value is of the other kind. If it is
   the stored value, reset the component:
   `datuplet pipeline state <pipeline> --component <c> --reset`.
 - `cursor: the run stopped at max_records or max_pages, and the records are not
-  in ascending order of "<f>" …`: going on would skip the records not fetched.
+  in ascending order of "<f>" …`: going on would skip the records not written.
   Ask the API to sort ascending, or remove the limit.
+- `cursor: the run stopped at max_records or max_pages before the cursor could
+  advance …`: all records within the limit have one value and more follow with
+  it, or the API ignores `cursor.param`. Raise the limit.
 
 Nothing is committed and the stored state is unchanged.
 
-**Rows appear twice after `--full-refresh`.** A full refresh ignores the stored
-state, so a cursor extractor fetches everything again and `append` adds it to
-what is there. See [known-limitations.md](known-limitations.md#http-json-extractor).
+**Rows appear twice after `--reset`.** The next run of a cursor extractor fetches
+everything again and `append` adds it to what is there. `datuplet trigger
+<pipeline> --full-refresh` replaces the `append` output instead; run it before a
+reset, since a component without stored state appends.

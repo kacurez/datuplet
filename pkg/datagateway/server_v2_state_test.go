@@ -6,12 +6,14 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/google/uuid"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
 	"github.com/datuplet/datuplet/pkg/commitproto"
 	"github.com/datuplet/datuplet/pkg/commitproto/memproto"
 	pb "github.com/datuplet/datuplet/pkg/datagateway/proto/v2"
+	"github.com/datuplet/datuplet/pkg/icebergjob"
 	"github.com/datuplet/datuplet/pkg/pipeline/iospec"
 )
 
@@ -124,7 +126,7 @@ func TestSetStateRefused(t *testing.T) {
 		code       codes.Code
 		message    string
 	}{
-		"too big":        {"cursor", big, false, codes.FailedPrecondition, "the limit is 65536"},
+		"too big":        {"cursor", big, false, codes.InvalidArgument, "the limit is 65536"},
 		"defaulted mode": {"cursor", `1`, true, codes.FailedPrecondition, "set write: {mode: append}"},
 		"not JSON":       {"cursor", `{`, false, codes.InvalidArgument, "not JSON"},
 		"no key":         {"", `1`, false, codes.InvalidArgument, "key is required"},
@@ -146,6 +148,7 @@ func TestSetStateRefused(t *testing.T) {
 			if status.Code(err) != tc.code || !strings.Contains(err.Error(), tc.message) {
 				t.Fatalf("SetState = %v", err)
 			}
+			_ = setState(s, "cursor", `1`) // does not make up for it
 			if _, err := commit(s); status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), "SetState was refused") {
 				t.Errorf("Commit = %v", err)
 			}
@@ -153,6 +156,88 @@ func TestSetStateRefused(t *testing.T) {
 				t.Errorf("commits = %+v", tables.commits)
 			}
 		})
+	}
+}
+
+// What the gateway keeps of the requests is bounded: neither the whitespace of
+// a value nor refused requests stay in memory.
+func TestSetStateBounded(t *testing.T) {
+	s := stateAttempt(t, memproto.New(), run1, &fakeTables{})
+	if err := setState(s, "a", strings.Repeat(" ", commitproto.MaxStateBytes/2)+`[1, 2]`); err != nil {
+		t.Fatal(err)
+	}
+	if got := string(s.state.values["a"]); got != `[1,2]` {
+		t.Errorf("kept %d bytes", len(got))
+	}
+	first := setState(s, "b", strings.Repeat(" ", 1<<20)+`1`)
+	if status.Code(first) != codes.InvalidArgument {
+		t.Errorf("a value of 1 MiB: %v", first)
+	}
+	for i := range 3 {
+		if setState(s, strings.Repeat("k", 1<<20+i), `1`) == nil {
+			t.Error("a key of 1 MiB was set")
+		}
+	}
+	if s.state.refused != first || len(s.state.values) != 1 {
+		t.Errorf("kept %v and %d keys", s.state.refused, len(s.state.values))
+	}
+}
+
+// refreshAttempt is an attempt of a full refresh. raw.append has rows of other,
+// if not "".
+func refreshAttempt(t *testing.T, store *memproto.Store, run string, tables *fakeTables, other string) *ServerV2 {
+	t.Helper()
+	s := stateAttempt(t, store, run, tables)
+	s.begun.FullRefresh = true
+	s.plane.(*fakeDataPlane).pins = map[string]fakePin{"raw.append": {uuid: uuid.New(), snapshot: 1, other: other}}
+	return s
+}
+
+// A full refresh ignores the state that the append outputs were built from, so
+// it replaces them, unless another writer's rows would be lost.
+func TestStateFullRefreshReplaces(t *testing.T) {
+	for name, tc := range map[string]struct {
+		stored, set, other string
+		mode               icebergjob.WriteMode // of the commit, "" if it is refused
+		want               string               // stored afterwards
+	}{
+		"state":           {`{"cursor":7}`, `9`, "", icebergjob.WriteModeFullLoad, `{"cursor":9}`},
+		"state, none set": {`{"cursor":7}`, "", "", icebergjob.WriteModeFullLoad, `{}`},
+		"other writer":    {`{"cursor":7}`, `9`, `component "other"`, "", `{"cursor":7}`},
+		"no state":        {`{}`, `9`, `component "other"`, icebergjob.WriteModeAppend, `{"cursor":9}`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			store, tables := memproto.New(), &fakeTables{}
+			store.SetState("loader", json.RawMessage(tc.stored))
+			s := refreshAttempt(t, store, run1, tables, tc.other)
+			writeAndClose(t, s, "append")
+			if tc.set != "" {
+				if err := setState(s, "cursor", tc.set); err != nil {
+					t.Fatal(err)
+				}
+			}
+			resp, err := commit(s)
+			if tc.mode == "" {
+				if status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), `raw.append, but the table also has rows of component "other"`) || len(tables.commits) != 0 {
+					t.Errorf("Commit = %+v, %v, commits %+v", resp, err, tables.commits)
+				}
+			} else if err != nil || !resp.Success || len(tables.commits) != 1 || tables.commits[0].Mode != tc.mode {
+				t.Errorf("Commit = %+v, %v, commits %+v; want mode %s", resp, err, tables.commits, tc.mode)
+			}
+			if got := string(store.State("loader")); got != tc.want {
+				t.Errorf("stored = %s, want %s", got, tc.want)
+			}
+		})
+	}
+
+	// Outputs that are not written stay as they are, and so does their state.
+	store := memproto.New()
+	store.SetState("loader", json.RawMessage(`{"cursor":7}`))
+	if resp, err := commit(refreshAttempt(t, store, run1, &fakeTables{}, "")); err != nil || !resp.Success {
+		t.Fatalf("Commit = %+v, %v", resp, err)
+	}
+	if got := string(store.State("loader")); got != `{"cursor":7}` {
+		t.Errorf("stored = %s", got)
 	}
 }
 

@@ -103,6 +103,7 @@ type mockGateway struct {
 	modeDefaulted bool                       // -write-mode was not given
 	state         map[string]json.RawMessage // of the attempt
 	stateChanged  bool
+	stateRefused  error // the first refused SetState of the attempt
 	stateFile     string
 }
 
@@ -118,7 +119,7 @@ func (g *mockGateway) begin(ctx context.Context) error {
 		return status.Errorf(codes.AlreadyExists, "an earlier attempt of this run already committed this component (commit %s)", resp.AlreadyCommitted.IntentID)
 	}
 	g.epoch, g.writers, g.readers = resp.Epoch, map[string]*writerState{}, map[string]*readerState{}
-	g.state, g.stateChanged = map[string]json.RawMessage{}, false
+	g.state, g.stateChanged, g.stateRefused = map[string]json.RawMessage{}, false, nil
 	if err := json.Unmarshal(resp.State, &g.state); err != nil {
 		return status.Errorf(codes.Internal, "component state: %v", err)
 	}
@@ -204,7 +205,7 @@ func (g *mockGateway) Commit(ctx context.Context, _ *pb.CommitRequest) (*pb.Comm
 	}
 	state, err := g.intentState()
 	if err != nil {
-		return nil, status.Errorf(codes.Internal, "component state: %v", err)
+		return nil, err
 	}
 	intent := &commitproto.Intent{State: state}
 	tables := map[string]int{} // index in intent.Tables

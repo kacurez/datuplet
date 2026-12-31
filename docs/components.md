@@ -217,22 +217,28 @@ committed run saw.
 
 - The stored value is the largest `field` among the records written, sent as
   `param` on every request (every page) of the next run. It is stored together
-  with the rows, so a failed run fetches the same records again. A run without
-  newer records keeps it.
+  with the rows: a run that fails before its commit is
+  [recorded](incremental.md#how-a-commit-works) fetches the same records again; a
+  recorded commit is completed later, and the value advances with it. A run
+  without newer records keeps it.
 - Values are numbers (compared by value) or RFC 3339 timestamps (compared by
   instant), and are sent back as the API wrote them. A record without the field,
-  or with another kind of value, fails the run. Changing `field` starts again from
-  `initial`.
+  or with another kind of value, fails the run. Numbers may have 128 characters,
+  timestamps 9 digits after the second. Changing `field` starts again from
+  `initial`. Logs and messages never show the values.
 - The API does the filtering: the component writes every record it gets back.
   The API should return records *strictly* newer than `param`. An inclusive
   filter returns the last record again, which `append` duplicates. With an
-  exclusive one, a record that arrives later with the same value as the last one
-  is missed.
-- A run that stops at `pagination.max_records` or `max_pages` needs records in
-  ascending order of `field`, else it fails: what it did not fetch would be
-  skipped for good.
-- `datuplet trigger --full-refresh` ignores the stored value. The output is still
-  **appended to**, so rows loaded before are written again.
+  exclusive one, a record that arrives in the source later with the same value as
+  the last one is missed.
+- A run that `pagination.max_records` or `max_pages` cuts needs records in
+  ascending order of `field`, else it fails: what it did not write would be
+  skipped for good. It never stops between records of the same value: it leaves
+  all of them to the next run, and fails if the limit holds no other value. To
+  see the record after the limit it may request one page more. The records of the
+  last value are kept in memory until the next value.
+- `datuplet trigger --full-refresh` ignores the stored value and fetches
+  everything again. If there was one, the `append` output is **replaced**.
 - `write.mode: replace` keeps only the latest run's records (none, if nothing is
   new).
 - A preview sends the stored value of the saved pipeline, so it shows what the
@@ -571,11 +577,14 @@ drop what it kept from earlier runs. See
 **Keep what a later run needs in the component state.** `State()` returns a
 small JSON object that is kept per pipeline and component, and
 `SetState(key, value)` changes one key of it, for example a cursor. Set it
-before `Commit`: the state is stored only together with what that call commits,
-so a failed run starts again from the old state. The state is limited to 64 KiB,
+before `Commit`: the state is stored only together with what that call commits. A
+run that fails before its commit is [recorded](incremental.md#how-a-commit-works)
+keeps the old state; a recorded commit is completed by the next attempt or run,
+and the state advances with it. The state is limited to 64 KiB,
 and every output needs an explicit `write.mode` (`SetState` is refused
 otherwise, see `Config().DefaultedModeOutputs`). It is empty in a full refresh
-(`datuplet trigger --full-refresh`), and a preview reads it but stores nothing.
+(`datuplet trigger --full-refresh`), which replaces the `append` outputs of a
+component that had state, and a preview reads it but stores nothing.
 
 **Always check `Commit`'s result, not just its error.** A per-table commit
 failure (an Iceberg schema conflict, a 409, a credential problem) comes back

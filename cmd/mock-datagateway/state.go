@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io/fs"
-	"maps"
 	"os"
 
 	"google.golang.org/grpc/codes"
@@ -29,26 +28,30 @@ func (g *mockGateway) GetState(context.Context, *pb.GetStateRequest) (*pb.GetSta
 	return &pb.GetStateResponse{State: raw}, nil
 }
 
+// SetState, as in the real gateway, also fails the Commit when it is refused.
 func (g *mockGateway) SetState(_ context.Context, req *pb.SetStateRequest) (*pb.SetStateResponse, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	if err := g.setState(req.Key, req.Value); err != nil {
+		if g.stateRefused == nil {
+			g.stateRefused = err
+		}
+		return nil, err
+	}
+	return &pb.SetStateResponse{}, nil
+}
+
+// setState does the work of SetState. The caller holds g.mu.
+func (g *mockGateway) setState(key string, value []byte) error {
 	if len(g.defaultedModes()) > 0 {
-		return nil, status.Error(codes.FailedPrecondition, "the component keeps state, so every output needs an explicit write.mode: run the mock with -write-mode append")
+		return status.Error(codes.FailedPrecondition, "the component keeps state, so every output needs an explicit write.mode: run the mock with -write-mode append")
 	}
-	if req.Key == "" || !json.Valid(req.Value) {
-		return nil, status.Error(codes.InvalidArgument, "state: a key and a JSON value are required")
-	}
-	next := maps.Clone(g.state)
-	next[req.Key] = req.Value
-	raw, err := json.Marshal(next)
-	if err == nil {
-		err = (&commitproto.Intent{State: raw}).Validate()
-	}
+	next, err := commitproto.WithStateKey(g.state, key, value)
 	if err != nil {
-		return nil, status.Error(codes.FailedPrecondition, err.Error())
+		return status.Error(codes.InvalidArgument, err.Error())
 	}
 	g.state, g.stateChanged = next, true
-	return &pb.SetStateResponse{}, nil
+	return nil
 }
 
 // defaultedModes names the outputs when the write mode was not chosen.
@@ -62,10 +65,17 @@ func (g *mockGateway) defaultedModes() []string {
 // intentState is the state of the next commit, nil to keep the stored one.
 // The caller holds g.mu.
 func (g *mockGateway) intentState() (json.RawMessage, error) {
+	if err := g.stateRefused; err != nil {
+		return nil, status.Errorf(codes.FailedPrecondition, "nothing was committed: SetState was refused: %s", status.Convert(err).Message())
+	}
 	if !g.stateChanged {
 		return nil, nil
 	}
-	return json.Marshal(g.state)
+	raw, err := json.Marshal(g.state)
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "component state: %v", err)
+	}
+	return raw, nil
 }
 
 const mockComponent = "http-json-extractor"

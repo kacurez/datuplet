@@ -150,15 +150,15 @@ result, err := client.Commit(ctx) // then check err and result.Success
 
 - **Atomic with the outputs.** The state is stored only together with what
   `Commit` commits (also when nothing was written). A run that fails before
-  `Commit` keeps the old state.
+  its commit is recorded keeps the old state; a recorded commit is completed by
+  the next attempt or run, and the state advances with it.
 - **Every output needs an explicit `write.mode`.** `SetState` is refused
   otherwise, and then `Commit` fails too. Check
   `client.Config().DefaultedModeOutputs` at start to fail before doing the work.
 - **64 KiB** for the whole object. Keys can be overwritten, not deleted.
-- **Empty** on the first run and in a full refresh. A full refresh does not
-  replace outputs of a component without a `read.mode: new` input, so what it
-  appends again is duplicated. A full refresh that sets any key replaces the
-  whole stored object; one that sets none keeps it.
+- **Empty** on the first run and in a full refresh. In a full
+  refresh of a component that had state, the `append` outputs it writes are
+  replaced, so write everything again, and the state becomes what the run sets.
 - **A preview** reads the stored state of the saved pipeline of the same name and
   stores nothing.
 - **A retried Pod** of a run that already committed gets `sdk.ErrAlreadyCommitted`

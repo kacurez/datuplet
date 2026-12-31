@@ -570,3 +570,41 @@ func TestStateFile(t *testing.T) {
 		t.Errorf("state of the next process = %s, %v", resp.GetState(), err)
 	}
 }
+
+// As in the real gateway, a refused SetState fails the Commit, also when a later
+// one succeeds. The next attempt starts clean.
+func TestCommit_RefusesAfterRefusedState(t *testing.T) {
+	ctx := context.Background()
+	store := memproto.New()
+	g := &mockGateway{protocol: store.Session("local-mock", mockComponent, false)}
+	begin := func() {
+		t.Helper()
+		if _, err := g.GetConfig(ctx, &pb.GetConfigRequest{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	set := func(value string) error {
+		_, err := g.SetState(ctx, &pb.SetStateRequest{Key: "cursor", Value: []byte(value)})
+		return err
+	}
+	begin()
+	if err := set(`{`); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("SetState = %v", err)
+	}
+	if err := set(`5`); err != nil {
+		t.Fatal(err)
+	}
+	if resp, err := g.Commit(ctx, &pb.CommitRequest{}); status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), "SetState was refused") {
+		t.Errorf("Commit = %+v, %v; want FailedPrecondition", resp, err)
+	}
+	if got := string(store.State(mockComponent)); got != `{}` {
+		t.Errorf("stored = %s", got)
+	}
+	begin()
+	if err := set(`5`); err != nil {
+		t.Fatal(err)
+	}
+	if resp, err := g.Commit(ctx, &pb.CommitRequest{}); err != nil || !resp.Success {
+		t.Errorf("Commit = %+v, %v", resp, err)
+	}
+}

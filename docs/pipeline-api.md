@@ -718,7 +718,8 @@ The body may be empty. Its only field is `fullRefresh` (boolean, default
 `{"fullRefresh": true}` every component reads its `read.mode: new` inputs in
 full again and its `append` outputs are replaced
 ([incremental.md](incremental.md#full-refresh)). Every component also starts
-from no [state](incremental.md#cursors-and-component-state). If no input of the
+from no [state](incremental.md#cursors-and-component-state), and the `append`
+outputs of one that had state are replaced too. If no input of the
 pipeline has `read.mode: new` and no component has stored state, the run starts
 all the same and the answer has a `warning`.
 Run objects of such a run have `"full_refresh": true`.
