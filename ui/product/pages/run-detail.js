@@ -11,7 +11,7 @@
 // next tick.
 
 import { api, esc } from '/ui/api.js';
-import { newRender } from '/ui/lib/render-guard.js';
+import { newRender, oneAtATime } from '/ui/lib/render-guard.js';
 import { summarizeRunCommits } from '/ui/lib/run-commits.js';
 import { timeTag, phaseToPillClass, formatDuration, durationFrom } from '/ui/format.js';
 
@@ -182,8 +182,8 @@ export async function renderRunDetail(ctx) {
 
   const terminal = await paint();
   if (terminal || stale()) return;
-  window.__datupletPoller = setInterval(async () => {
+  window.__datupletPoller = setInterval(oneAtATime(async () => {
     const done = await paint();
     if (done && !stale()) clearExistingPoller();
-  }, 2000);
+  }), 2000);
 }

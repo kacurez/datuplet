@@ -437,7 +437,10 @@ Why this is safe against a late or duplicate commit:
   commit is recomputed from the intent and the current table state on every
   attempt, including which files a `replace` or `upsert` removes and the
   row ids.
-- **In the database.** The epoch fences a stale gateway out of prepare. A
+- **In the database.** The epoch fences a stale gateway out of prepare, and out
+  of each catalog commit: right before one the gateway asks pipeline-api
+  (`check`) whether the intent is still prepared and its epoch current, and
+  makes the commit only when the answer is yes. A
   second complete for the same intent is a no-op.
 
 Recovery uses only the intent, not the current pipeline document, and the

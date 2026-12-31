@@ -217,8 +217,15 @@ func TestMaintenanceRPCs_SkipWithoutAClearAnswer(t *testing.T) {
 		err  error
 		want string
 	}{
-		"prepared":    {resp: commitproto.UnresolvedResponse{State: commitproto.TablePrepared}, want: "SKIPPED: unresolved commit intent (prepared)"},
-		"noAnswer":    {want: "SKIPPED: unresolved commit intent (unknown)"},
+		"prepared": {resp: commitproto.UnresolvedResponse{State: commitproto.TablePrepared}, want: "SKIPPED: unresolved commit intent (prepared)"},
+		"blocked":  {resp: commitproto.UnresolvedResponse{State: commitproto.TableBlocked}, want: "SKIPPED: unresolved commit intent (blocked)"},
+		"empty":    {want: `SKIPPED: invalid answer about unresolved commit intents (clear=false, state="")`},
+		"contradictory": {resp: commitproto.UnresolvedResponse{Clear: true, State: commitproto.TableBlocked},
+			want: `SKIPPED: invalid answer about unresolved commit intents (clear=true, state="blocked")`},
+		"clear, unknown state": {resp: commitproto.UnresolvedResponse{Clear: true, State: "fine"},
+			want: `SKIPPED: invalid answer about unresolved commit intents (clear=true, state="fine")`},
+		"unknown state": {resp: commitproto.UnresolvedResponse{State: "fine"},
+			want: `SKIPPED: invalid answer about unresolved commit intents (clear=false, state="fine")`},
 		"checkFailed": {err: errors.New("boom"), want: "SKIPPED: cannot check for unresolved commit intents: boom"},
 	} {
 		s := maintenanceServer(true, declaredRawEvents())

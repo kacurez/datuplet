@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -49,7 +50,10 @@ func TestProtocolClientValidatesReplies(t *testing.T) {
 		}
 		return "{" + strings.Join(out, ",") + "}"
 	}
-	intent := &commitproto.Intent{Tables: []commitproto.TableIntent{{Namespace: "raw", Table: "a"}, {Namespace: "raw", Table: "b"}}}
+	table := func(name string) commitproto.TableIntent {
+		return commitproto.TableIntent{Namespace: "raw", Table: name, TableUUID: uuid.New(), Mode: "append"}
+	}
+	intent := &commitproto.Intent{Tables: []commitproto.TableIntent{table("a"), table("b")}}
 	prepare := func(c *protocolClient) error {
 		_, err := c.Prepare(ctx, commitproto.PrepareRequest{Epoch: 3, Intent: intent})
 		return err
@@ -61,7 +65,11 @@ func TestProtocolClientValidatesReplies(t *testing.T) {
 		return fmt.Sprintf(`{"intent_id":%q,"epoch":%d,"commit_keys":%s}`, id, epoch, keys)
 	}
 	recover := func(id, run uuid.UUID, epoch int, keys string) string {
-		return fmt.Sprintf(`{"epoch":3,"recover":{"intent_id":%q,"run_id":%q,"epoch":%d,"commit_keys":%s,"intent":{"tables":[{"namespace":"raw","table":"a"}]}}}`, id, run, epoch, keys)
+		return fmt.Sprintf(`{"epoch":3,"recover":{"intent_id":%q,"run_id":%q,"epoch":%d,"commit_keys":%s,"intent":{"tables":[%s]}}}`, id, run, epoch, keys, validTable)
+	}
+	goodRecover := recover(id, run, 2, keys(id, "raw.a"))
+	check := func(c *protocolClient) error {
+		return c.Check(ctx, commitproto.CheckRequest{Epoch: 3, IntentID: id})
 	}
 	good := prepared(id, 3, keys(id, "raw.a", "raw.b"))
 	for name, tc := range map[string]struct {
@@ -80,6 +88,10 @@ func TestProtocolClientValidatesReplies(t *testing.T) {
 		"prepare: another table's key":   {prepare, prepared(id, 3, keys(id, "raw.a", "raw.c")), false},
 		"prepare: another intent's keys": {prepare, prepared(id, 3, keys(run, "raw.a", "raw.b")), false},
 		"complete":                       {complete, `{"ok":true}`, true},
+		"check":                          {check, `{"ok":true}`, true},
+		"check: not ok":                  {check, `{"ok":false}`, false},
+		"check: empty":                   {check, `{}`, false},
+		"check: null":                    {check, `null`, false},
 		"complete: not ok":               {complete, `{"ok":false}`, false},
 		"complete: null":                 {complete, `null`, false},
 		"block: empty":                   {block, `{}`, false},
@@ -89,7 +101,13 @@ func TestProtocolClientValidatesReplies(t *testing.T) {
 		"begin: preview":                 {begin, `{"preview":true}`, true},
 		"begin: committed":               {begin, fmt.Sprintf(`{"already_committed":{"intent_id":%q}}`, id), true},
 		"begin: committed without id":    {begin, `{"already_committed":{}}`, false},
-		"recover":                        {begin, recover(id, run, 2, keys(id, "raw.a")), true},
+		"begin: committed and recover":   {begin, strings.Replace(goodRecover, `{"epoch":3`, fmt.Sprintf(`{"already_committed":{"intent_id":%q}`, id), 1), false},
+		"begin: committed with an epoch": {begin, fmt.Sprintf(`{"epoch":3,"already_committed":{"intent_id":%q}}`, id), false},
+		"begin: committed preview":       {begin, fmt.Sprintf(`{"preview":true,"already_committed":{"intent_id":%q}}`, id), false},
+		"begin: preview and recover":     {begin, strings.Replace(goodRecover, `"epoch":3`, `"preview":true`, 1), false},
+		"begin: preview with an epoch":   {begin, `{"epoch":3,"preview":true}`, false},
+		"recover":                        {begin, goodRecover, true},
+		"recover: with a state":          {begin, strings.Replace(goodRecover, `"run_id"`, `"state":"completed","run_id"`, 1), false},
 		"recover: nil id":                {begin, recover(uuid.Nil, run, 2, keys(uuid.Nil, "raw.a")), false},
 		"recover: nil run":               {begin, recover(id, uuid.Nil, 2, keys(id, "raw.a")), false},
 		"recover: our epoch":             {begin, recover(id, run, 3, keys(id, "raw.a")), false},
@@ -103,6 +121,118 @@ func TestProtocolClientValidatesReplies(t *testing.T) {
 	// What a bad answer left is not part of the next one.
 	if err := prepare(answering(t, http.StatusOK, prepared(id, 3, keys(id, "raw.a", "raw.c")), good)); err != nil {
 		t.Errorf("a good answer after a bad one: %v", err)
+	}
+}
+
+// validTable is a table of a stored intent.
+const validTable = `{"namespace":"raw","table":"a","table_uuid":"aaaaaaaa-0000-0000-0000-000000000001","mode":"append","schema_id":0,` +
+	`"files":[{"path":"s3://b/a.parquet","content":"data","spec_id":0,"rows":1,"bytes":9}]}`
+
+// An intent that lacks what its commit needs is neither committed nor blocked:
+// the table is not known to be another one.
+func TestMalformedRecovery(t *testing.T) {
+	id := uuid.New()
+	for name, change := range map[string][2]string{
+		"no uuid":      {`"table_uuid":"aaaaaaaa-0000-0000-0000-000000000001",`, ``},
+		"nil uuid":     {`aaaaaaaa-0000-0000-0000-000000000001`, uuid.Nil.String()},
+		"no mode":      {`"mode":"append",`, ``},
+		"unknown mode": {`"mode":"append"`, `"mode":"merge"`},
+		"no key":       {`"mode":"append"`, `"mode":"upsert"`},
+		"no schema id": {`"schema_id":0,`, ``},
+		"null schema":  {`"schema_id":0`, `"schema_id":null`},
+		"no spec id":   {`"spec_id":0,`, ``},
+		"no layout":    {`"schema_id":0`, `"schema_id":0,"declares_spec":true`},
+	} {
+		table := strings.Replace(validTable, change[0], change[1], 1)
+		if table == validTable {
+			t.Fatalf("%s changes nothing", name)
+		}
+		var ops []string
+		api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			op := path.Base(r.URL.Path)
+			if op != "begin" {
+				ops = append(ops, op)
+			}
+			fmt.Fprintf(w, `{"epoch":3,"recover":{"intent_id":%q,"run_id":%q,"epoch":2,"commit_keys":{"raw.a":%q},"intent":{"tables":[%s]}}}`,
+				id, run1, commitproto.CommitKey(id, "raw.a"), table)
+		}))
+		commits := 0
+		s, _ := attempt(t, memproto.New(), run1, func(context.Context, catalog.Catalog, CommitJob) (*icebergjob.CommitResult, error) {
+			commits++
+			return nil, notApplicable() // as a table with another UUID is
+		})
+		s.protocol = clientFor(api.URL)
+		err := s.beginSession()
+		api.Close()
+		if err == nil || bootCode(err) != codes.Unavailable || commits != 0 || len(ops) != 0 {
+			t.Errorf("%s: begin = %v (%v); %d commits, then asked for %q", name, err, bootCode(err), commits, ops)
+		}
+	}
+}
+
+// Without the affirmative answer to the check right before it, a commit is not
+// made, and the intent stays as it is.
+func TestCommitNeedsAnAffirmativeCheck(t *testing.T) {
+	for name, tc := range map[string]struct {
+		code int
+		body string
+	}{
+		"invalid request":        {400, `{"kind":"invalid_request","error":"request body: unexpected EOF"}`},
+		"malformed refusal":      {400, `{"kind":"invalid_request","error":5}`},
+		"refusal and more":       {400, `{"kind":"invalid_request","error":"x"} {}`},
+		"stale":                  {409, `{"kind":"stale_epoch","error":"x"}`},
+		"completed":              {409, `{"kind":"intent_completed","error":"x"}`},
+		"no such route":          {404, `404 page not found`},
+		"ok with a wrong status": {409, `{"ok":true}`},
+		"not ok":                 {200, `{"ok":false}`},
+		"empty":                  {200, `{}`},
+		"null":                   {200, `null`},
+		"no body":                {200, ``},
+		"ok and more":            {200, `{"ok":true,"kind":"stale_epoch"}`},
+		"down":                   {503, ``},
+	} {
+		store := memproto.New()
+		api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if path.Base(r.URL.Path) == "check" {
+				w.WriteHeader(tc.code)
+				w.Write([]byte(tc.body)) //nolint:errcheck
+				return
+			}
+			store.ServeHTTP(w, r)
+		}))
+		tables := &fakeTables{}
+		s, _ := attempt(t, store, run1, func(ctx context.Context, cat catalog.Catalog, job CommitJob) (*icebergjob.CommitResult, error) {
+			if err := job.Before(ctx); err != nil {
+				return nil, err
+			}
+			return tables.commit(ctx, cat, job)
+		})
+		c := newProtocolClient(api.URL+jwksPath, "tok", run1, "loader")
+		c.retryFor, c.heldFor, c.minBackoff = 100*time.Millisecond, 100*time.Millisecond, time.Millisecond
+		s.protocol = c
+		if err := s.begin(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		writeAndClose(t, s, "append")
+		resp, err := commit(s)
+		api.Close()
+		if err != nil || resp.Success || len(tables.commits) != 0 {
+			t.Errorf("%s: Commit = %+v, %v; %d commits", name, resp, err, len(tables.commits))
+		}
+		if in, reason := store.Unresolved("loader"); in == nil || reason != "" {
+			t.Errorf("%s: intent %+v, blocked %q", name, in, reason)
+		}
+	}
+}
+
+// A body that is not an ErrorResponse has no kind.
+func TestMalformedRefusalHasNoKind(t *testing.T) {
+	for _, body := range []string{`{"kind":"stale_epoch","error":5}`, `{"kind":"component_held","error":"x"`, `{"kind":"stale_epoch","error":"x","ok":true}`} {
+		err := answering(t, http.StatusConflict, body).Complete(context.Background(), commitproto.CompleteRequest{})
+		var refusal *commitproto.Refusal
+		if !errors.As(err, &refusal) || refusal.Kind != "" {
+			t.Errorf("%s: %v, kind %q", body, err, commitproto.KindOf(err))
+		}
 	}
 }
 

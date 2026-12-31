@@ -1,7 +1,7 @@
 // Package commitproto defines what the Data Gateway and pipeline-api exchange
 // around a component's commit: begin at gateway start, prepare before the
-// catalog commits, complete after them, and block when a stored intent cannot
-// be carried out. Before maintenance that deletes, the gateway also asks whether
+// catalog commits, check right before each of them, complete after them, and
+// block when a stored intent cannot be carried out. Before maintenance that deletes, the gateway also asks whether
 // an unresolved intent names a table (op "unresolved").
 //
 // The routes are POST <RoutePrefix>/{run_id}/components/{component}/<op>,
@@ -42,6 +42,7 @@ const (
 	KindIntentBlocked     = "intent_blocked"    // an operator has to abandon the intent
 	KindIntentMismatch    = "intent_mismatch"   // a different intent is stored for this attempt
 	KindUnknownIntent     = "unknown_intent"    // never prepared, or abandoned
+	KindIntentCompleted   = "intent_completed"  // only of a check: the intent was carried out
 	KindPreviewIsReadOnly = "preview_read_only" // a preview only begins
 	KindTableNotDeclared  = "table_not_declared"
 	KindInternal          = "internal" // retry
@@ -152,7 +153,7 @@ type TableIntent struct {
 	// The layout the files were written against. The spec and the sort order
 	// are in Iceberg's JSON form. A replace changes the table to the parts the
 	// output declares.
-	SchemaID      int             `json:"schema_id"`
+	SchemaID      int             `json:"schema_id" required:"true"`
 	PartitionSpec json.RawMessage `json:"partition_spec,omitempty"`
 	SortOrder     json.RawMessage `json:"sort_order,omitempty"`
 	DeclaresSpec  bool            `json:"declares_spec,omitempty"`
@@ -174,7 +175,7 @@ const (
 type File struct {
 	Path        string           `json:"path"`
 	Content     string           `json:"content"`
-	SpecID      int              `json:"spec_id"`
+	SpecID      int              `json:"spec_id" required:"true"`
 	SortOrderID int              `json:"sort_order_id,omitempty"`
 	Partition   []PartitionValue `json:"partition,omitempty"`
 	Rows        int64            `json:"rows"`
@@ -184,9 +185,21 @@ type File struct {
 
 // PartitionValue is one field of a file's partition tuple.
 type PartitionValue struct {
-	FieldID int             `json:"field_id"`
-	Type    string          `json:"type"`  // Iceberg type of the partition field, e.g. decimal(9,2)
-	Value   json.RawMessage `json:"value"` // Iceberg's JSON single-value form, or null
+	FieldID int             `json:"field_id" required:"true"`
+	Type    string          `json:"type"`                  // Iceberg type of the partition field, e.g. decimal(9,2)
+	Value   json.RawMessage `json:"value" required:"true"` // Iceberg's JSON single-value form, or null
+}
+
+// CheckRequest asks, without changing anything, whether a complete of the intent
+// under the epoch would be accepted now, were every table committed: the epoch
+// is the component's current one and was begun by the asking run, and the intent
+// is the component's, prepared and not blocked. As in a complete, the intent may
+// be of an earlier epoch, which is a recovery, and the run may be finished. The
+// gateway makes a catalog commit only after an OKResponse with OK set. Unlike a
+// complete, a check of a completed intent is refused, with KindIntentCompleted.
+type CheckRequest struct {
+	Epoch    int64     `json:"epoch"`
+	IntentID uuid.UUID `json:"intent_id"`
 }
 
 // CompleteRequest reports that every table of the intent is committed.
@@ -243,7 +256,7 @@ const (
 	TableBlocked  = "blocked"
 )
 
-// OKResponse answers complete and block.
+// OKResponse answers check, complete and block.
 type OKResponse struct {
 	OK bool `json:"ok"`
 }
@@ -265,7 +278,9 @@ func NewPreparedIntent(id, runID uuid.UUID, epoch int64, in Intent) *PreparedInt
 }
 
 // Decode reads the single JSON value in r, a message of this package, into v.
-// It rejects unknown, misspelled and repeated fields, and, before it allocates
+// It rejects unknown, misspelled and repeated fields, a null for a number, the
+// absence of a field tagged as required, whose zero value means something, and,
+// before it allocates
 // them, more list entries than the limits allow (ErrTooLarge). It holds all of r
 // in memory; the caller bounds that.
 func Decode(r io.Reader, v any) error {
@@ -282,7 +297,9 @@ func Decode(r io.Reader, v any) error {
 	return json.Unmarshal(data, v)
 }
 
-// Validate reports the first thing that makes in unusable for a commit.
+// Validate reports the first thing that makes in unusable for a commit. An
+// intent that lacks something must be neither stored nor carried out: its
+// commit would fail as if the table had changed, and block the component.
 func (in *Intent) Validate() error {
 	if err := in.checkCounts(); err != nil {
 		return err
@@ -333,12 +350,24 @@ func (t *TableIntent) validate() error {
 		return err
 	}
 	for i, c := range t.Key {
+		if c == "" {
+			return fmt.Errorf("key[%d]: is empty", i)
+		}
 		if err := checkText(fmt.Sprintf("key[%d]", i), c, MaxNameBytes); err != nil {
 			return err
 		}
 	}
 	if !slices.Contains([]string{"append", "replace", "replace_partitions", "upsert"}, t.Mode) {
 		return fmt.Errorf("unknown mode %q", t.Mode)
+	}
+	if t.Mode == "upsert" && len(t.Key) == 0 {
+		return errors.New("an upsert needs a key")
+	}
+	if t.SchemaID < 0 {
+		return fmt.Errorf("schema_id: %d is negative", t.SchemaID)
+	}
+	if (t.DeclaresSpec || t.DeclaresOrder) && (len(t.PartitionSpec) == 0 || len(t.SortOrder) == 0) {
+		return errors.New("a declared layout needs partition_spec and sort_order")
 	}
 	if len(t.PartitionSpec) > 0 && !isObject(t.PartitionSpec) || len(t.SortOrder) > 0 && !isObject(t.SortOrder) {
 		return errors.New("partition_spec and sort_order must be JSON objects")
@@ -357,6 +386,8 @@ func (t *TableIntent) validate() error {
 			return fmt.Errorf("files[%d]: unknown content %q", i, f.Content)
 		case (f.Content == ContentEqualityDelete) != (len(f.EqualityIDs) > 0):
 			return fmt.Errorf("files[%d]: equality_ids belong to equality deletes, which need them", i)
+		case f.SpecID < 0 || f.SortOrderID < 0 || f.Rows < 0 || f.Bytes < 0:
+			return fmt.Errorf("files[%d]: spec_id, sort_order_id, rows and bytes must not be negative", i)
 		}
 		if err := checkText("path", f.Path, MaxPathBytes); err != nil {
 			return fmt.Errorf("files[%d]: %w", i, err)

@@ -141,6 +141,14 @@ func (s *scanner) value(t reflect.Type, depth int) error {
 				return err
 			}
 		}
+		if err := checkRequired(t, seen); err != nil {
+			return err
+		}
+	case nil:
+		if t != nil && (t.Kind() == reflect.Int || t.Kind() == reflect.Int64) {
+			return errors.New("null is not a number")
+		}
+		return nil
 	default:
 		return nil
 	}
@@ -160,6 +168,21 @@ func fieldType(t reflect.Type, key string) (reflect.Type, error) {
 		}
 	}
 	return nil, fmt.Errorf("unknown field %q", key)
+}
+
+// checkRequired checks that the object of the struct t with the keys seen has
+// the fields that are tagged as required.
+func checkRequired(t reflect.Type, seen map[string]bool) error {
+	if t == nil || t.Kind() != reflect.Struct {
+		return nil
+	}
+	for i := range t.NumField() {
+		tag := t.Field(i).Tag
+		if name, _, _ := strings.Cut(tag.Get("json"), ","); tag.Get("required") != "" && !seen[name] {
+			return fmt.Errorf("field %q is required", name)
+		}
+	}
+	return nil
 }
 
 func tooMany(elem reflect.Type, limit int) error {

@@ -289,6 +289,65 @@ func TestComponentCommit_Recovery(t *testing.T) {
 	f.prepare(b, again.Epoch, intentTo(8))
 }
 
+// CheckCommit accepts exactly what CompleteCommit would, except for what is
+// completed already, and changes nothing.
+func TestCheckCommit(t *testing.T) {
+	f := newCommitFixture(t)
+	ctx := context.Background()
+	check := func(run uuid.UUID, component string, epoch int64, intent uuid.UUID, want error) {
+		t.Helper()
+		if err := store.CheckCommit(ctx, f.pool, run, component, epoch, intent); !errors.Is(err, want) {
+			t.Errorf("check = %v, want %v", err, want)
+		}
+	}
+	a := f.run()
+	check(a, "load", 0, uuid.New(), store.ErrIntentNotFound) // never begun
+	ea := f.begin(a).Epoch
+	p := f.prepare(a, ea, intentTo(7))
+	check(a, "load", ea, p.IntentID, nil)
+	check(a, "load", ea-1, p.IntentID, store.ErrStaleEpoch)
+	check(a, "load", ea+1, p.IntentID, store.ErrStaleEpoch)
+	check(a, "load", ea, uuid.New(), store.ErrIntentNotFound)
+	check(a, "other", ea, p.IntentID, store.ErrIntentNotFound)
+	check(uuid.New(), "load", ea, p.IntentID, store.ErrRunNotFound)
+	pl, err := store.CreatePipeline(ctx, f.pool, f.project, "second", "", []byte(`{"name":"second","stages":[{"name":"s","components":[{"name":"load"}]}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	second := uuid.New()
+	if _, err := store.CreateRun(ctx, f.pool, store.CreateRunOpts{ID: second, ProjectID: f.project, PipelineID: pl.ID}); err != nil {
+		t.Fatal(err)
+	}
+	check(second, "load", f.begin(second).Epoch, p.IntentID, store.ErrIntentNotFound) // of another pipeline
+
+	f.setPhase(a, "Cancelled") // does not undo a prepared commit
+	check(a, "load", ea, p.IntentID, nil)
+
+	// The recovering run asks with its own epoch, which is not the intent's.
+	b := f.run()
+	eb := f.begin(b).Epoch
+	check(b, "load", eb, p.IntentID, nil)
+	check(b, "load", ea, p.IntentID, store.ErrStaleEpoch)
+	check(a, "load", ea, p.IntentID, store.ErrStaleEpoch)
+	check(a, "load", eb, p.IntentID, store.ErrStaleEpoch) // begun by b
+
+	if err := f.complete(b, eb, p.IntentID); err != nil {
+		t.Fatalf("complete after the checks: %v", err)
+	}
+	check(b, "load", eb, p.IntentID, store.ErrIntentCompleted)
+	check(a, "load", ea, p.IntentID, store.ErrIntentCompleted)
+
+	eb = f.begin(b).Epoch
+	p = f.prepare(b, eb, intentTo(8))
+	if err := store.BlockIntent(ctx, f.pool, b, "load", eb, p.IntentID, "mart.orders was recreated"); err != nil {
+		t.Fatal(err)
+	}
+	check(b, "load", eb, p.IntentID, store.ErrIntentBlocked)
+	if err := store.CheckCommit(ctx, f.pool, b, "load", eb, p.IntentID); !strings.Contains(err.Error(), "run "+b.String()+": mart.orders was recreated") {
+		t.Errorf("check = %v", err)
+	}
+}
+
 func TestComponentCommit_CancelAfterPrepare(t *testing.T) {
 	f := newCommitFixture(t)
 	run := f.run()

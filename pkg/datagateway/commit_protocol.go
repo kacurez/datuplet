@@ -28,6 +28,7 @@ import (
 type commitProtocol interface {
 	Begin(ctx context.Context) (*commitproto.BeginResponse, error)
 	Prepare(ctx context.Context, req commitproto.PrepareRequest) (*commitproto.PrepareResponse, error)
+	Check(ctx context.Context, req commitproto.CheckRequest) error
 	Complete(ctx context.Context, req commitproto.CompleteRequest) error
 	Block(ctx context.Context, req commitproto.BlockRequest) error
 	Unresolved(ctx context.Context, req commitproto.UnresolvedRequest) (*commitproto.UnresolvedResponse, error)
@@ -93,6 +94,10 @@ func (c *protocolClient) Prepare(ctx context.Context, req commitproto.PrepareReq
 	})
 }
 
+func (c *protocolClient) Check(ctx context.Context, req commitproto.CheckRequest) error {
+	return c.acknowledged(ctx, "check", req)
+}
+
 func (c *protocolClient) Complete(ctx context.Context, req commitproto.CompleteRequest) error {
 	return c.acknowledged(ctx, "complete", req)
 }
@@ -113,6 +118,9 @@ func (c *protocolClient) acknowledged(ctx context.Context, op string, req any) e
 
 func checkBegin(resp *commitproto.BeginResponse) error {
 	switch {
+	case (resp.AlreadyCommitted != nil || resp.Preview) && (resp.Epoch != 0 || resp.Recover != nil),
+		resp.AlreadyCommitted != nil && resp.Preview:
+		return errors.New("already_committed, preview and an epoch exclude each other")
 	case resp.AlreadyCommitted != nil:
 		if resp.AlreadyCommitted.IntentID == uuid.Nil {
 			return errors.New("already_committed has no intent_id")
@@ -131,6 +139,9 @@ func checkBegin(resp *commitproto.BeginResponse) error {
 	}
 	if err := checkCommitKeys(p.IntentID, p.CommitKeys, &p.Intent); err != nil {
 		return fmt.Errorf("recover: %w", err)
+	}
+	if err := p.Intent.Validate(); err != nil {
+		return fmt.Errorf("recover: intent: %w", err)
 	}
 	return nil
 }
@@ -227,7 +238,9 @@ func (c *protocolClient) post(ctx context.Context, op string, payload []byte, ds
 	}
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 	var refusal commitproto.ErrorResponse
-	_ = json.Unmarshal(raw, &refusal) // not the protocol's answer then
+	if commitproto.Decode(bytes.NewReader(raw), &refusal) != nil {
+		refusal = commitproto.ErrorResponse{} // not the protocol's answer
+	}
 	message := c.clean(cmp.Or(refusal.Error, "HTTP "+resp.Status))
 	if resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests || refusal.Kind == commitproto.KindInternal {
 		return 0, fmt.Errorf("%w: %s", errNoAnswer, message)
@@ -357,23 +370,14 @@ func (s *ServerV2) recoverIntent(ctx context.Context, epoch int64, p *commitprot
 	return nil
 }
 
-// stillPrepared fails unless pipeline-api still has the intent id unresolved and
-// epoch is current. It is asked before every commit to the catalog: a gateway
-// that was stalled must not carry out what another one has finished, possibly so
-// long ago that the snapshot with the commit key is expired.
-//
-// The question is a complete without results. pipeline-api checks these last,
-// so refusing them as invalid says that everything else holds, and nothing
-// changes: the intent has a table, for which a result is missing.
+// stillPrepared fails unless pipeline-api says that the intent id is still
+// prepared and epoch is current. It is asked before every commit to the catalog:
+// a gateway that was stalled must not carry out what another one has finished,
+// possibly so long ago that the snapshot with the commit key is expired. Any
+// other answer, and none, keeps the commit from being made and leaves the intent
+// as it is.
 func (s *ServerV2) stillPrepared(ctx context.Context, epoch int64, id uuid.UUID) error {
-	err := s.protocol.Complete(ctx, commitproto.CompleteRequest{Epoch: epoch, IntentID: id})
-	switch {
-	case err == nil:
-		return fmt.Errorf("commit %s was carried out by another attempt", id)
-	case commitproto.KindOf(err) == commitproto.KindInvalidRequest:
-		return nil
-	}
-	return err
+	return s.protocol.Check(ctx, commitproto.CheckRequest{Epoch: epoch, IntentID: id})
 }
 
 func (s *ServerV2) abandonHint() string {

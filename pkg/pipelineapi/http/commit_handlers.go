@@ -36,6 +36,7 @@ func (s *Server) registerCommitRoutes(mux *http.ServeMux) {
 	}
 	route("begin", s.handleCommitBegin)
 	route("prepare", s.handleCommitPrepare)
+	route("check", s.handleCommitCheck)
 	route("complete", s.handleCommitComplete)
 	route("block", s.handleCommitBlock)
 	route("unresolved", s.handleCommitUnresolved)
@@ -94,6 +95,16 @@ func (s *Server) handleCommitPrepare(w http.ResponseWriter, r *http.Request, run
 		return
 	}
 	writeJSON(w, http.StatusOK, commitproto.PrepareResponse{IntentID: resp.IntentID, Epoch: resp.Epoch, CommitKeys: resp.CommitKeys})
+}
+
+// handleCommitCheck tells the gateway whether it may still make the catalog
+// commits of an intent. It reads only.
+func (s *Server) handleCommitCheck(w http.ResponseWriter, r *http.Request, runID uuid.UUID, component string) {
+	var req commitproto.CheckRequest
+	if !decodeCommitRequest(w, r, commitproto.MaxCompleteBytes, &req) {
+		return
+	}
+	s.writeCommitOutcome(w, r, runID, store.CheckCommit(r.Context(), s.db, runID, component, req.Epoch, req.IntentID))
 }
 
 func (s *Server) handleCommitComplete(w http.ResponseWriter, r *http.Request, runID uuid.UUID, component string) {
@@ -202,6 +213,7 @@ var commitFailures = []struct {
 	{store.ErrIntentBlocked, http.StatusConflict, commitproto.KindIntentBlocked},
 	{store.ErrIntentMismatch, http.StatusConflict, commitproto.KindIntentMismatch},
 	{store.ErrIntentNotFound, http.StatusConflict, commitproto.KindUnknownIntent},
+	{store.ErrIntentCompleted, http.StatusConflict, commitproto.KindIntentCompleted},
 	{errPreviewReadOnly, http.StatusConflict, commitproto.KindPreviewIsReadOnly},
 }
 

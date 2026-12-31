@@ -29,6 +29,7 @@ var (
 	ErrIntentBlocked    = errors.New("an earlier commit cannot be carried out")
 	ErrIntentMismatch   = errors.New("a different commit is already prepared for this attempt")
 	ErrIntentNotFound   = errors.New("no such commit is prepared: it was never prepared, or was abandoned")
+	ErrIntentCompleted  = errors.New("the commit was carried out by another attempt")
 	ErrInvalidResults   = errors.New("invalid commit results")
 	ErrTableNotDeclared = errors.New("the table is not a table entry of the component's outputs")
 	ErrIntentChanged    = errors.New("the commit was resolved or changed in the meantime; look at the state again")
@@ -340,6 +341,47 @@ func PrepareCommit(ctx context.Context, pool *pgxpool.Pool, runID uuid.UUID, com
 		return nil, err
 	}
 	return commitproto.NewPreparedIntent(id, runID, epoch, in), nil
+}
+
+// CheckCommit returns nil if CompleteCommit would accept the results of the
+// intent now, and otherwise its error, or ErrIntentCompleted where that is a
+// no-op: the intent must be the component's and not blocked, and epoch, which
+// need not be the intent's, the current one, begun by the run runID. It changes
+// and locks nothing, and reads all of it in one snapshot.
+func CheckCommit(ctx context.Context, pool *pgxpool.Pool, runID uuid.UUID, component string, epoch int64, intentID uuid.UUID) error {
+	l := &lockedRun{runID: runID, component: component}
+	intent := &UnresolvedIntent{Component: component}
+	var (
+		status    *string // of the intent, nil without one
+		completed bool
+	)
+	err := pool.QueryRow(ctx,
+		`SELECT pl.name, COALESCE(s.epoch, 0), s.run_id, i.status, COALESCE(i.run_id, r.id), COALESCE(i.blocked_reason, ''),
+		        EXISTS (SELECT 1 FROM component_commits c JOIN runs cr ON cr.id = c.run_id
+		                 WHERE c.intent_id = $3 AND c.component = $2 AND cr.pipeline_id = r.pipeline_id)
+		   FROM runs r
+		   JOIN pipelines pl ON pl.id = r.pipeline_id
+		   LEFT JOIN component_state s ON s.pipeline_id = r.pipeline_id AND s.component = $2
+		   LEFT JOIN commit_intents i ON i.id = $3 AND i.pipeline_id = r.pipeline_id AND i.component = $2
+		  WHERE r.id = $1`, runID, component, intentID,
+	).Scan(&intent.PipelineName, &l.epoch, &l.holder, &status, &intent.RunID, &intent.BlockedReason, &completed)
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		return ErrRunNotFound
+	case err != nil:
+		return fmt.Errorf("check commit: %w", err)
+	case status == nil && completed:
+		return ErrIntentCompleted
+	case status == nil:
+		return ErrIntentNotFound
+	}
+	if err := l.checkEpoch(epoch); err != nil {
+		return err
+	}
+	if *status != "prepared" {
+		return blockedError(intent)
+	}
+	return nil
 }
 
 // CompleteCommit resolves an intent whose tables are all committed: it advances

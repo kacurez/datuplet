@@ -216,7 +216,7 @@ func TestCommitRoutes_Auth(t *testing.T) {
 		"other run":           {s.token(other, time.Hour), 403},
 		"other kind":          {impersonation.Reveal(), 401},
 	} {
-		for _, op := range []string{"begin", "prepare", "complete", "block", "unresolved"} {
+		for _, op := range []string{"begin", "prepare", "check", "complete", "block", "unresolved"} {
 			status, out := s.post(c.token, run, "c1", op, map[string]any{})
 			wantRefusal(t, name+" "+op, status, out, c.status, commitproto.KindUnauthorized)
 		}
@@ -253,6 +253,17 @@ func TestCommitRoutes_HappyPathAndReplays(t *testing.T) {
 	bad := testIntent()
 	bad.Tables = append(bad.Tables, bad.Tables[0])
 	s.refused(run, "prepare", commitproto.PrepareRequest{Epoch: b.Epoch, Intent: bad}, 400, commitproto.KindInvalidRequest)
+	raw, err := json.Marshal(prepare)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, member := range []string{`"table_uuid":"aaaaaaaa-0000-0000-0000-000000000002",`, `"mode":"append",`, `"schema_id":0,`, `"spec_id":0,`} {
+		body := strings.Replace(string(raw), member, "", 1)
+		if body == string(raw) {
+			t.Fatalf("%s is not in %s", member, raw)
+		}
+		s.refused(run, "prepare", body, 400, commitproto.KindInvalidRequest)
+	}
 	s.refused(run, "complete", commitproto.CompleteRequest{Epoch: 1, IntentID: p.IntentID}, 400, commitproto.KindInvalidRequest)
 	s.refused(run, "complete", completeRequest(1, uuid.New()), 409, commitproto.KindUnknownIntent)
 
@@ -288,6 +299,28 @@ func TestCommitRoutes_OverlapAndRecovery(t *testing.T) {
 	var ok commitproto.OKResponse
 	s.call(b, "block", commitproto.BlockRequest{Epoch: bb.Epoch, IntentID: p.IntentID, Reason: "mart.orders was dropped"}, &ok)
 	s.refused(b, "begin", nil, 409, commitproto.KindIntentBlocked)
+}
+
+// A check is answered with ok only while the commit is the gateway's to make.
+func TestCommitRoutes_Check(t *testing.T) {
+	s := newCommitServer(t)
+	run := s.run()
+	var b commitproto.BeginResponse
+	s.call(run, "begin", nil, &b)
+	var p commitproto.PrepareResponse
+	s.call(run, "prepare", commitproto.PrepareRequest{Epoch: b.Epoch, Intent: testIntent()}, &p)
+	check := commitproto.CheckRequest{Epoch: b.Epoch, IntentID: p.IntentID}
+	for range 2 {
+		if status, out := s.post(s.token(run, time.Hour), run, "c1", "check", check); status != 200 || strings.TrimSpace(string(out)) != `{"ok":true}` {
+			t.Errorf("check: %d %s", status, out)
+		}
+	}
+	s.refused(run, "check", `{"epoch":1,"nope":1}`, 400, commitproto.KindInvalidRequest)
+	s.refused(run, "check", commitproto.CheckRequest{Epoch: b.Epoch, IntentID: uuid.New()}, 409, commitproto.KindUnknownIntent)
+	s.refused(run, "check", commitproto.CheckRequest{Epoch: b.Epoch + 1, IntentID: p.IntentID}, 409, commitproto.KindStaleEpoch)
+	s.refused(uuid.New(), "check", check, 404, commitproto.KindUnknownRun)
+	s.call(run, "complete", completeRequest(b.Epoch, p.IntentID), &commitproto.OKResponse{})
+	s.refused(run, "check", check, 409, commitproto.KindIntentCompleted)
 }
 
 func TestCommitRoutes_Preview(t *testing.T) {
@@ -326,6 +359,7 @@ func TestCommitRoutes_Preview(t *testing.T) {
 		t.Errorf("begin of a preview of no saved pipeline = %+v", got)
 	}
 	s.refused(saved, "prepare", commitproto.PrepareRequest{Intent: testIntent()}, 409, commitproto.KindPreviewIsReadOnly)
+	s.refused(saved, "check", commitproto.CheckRequest{Epoch: b.Epoch, IntentID: p.IntentID}, 409, commitproto.KindPreviewIsReadOnly)
 	s.refused(saved, "complete", completeRequest(b.Epoch, p.IntentID), 409, commitproto.KindPreviewIsReadOnly)
 	s.refused(saved, "block", commitproto.BlockRequest{Epoch: b.Epoch, IntentID: p.IntentID, Reason: "x"}, 409, commitproto.KindPreviewIsReadOnly)
 

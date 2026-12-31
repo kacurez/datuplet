@@ -9,3 +9,19 @@ export function newRender() {
   const path = window.location.pathname;
   return () => render !== renders || window.location.pathname !== path;
 }
+
+// oneAtATime returns a function that calls fn unless its last call has not
+// ended yet. A timer that repaints a page with it cannot paint an old answer
+// over a newer one, however slow the answers are.
+export function oneAtATime(fn) {
+  let running = false;
+  return async () => {
+    if (running) return;
+    running = true;
+    try {
+      await fn();
+    } finally {
+      running = false;
+    }
+  };
+}

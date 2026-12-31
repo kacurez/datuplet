@@ -160,6 +160,27 @@ func (s *Session) Prepare(_ context.Context, req commitproto.PrepareRequest) (*c
 	return &commitproto.PrepareResponse{IntentID: c.intent.IntentID, Epoch: c.intent.Epoch, CommitKeys: c.intent.CommitKeys}, nil
 }
 
+func (s *Session) Check(_ context.Context, req commitproto.CheckRequest) error {
+	s.store.mu.Lock()
+	defer s.store.mu.Unlock()
+	c := s.store.component(s.component)
+	if c.intent == nil || c.intent.IntentID != req.IntentID {
+		for _, done := range c.commits {
+			if done.IntentID == req.IntentID {
+				return refuse(commitproto.KindIntentCompleted, "the commit was carried out by another attempt")
+			}
+		}
+		return refuse(commitproto.KindUnknownIntent, "no such commit is prepared")
+	}
+	if err := s.checkEpoch(c, req.Epoch); err != nil {
+		return err
+	}
+	if c.blocked != "" {
+		return refuse(commitproto.KindIntentBlocked, "an earlier commit cannot be carried out: %s", c.blocked)
+	}
+	return nil
+}
+
 func (s *Session) Complete(_ context.Context, req commitproto.CompleteRequest) error {
 	s.store.mu.Lock()
 	defer s.store.mu.Unlock()
@@ -270,6 +291,11 @@ func (s *Store) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		var req commitproto.PrepareRequest
 		if err = decode(r.Body, &req); err == nil {
 			resp, err = session.Prepare(ctx, req)
+		}
+	case "check":
+		var req commitproto.CheckRequest
+		if err = decode(r.Body, &req); err == nil {
+			err = session.Check(ctx, req)
 		}
 	case "complete":
 		var req commitproto.CompleteRequest

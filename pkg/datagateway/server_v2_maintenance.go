@@ -1,7 +1,6 @@
 package datagateway
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -71,10 +70,12 @@ func (s *ServerV2) skipForUnresolvedCommit(task, bucket, table string) string {
 	switch {
 	case err != nil:
 		reason = "cannot check for unresolved commit intents: " + err.Error()
-	case !resp.Clear:
-		reason = "unresolved commit intent (" + cmp.Or(resp.State, "unknown") + ")"
-	default:
+	case resp.Clear && resp.State == "":
 		return ""
+	case !resp.Clear && (resp.State == commitproto.TablePrepared || resp.State == commitproto.TableBlocked):
+		reason = "unresolved commit intent (" + resp.State + ")"
+	default:
+		reason = fmt.Sprintf("invalid answer about unresolved commit intents (clear=%v, state=%.100q)", resp.Clear, resp.State)
 	}
 	maintenanceRuns.WithLabelValues(task, maintenanceSkipped).Inc()
 	log.Printf("maintenance %s %s.%s (component=%s): skipped: %s", task, bucket, table, s.config.ComponentName, reason)

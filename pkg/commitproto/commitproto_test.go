@@ -52,6 +52,34 @@ func TestDecodeIsStrict(t *testing.T) {
 	}
 }
 
+// Ids whose absence would read as 0, which is one, are required.
+func TestDecodeRequiresIDs(t *testing.T) {
+	in := validIntent()
+	raw, err := json.Marshal(PrepareRequest{Epoch: 1, Intent: &in})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for field, value := range map[string]string{"schema_id": "2", "spec_id": "1", "field_id": "1000", "value": "9007199254740993"} {
+		member := `"` + field + `":` + value
+		for name, body := range map[string]string{
+			"missing": strings.Replace(strings.Replace(string(raw), member+",", "", 1), ","+member, "", 1),
+			"null":    strings.Replace(string(raw), member, `"`+field+`":null`, 1),
+		} {
+			if body == string(raw) {
+				t.Fatalf("%s is not in %s", member, raw)
+			}
+			err := Decode(strings.NewReader(body), new(PrepareRequest))
+			if name == "null" && field == "value" { // a partition's value can be null
+				if err != nil {
+					t.Error(err)
+				}
+			} else if err == nil {
+				t.Errorf("%s %s: accepted", field, name)
+			}
+		}
+	}
+}
+
 func TestIntentValidate(t *testing.T) {
 	for name, c := range map[string]struct {
 		change func(*Intent)
@@ -76,6 +104,12 @@ func TestIntentValidate(t *testing.T) {
 		"table without id":  {func(in *Intent) { in.Tables[0].TableUUID = uuid.Nil }, "table_uuid"},
 		"unknown mode":      {func(in *Intent) { in.Tables[0].Mode = "merge" }, "unknown mode"},
 		"unknown content":   {func(in *Intent) { in.Tables[0].Files[0].Content = "" }, "unknown content"},
+		"upsert, no key":    {func(in *Intent) { in.Tables[0].Mode = "upsert" }, "needs a key"},
+		"empty key column":  {func(in *Intent) { in.Tables[0].Key = []string{""} }, "key[0]"},
+		"schema id":         {func(in *Intent) { in.Tables[0].SchemaID = -1 }, "schema_id"},
+		"declared, no spec": {func(in *Intent) { in.Tables[0].DeclaresOrder = true }, "sort_order"},
+		"spec id":           {func(in *Intent) { in.Tables[0].Files[0].SpecID = -1 }, "spec_id"},
+		"rows":              {func(in *Intent) { in.Tables[0].Files[0].Rows = -1 }, "rows"},
 		"delete, no key":    {func(in *Intent) { in.Tables[0].Files[0].Content = ContentEqualityDelete }, "equality_ids"},
 		"spec not a object": {func(in *Intent) { in.Tables[0].PartitionSpec = json.RawMessage(`1`) }, "JSON objects"},
 	} {
@@ -144,7 +178,7 @@ func TestNestingLimit(t *testing.T) {
 	}
 }
 
-// Each body is far below MaxPrepareBytes and holds more entries than allowed.
+// Each body is below MaxPrepareBytes and holds more entries than allowed.
 func TestDecodeBoundsEntries(t *testing.T) {
 	list := func(item string, n int) string {
 		return "[" + strings.TrimSuffix(strings.Repeat(item+",", n), ",") + "]"
@@ -154,12 +188,18 @@ func TestDecodeBoundsEntries(t *testing.T) {
 		body  func(n int) string
 		limit int
 	}{
-		"tables":           {func(n int) string { return intent(`"tables":` + list("{}", n)) }, MaxTables},
-		"inputs":           {func(n int) string { return intent(`"inputs":` + list("null", n)) }, MaxInputs},
-		"files":            {func(n int) string { return intent(`"tables":[{"files":[{}]},{"files":` + list("{}", n-1) + `}]`) }, MaxFiles},
-		"partition values": {func(n int) string { return intent(`"tables":[{"files":[{"partition":` + list("{}", n) + `}]}]`) }, MaxPartitionValues},
-		"equality ids":     {func(n int) string { return intent(`"tables":[{"files":[{"equality_ids":` + list("1", n) + `}]}]`) }, MaxEqualityIDs},
-		"key columns":      {func(n int) string { return intent(`"tables":[{"key":` + list(`""`, n) + `}]`) }, MaxKeyColumns},
+		"tables": {func(n int) string { return intent(`"tables":` + list(`{"schema_id":0}`, n)) }, MaxTables},
+		"inputs": {func(n int) string { return intent(`"inputs":` + list("null", n)) }, MaxInputs},
+		"files": {func(n int) string {
+			return intent(`"tables":[{"schema_id":0,"files":[{"spec_id":0}]},{"schema_id":0,"files":` + list(`{"spec_id":0}`, n-1) + `}]`)
+		}, MaxFiles},
+		"partition values": {func(n int) string {
+			return intent(`"tables":[{"schema_id":0,"files":[{"spec_id":0,"partition":` + list(`{"field_id":1,"value":1}`, n) + `}]}]`)
+		}, MaxPartitionValues},
+		"equality ids": {func(n int) string {
+			return intent(`"tables":[{"schema_id":0,"files":[{"spec_id":0,"equality_ids":` + list("1", n) + `}]}]`)
+		}, MaxEqualityIDs},
+		"key columns": {func(n int) string { return intent(`"tables":[{"schema_id":0,"key":` + list(`""`, n) + `}]`) }, MaxKeyColumns},
 	} {
 		if err := Decode(strings.NewReader(c.body(c.limit)), new(PrepareRequest)); err != nil {
 			t.Errorf("%s: at the limit: %v", name, err)

@@ -102,6 +102,10 @@ func TestIntegrationRecovery(t *testing.T) {
 		{Table: ns + ".emptied"},
 	}
 	all := []string{"append", "replace", "partitions", "emptied"}
+	var names []string
+	for _, tbl := range all {
+		names = append(names, ns+"."+tbl)
+	}
 	write := func(srv *datagateway.ServerV2, id int64) {
 		t.Helper()
 		for _, tbl := range all[:3] {
@@ -123,9 +127,10 @@ func TestIntegrationRecovery(t *testing.T) {
 
 	appended := []int64{0, 1}
 	next := int64(10)
-	for _, stop := range []stopPoint{{"prepare", true}, {"complete", false}, {"complete", true}} {
+	for _, stop := range []stopPoint{stopPrepareResponse, stopCheck, stopBeforeTable(1), stopAfterTable(1), stopBeforeTable(3),
+		stopAfterTable(4), stopCompleteRequest, stopCompleteResponse} {
 		for _, retry := range []bool{true, false} {
-			name := fmt.Sprintf("%+v retry=%v", stop, retry)
+			name := fmt.Sprintf("%s retry=%v", stop, retry)
 			run := h.newRun(last)
 			last = run
 			srv, err := h.gateway(run, stop, outputs...)
@@ -137,6 +142,7 @@ func TestIntegrationRecovery(t *testing.T) {
 			if resp, err := srv.Commit(ctx, &pb.CommitRequest{}); err == nil && resp.Success {
 				t.Fatalf("%s: Commit = %+v, want a failure", name, resp)
 			}
+			h.stopped(run, names...)
 			appended = append(appended, next, next+1)
 
 			if !retry {
@@ -197,6 +203,76 @@ func TestIntegrationRecovery(t *testing.T) {
 	}
 }
 
+// TestIntegrationStopBeforePrepare: a gateway that dies before its commit is
+// recorded leaves nothing, and the retry of the run makes its own commit.
+func TestIntegrationStopBeforePrepare(t *testing.T) {
+	h := newCommitHarness(t)
+	const ns = "gw-unprepared"
+	out := iospec.Output{Bucket: ns, Write: &iospec.Write{Mode: "append"}}
+	run := h.newRun()
+	if srv, err := h.gateway(run, stopBegin, out); err == nil {
+		t.Fatalf("gateway = %v", srv)
+	}
+	h.stopped(run, ns+".t")
+	for i, stop := range []stopPoint{stopPrepareRequest, {}} {
+		srv, err := h.gateway(run, stop, out)
+		if err != nil {
+			t.Fatal(err)
+		}
+		uploadThroughServer(t, srv, "t", partitionBatch([]partitionEvent{{int64(i), "a", 0}}))
+		resp, err := srv.Commit(context.Background(), &pb.CommitRequest{})
+		if stop != (stopPoint{}) {
+			if err == nil {
+				t.Fatalf("Commit = %+v", resp)
+			}
+			h.stopped(run, ns+".t")
+		} else if err != nil || !resp.Success {
+			t.Fatalf("Commit = %+v, %v", resp, err)
+		}
+	}
+	if _, ids := lkScan(t, loadLK(t, resolver(t, h.fx), ns, "t"), nil); !slices.Equal(ids, []int64{1}) {
+		t.Errorf("rows = %v, want [1]", ids)
+	}
+}
+
+// TestIntegrationRecoveryStops: the gateway that carries a commit out dies
+// between two tables itself, and the next one finishes it.
+func TestIntegrationRecoveryStops(t *testing.T) {
+	h := newCommitHarness(t)
+	const ns = "gw-recovery-stops"
+	out := iospec.Output{Bucket: ns, Write: &iospec.Write{Mode: "append"}}
+	names := []string{ns + ".a", ns + ".b", ns + ".c"}
+	run := h.newRun()
+	srv, err := h.gateway(run, stopAfterTable(1), out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tbl := range []string{"a", "b", "c"} {
+		uploadThroughServer(t, srv, tbl, partitionBatch([]partitionEvent{{1, "a", 0}}))
+	}
+	if resp, err := srv.Commit(context.Background(), &pb.CommitRequest{}); err == nil && resp.Success {
+		t.Fatalf("Commit = %+v", resp)
+	}
+	h.stopped(run, names...)
+	next := h.newRun(run)
+	if _, err := h.gateway(next, stopAfterTable(2), out); err == nil {
+		t.Fatal("the recovery did not stop")
+	}
+	h.stopped(run, names...)
+	if _, err := h.gateway(next, stopPoint{}, out); err != nil {
+		t.Fatal(err)
+	}
+	if in := h.unresolved(); in != nil {
+		t.Errorf("unresolved %+v", in)
+	}
+	for _, tbl := range []string{"a", "b", "c"} {
+		table := loadLK(t, resolver(t, h.fx), ns, tbl)
+		if _, ids := lkScan(t, table, nil); !slices.Equal(ids, []int64{1}) || snapshotsWith(table, "datuplet.run-id", run.String()) != 1 {
+			t.Errorf("%s: rows %v", tbl, ids)
+		}
+	}
+}
+
 // TestIntegrationRecoveryMissingFile: a data file of the intent is gone, so
 // the commit can never be made.
 func TestIntegrationRecoveryMissingFile(t *testing.T) {
@@ -204,7 +280,7 @@ func TestIntegrationRecoveryMissingFile(t *testing.T) {
 	const ns = "gw-missing"
 	run := h.newRun()
 	out := iospec.Output{Bucket: ns, Write: &iospec.Write{Mode: "append"}}
-	srv, err := h.gateway(run, stopPoint{"prepare", true}, out)
+	srv, err := h.gateway(run, stopPrepareResponse, out)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -250,7 +326,7 @@ func TestIntegrationStaleGatewayKeepsLaterAppend(t *testing.T) {
 		op        string // the first answer that A gets late
 		snapshots bool   // the table was emptied, else it never had rows
 		expired   bool   // B's snapshot, and with it the commit key, before A goes on
-	}{{"prepare", false, false}, {"prepare", true, false}, {"complete", false, false}, {"complete", true, false}, {"prepare", true, true}} {
+	}{{"prepare", false, false}, {"prepare", true, false}, {"check", false, false}, {"check", true, false}, {"prepare", true, true}} {
 		t.Run(fmt.Sprintf("%s/snapshots=%v/expired=%v", tc.op, tc.snapshots, tc.expired), func(t *testing.T) {
 			tbl := fmt.Sprintf("t_%s_%v_%v", tc.op, tc.snapshots, tc.expired)
 			replace := iospec.Output{Bucket: ns}
@@ -357,7 +433,7 @@ func TestIntegrationRecoveryOtherSchema(t *testing.T) {
 	const ns = "gw-schema"
 	run := h.newRun()
 	out := iospec.Output{Bucket: ns, Write: &iospec.Write{Mode: "append"}}
-	srv, err := h.gateway(run, stopPoint{"prepare", true}, out)
+	srv, err := h.gateway(run, stopPrepareResponse, out)
 	if err != nil {
 		t.Fatal(err)
 	}
