@@ -26,7 +26,7 @@ stages:
           - table: "{{.RunPrefix}}-empty.replaced"
             write: {mode: replace}
           - table: "{{.RunPrefix}}-empty.appended"
-            write: {mode: append}
+            write: {mode: replace}
         config:
           sql: |
             CREATE TABLE replaced AS

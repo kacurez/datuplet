@@ -88,7 +88,8 @@ has no alias (see `docs/pipeline-api.md`).
 ### Write modes
 
 - `replace` — **the default**. Replaces the table's data (idempotent rebuilds);
-  a run that writes no rows empties the table.
+  a run that opens the output and writes no rows empties the table (an output
+  the component never opens is left untouched).
 - `append` — adds rows. Set it explicitly when runs should accumulate.
 - `replace_partitions` — replaces the partitions the run writes rows to; table
   entries with `partitionBy` only. The component must write **every** row of
