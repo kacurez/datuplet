@@ -1,0 +1,54 @@
+# Incremental pipelines
+
+Recompute only recent data: read a time window, replace the partitions it covers.
+The field reference and name rules are in
+[pipeline-api.md](pipeline-api.md#inputs-and-outputs).
+
+## Example
+
+[`examples/pipelines/incremental-window.yaml`](../examples/pipelines/incremental-window.yaml)
+appends new orders to `raw.orders`, then recomputes the last seven days:
+
+```yaml
+inputs:
+  - table: raw.orders
+    read: {mode: window, column: created_at, last: 7d}
+outputs:
+  - table: curated.orders_taxed
+    write: {mode: replace_partitions}
+    partitionBy:
+      - {column: created_at, transform: day}
+```
+
+Running it again over the same input gives the same `curated.orders_taxed`.
+Older days are neither read nor rewritten.
+
+## The contract
+
+- **Cutoff.** A window reads rows with `column >= cutoff`, where the cutoff is
+  the run's trigger time, rounded down to the UTC day (`d`) or hour (`h`), minus
+  `last`. It is the same for every stage and retry of a run. There is no upper
+  bound, and rows with a null `column` are not read.
+- **Whole partitions.** `replace_partitions` replaces every partition the run
+  writes at least one row to. The component must write *all* rows of each such
+  partition; rows it leaves out are lost, and Datuplet cannot check that.
+- **What the validator enforces.** `replace_partitions` needs a table entry whose
+  `partitionBy` has a field other than `void`. With a `d` window it needs a
+  `day` or `hour` field, with an `h` window an `hour` field, and no coarser time
+  field. A time field not named like the window column is only a warning.
+- **Empty results.** `replace` with no rows empties the table. `append` with no
+  rows, and `replace_partitions` with no rows, change nothing, so a partition
+  that should now be empty keeps its old rows.
+- **Commit.** Nothing is visible until the component calls `Commit`, after
+  closing every writer. Each table is then committed separately; there is no
+  transaction across tables.
+- **`window` with `append`** appends the whole window again on every run.
+
+## Not available yet
+
+- `read.mode: new` (only rows added since the last run) and the checkpoints it
+  needs.
+- `write.mode: upsert`.
+
+See [known-limitations.md](known-limitations.md) and the
+[design](superpowers/specs/2026-12-27-incremental-io-design.md).

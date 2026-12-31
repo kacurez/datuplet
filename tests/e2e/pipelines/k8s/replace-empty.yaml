@@ -1,0 +1,21 @@
+# Zero-row run of TestWrite_ReplaceWithZeroRowsEmptiesTable: the same columns
+# as replace-empty-fill.yaml, no rows.
+name: "{{.RunPrefix}}-empty"
+stages:
+  - name: empty
+    components:
+      - name: empty
+        component: sql-transform
+        version: dev
+        inputs:
+          - table: "{{.RunPrefix}}-empty.seed"
+        outputs:
+          - table: "{{.RunPrefix}}-empty.replaced"
+            write: {mode: replace}
+          - table: "{{.RunPrefix}}-empty.appended"
+            write: {mode: append}
+        config:
+          sql: |
+            CREATE TABLE replaced AS
+            SELECT r.i AS id, 'row-' || r.i AS name FROM seed, range(1, 4) r(i) WHERE false;
+            CREATE TABLE appended AS SELECT * FROM replaced;

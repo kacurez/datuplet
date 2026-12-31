@@ -1,0 +1,20 @@
+# Window read + replace_partitions (run twice by the test): the last 8 days of
+# events replace those day partitions of events_daily; older ones stay.
+name: "{{.RunPrefix}}-window"
+stages:
+  - name: transform
+    components:
+      - name: daily
+        component: sql-transform
+        version: dev
+        inputs:
+          - table: "{{.RunPrefix}}-window.events"
+            read: {mode: window, column: ts, last: 8d}
+        outputs:
+          - table: "{{.RunPrefix}}-window.events_daily"
+            write: {mode: replace_partitions}
+            partitionBy:
+              - {column: ts, transform: day}
+        config:
+          sql: |
+            CREATE TABLE events_daily AS SELECT id, ts FROM events;

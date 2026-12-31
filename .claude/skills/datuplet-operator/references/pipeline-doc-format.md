@@ -77,7 +77,8 @@ outputs:
 `alias`, `partitionBy` and `columns` belong to `table` entries only. An
 input table is read whole unless its entry sets a time window, e.g.
 `read: {mode: window, column: order_ts, last: 7d}` (whole days `d` or hours `h`;
-a `date`, `timestamp` or `timestamptz` column). Table names and aliases match
+a `date`, `timestamp` or `timestamptz` column). The cutoff is the run's trigger
+time rounded down to the UTC day or hour, minus `last`. Table names and aliases match
 `^[a-z_][a-z0-9_]{0,127}$`.
 
 The gateway refuses a table no entry covers. A component may use an alias or
@@ -86,12 +87,18 @@ has no alias (see `docs/pipeline-api.md`).
 
 ### Write modes
 
-- `replace` — **the default**. Replaces the table's data (idempotent rebuilds).
+- `replace` — **the default**. Replaces the table's data (idempotent rebuilds);
+  a run that writes no rows empties the table.
 - `append` — adds rows. Set it explicitly when runs should accumulate.
 - `replace_partitions` — replaces the partitions the run writes rows to; table
   entries with `partitionBy` only. The component must write **every** row of
-  those partitions. With a `window` input `partitionBy` must have a `day` (or
-  `hour`) field, on the window column (`examples/pipelines/incremental-window.yaml`).
+  those partitions. A run without rows changes nothing. With a `window` input
+  `partitionBy` needs a `day` or `hour` field (`hour` for a window in hours) and
+  no coarser time field; put it on the window column
+  (`examples/pipelines/incremental-window.yaml`, `docs/incremental.md`).
+
+Nothing is visible before the component's `Commit`. `read.mode: new`,
+checkpoints and `upsert` are not available.
 
 ## Secret references
 

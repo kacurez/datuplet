@@ -170,6 +170,8 @@ inputs:
 - With `write.mode: append` each run appends its whole window again. Use
   `replace_partitions` to replace the days it covers.
 
+A worked example is in [incremental.md](incremental.md).
+
 **Names.** Table names and aliases match `^[a-z_][a-z0-9_]{0,127}$`. Bucket
 names are 3-63 lowercase letters, digits or hyphens, starting and ending with a
 letter or digit. A bucket is listed at most once per list, and an alias must

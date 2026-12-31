@@ -125,6 +125,7 @@ Full diagram and component descriptions: [docs/architecture.md](docs/architectur
 | [docs/components.md](docs/components.md) | Built-in component catalog + config-schema authoring guide |
 | [docs/warehouse-setup.md](docs/warehouse-setup.md) | S3 / GCS / MinIO warehouse prep |
 | [docs/pipeline-api.md](docs/pipeline-api.md) | pipeline-api REST reference + PipelineDoc format |
+| [docs/incremental.md](docs/incremental.md) | Incremental pipelines: time windows and partition replacement |
 | [docs/agent-quickstart.md](docs/agent-quickstart.md) | CLI loop for agents/scripts: components → validate → put → trigger → storage sample |
 | [docs/ad-hoc-query.md](docs/ad-hoc-query.md) | Ad-hoc SQL query (browser console, REST, CLI) |
 | [docs/user-apps.md](docs/user-apps.md) | User apps: sandboxed dashboards, CLI build-test-ship loop, viewer tokens |

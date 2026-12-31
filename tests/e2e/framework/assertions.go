@@ -130,6 +130,32 @@ func duckdbQuery(target QueryTarget, bucket, table, sql string) ([]map[string]an
 	return rows, nil
 }
 
+// QueryRows runs sql against bucket.table with the duckdb CLI; {{TABLE}} in sql
+// stands for the table.
+func QueryRows(t *testing.T, target QueryTarget, bucket, table, sql string) []map[string]any {
+	t.Helper()
+	rows, err := duckdbQuery(target, bucket, table, sql)
+	if err != nil {
+		t.Fatalf("query %s/%s: %v", bucket, table, err)
+	}
+	return rows
+}
+
+// SnapshotCount returns the number of snapshots of bucket.table (K8s tier only).
+func SnapshotCount(t *testing.T, target QueryTarget, bucket, table string) int {
+	t.Helper()
+	if target.Resolver == nil {
+		t.Fatalf("SnapshotCount %s/%s: query target has no lakekeeper resolver", bucket, table)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	tbl, err := target.Resolver.LoadTable(ctx, bucket, table)
+	if err != nil {
+		t.Fatalf("load %s/%s: %v", bucket, table, err)
+	}
+	return len(tbl.Metadata().Snapshots())
+}
+
 // AssertBrowseTableSucceeds verifies that the Iceberg table is browsable via
 // the lakekeeper verifier (K8s tier) or a direct S3 path (DockerS3 tier).
 // Semantically equivalent to AssertTableExists but signals FGA-grant-matrix
