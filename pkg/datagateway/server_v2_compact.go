@@ -82,9 +82,9 @@ func (s *ServerV2) CompactTable(ctx context.Context, req *pb.CompactTableRequest
 		compactionFiles.WithLabelValues("removed").Add(float64(res.FilesRemoved))
 		compactionFiles.WithLabelValues("added").Add(float64(res.FilesAdded))
 	}
-	log.Printf("compaction %s.%s (component=%s): status=%s files=%d->%d removed=%d added=%d skipped=%d deferred=%d groups=%d bytes=%d->%d snapshot=%d->%d duration=%s",
+	log.Printf("compaction %s.%s (component=%s): status=%s files=%d->%d removed=%d added=%d skipped=%d deferred=%d groups=%d deletes_removed=%d bytes=%d->%d snapshot=%d->%d duration=%s",
 		bucket, table, component, st, res.FilesBefore, res.FilesAfter, res.FilesRemoved, res.FilesAdded,
-		res.FilesSkipped, res.FilesDeferred, res.Groups, res.BytesBefore, res.BytesAfter,
+		res.FilesSkipped, res.FilesDeferred, res.Groups, res.DeletesRemoved, res.BytesBefore, res.BytesAfter,
 		res.SnapshotBefore, res.SnapshotAfter, res.Duration.Round(time.Millisecond))
 	if res.Reason != "" {
 		log.Printf("compaction %s.%s (component=%s): %s because %s", bucket, table, component, st, res.Reason)
@@ -117,7 +117,7 @@ func compactStatusError(bucket, table string, err error) error {
 	case errors.Is(err, icebergjob.ErrHistoryUnverifiable), errors.Is(err, icebergjob.ErrCommitOutcomeUnknown):
 	case errors.Is(err, catalog.ErrNoSuchTable), errors.Is(err, catalog.ErrNoSuchNamespace):
 		code = codes.NotFound
-	case errors.Is(err, icebergjob.ErrUnsupportedFile):
+	case errors.Is(err, icebergjob.ErrUnsupportedFile), icebergjob.IsNotApplicable(err):
 		code = codes.FailedPrecondition
 	case catalogwriter.IsCommitConflict(err):
 		code = codes.Aborted

@@ -460,7 +460,7 @@ are `x-datuplet-advanced`).
 | Key | Default | Floor / range | Meaning |
 |-----|---------|---------------|---------|
 | `dry_run` | `false` | | Plan only: every enabled task reports what it would do and changes nothing. |
-| `compact.enabled` | `true` | | Bin-pack small files into one atomic `replace` snapshot. |
+| `compact.enabled` | `true` | | Bin-pack small files, and rewrite files with deleted rows, into one atomic `replace` snapshot that also removes the equality deletes nothing needs any more. |
 | `compact.target_file_size_mb` | pipeline `gateway.targetFileSize` | 16-2048 | Target compacted file size. |
 | `compact.min_input_files` | 5 | >= 2 | Small files needed in a partition before it is rewritten. |
 | `compact.max_input_files` | 2000 | >= 1 | Input files rewritten per run; the rest waits for a later run. |

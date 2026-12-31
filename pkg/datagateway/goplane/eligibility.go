@@ -3,14 +3,12 @@ package goplane
 import (
 	"context"
 	"fmt"
-	"slices"
-	"strconv"
 
 	"github.com/apache/arrow-go/v18/arrow"
-	"github.com/apache/arrow-go/v18/parquet/file"
-	"github.com/apache/arrow-go/v18/parquet/pqarrow"
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/table"
+
+	"github.com/datuplet/datuplet/pkg/icebergjob"
 )
 
 // rawEligible reports whether task may be served as the data file's bytes
@@ -48,20 +46,9 @@ func (r *reader) footerSchema(ctx context.Context, path string) (*arrow.Schema, 
 	if err != nil {
 		return nil, err
 	}
-	f, err := fsys.Open(path)
+	sch, err := icebergjob.ParquetSchema(fsys, path)
 	if err != nil {
-		return nil, fmt.Errorf("goplane: open %s: %w", path, err)
-	}
-	pr, err := file.NewParquetReader(f)
-	if err != nil {
-		_ = f.Close()
-		return nil, fmt.Errorf("goplane: footer of %s: %w", path, err)
-	}
-	defer pr.Close() // closes f
-	md := pr.MetaData()
-	sch, err := pqarrow.FromParquet(md.Schema, &pqarrow.ArrowReadProperties{}, md.KeyValueMetadata())
-	if err != nil {
-		return nil, fmt.Errorf("goplane: arrow schema of %s: %w", path, err)
+		return nil, fmt.Errorf("goplane: %w", err)
 	}
 	return sch, nil
 }
@@ -77,13 +64,13 @@ func fileMatchesTable(fileSchema, tableArrow *arrow.Schema, tableSchema *iceberg
 		return false
 	}
 	opts := table.ArrowToIcebergOptions{}
-	if !allFieldIDs(fileSchema.Fields()) {
+	if !icebergjob.AllFieldIDs(fileSchema.Fields()) {
 		if nm == nil || !mappingUsable(nm) {
 			return false
 		}
 		opts.NameMapping = nm
 	}
-	resolved, ok := resolveIDs(fileSchema, opts)
+	resolved, ok := icebergjob.ResolveFieldIDs(fileSchema, opts)
 	return ok && sameFieldIDs(resolved.Fields(), tableSchema.Fields())
 }
 
@@ -98,55 +85,6 @@ func sameNamesAndTypes(a, b *arrow.Schema) bool {
 		}
 	}
 	return true
-}
-
-// allFieldIDs reports whether every field, nested ones included, carries a
-// positive Parquet field id — the condition under which iceberg-go's reader
-// uses the file's ids instead of the name mapping (pqarrow reports a missing
-// id as -1).
-func allFieldIDs(fields []arrow.Field) bool {
-	for _, f := range fields {
-		if !hasFieldID(f) {
-			return false
-		}
-		switch t := f.Type.(type) {
-		case *arrow.StructType:
-			if !allFieldIDs(t.Fields()) {
-				return false
-			}
-		case *arrow.MapType:
-			if !allFieldIDs([]arrow.Field{t.KeyField(), t.ItemField()}) {
-				return false
-			}
-		case arrow.ListLikeType:
-			if !allFieldIDs([]arrow.Field{t.ElemField()}) {
-				return false
-			}
-		}
-	}
-	return true
-}
-
-func hasFieldID(f arrow.Field) bool {
-	v, ok := f.Metadata.GetValue("PARQUET:field_id")
-	if !ok {
-		return false
-	}
-	id, err := strconv.Atoi(v)
-	return err == nil && id > 0
-}
-
-// resolveIDs converts the file schema to Iceberg the way iceberg-go's reader
-// does; any failure (a column missing from the mapping, a partial set of
-// field ids) means "not raw".
-func resolveIDs(s *arrow.Schema, opts table.ArrowToIcebergOptions) (out *iceberg.Schema, ok bool) {
-	defer func() {
-		if recover() != nil {
-			out, ok = nil, false
-		}
-	}()
-	sc, err := table.ArrowSchemaToIcebergWithOptions(s, opts)
-	return sc, err == nil && sc != nil
 }
 
 // mappingUsable rejects a name mapping with an entry without a field id or
@@ -227,41 +165,8 @@ func (r *reader) checkKeyTypes(ctx context.Context, path string, ids []int) erro
 	if err != nil {
 		return err
 	}
-	resolved, ok := r.resolveFile(fileSchema)
-	if !ok {
-		return fmt.Errorf("goplane: read %s: its columns cannot be matched with the table's, and the table has equality deletes", path)
-	}
-	for i, f := range resolved.Fields() {
-		if !slices.Contains(ids, f.ID) {
-			continue
-		}
-		at := slices.IndexFunc(r.tableSchema.Fields(), func(c iceberg.NestedField) bool { return c.ID == f.ID })
-		if at < 0 || !sameStoredValues(fileSchema.Field(i).Type, r.schema.Field(at).Type) {
-			return fmt.Errorf("goplane: read %s: its key column %q has type %s, not that of the table: rows that an upsert replaced could not be told from current ones; load the table again with write.mode replace",
-				path, f.Name, fileSchema.Field(i).Type)
-		}
+	if err := icebergjob.CheckKeyTypes(fileSchema, ids, r.tableSchema, r.nameMapping); err != nil {
+		return fmt.Errorf("goplane: read %s: %w", path, err)
 	}
 	return nil
-}
-
-// resolveFile converts the schema of a file to Iceberg, by its field ids or else
-// by the table's name mapping.
-func (r *reader) resolveFile(fileSchema *arrow.Schema) (*iceberg.Schema, bool) {
-	opts := table.ArrowToIcebergOptions{}
-	if !allFieldIDs(fileSchema.Fields()) {
-		opts.NameMapping = r.nameMapping
-		if opts.NameMapping == nil {
-			opts.NameMapping = r.tableSchema.NameMapping()
-		}
-	}
-	return resolveIDs(fileSchema, opts)
-}
-
-// sameStoredValues reports whether equal values of the types are stored alike.
-func sameStoredValues(a, b arrow.DataType) bool {
-	if ta, ok := a.(*arrow.TimestampType); ok {
-		tb, ok := b.(*arrow.TimestampType)
-		return ok && ta.Unit == tb.Unit
-	}
-	return arrow.TypeEqual(a, b)
 }

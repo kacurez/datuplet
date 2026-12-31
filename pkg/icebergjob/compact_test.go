@@ -24,7 +24,6 @@ import (
 	"github.com/apache/iceberg-go/catalog"
 	iceio "github.com/apache/iceberg-go/io"
 	icebergtable "github.com/apache/iceberg-go/table"
-	"github.com/apache/iceberg-go/table/compaction"
 	"github.com/minio/minio-go/v7"
 )
 
@@ -560,8 +559,8 @@ func TestCompactTable_DeleteManifestSuperseded(t *testing.T) {
 }
 
 // TestCompactTable_SharedPositionDeleteKept: one position-delete file covers
-// a row of a rewritten input and a row of a size-skipped file; compaction
-// must not remove it, or the skipped file's deleted row reappears.
+// a row of the rewritten big file and a row of one deferred to the next run;
+// compaction must not remove it, or the deferred file's deleted row reappears.
 func TestCompactTable_SharedPositionDeleteKept(t *testing.T) {
 	e := newCmpEnv(t, "shared_posdel", false, iceberg.Properties{"format-version": "2", icebergtable.WriteDeleteModeKey: icebergtable.WriteModeMergeOnRead})
 	e.seed(6)
@@ -589,17 +588,25 @@ func TestCompactTable_SharedPositionDeleteKept(t *testing.T) {
 		t.Fatalf("precondition: want one position-delete file shared by the big file and an input, got %v", holders)
 	}
 
-	res, err := CompactTable(context.Background(), e.cat, e.ident, CompactOpts{TargetFileSizeBytes: skipTarget}, audit(), "k-shared")
+	res, err := CompactTable(context.Background(), e.cat, e.ident, CompactOpts{TargetFileSizeBytes: skipTarget, MinInputFiles: 6, MaxInputFiles: 6}, audit(), "k-shared")
 	if err != nil {
 		t.Fatalf("CompactTable: %v", err)
 	}
-	if res.Status != CompactCompacted || res.FilesRemoved != 6 || !e.livePaths()[big] {
+	if res.Status != CompactCompacted || res.FilesRemoved != 1 || res.FilesDeferred != 6 || e.livePaths()[big] {
 		t.Fatalf("result %+v", res)
 	}
-	got := e.rows()
-	if got[bigID] || got[0] || len(got) != 12-1+2000-1 {
-		t.Fatalf("%d rows; deleted big-file row present=%v, deleted input row present=%v", len(got), got[bigID], got[0])
+	check := func() {
+		t.Helper()
+		got := e.rows()
+		if got[bigID] || got[0] || len(got) != 12-1+2000-1 {
+			t.Fatalf("%d rows; deleted big-file row present=%v, deleted input row present=%v", len(got), got[bigID], got[0])
+		}
 	}
+	check()
+	if res, err = CompactTable(context.Background(), e.cat, e.ident, CompactOpts{TargetFileSizeBytes: skipTarget}, audit(), "k-next"); err != nil || res.Status != CompactCompacted || res.FilesRemoved != 6 {
+		t.Fatalf("the next run: %+v, %v; want the deferred files rewritten", res, err)
+	}
+	check()
 }
 
 func TestCompactTable_RollbackSuperseded(t *testing.T) {
@@ -762,7 +769,9 @@ func TestCompactTable_OperationKeyIdempotent(t *testing.T) {
 	}
 }
 
-func TestCompactTable_SizeOnlySelection(t *testing.T) {
+// TestCompactTable_SelectsFilesWithDeletes: a file of the right size, alone in
+// its group, is rewritten because delete files apply to it, and only once.
+func TestCompactTable_SelectsFilesWithDeletes(t *testing.T) {
 	e := newCmpEnv(t, "sizeonly", false, iceberg.Properties{"format-version": "2", icebergtable.WriteDeleteModeKey: icebergtable.WriteModeMergeOnRead})
 	const target = 64 << 10
 	rng := rand.New(rand.NewPCG(1, 2))
@@ -800,42 +809,23 @@ func TestCompactTable_SizeOnlySelection(t *testing.T) {
 	if !found {
 		t.Fatal("precondition: big file not planned")
 	}
-	// MinInputFiles 1 lets a lone file form a group, so only the delete
-	// rules differ between the library defaults and CompactTable.
-	def := compaction.DefaultConfig()
-	def.TargetFileSizeBytes, def.MinFileSizeBytes, def.MaxFileSizeBytes, def.MinInputFiles = target, target*3/4, target*9/5, 1
-	plan, err := def.PlanCompaction(tasks)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !planHas(plan, bigPath) {
-		t.Fatal("precondition: the library's default config would not select the big file")
-	}
 
-	res, err := CompactTable(context.Background(), e.cat, e.ident, CompactOpts{TargetFileSizeBytes: target, MinInputFiles: 1}, audit(), "k-size")
+	res, err := CompactTable(context.Background(), e.cat, e.ident, CompactOpts{TargetFileSizeBytes: target}, audit(), "k-size")
 	if err != nil {
 		t.Fatalf("CompactTable: %v", err)
 	}
-	if res.Status != CompactCompacted || res.FilesRemoved != 5 || res.FilesSkipped != 1 {
+	if res.Status != CompactCompacted || res.FilesRemoved != 6 || res.FilesSkipped != 0 {
 		t.Fatalf("result %+v", res)
 	}
-	if !e.livePaths()[bigPath] {
-		t.Fatal("big file was rewritten")
+	if e.livePaths()[bigPath] {
+		t.Fatal("the big file was not rewritten")
 	}
 	if got := e.rows(); len(got) != 12000-5+5 {
 		t.Fatalf("rows %d", len(got))
 	}
-}
-
-func planHas(plan compaction.Plan, path string) bool {
-	for _, g := range plan.Groups {
-		for _, task := range g.Tasks {
-			if task.File.FilePath() == path {
-				return true
-			}
-		}
+	if res, err = CompactTable(context.Background(), e.cat, e.ident, CompactOpts{TargetFileSizeBytes: target}, audit(), "k-again"); err != nil || res.Status != CompactNothingToDo {
+		t.Fatalf("a second run: %+v, %v; want nothing to do", res, err)
 	}
-	return false
 }
 
 func TestCompactTable_DryRun(t *testing.T) {

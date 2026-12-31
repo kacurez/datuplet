@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -16,6 +15,7 @@ import (
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/catalog"
 	"github.com/apache/iceberg-go/catalog/rest"
+	iceio "github.com/apache/iceberg-go/io"
 	icebergtable "github.com/apache/iceberg-go/table"
 	"github.com/apache/iceberg-go/table/compaction"
 
@@ -29,6 +29,12 @@ const (
 	defaultCompactMaxInputFiles  = 2000
 	compactArrowBatchSize        = 32768
 	compactReloadTimeout         = 30 * time.Second
+
+	// compactMaxDeletedKeys bounds the keys that iceberg-go holds while it
+	// rewrites a group: those of every equality delete file, and again of every
+	// combination of them that applies to a data file. It is twice the default
+	// of gateway.maxPendingDeleteKeys, so one combination of all fits.
+	compactMaxDeletedKeys = 4_000_000
 )
 
 // CompactOpts tunes CompactTable. Zero values take the defaults: 128 MiB
@@ -61,6 +67,7 @@ type CompactResult struct {
 	FilesBefore, FilesRemoved, FilesAdded, FilesAfter int
 	FilesSkipped, FilesDeferred, Groups               int
 	BytesBefore, BytesAfter                           int64
+	DeletesRemoved                                    int // equality delete files
 	SnapshotBefore, SnapshotAfter                     int64
 	Duration                                          time.Duration
 }
@@ -98,9 +105,16 @@ func CompactOperationKey(runID, componentName, bucket, tableName string) string 
 }
 
 // CompactTable bin-packs the small live data files of ident's current
-// snapshot per partition and commits them as one replace snapshot carrying
-// auditProps, operationKey (as datuplet.commit-key) and the
+// snapshot per partition, rewrites every data file that delete files apply to
+// without its deleted rows, whatever its size, and commits them as one replace
+// snapshot carrying auditProps, operationKey (as datuplet.commit-key) and the
 // datuplet.compaction.* counters (spec 2026-11-08-table-compaction §5, §6).
+// The same snapshot removes the equality delete files that no data file needs
+// any more (deadEqualityDeletes), also when there is nothing to rewrite.
+//
+// The new files get the sequence number of the new snapshot, so that no delete
+// already applied is applied again. A delete committed since planning would miss
+// them too: it makes the result SUPERSEDED.
 //
 // A snapshot already carrying operationKey yields ALREADY_COMMITTED. Before
 // every commit attempt the table is reloaded: when a planned input is no
@@ -163,8 +177,8 @@ func compactTable(ctx context.Context, cat catalog.Catalog, ident icebergtable.I
 		TargetFileSizeBytes:  target,
 		MinFileSizeBytes:     target * 3 / 4,
 		MaxFileSizeBytes:     target * 9 / 5,
-		MinInputFiles:        minInputs,
-		DeleteFileThreshold:  math.MaxInt,
+		MinInputFiles:        1, // see below
+		DeleteFileThreshold:  1,
 		DeleteRatioThreshold: 0,
 		PackingLookback:      compaction.DefaultPackingLookback,
 	}
@@ -173,11 +187,29 @@ func compactTable(ctx context.Context, cat catalog.Catalog, ident icebergtable.I
 		return nil, fmt.Errorf("CompactTable: plan compaction: %w", err)
 	}
 	res.FilesSkipped = plan.SkippedFiles
+	plan.Groups = slices.DeleteFunc(plan.Groups, func(g compaction.Group) bool {
+		skip := g.DeleteFileCount == 0 && len(g.Tasks) < int(minInputs)
+		if skip {
+			res.FilesSkipped += len(g.Tasks)
+		}
+		return skip
+	})
 	groups, deferred := capGroups(plan.Groups, maxInputs, int(minInputs))
+	groups = splitByDeletes(groups, compactMaxDeletedKeys)
 	res.FilesDeferred = deferred
 	res.Groups = len(groups)
 	res.FilesAfter, res.BytesAfter = res.FilesBefore, res.BytesBefore
-	if len(groups) == 0 {
+	rewritten := map[string]bool{}
+	for _, g := range groups {
+		for _, t := range g.Tasks {
+			rewritten[t.File.FilePath()] = true
+		}
+	}
+	dead, err := deadEqualityDeletes(ctx, tbl, rewritten)
+	if err != nil {
+		return nil, fmt.Errorf("CompactTable: list equality deletes: %w", err)
+	}
+	if len(groups) == 0 && len(dead) == 0 {
 		res.Status = CompactNothingToDo
 		return res, nil
 	}
@@ -188,7 +220,11 @@ func compactTable(ctx context.Context, cat catalog.Catalog, ident icebergtable.I
 			res.FilesAdded += int((g.TotalSizeBytes + target - 1) / target)
 		}
 		res.FilesAfter = res.FilesBefore - res.FilesRemoved + res.FilesAdded
+		res.DeletesRemoved = len(dead)
 		return res, nil
+	}
+	if err := checkKeyTypes(ctx, tbl, groups); err != nil {
+		return nil, fmt.Errorf("CompactTable: %w", err)
 	}
 
 	planned, err := plannedEntries(ctx, tbl, groups)
@@ -237,9 +273,18 @@ func compactTable(ctx context.Context, cat catalog.Catalog, ident icebergtable.I
 			hit = s
 			return errIdempotencyHit
 		}
-		reason, err := planSuperseded(ctx, fresh, base, planned)
+		var reason string
+		if len(planned) > 0 {
+			if reason, err = planSuperseded(ctx, fresh, base, planned); err != nil {
+				return fmt.Errorf("%w: %w", ErrHistoryUnverifiable, err)
+			}
+		}
+		dead, err := deadEqualityDeletes(ctx, fresh, rewritten)
 		if err != nil {
-			return fmt.Errorf("%w: %w", ErrHistoryUnverifiable, err)
+			return fmt.Errorf("%w: list equality deletes: %w", ErrHistoryUnverifiable, err)
+		}
+		if len(planned)+len(dead) == 0 {
+			reason = "another commit removed the equality delete files that nothing needed"
 		}
 		if reason != "" {
 			res.Reason = reason
@@ -264,6 +309,10 @@ func compactTable(ctx context.Context, cat catalog.Catalog, ident icebergtable.I
 		for _, gr := range results {
 			rw.ApplyResult(gr)
 		}
+		for _, df := range dead {
+			rw.DeleteFile(df)
+		}
+		res.DeletesRemoved = len(dead)
 		if err := rw.Commit(ctx); err != nil {
 			if isMissingInput(err) {
 				res.Reason = err.Error()
@@ -296,7 +345,7 @@ func compactTable(ctx context.Context, cat catalog.Catalog, ident icebergtable.I
 		cleanup()
 		res.Status = CompactSuperseded
 		res.SnapshotAfter = supersededAt
-		res.FilesRemoved, res.FilesAdded = 0, 0
+		res.FilesRemoved, res.FilesAdded, res.DeletesRemoved = 0, 0, 0
 		res.FilesAfter, res.BytesAfter = res.FilesBefore, res.BytesBefore
 		return res, nil
 	case !submitted || all409:
@@ -352,6 +401,95 @@ func capGroups(groups []compaction.Group, maxInputs, minInputs int) ([]compactio
 		taken += len(g.Tasks)
 	}
 	return out, deferred
+}
+
+// splitByDeletes splits the groups for which iceberg-go would hold more than
+// maxKeys deleted keys (compactMaxDeletedKeys). A single task is never split.
+func splitByDeletes(groups []compaction.Group, maxKeys int64) []compaction.Group {
+	var out []compaction.Group
+	for _, g := range groups {
+		seen, keys := map[string]bool{}, int64(0)
+		part := compaction.Group{PartitionKey: g.PartitionKey}
+		for _, t := range g.Tasks {
+			added := missingKeys(seen, t)
+			if len(part.Tasks) > 0 && added > 0 && keys+added > maxKeys {
+				out = append(out, part)
+				part, seen, keys = compaction.Group{PartitionKey: g.PartitionKey}, map[string]bool{}, 0
+				added = missingKeys(seen, t)
+			}
+			for _, name := range deleteSets(t) {
+				seen[name] = true
+			}
+			keys += added
+			part.Tasks = append(part.Tasks, t)
+			part.TotalSizeBytes += t.File.FileSizeBytes()
+		}
+		out = append(out, part)
+	}
+	return out
+}
+
+// deleteSets names what iceberg-go loads for t: each equality delete file and,
+// last, their combination.
+func deleteSets(t icebergtable.FileScanTask) []string {
+	var names []string
+	for _, d := range t.EqualityDeleteFiles {
+		names = append(names, d.FilePath())
+	}
+	if len(names) > 1 {
+		slices.Sort(names)
+		names = append(names, strings.Join(names, "\n"))
+	}
+	return names
+}
+
+// missingKeys returns how many keys reading t adds to the sets seen.
+func missingKeys(seen map[string]bool, t icebergtable.FileScanTask) (keys int64) {
+	var all int64
+	for _, d := range t.EqualityDeleteFiles {
+		all += d.Count()
+		if !seen[d.FilePath()] {
+			keys += d.Count()
+		}
+	}
+	if names := deleteSets(t); len(names) > 1 && !seen[names[len(names)-1]] {
+		keys += all
+	}
+	return keys
+}
+
+// checkKeyTypes checks the files of the groups with CheckKeyTypes, where
+// equality deletes apply.
+func checkKeyTypes(ctx context.Context, tbl *icebergtable.Table, groups []compaction.Group) error {
+	checked := map[string]bool{}
+	var fsys iceio.IO
+	for _, g := range groups {
+		for _, t := range g.Tasks {
+			for _, d := range t.EqualityDeleteFiles {
+				for _, path := range []string{t.File.FilePath(), d.FilePath()} {
+					name := fmt.Sprint(path, d.EqualityFieldIDs())
+					if checked[name] {
+						continue
+					}
+					checked[name] = true
+					var err error
+					if fsys == nil {
+						if fsys, err = tbl.FS(ctx); err != nil {
+							return fmt.Errorf("open table FS: %w", err)
+						}
+					}
+					sch, err := ParquetSchema(fsys, path)
+					if err != nil {
+						return err
+					}
+					if err := CheckKeyTypes(sch, d.EqualityFieldIDs(), tbl.Schema(), tbl.NameMapping()); err != nil {
+						return fmt.Errorf("read %s: %w", path, err)
+					}
+				}
+			}
+		}
+	}
+	return nil
 }
 
 // plannedEntries returns the manifest entries of the groups' data files in

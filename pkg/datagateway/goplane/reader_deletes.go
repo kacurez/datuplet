@@ -17,6 +17,7 @@ import (
 	"github.com/apache/iceberg-go/table"
 
 	"github.com/datuplet/datuplet/pkg/datagateway"
+	"github.com/datuplet/datuplet/pkg/icebergjob"
 )
 
 const (
@@ -321,7 +322,7 @@ func (r *reader) readKeys(ctx context.Context, path string, ids []int, fn func(k
 	if err != nil {
 		return fmt.Errorf("arrow schema of %s: %w", path, err)
 	}
-	resolved, ok := r.resolveFile(sch)
+	resolved, ok := icebergjob.ResolveFile(sch, r.tableSchema, r.nameMapping)
 	if !ok {
 		return fmt.Errorf("the columns of %s cannot be matched with the table's", path)
 	}

@@ -625,9 +625,11 @@ named future work in the design spec (§10), not oversights.
   `_row_id` column.
 - **v3 tables.** Compacted files materialize the lineage columns, so they are
   served decoded rather than raw: reads are correct but slower.
-- **Deletes.** Foreign position-delete files and deletion vectors are applied on read but not
-  removed in v1, so dead deletes remain. Equality deletes are not cleaned up.
-  Selection is size-only; Datuplet writes no deletes itself.
+- **Deletes.** Data files that delete files apply to are rewritten whatever their
+  size, and equality delete files that nothing needs any more are removed.
+  Position-delete files and deletion vectors, which only other engines write, are
+  applied but not removed, so dead ones remain. An upsert of rows that a running
+  compaction rewrites makes the compaction end `SUPERSEDED`.
 - **Preview.** A preview whose only stage is a compactor ends `FailedUser`
   ("table not found"), because preview redirects outputs to empty scratch
   namespaces.

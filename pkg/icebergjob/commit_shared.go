@@ -533,6 +533,17 @@ func CommitTableFiles(
 			if oldData, oldDeletes, err = filesOfPartitions(fresh.Spec(), tuples, data, deletes); err != nil {
 				return err
 			}
+			// Such as one of the whole table that only applied to the replaced files.
+			dead, err := deadEqualityDeletes(ctx, fresh, filePaths(oldData))
+			if err != nil {
+				return fmt.Errorf("list equality deletes: %w", err)
+			}
+			known := filePaths(oldDeletes)
+			for _, df := range dead {
+				if !known[df.FilePath()] {
+					oldDeletes = append(oldDeletes, df)
+				}
+			}
 		}
 		if txn == nil {
 			txn = fresh.NewTransaction()

@@ -519,4 +519,13 @@ func TestIntegrationUpsertRefusals(t *testing.T) {
 	if _, ids := lkScan(t, loadLK(t, resolver(t, fx), ns, "t"), nil); !slices.Equal(ids, []int64{1, 2, 3, 4}) {
 		t.Errorf("ids %v", ids)
 	}
+	if res, err := icebergjob.CompactTable(ctx, cat, catalog.ToIdentifier(ns, "t"), icebergjob.CompactOpts{}, nil, "compact"); err != nil || res.Status != icebergjob.CompactCompacted {
+		t.Fatalf("CompactTable = %+v, %v", res, err)
+	}
+	if got := load(5); got != "" {
+		t.Errorf("after the compaction: %q", got)
+	}
+	if _, ids := lkScan(t, loadLK(t, resolver(t, fx), ns, "t"), nil); !slices.Equal(ids, []int64{1, 2, 3, 4, 5}) {
+		t.Errorf("ids after the compaction %v", ids)
+	}
 }
