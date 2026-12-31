@@ -7,7 +7,7 @@ import { esc } from '/ui/api.js';
 import {
   WRITE_MODES, TRANSFORMS, COLUMN_TYPES, isObject, entryKind, entryView, invalidFields,
   dropInvalidFields, setRef, setAlias, setKind, fieldsLostBy, setWriteMode, addRow, removeRow,
-  setRowField, entryHints, transformHint,
+  setRowField, entryHints, transformHint, READ_MODES, setReadMode, setReadField, setClusterBy,
 } from '/ui/lib/io-entries.js';
 
 const CUSTOM = '__custom';
@@ -80,6 +80,10 @@ export function renderIOEditor(host, comp, list, opts) {
       setRef(e, control('bucket'), control('table'));
     } else if (f === 'alias') {
       setAlias(e, value);
+    } else if (f === 'readColumn' || f === 'readLast') {
+      setReadField(e, f === 'readColumn' ? 'column' : 'last', value);
+    } else if (f === 'clusterBy') {
+      setClusterBy(e, value);
     } else {
       const row = e[el.dataset.list][Number(el.dataset.j)];
       setRowField(row, f, value);
@@ -105,6 +109,8 @@ export function renderIOEditor(host, comp, list, opts) {
     } else if (f === 'mode') {
       setWriteMode(e, el.value);
       return;
+    } else if (f === 'readMode') {
+      setReadMode(e, el.value);
     } else {
       const row = e[el.dataset.list][Number(el.dataset.j)];
       if (f === 'transform' && el.value === CUSTOM) {
@@ -161,13 +167,26 @@ function entryHTML(e, i, list, findings) {
         ${output ? `<label class="field">write mode
           <select class="input" data-f="mode">${optionsHTML([['', 'default (replace)'], ...WRITE_MODES[v.kind].map((m) => [m, m])], v.mode)}</select>
         </label>` : ''}
+        ${!output && table ? readHTML(v) : ''}
       </div>
       <div class="hint io-hint io-hints">${esc(entryHints(e).join(' '))}</div>
       ${invalid.length ? `<p class="hint">${esc(invalid.join(', '))} not allowed on a ${v.kind} entry.
         <button type="button" class="btn btn--ghost" data-act="drop-invalid">Remove</button></p>` : ''}
       ${findingsHTML(findings.row(e))}
-      ${output && table ? partitionHTML(e, findings) + columnsHTML(e, findings) : ''}
+      ${output && table ? partitionHTML(e, findings) + clusterHTML(v) + columnsHTML(e, findings) : ''}
     </div>`;
+}
+
+function readHTML(v) {
+  return `<label class="field">read mode
+    <select class="input" data-f="readMode">${optionsHTML([['', 'default (all)'], ...READ_MODES.map((m) => [m, m])], v.readMode)}</select>
+  </label>
+  ${v.readMode === 'window' ? textField('column', 'readColumn', v.readColumn, 'placeholder="timestamp column"')
+    + textField('last', 'readLast', v.readLast, 'placeholder="7d or 12h"') : ''}`;
+}
+
+function clusterHTML(v) {
+  return `<div class="io-sublist">${textField('clusterBy (columns in sort order, comma-separated)', 'clusterBy', v.clusterBy, 'placeholder="customer_id, order_ts"')}</div>`;
 }
 
 function subListHTML(e, key, title, addLabel, rowHTML, findings) {

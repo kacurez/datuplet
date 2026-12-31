@@ -53,6 +53,7 @@ stages:
             write: {mode: replace_partitions}
             partitionBy:
               - {column: created_at, transform: day}
+            clusterBy: [id]           # look-ups by id skip row groups
         config:
           sql: |
             CREATE TABLE orders_taxed AS

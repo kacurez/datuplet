@@ -786,3 +786,24 @@ both, 11 Important and 2 Nits. Folded in:
 | 12 | Statistics check details | 4.1 |
 
 Not re-reviewed after these changes.
+
+## 16. Clustering benchmark
+
+The goplane writer to local files with its default settings (64 MiB buffer,
+229376-row row groups): 2 000 000 rows of a random int64 key, a random 20-byte
+string, a timestamp and an int64 with 8 values, in batches of 10 000
+(`pkg/datagateway/goplane/cluster_bench_test.go`). Partitioned cases use the 8
+values as identity partitions.
+
+| Case | Rows/s | MiB written | Files | Peak RSS (MiB) |
+|---|---|---|---|---|
+| unclustered | 1 134 000 | 50.2 | 1 | 224 |
+| clustered by key | 573 000 | 54.9 | 1 | 336 |
+| partitioned | 1 394 000 | 44.2 | 8 | 392 |
+| partitioned, clustered by key | 761 000 | 48.6 | 8 | 336 |
+
+Times include generating the batches (0.38 s of each run, 73 MiB peak RSS when
+run alone), which overlaps the writer's own goroutine. Caveat: a shared 4-core
+cloud container, one run per case, local disk and no object storage; peak RSS
+moved by up to 80 MiB between repeats. Sorting roughly halved write
+throughput and made these files about 10% larger.

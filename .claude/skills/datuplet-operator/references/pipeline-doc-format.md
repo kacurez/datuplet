@@ -16,13 +16,16 @@ stages: [ … ]                # required — ordered list; each stage runs, the
 
 ## gateway (optional)
 
-Byte-valued tuning for the storage sidecar. Omit it entirely to accept
+Tuning for the storage sidecar. Omit it entirely to accept
 defaults; set only what you need.
 
 ```yaml
 gateway:
   chunkSize: 33554432        # component<->gateway streaming chunk (default 32MB)
   targetFileSize: 134217728  # Parquet file rotation size (default 128MB)
+  bufferSize: 67108864       # bytes buffered before row groups are written, 1 MiB-1 GiB
+                             # (default 64 MiB when sorting by clusterBy, else unset)
+  rowGroupSize: 229376       # ROWS per row group, 1024-1048576
 ```
 
 ## stages and components
@@ -74,7 +77,7 @@ outputs:
     write: {mode: append}
 ```
 
-`alias`, `partitionBy` and `columns` belong to `table` entries only. An
+`alias`, `partitionBy`, `clusterBy` and `columns` belong to `table` entries only. An
 input table is read whole unless its entry sets a time window, e.g.
 `read: {mode: window, column: order_ts, last: 7d}` (whole days `d` or hours `h`;
 a `date`, `timestamp` or `timestamptz` column). The cutoff is the run's trigger
@@ -134,8 +137,11 @@ outputs:
       - {column: created_at, transform: day}
 ```
 
-`clusterBy: [customer_id]` sets the table's sort order in the same way; the
-gateway sorts each write buffer by it.
+`clusterBy: [customer_id]` sets the table's sort order (ascending, nulls first)
+in the same way; the gateway sorts each write buffer by it, not the whole table,
+and sorts at most 128 MiB at a time by default. Columns: int, long, float,
+double, boolean, string, binary, date, timestamp, timestamptz. Cluster by the
+key you look rows up by.
 
 ## The definitive check
 

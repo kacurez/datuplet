@@ -2,8 +2,8 @@
 // `outputs` entries (the shape of pkg/pipeline/iospec). No DOM, no imports.
 //
 // The pipeline builder edits the stored entry objects IN PLACE, one field at a
-// time, so keys the form has no control for (`read`, anything unknown) ride
-// along untouched. The patterns and lists below only drive client-side hints
+// time, so keys the form has no control for (anything unknown) ride along
+// untouched. The patterns and lists below only drive client-side hints
 // and select options; the server's validate endpoint stays the authority.
 
 export const TABLE_PATTERN = /^[a-z_][a-z0-9_]{0,127}$/;
@@ -11,11 +11,13 @@ export const BUCKET_PATTERN = /^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/;
 export const WRITE_MODES = { table: ['replace', 'append', 'replace_partitions'], bucket: ['replace', 'append'] };
 export const TRANSFORMS = ['identity', 'year', 'month', 'day', 'hour', 'void'];
 export const COLUMN_TYPES = ['int', 'long', 'float', 'double', 'boolean', 'string', 'variant', 'date', 'timestamp', 'timestamptz'];
+export const READ_MODES = ['all', 'window'];
+export const LAST_PATTERN = /^[1-9][0-9]{0,4}[dh]$/;
 export const PARAM_TRANSFORM_PATTERN = /^(bucket|truncate)\[([1-9]\d*)\]$/;
 
 const TABLE_ONLY = {
   inputs: ['alias', 'read'],
-  outputs: ['alias', 'partitionBy', 'columns'],
+  outputs: ['alias', 'partitionBy', 'clusterBy', 'columns'],
 };
 
 export const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -48,6 +50,10 @@ export function entryView(e) {
     table: ref.table,
     alias: text(e.alias),
     mode: text(isObject(e.write) ? e.write.mode : ''),
+    readMode: text(isObject(e.read) ? e.read.mode : ''),
+    readColumn: text(isObject(e.read) ? e.read.column : ''),
+    readLast: text(isObject(e.read) ? e.read.last : ''),
+    clusterBy: Array.isArray(e.clusterBy) ? e.clusterBy.map(text).join(', ') : text(e.clusterBy),
   };
 }
 
@@ -112,6 +118,35 @@ export function setWriteMode(e, mode) {
   }
 }
 
+// setReadMode stores no `read.mode` for the unset state. `column` and `last`
+// belong to window only, so they go with it.
+export function setReadMode(e, mode) {
+  const read = isObject(e.read) ? { ...e.read } : {};
+  if (mode !== 'window') {
+    delete read.column;
+    delete read.last;
+  }
+  if (mode) read.mode = mode;
+  else delete read.mode;
+  if (Object.keys(read).length) e.read = read;
+  else delete e.read;
+}
+
+// setReadField writes `read.column` or `read.last` of a window input.
+export function setReadField(e, key, value) {
+  const read = isObject(e.read) ? { ...e.read } : {};
+  if (value) read[key] = value;
+  else delete read[key];
+  e.read = read;
+}
+
+// setClusterBy stores the comma-separated column names, in order.
+export function setClusterBy(e, value) {
+  const columns = value.split(',').map((s) => s.trim()).filter(Boolean);
+  if (columns.length) e.clusterBy = columns;
+  else delete e.clusterBy;
+}
+
 // expandAliases copies a parsed YAML value so that no two places in it share an
 // object: js-yaml returns the same object for an anchor and its aliases, and
 // editing one entry would silently edit the others. (structuredClone would keep
@@ -157,6 +192,26 @@ export function entryHints(e) {
     if (value && !TABLE_PATTERN.test(value)) {
       hints.push(`${label}: lowercase letters, digits or _, not starting with a digit, at most 128.`);
     }
+  }
+  if (v.readMode === 'window') {
+    if (!v.readColumn) hints.push('Window: column is required.');
+    if (!LAST_PATTERN.test(v.readLast)) hints.push('Window: last is whole days or hours, 1 to 99999, such as 7d or 36h.');
+  }
+  return [...hints, ...clusterHints(e)];
+}
+
+// clusterHints mirrors the server's clusterBy checks: the server puts no
+// pattern on column names, and only knows the type of declared columns.
+function clusterHints(e) {
+  if (!Array.isArray(e.clusterBy)) return [];
+  const columns = e.clusterBy.map(text);
+  const variant = (Array.isArray(e.columns) ? e.columns : []).filter((c) => c?.type === 'variant').map((c) => c.name);
+  const hints = [];
+  for (const name of new Set(columns.filter((c, i) => columns.indexOf(c) !== i))) {
+    hints.push(`clusterBy: duplicate column ${name}.`);
+  }
+  for (const name of new Set(columns.filter((c) => variant.includes(c)))) {
+    hints.push(`clusterBy: cannot cluster by ${name}, it is a variant column.`);
   }
   return hints;
 }

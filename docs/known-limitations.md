@@ -176,6 +176,17 @@ table's, so removing `partitionBy` does not unpartition a table; drop it, or
 declare only a `void` field. A format version 1 table keeps its old fields, so
 `replace` refuses to change it too.
 
+**`clusterBy` sorts per write buffer, not globally.** Ranges from different
+buffers and files overlap, and compaction does not sort. At most half of the
+partition buffer budget (128 MiB by default) is sorted at a time, whatever
+`gateway.bufferSize` says. `decimal`, `uuid`, `time`, `variant` and nested
+columns cannot be cluster columns.
+
+**The chart's pipeline policy does not cap `gateway.bufferSize` or
+`gateway.rowGroupSize`.** `pipelinePolicy.gateway` limits `chunkSize` and
+`targetFileSize` only; these two have the fixed bounds of
+[pipeline-api.md](pipeline-api.md#output-clustering-clusterby).
+
 **Iceberg v3 is the default for new tables.** The gateway creates every new
 table as format-version 3, and Lakekeeper warehouses default to v3. Existing v2
 tables are loaded and written as they are. v3 readers see deletion vectors as
@@ -390,9 +401,8 @@ longer returned.
 **Incremental processing is limited to time windows.** An input is read in full
 (`read.mode: all`) or by a window over a time column (`read.mode: window`). The
 write modes are `replace`, `append` and `replace_partitions`, and there are no
-checkpoints ("only rows added since the last run"), no clustering and no stored
-component state. These
-are planned: see the
+checkpoints ("only rows added since the last run") and no stored component state.
+These are planned: see the
 [design](superpowers/specs/2026-12-27-incremental-io-design.md).
 
 **`window` with `append` writes the whole window again on every run.** A 7-day

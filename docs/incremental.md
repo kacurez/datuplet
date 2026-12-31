@@ -23,6 +23,14 @@ outputs:
 Running it again over the same input gives the same `curated.orders_taxed`.
 Older days are neither read nor rewritten.
 
+## Layout
+
+Partition by time and cluster by the key you look rows up by: the example has
+`partitionBy` on the day of `created_at`, which is what `replace_partitions`
+replaces, and `clusterBy: [id]`, so that a query for one `id` can skip row
+groups inside each day. See
+[Output clustering](pipeline-api.md#output-clustering-clusterby) for its limits.
+
 ## The contract
 
 - **Cutoff.** A window reads rows with `column >= cutoff`, where the cutoff is

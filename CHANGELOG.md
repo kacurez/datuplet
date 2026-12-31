@@ -62,6 +62,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   sorts each write buffer by it. `gateway.bufferSize` (bytes) and
   `gateway.rowGroupSize` now take effect; `rowGroupSize` counts rows, it was
   documented as bytes.
+- **Pipeline builder fields** for `read.mode: window`, `clusterBy`,
+  `gateway.bufferSize` and `gateway.rowGroupSize`.
+- **`read.mode: window`** reads only the rows whose `column` is within `last`
+  (`7d`, `36h`) of the run's trigger time.
 - **`write.mode: replace_partitions`.** Replaces the partitions a run writes to
   and leaves the others alone. The component must write each of them whole. With
   a `window` input it gives pipelines that recompute the last days and can be

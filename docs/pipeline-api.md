@@ -342,13 +342,37 @@ together with its data, and the other modes fail. An entry without
 
 `clusterBy: [customer_id, order_ts]` on a table entry sets the table's Iceberg
 sort order (ascending, nulls first) and sorts what the gateway writes, so that
-row group statistics can skip data. A column can be of any type but `variant`,
-and `partitionBy` can be set too. Changing it on an existing table follows the
-rules of `partitionBy`. Sorting is per write buffer, not per table: the gateway
-collects `gateway.bufferSize` bytes (uncompressed; default 64 MiB, 1 MiB-1 GiB),
-sorts them and writes row groups of at most `gateway.rowGroupSize` rows (default
-229376, 1024-1048576). Both settings also cut the row groups of other outputs,
-where `bufferSize` has no default.
+row group statistics can skip data. `partitionBy` can be set too.
+
+- **Columns** are top-level columns of type `int`, `long`, `float`, `double`,
+  `boolean`, `string`, `binary`, `date`, `timestamp` or `timestamptz`. Any other
+  type (`variant`, `decimal`, nested types, …) fails the write. Validation
+  rejects an empty or repeated name and a column declared `variant`; whether a
+  column exists and can be sorted is checked when the writer opens.
+- **Sorting is per write buffer, not per file or table.** The gateway collects
+  `gateway.bufferSize` bytes of rows for a file, sorts them and writes them as
+  row groups. Ranges from different buffers overlap. A file is marked with the
+  sort order only when all its rows came from one buffer.
+- **An existing table** with a different sort order: as for `partitionBy`,
+  `replace` changes it in the same commit as the data, and `append` and
+  `replace_partitions` fail. An entry without `clusterBy` keeps the table's
+  order, and the gateway sorts by it if `clusterBy` can express it (ascending,
+  nulls first, no transforms, types above).
+
+The two settings are under the pipeline's top-level `gateway`:
+
+| Setting | Unit | Bounds | Default |
+|---|---|---|---|
+| `bufferSize` | uncompressed bytes | 1048576 - 1073741824 (1 MiB - 1 GiB) | 67108864 (64 MiB) when the writer sorts; otherwise unset, and row groups end by rows only |
+| `rowGroupSize` | rows | 1024 - 1048576 | 229376 |
+
+Both also cut the row groups of outputs without `clusterBy`.
+
+**Memory.** The sort buffers of one table writer together hold at most half of
+the partition buffer budget (`DATUPLET_GATEWAY_PARTITION_BUFFER_BYTES`, default
+256 MiB); the other half is for the copies a sort makes. A larger `bufferSize`
+is lowered to that with a warning in the gateway log, so with the default budget
+at most 128 MiB is sorted at a time. The chart has no value for the budget.
 
 ### API contract
 

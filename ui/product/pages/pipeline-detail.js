@@ -34,6 +34,7 @@ import { buildSchemaForm } from '/ui/lib/schema-form.js';
 import { resolveProduces } from '/ui/lib/produces.js';
 import { renderIOEditor } from '/ui/lib/io-editor.js';
 import { expandAliases, placeFindings, splitRef } from '/ui/lib/io-entries.js';
+import { GATEWAY_FIELDS, mergeGateway } from '/ui/lib/gateway.js';
 import { load as yamlLoad, dump as yamlDump } from '/ui/vendor/js-yaml.mjs';
 
 // ---- Module-level builder state (state contract for U4–U6) ----------------
@@ -67,12 +68,6 @@ let editorToken = 0;
 // parsed back into the doc.
 let ioFindings = placeFindings(null, []);
 let yamlFindings = null;
-
-const GATEWAY_FIELDS = [
-  ['chunkSize', 'Chunk size', 'default: 33554432 (32 MiB)'],
-  ['targetFileSize', 'Target file size', 'default: 134217728 (128 MiB)'],
-];
-const GATEWAY_KEYS = GATEWAY_FIELDS.map(([k]) => k);
 
 // isStale reports whether the user navigated away since this page render
 // started; every post-await DOM write guards on it.
@@ -324,37 +319,31 @@ function renderGateway() {
   const host = document.getElementById('pipeline-settings-body');
   if (!host) return;
   const g = doc.gateway || {};
-  host.innerHTML = GATEWAY_FIELDS.map(([key, label, ph]) => `
+  const field = ({ key, label, placeholder, min, max }) => `
     <label class="field">
       <span class="sform-label">${esc(label)} <code class="mono">${esc(key)}</code></span>
-      <input class="input" type="number" min="0" step="1" spellcheck="false"
-        data-gwkey="${esc(key)}" placeholder="${esc(ph)}"
+      <input class="input" type="number" min="${min}" ${max ? `max="${max}"` : ''} step="1" spellcheck="false"
+        data-gwkey="${esc(key)}" placeholder="${esc(placeholder)}"
         value="${g[key] != null ? esc(String(g[key])) : ''}">
-    </label>`).join('');
+    </label>`;
+  const advanced = GATEWAY_FIELDS.filter((f) => f.advanced);
+  host.innerHTML = `
+    ${GATEWAY_FIELDS.filter((f) => !f.advanced).map(field).join('')}
+    <details class="sform-group sform-advanced"${advanced.some((f) => g[f.key] != null) ? ' open' : ''}>
+      <summary>Advanced</summary>
+      <div class="sform-group-body">${advanced.map(field).join('')}</div>
+    </details>`;
   host.querySelectorAll('[data-gwkey]').forEach((inp) => inp.addEventListener('input', syncGateway));
 }
 
-// syncGateway rebuilds doc.gateway from the settings inputs. Defaults are
-// metadata, not stored values: an empty field contributes nothing, and when
-// all are empty `doc.gateway` is dropped entirely (never `{}`). Any
-// gateway key the form doesn't render is preserved (hidden-subtree rule).
+// syncGateway rebuilds doc.gateway from the settings inputs (see mergeGateway).
 function syncGateway() {
   const host = document.getElementById('pipeline-settings-body');
   if (!host) return;
-  const cur = doc.gateway || {};
-  // Null-prototype accumulator: `cur` keys are doc-derived, so a stored gateway
-  // key named "__proto__" copied via g[k] = … must land as a safe own property,
-  // not mutate the prototype chain (same hardening as unrenderedKeys).
-  const g = Object.create(null);
-  for (const k of Object.keys(cur)) {
-    if (!GATEWAY_KEYS.includes(k)) g[k] = cur[k]; // preserve unknown keys
-  }
-  host.querySelectorAll('[data-gwkey]').forEach((inp) => {
-    const v = inp.value.trim();
-    if (v === '' || !/^\d+$/.test(v)) return;
-    g[inp.dataset.gwkey] = parseInt(v, 10);
-  });
-  if (Object.keys(g).length) doc.gateway = g;
+  const values = {};
+  host.querySelectorAll('[data-gwkey]').forEach((inp) => { values[inp.dataset.gwkey] = inp.value; });
+  const g = mergeGateway(doc.gateway, values);
+  if (g) doc.gateway = g;
   else delete doc.gateway;
 }
 

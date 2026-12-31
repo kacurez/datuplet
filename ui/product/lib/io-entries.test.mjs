@@ -1,7 +1,10 @@
 // Run: node --test ui/product/lib/io-entries.test.mjs
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { WRITE_MODES, expandAliases, entryView, setRef, setWriteMode } from './io-entries.js';
+import {
+  WRITE_MODES, expandAliases, entryView, setRef, setWriteMode, setReadMode, setReadField,
+  setClusterBy, entryHints, invalidFields,
+} from './io-entries.js';
 import { load, dump } from '../vendor/js-yaml.mjs';
 
 test('editing one anchored entry leaves the other unchanged', () => {
@@ -46,4 +49,47 @@ test('default write mode stores no write key; unknown keys survive', () => {
 test('only table entries offer replace_partitions', () => {
   assert.ok(WRITE_MODES[entryView({ table: 'raw.a' }).kind].includes('replace_partitions'));
   assert.ok(!WRITE_MODES[entryView({ bucket: 'raw' }).kind].includes('replace_partitions'));
+});
+
+test('window fields come and go with the read mode; unknown read keys survive', () => {
+  const e = { table: 'raw.a', read: { extra: 1 } };
+  setReadMode(e, 'window');
+  setReadField(e, 'column', 'ts');
+  setReadField(e, 'last', '7d');
+  assert.deepEqual(e.read, { extra: 1, mode: 'window', column: 'ts', last: '7d' });
+  assert.deepEqual(entryHints(e), []);
+  setReadMode(e, 'all');
+  assert.deepEqual(e.read, { extra: 1, mode: 'all' });
+  const plain = { table: 'raw.a' };
+  setReadMode(plain, 'window');
+  assert.equal(entryHints(plain).length, 2);
+  setReadMode(plain, '');
+  assert.deepEqual(plain, { table: 'raw.a' });
+});
+
+test('clusterBy keeps column order and reports what the server rejects', () => {
+  const e = { table: 'raw.a', columns: [{ name: 'v', type: 'variant' }] };
+  setClusterBy(e, ' b, a ,, ');
+  assert.deepEqual(e.clusterBy, ['b', 'a']);
+  assert.equal(entryView(e).clusterBy, 'b, a');
+  assert.deepEqual(entryHints(e), []);
+  setClusterBy(e, 'a, a, v');
+  assert.equal(entryHints(e).length, 2);
+  setClusterBy(e, ' ');
+  assert.ok(!('clusterBy' in e));
+  assert.deepEqual(invalidFields({ bucket: 'raw', clusterBy: ['a'] }, 'outputs'), ['clusterBy']);
+});
+
+test('read, clusterBy and gateway settings round-trip through YAML', () => {
+  const doc = expandAliases(load(`
+gateway: {bufferSize: 1048576, rowGroupSize: 2048, other: 1}
+inputs: [{table: raw.a, read: {mode: window, column: ts, last: 12h}}]
+outputs: [{table: raw.b, clusterBy: [k, ts], write: {mode: append}}]
+`));
+  setWriteMode(doc.outputs[0], 'replace');
+  setRef(doc.inputs[0], 'raw', 'c');
+  const back = load(dump(doc));
+  assert.deepEqual(back, doc);
+  assert.deepEqual(back.outputs[0].clusterBy, ['k', 'ts']);
+  assert.deepEqual(back.inputs[0].read, { mode: 'window', column: 'ts', last: '12h' });
 });
