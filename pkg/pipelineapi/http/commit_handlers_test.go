@@ -424,6 +424,18 @@ func TestCommitRoutes_HostileText(t *testing.T) {
 	s.call(run, "block", commitproto.BlockRequest{Epoch: b.Epoch, IntentID: p.IntentID, Reason: reason}, &ok)
 }
 
+func TestCommitRoutes_ProjectBeingDeleted(t *testing.T) {
+	s := newCommitServer(t)
+	run := s.run()
+	var b commitproto.BeginResponse
+	s.call(run, "begin", nil, &b)
+	if err := store.StartProjectDeletion(context.Background(), s.pool, s.project); err != nil {
+		t.Fatal(err)
+	}
+	s.refused(run, "begin", nil, 409, commitproto.KindRunFinished)
+	s.refused(run, "prepare", commitproto.PrepareRequest{Epoch: b.Epoch, Intent: testIntent()}, 409, commitproto.KindRunFinished)
+}
+
 func TestCommitRoutes_HeldIsRetryable(t *testing.T) {
 	s := newCommitServer(t)
 	a, b := s.run(), s.run()
@@ -445,4 +457,39 @@ func TestCommitRoutes_HeldIsRetryable(t *testing.T) {
 	}
 	s.finish(a, "Succeeded") // the observer catches up
 	s.call(b, "begin", nil, &resp)
+}
+
+// The deepest state that a prepare accepts comes back to the gateway that
+// recovers the intent, and to the one that begins after it.
+func TestCommitRoutes_DeepStateRoundTrips(t *testing.T) {
+	s := newCommitServer(t)
+	a, b := s.run(), s.run()
+	var ba, bb commitproto.BeginResponse
+	s.call(a, "begin", nil, &ba)
+	in := testIntent()
+	deep := func(levels int) json.RawMessage {
+		return json.RawMessage(`{"a":` + strings.Repeat("[", levels-1) + "1" + strings.Repeat("]", levels-1) + `}`)
+	}
+	in.State = deep(201)
+	s.refused(a, "prepare", commitproto.PrepareRequest{Epoch: ba.Epoch, Intent: in}, 400, commitproto.KindInvalidRequest)
+	in.State = deep(200)
+	var p commitproto.PrepareResponse
+	s.call(a, "prepare", commitproto.PrepareRequest{Epoch: ba.Epoch, Intent: in}, &p)
+	s.finish(a, "FailedApplication")
+
+	s.call(b, "begin", nil, &bb)
+	if bb.Recover == nil || string(bb.Recover.Intent.State) != string(in.State) {
+		t.Fatalf("begin = %+v", bb)
+	}
+	bad := completeRequest(bb.Epoch, p.IntentID)
+	bad.Tables[0].SnapshotID = 0
+	s.refused(b, "complete", bad, 400, commitproto.KindInvalidRequest)
+	var ok commitproto.OKResponse
+	s.call(b, "complete", completeRequest(bb.Epoch, p.IntentID), &ok)
+	s.refused(b, "prepare", commitproto.PrepareRequest{Epoch: bb.Epoch, Intent: testIntent()}, 409, commitproto.KindStaleEpoch)
+	bb = commitproto.BeginResponse{}
+	s.call(b, "begin", nil, &bb)
+	if string(bb.State) != string(in.State) || bb.Checkpoints["orders"].SnapshotID != 7 {
+		t.Errorf("begin after the recovery = %+v", bb)
+	}
 }

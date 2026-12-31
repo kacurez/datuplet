@@ -169,6 +169,7 @@ var commitFailures = []struct {
 	{store.ErrUnknownComponent, http.StatusNotFound, commitproto.KindUnknownComponent},
 	{store.ErrInvalidResults, http.StatusBadRequest, commitproto.KindInvalidRequest},
 	{store.ErrRunFinished, http.StatusConflict, commitproto.KindRunFinished},
+	{store.ErrProjectDeleting, http.StatusConflict, commitproto.KindRunFinished},
 	{store.ErrComponentHeld, http.StatusConflict, commitproto.KindComponentHeld},
 	{store.ErrStaleEpoch, http.StatusConflict, commitproto.KindStaleEpoch},
 	{store.ErrAlreadyCommitted, http.StatusConflict, commitproto.KindAlreadyCommitted},

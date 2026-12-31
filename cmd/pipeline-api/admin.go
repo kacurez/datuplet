@@ -386,7 +386,9 @@ func adminCreateProject(ctx context.Context, pool *pgxpool.Pool, args []string) 
 // failures: re-running after each failure is safe because every step
 // tolerates "already gone" (DeleteProjectTuples skips missing tuples;
 // LakekeeperManager.DeleteProject swallows 404s; store.DeleteProject
-// returns ErrProjectNotFound which we surface but accept).
+// returns ErrProjectNotFound which we surface but accept). Once started, the
+// project stays marked as being deleted and its runs cannot commit any more, so
+// after a failure the command has to be rerun.
 func adminDeleteProject(ctx context.Context, pool *pgxpool.Pool, args []string) error {
 	fs := flag.NewFlagSet("delete-project", flag.ExitOnError)
 	idStr := fs.String("id", "", "Datuplet project UUID (one of --id or --name is required)")
@@ -419,9 +421,10 @@ func adminDeleteProject(ctx context.Context, pool *pgxpool.Pool, args []string) 
 			return fmt.Errorf("lookup project: %w", err)
 		}
 	}
-	// Checked before anything is deleted: a prepared commit is carried out by the
-	// pipeline's next run, which needs the project's authorization and catalog.
-	if err := store.CheckProjectResolved(ctx, pool, proj.ID); err != nil {
+	// Before anything is deleted: a prepared commit is carried out by the
+	// pipeline's next run, which needs the project's authorization and catalog. The
+	// mark this sets keeps new ones out. A failure below leaves it set.
+	if err := store.StartProjectDeletion(ctx, pool, proj.ID); err != nil {
 		return fmt.Errorf("project %q: %w", proj.Name, err)
 	}
 	fmt.Printf("Deleting project %q (id=%s, lakekeeper_project_id=%q)\n", proj.Name, proj.ID, proj.LakekeeperProjectID)

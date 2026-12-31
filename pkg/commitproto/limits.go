@@ -34,7 +34,10 @@ const (
 	MaxPathBytes = 4096
 	MaxNameBytes = 1024 // a key column, a partition type or a strategy
 
-	maxDepth = 200 // of nested JSON values
+	// maxDepth bounds the nesting of a value that is kept as JSON, such as a
+	// state, counted from the value itself: one that was accepted in a prepare is
+	// accepted in every message that returns it. Nothing else nests freely.
+	maxDepth = 200
 )
 
 // ErrTooLarge is wrapped by the errors of Decode and Validate about a count.
@@ -77,16 +80,21 @@ func scan(data []byte, v any) error {
 	return nil
 }
 
-// value reads one value for the type t, nil for a value that is kept as it is.
+// value reads one value for the type t, nil for a value that is kept as it is
+// or is part of one; depth is its level there.
 func (s *scanner) value(t reflect.Type, depth int) error {
-	if depth > maxDepth {
-		return fmt.Errorf("nested deeper than %d levels", maxDepth)
-	}
 	for t != nil && t.Kind() == reflect.Pointer {
 		t = t.Elem()
 	}
 	if t == rawType {
 		t = nil
+	}
+	below := 0 // the depth of the values in this one
+	if t == nil {
+		if depth > maxDepth {
+			return fmt.Errorf("nested deeper than %d levels", maxDepth)
+		}
+		below = depth + 1
 	}
 	tok, err := s.dec.Token()
 	if err != nil {
@@ -104,7 +112,7 @@ func (s *scanner) value(t reflect.Type, depth int) error {
 					return tooMany(elem, limit)
 				}
 			}
-			if err := s.value(elem, depth+1); err != nil {
+			if err := s.value(elem, below); err != nil {
 				return err
 			}
 		}
@@ -129,7 +137,7 @@ func (s *scanner) value(t reflect.Type, depth int) error {
 					return err
 				}
 			}
-			if err := s.value(field, depth+1); err != nil {
+			if err := s.value(field, below); err != nil {
 				return err
 			}
 		}
@@ -165,6 +173,18 @@ func tooMany(elem reflect.Type, limit int) error {
 		reflect.TypeFor[int]():            "equality ids",
 	}[elem]
 	return fmt.Errorf("%w: more than %d %s", ErrTooLarge, limit, what)
+}
+
+// checkDepth applies the nesting limit Decode applies to a value kept as JSON.
+func checkDepth(what string, raw json.RawMessage) error {
+	if bytes.Count(raw, []byte("["))+bytes.Count(raw, []byte("{")) <= maxDepth {
+		return nil
+	}
+	s := scanner{dec: json.NewDecoder(bytes.NewReader(raw))}
+	if err := s.value(nil, 0); err != nil {
+		return fmt.Errorf("%s: %w", what, err)
+	}
+	return nil
 }
 
 // checkCounts applies the limits Decode applies.

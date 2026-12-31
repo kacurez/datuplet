@@ -89,13 +89,57 @@ func TestIntentValidate(t *testing.T) {
 
 func TestValidateResults(t *testing.T) {
 	in := validIntent()
-	ok := TableResult{Table: "mart.orders"}
+	ok, none := TableResult{Table: "mart.orders", SnapshotID: 1}, TableResult{Table: "mart.orders"}
 	if err := in.ValidateResults([]TableResult{ok}); err != nil {
 		t.Error(err)
 	}
-	for _, bad := range [][]TableResult{nil, {ok, ok}, {{Table: "mart.other"}}} {
+	for _, bad := range [][]TableResult{nil, {ok, ok}, {none}, {{Table: "mart.other", SnapshotID: 1}}, {ok, {Table: "mart.other", SnapshotID: 1}}} {
 		if in.ValidateResults(bad) == nil {
 			t.Errorf("ValidateResults(%+v) succeeded", bad)
+		}
+	}
+	// An empty replace of an empty table makes no snapshot.
+	in.Tables[0].Mode, in.Tables[0].Files = "replace", nil
+	for _, r := range []TableResult{ok, none} {
+		if err := in.ValidateResults([]TableResult{r}); err != nil {
+			t.Errorf("a table without files: %v", err)
+		}
+	}
+}
+
+// nested returns a JSON object whose innermost value is levels below it.
+func nested(levels int) json.RawMessage {
+	return json.RawMessage(`{"a":` + strings.Repeat("[", levels-1) + "1" + strings.Repeat("]", levels-1) + `}`)
+}
+
+// A value kept as JSON nests as deep in a message that returns it as in the
+// prepare that stored it.
+func TestNestingLimit(t *testing.T) {
+	for name, set := range map[string]func(*Intent, json.RawMessage){
+		"state":           func(in *Intent, v json.RawMessage) { in.State = v },
+		"partition spec":  func(in *Intent, v json.RawMessage) { in.Tables[0].PartitionSpec = v },
+		"sort order":      func(in *Intent, v json.RawMessage) { in.Tables[0].SortOrder = v },
+		"partition value": func(in *Intent, v json.RawMessage) { in.Tables[0].Files[0].Partition[0].Value = v },
+	} {
+		for levels, ok := range map[int]bool{maxDepth: true, maxDepth + 1: false} {
+			in := validIntent()
+			set(&in, nested(levels))
+			if err := in.Validate(); (err == nil) != ok {
+				t.Errorf("%s, %d levels: Validate: %v", name, levels, err)
+			}
+			for _, msg := range []any{
+				&PrepareRequest{Epoch: 1, Intent: &in},
+				&BeginResponse{Epoch: 2, State: in.State, Recover: NewPreparedIntent(uuid.New(), uuid.New(), 1, in)},
+			} {
+				raw, err := json.Marshal(msg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				got := reflect.New(reflect.TypeOf(msg).Elem()).Interface()
+				if err := Decode(strings.NewReader(string(raw)), got); (err == nil) != ok {
+					t.Errorf("%s, %d levels: Decode of %T: %v", name, levels, msg, err)
+				}
+			}
 		}
 	}
 }

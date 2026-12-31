@@ -1,6 +1,10 @@
 -- Checkpoints and the commit protocol of pipeline components. A component is
 -- identified by its pipeline and its name; the pipeline implies the project.
 
+-- Set when the deletion of a project starts, before anything outside this
+-- database is deleted, and never cleared: begin and prepare refuse from then on.
+ALTER TABLE projects ADD COLUMN deleting_at TIMESTAMPTZ NULL;
+
 -- One row per component that ever began. epoch increases with every begin and
 -- fences a stale gateway out; run_id is the run that began last and holds the
 -- component until it is finished. checkpoints maps an input name to
@@ -20,12 +24,13 @@ CREATE TABLE component_state (
 );
 
 -- The write-ahead record of a commit, only while it is unresolved: complete and
--- abandon delete the row. A run cannot be deleted on its own while its intent is
--- unresolved. tables lists the output tables as <bucket>.<table>; payload is the
--- commitproto.Intent, compared byte by byte when a prepare is repeated.
+-- abandon delete the row. Neither the run nor the pipeline, nor so its project,
+-- can be deleted while the intent is unresolved. tables lists the output tables
+-- as <bucket>.<table>; payload is the commitproto.Intent, compared byte by byte
+-- when a prepare is repeated.
 CREATE TABLE commit_intents (
     id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    pipeline_id     UUID NOT NULL REFERENCES pipelines(id) ON DELETE CASCADE,
+    pipeline_id     UUID NOT NULL REFERENCES pipelines(id),
     component       TEXT NOT NULL,
     run_id          UUID NOT NULL REFERENCES runs(id),
     epoch           BIGINT NOT NULL,

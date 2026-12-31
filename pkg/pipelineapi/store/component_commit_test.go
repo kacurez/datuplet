@@ -25,14 +25,17 @@ var (
 type commitFixture struct {
 	t        *testing.T
 	pool     *pgxpool.Pool
+	app      string // application_name of the pool's sessions
 	project  uuid.UUID
 	pipeline uuid.UUID
 }
 
 func newCommitFixture(t *testing.T) *commitFixture {
 	t.Helper()
-	pool, cleanup := testStore(t)
+	base, cleanup := testStore(t)
 	t.Cleanup(cleanup)
+	app := "commit-test-" + uuid.NewString()
+	pool := poolWith(t, base, "application_name", app)
 	ctx := context.Background()
 	proj, err := store.CreateProject(ctx, pool, "proj")
 	if err != nil {
@@ -43,7 +46,20 @@ func newCommitFixture(t *testing.T) *commitFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &commitFixture{t: t, pool: pool, project: proj.ID, pipeline: pl.ID}
+	return &commitFixture{t: t, pool: pool, app: app, project: proj.ID, pipeline: pl.ID}
+}
+
+// poolWith opens a pool like base whose sessions have param set to value.
+func poolWith(t *testing.T, base *pgxpool.Pool, param, value string) *pgxpool.Pool {
+	t.Helper()
+	cfg := base.Config()
+	cfg.ConnConfig.RuntimeParams[param] = value
+	pool, err := pgxpool.NewWithConfig(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	return pool
 }
 
 func (f *commitFixture) run() uuid.UUID {
@@ -127,8 +143,21 @@ func TestComponentCommit_HappyPathAndReplays(t *testing.T) {
 	_, err := store.PrepareCommit(ctx, f.pool, run, "load", b.Epoch, intentTo(5))
 	f.wantErr(err, store.ErrIntentMismatch)
 
-	if err := store.CompleteCommit(ctx, f.pool, run, "load", b.Epoch, p.IntentID, nil); !errors.Is(err, store.ErrInvalidResults) {
-		t.Fatalf("complete without results: %v", err)
+	for name, results := range map[string][]commitproto.TableResult{
+		"none":        nil,
+		"no snapshot": {{Table: "mart.orders"}},
+		"extra table": {martResult[0], {Table: "mart.other", SnapshotID: 1}},
+	} {
+		if err := store.CompleteCommit(ctx, f.pool, run, "load", b.Epoch, p.IntentID, results); !errors.Is(err, store.ErrInvalidResults) {
+			t.Fatalf("complete with results %q: %v", name, err)
+		}
+		var checkpoints string
+		if err := f.pool.QueryRow(ctx, `SELECT checkpoints::text FROM component_state`).Scan(&checkpoints); err != nil || checkpoints != "{}" {
+			t.Fatalf("checkpoints after a refused complete = %s (%v)", checkpoints, err)
+		}
+		if again := f.prepare(run, b.Epoch, in); !reflect.DeepEqual(again, p) {
+			t.Fatalf("intent after a refused complete = %+v, want %+v", again, p)
+		}
 	}
 	for range 2 {
 		if err := f.complete(run, b.Epoch, p.IntentID); err != nil {
@@ -240,8 +269,20 @@ func TestComponentCommit_Recovery(t *testing.T) {
 		t.Errorf("late complete of a resolved intent: %v", err)
 	}
 
+	// Run b still holds the checkpoints from before the recovered commit.
+	_, err = store.PrepareCommit(ctx, f.pool, b, "load", bb.Epoch, intentTo(8))
+	f.wantErr(err, store.ErrStaleEpoch)
+	for range 2 {
+		if err := f.complete(b, bb.Epoch, p.IntentID); err != nil {
+			t.Fatalf("repeated complete: %v", err)
+		}
+	}
+
 	// The commit counts for run a, so run b may still make its own.
 	again := f.begin(b)
+	if again.Epoch != bb.Epoch+2 {
+		t.Errorf("epoch after recovery = %d, want %d: one complete fences once", again.Epoch, bb.Epoch+2)
+	}
 	if again.AlreadyCommitted != nil || again.Checkpoints["orders"].SnapshotID != 7 {
 		t.Fatalf("begin after recovery = %+v", again)
 	}
@@ -469,7 +510,14 @@ func TestComponentCommit_DeletedWithProject(t *testing.T) {
 	}
 	f.setPhase(run, "Succeeded")
 	run = f.run()
-	f.prepare(run, f.begin(run).Epoch, intentTo(2))
+	e = f.begin(run).Epoch
+	p := f.prepare(run, e, intentTo(2))
+	if err := store.DeleteProject(ctx, f.pool, f.project); err == nil {
+		t.Fatal("a project with an unresolved intent was deleted")
+	}
+	if err := f.complete(run, e, p.IntentID); err != nil {
+		t.Fatal(err)
+	}
 
 	if err := store.DeleteProject(ctx, f.pool, f.project); err != nil {
 		t.Fatal(err)
@@ -555,31 +603,24 @@ func TestUpdatePipeline_RemovedComponent(t *testing.T) {
 // with default_transaction_isolation = 'repeatable read' would.
 func (f *commitFixture) repeatableRead() {
 	f.t.Helper()
-	cfg := f.pool.Config()
-	cfg.ConnConfig.RuntimeParams["default_transaction_isolation"] = "repeatable read"
-	pool, err := pgxpool.NewWithConfig(context.Background(), cfg)
-	if err != nil {
-		f.t.Fatal(err)
-	}
-	f.t.Cleanup(pool.Close)
-	f.pool = pool
+	f.pool = poolWith(f.t, f.pool, "default_transaction_isolation", "repeatable read")
 }
 
-// waitBlocked waits until n sessions wait for a lock, or a few seconds: a
-// caller whose operation does not block fails on its result.
+// waitBlocked waits until n sessions of the fixture wait for a lock.
 func (f *commitFixture) waitBlocked(n int) {
 	f.t.Helper()
-	for range 60 {
-		var got int
+	var got int
+	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
 		if err := f.pool.QueryRow(context.Background(),
-			`SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'`).Scan(&got); err != nil {
+			`SELECT count(*) FROM pg_stat_activity
+			  WHERE datname = current_database() AND application_name = $1 AND wait_event_type = 'Lock'`, f.app).Scan(&got); err != nil {
 			f.t.Fatal(err)
 		}
-		if got >= n {
+		if got == n {
 			return
 		}
-		time.Sleep(50 * time.Millisecond)
 	}
+	f.t.Fatalf("%d sessions of the fixture wait for a lock, want %d", got, n)
 }
 
 // An operation that waits for a prepare sees the intent it stored, whatever
@@ -628,6 +669,65 @@ func TestPipelineChanges_WaitForPrepare(t *testing.T) {
 			f.wantErr(<-changed, store.ErrIntentUnresolved)
 		})
 	}
+}
+
+// The deletion of a project either sees the intent of a concurrent prepare, or
+// makes that prepare refuse.
+func TestStartProjectDeletion_ConcurrentWithPrepare(t *testing.T) {
+	for name, c := range map[string]struct {
+		gate                 string // stops the first operation after it has the project's lock
+		deletionFirst        bool
+		prepared, deleted    error
+		thenBegin, thenAgain error
+	}{
+		"prepare first": {gate: `SELECT 1 FROM component_state FOR UPDATE`,
+			deleted: store.ErrIntentUnresolved, thenAgain: store.ErrIntentUnresolved},
+		"deletion first": {gate: `LOCK TABLE commit_intents`, deletionFirst: true,
+			prepared: store.ErrProjectDeleting, thenBegin: store.ErrProjectDeleting},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newCommitFixture(t)
+			ctx := context.Background()
+			f.repeatableRead()
+			run := f.run()
+			e := f.begin(run).Epoch
+			gate, err := f.pool.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = gate.Rollback(ctx) }()
+			if _, err := gate.Exec(ctx, c.gate); err != nil {
+				t.Fatal(err)
+			}
+			prepared, deleted := make(chan error, 1), make(chan error, 1)
+			ops := []func(){
+				func() {
+					_, err := store.PrepareCommit(ctx, f.pool, run, "load", e, intentTo(1))
+					prepared <- err
+				},
+				func() { deleted <- store.StartProjectDeletion(ctx, f.pool, f.project) },
+			}
+			if c.deletionFirst {
+				ops[0], ops[1] = ops[1], ops[0]
+			}
+			for i, op := range ops {
+				go op()
+				f.waitBlocked(i + 1)
+			}
+			if err := gate.Rollback(ctx); err != nil {
+				t.Fatal(err)
+			}
+			f.wantErr(<-prepared, c.prepared)
+			f.wantErr(<-deleted, c.deleted)
+
+			// A refused deletion leaves no mark; one that started can be repeated.
+			_, err = store.BeginComponent(ctx, f.pool, run, "load")
+			f.wantErr(err, c.thenBegin)
+			f.wantErr(store.StartProjectDeletion(ctx, f.pool, f.project), c.thenAgain)
+		})
+	}
+	f := newCommitFixture(t)
+	f.wantErr(store.StartProjectDeletion(context.Background(), f.pool, uuid.New()), store.ErrProjectNotFound)
 }
 
 // A reset that meets the first begin of a component, which has no state row to

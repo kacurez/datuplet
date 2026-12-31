@@ -33,9 +33,9 @@ const (
 	KindInvalidRequest    = "invalid_request"
 	KindUnknownRun        = "unknown_run"
 	KindUnknownComponent  = "unknown_component" // not in the run's pipeline (any more)
-	KindRunFinished       = "run_finished"      // the run is finished or cancelled
+	KindRunFinished       = "run_finished"      // the run is finished or cancelled, or its project is being deleted
 	KindComponentHeld     = "component_held"    // another unfinished run holds the component; retry, see BeginResponse
-	KindStaleEpoch        = "stale_epoch"       // a later begin, or a state reset, replaced this gateway
+	KindStaleEpoch        = "stale_epoch"       // a later begin, a state reset or a completed recovery ended this epoch
 	KindAlreadyCommitted  = "already_committed" // this run already committed this component
 	KindIntentUnresolved  = "intent_unresolved" // an earlier intent must be carried out first
 	KindIntentBlocked     = "intent_blocked"    // an operator has to abandon the intent
@@ -61,8 +61,9 @@ type ErrorResponse struct {
 //   - AlreadyCommitted set: the gateway refuses reads and writes; nothing else
 //     is set.
 //   - Recover set: the gateway carries that intent out, completes it with this
-//     response's epoch, and begins again. The second begin returns the resulting
-//     checkpoints, or AlreadyCommitted when the intent was of this same run.
+//     response's epoch, which ends that epoch, and begins again. The second begin
+//     returns the resulting checkpoints, or AlreadyCommitted when the intent was
+//     of this same run.
 //   - Neither: the component runs from Checkpoints and State.
 type BeginResponse struct {
 	// Epoch identifies this attempt in the calls that follow. It is 0 for a
@@ -197,8 +198,9 @@ type CompleteRequest struct {
 // TableResult is the outcome of one table's commit.
 type TableResult struct {
 	Table string `json:"table"` // <bucket>.<table>
-	// SnapshotID is 0 when the commit made no snapshot: an empty replace of an
-	// empty table.
+	// SnapshotID is the snapshot that carries the commit key. It is required for
+	// a table whose intent has files. It is 0 when the commit made no snapshot,
+	// as an empty replace of an empty table does.
 	SnapshotID int64 `json:"snapshot_id,string,omitempty"`
 	Files      int64 `json:"files"`
 	Rows       int64 `json:"rows"`
@@ -279,6 +281,9 @@ func (in *Intent) Validate() error {
 		if !isObject(in.State) {
 			return errors.New("state: must be a JSON object")
 		}
+		if err := checkDepth("state", in.State); err != nil {
+			return err
+		}
 	}
 	clear(seen)
 	for i := range in.Tables {
@@ -315,6 +320,12 @@ func (t *TableIntent) validate() error {
 	if len(t.PartitionSpec) > 0 && !isObject(t.PartitionSpec) || len(t.SortOrder) > 0 && !isObject(t.SortOrder) {
 		return errors.New("partition_spec and sort_order must be JSON objects")
 	}
+	if err := checkDepth("partition_spec", t.PartitionSpec); err != nil {
+		return err
+	}
+	if err := checkDepth("sort_order", t.SortOrder); err != nil {
+		return err
+	}
 	for i, f := range t.Files {
 		switch {
 		case f.Path == "":
@@ -328,7 +339,11 @@ func (t *TableIntent) validate() error {
 			return fmt.Errorf("files[%d]: %w", i, err)
 		}
 		for j, v := range f.Partition {
-			if err := checkText("type", v.Type, MaxNameBytes); err != nil {
+			err := checkText("type", v.Type, MaxNameBytes)
+			if err == nil {
+				err = checkDepth("value", v.Value)
+			}
+			if err != nil {
 				return fmt.Errorf("files[%d]: partition[%d]: %w", i, j, err)
 			}
 		}
@@ -336,15 +351,21 @@ func (t *TableIntent) validate() error {
 	return nil
 }
 
-// ValidateResults checks that results has exactly one entry per table of in.
+// ValidateResults checks that results has exactly one entry per table of in,
+// with a snapshot for each table that gets files: committing files always makes
+// one. Without files it depends on the table, which the intent does not know.
 func (in *Intent) ValidateResults(results []TableResult) error {
-	missing := map[string]bool{}
+	missing := map[string]*TableIntent{}
 	for i := range in.Tables {
-		missing[in.Tables[i].Name()] = true
+		missing[in.Tables[i].Name()] = &in.Tables[i]
 	}
 	for i, r := range results {
-		if !missing[r.Table] {
+		t := missing[r.Table]
+		if t == nil {
 			return fmt.Errorf("tables[%d]: %q is not a table of the intent, or is listed twice", i, r.Table)
+		}
+		if len(t.Files) > 0 && r.SnapshotID == 0 {
+			return fmt.Errorf("tables[%d]: snapshot_id is required: the intent has files for %q", i, r.Table)
 		}
 		delete(missing, r.Table)
 	}

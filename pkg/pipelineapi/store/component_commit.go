@@ -18,9 +18,10 @@ import (
 // for the user.
 var (
 	ErrRunFinished      = errors.New("the run is finished or cancelled")
+	ErrProjectDeleting  = errors.New("the project is being deleted")
 	ErrUnknownComponent = errors.New("the component is not in the run's pipeline")
 	ErrComponentHeld    = errors.New("another run of the pipeline is not finished")
-	ErrStaleEpoch       = errors.New("a later attempt or a state reset replaced this one")
+	ErrStaleEpoch       = errors.New("a later attempt, a state reset or a recovered commit replaced this one")
 	ErrAlreadyCommitted = errors.New("this run already committed this component")
 	ErrIntentUnresolved = errors.New("a commit is unresolved")
 	ErrIntentBlocked    = errors.New("an earlier commit cannot be carried out")
@@ -42,8 +43,9 @@ type UnresolvedIntent struct {
 }
 
 // The lock order of everything here, of UpdatePipeline and of DeletePipeline is
-// pipeline, run, component_state. The state row serializes the attempts of one
-// component; statements after its lock see what the previous holder committed.
+// project, pipeline, run, component_state. The state row serializes the attempts
+// of one component; statements after its lock see what the previous holder
+// committed.
 
 // inReadCommitted runs fn in a READ COMMITTED transaction, whatever the default
 // of the database or the pool is: after waiting for a lock, fn must read what the
@@ -54,11 +56,12 @@ func inReadCommitted(ctx context.Context, pool *pgxpool.Pool, fn func(tx pgx.Tx)
 
 const activeRunPhases = `('Pending','Running')`
 
-// lockedRun is a run's component with the pipeline, the run and, after
-// lockState, the state row locked.
+// lockedRun is a run's component with the project, the pipeline, the run and,
+// after lockState, the state row locked.
 type lockedRun struct {
 	runID, pipelineID uuid.UUID
 	component         string
+	deleting          bool // the project is being deleted
 	finished          bool
 	inPipeline        bool
 
@@ -70,8 +73,13 @@ func lockRun(ctx context.Context, tx pgx.Tx, runID uuid.UUID, component string) 
 	l := &lockedRun{runID: runID, component: component}
 	var doc []byte
 	err := tx.QueryRow(ctx,
-		`SELECT id, doc FROM pipelines WHERE id = (SELECT pipeline_id FROM runs WHERE id = $1) FOR SHARE`, runID,
-	).Scan(&l.pipelineID, &doc)
+		`SELECT deleting_at IS NOT NULL FROM projects WHERE id = (SELECT project_id FROM runs WHERE id = $1) FOR SHARE`, runID,
+	).Scan(&l.deleting)
+	if err == nil {
+		err = tx.QueryRow(ctx,
+			`SELECT id, doc FROM pipelines WHERE id = (SELECT pipeline_id FROM runs WHERE id = $1) FOR SHARE`, runID,
+		).Scan(&l.pipelineID, &doc)
+	}
 	if err == nil {
 		err = tx.QueryRow(ctx,
 			`SELECT phase NOT IN `+activeRunPhases+` FROM runs WHERE id = $1 FOR SHARE`, runID).Scan(&l.finished)
@@ -135,15 +143,19 @@ func docComponents(doc []byte) (map[string]bool, error) {
 // BeginComponent starts an attempt of a run's component: it makes the run the
 // component's holder and increments the epoch, which fences every earlier
 // attempt. The component must be in the saved pipeline: a run does not store its
-// own document, so removeComponents keeps what an unfinished run may still need. It changes nothing when the run already committed the component, or
-// when it returns an error: the run is finished, another unfinished run holds
-// the component, or the unresolved intent is blocked.
+// own document, so removeComponents keeps what an unfinished run may still need. It
+// changes nothing when the run already committed the component, or when it returns
+// an error: the run is finished, its project is being deleted, another unfinished
+// run holds the component, or the unresolved intent is blocked.
 func BeginComponent(ctx context.Context, pool *pgxpool.Pool, runID uuid.UUID, component string) (*commitproto.BeginResponse, error) {
 	var resp *commitproto.BeginResponse
 	err := inReadCommitted(ctx, pool, func(tx pgx.Tx) error {
 		l, err := lockRun(ctx, tx, runID, component)
 		if err != nil {
 			return err
+		}
+		if l.deleting {
+			return ErrProjectDeleting
 		}
 		if l.finished {
 			return ErrRunFinished
@@ -310,6 +322,9 @@ func PrepareCommit(ctx context.Context, pool *pgxpool.Pool, runID uuid.UUID, com
 			return nil
 		}
 
+		if l.deleting {
+			return ErrProjectDeleting
+		}
 		if l.finished {
 			return ErrRunFinished
 		}
@@ -334,7 +349,9 @@ func PrepareCommit(ctx context.Context, pool *pgxpool.Pool, runID uuid.UUID, com
 // the checkpoints, stores the state, records the commit under the run that
 // prepared it and drops the intent. runID and epoch are the caller's, which may
 // be recovering another run's intent. The caller's run may be finished: a cancel
-// does not undo a prepared commit. A repeated call is a no-op.
+// does not undo a prepared commit. An intent of an earlier epoch is a recovered
+// one: the caller began with the checkpoints from before it, so completing it ends
+// the caller's epoch too, and the caller begins again. A repeated call is a no-op.
 func CompleteCommit(ctx context.Context, pool *pgxpool.Pool, runID uuid.UUID, component string, epoch int64, intentID uuid.UUID, results []commitproto.TableResult) error {
 	return inReadCommitted(ctx, pool, func(tx pgx.Tx) error {
 		l, err := lockRun(ctx, tx, runID, component)
@@ -375,6 +392,10 @@ func CompleteCommit(ctx context.Context, pool *pgxpool.Pool, runID uuid.UUID, co
 		for _, in := range intent.Intent.Inputs {
 			advance[in.Name] = commitproto.Checkpoint{Table: in.Table, TableUUID: in.TableUUID, SnapshotID: in.ToSnapshotID}
 		}
+		fence := 0
+		if intent.Epoch != epoch {
+			fence = 1
+		}
 		var state *string
 		if len(intent.Intent.State) > 0 {
 			s := string(intent.Intent.State)
@@ -387,9 +408,9 @@ func CompleteCommit(ctx context.Context, pool *pgxpool.Pool, runID uuid.UUID, co
 		if _, err := tx.Exec(ctx,
 			`UPDATE component_state
 			    SET checkpoints = checkpoints || $3::jsonb, state = COALESCE($4::json, state),
-			        version = version + 1, updated_at = now()
+			        version = version + 1, epoch = epoch + $5, updated_at = now()
 			  WHERE pipeline_id = $1 AND component = $2`,
-			l.pipelineID, component, advance, state); err != nil {
+			l.pipelineID, component, advance, state, fence); err != nil {
 			return fmt.Errorf("advance component state: %w", err)
 		}
 		if _, err := tx.Exec(ctx,
@@ -606,14 +627,33 @@ func getCommit(ctx context.Context, tx pgx.Tx, runID uuid.UUID, component string
 	return rec, nil
 }
 
-// CheckProjectResolved returns ErrIntentUnresolved while a pipeline of the
-// project has an unresolved intent.
-func CheckProjectResolved(ctx context.Context, pool *pgxpool.Pool, projectID uuid.UUID) error {
-	found, err := queryIntents(ctx, pool, `WHERE pl.project_id = $1 ORDER BY pl.name, i.component`, projectID)
-	if err != nil || len(found) == 0 {
-		return err
-	}
-	return unresolvedError(found[0].Component, found[0].PipelineName)
+// StartProjectDeletion marks a project as being deleted, which refuses every
+// begin and prepare in it from then on. It returns ErrIntentUnresolved, and marks
+// nothing, while a pipeline of the project has an unresolved intent: a prepare
+// holds the project's lock, so none slips in between the check and the mark. The
+// mark lasts until the project is deleted; repeating the call is a no-op.
+func StartProjectDeletion(ctx context.Context, pool *pgxpool.Pool, projectID uuid.UUID) error {
+	return inReadCommitted(ctx, pool, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `SELECT 1 FROM projects WHERE id = $1 FOR NO KEY UPDATE`, projectID)
+		if err != nil {
+			return fmt.Errorf("lock project: %w", err)
+		}
+		if tag.RowsAffected() == 0 {
+			return ErrProjectNotFound
+		}
+		found, err := queryIntents(ctx, tx, `WHERE pl.project_id = $1 ORDER BY pl.name, i.component`, projectID)
+		if err != nil {
+			return err
+		}
+		if len(found) > 0 {
+			return unresolvedError(found[0].Component, found[0].PipelineName)
+		}
+		if _, err := tx.Exec(ctx,
+			`UPDATE projects SET deleting_at = COALESCE(deleting_at, now()) WHERE id = $1`, projectID); err != nil {
+			return fmt.Errorf("mark project: %w", err)
+		}
+		return nil
+	})
 }
 
 // unresolvedComponents returns the components of a pipeline that have an
