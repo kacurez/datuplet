@@ -1,7 +1,7 @@
 # Plan: incremental processing, one I/O model, partitioning and clustering
 
 Design: [2026-12-27-incremental-io-design.md](../specs/2026-12-27-incremental-io-design.md).
-Status: phase 0 (spike) started 2026-12-31 on the maintainer's go. Decisions
+Status: phase 0 (spike) done 2026-12-31; results in design section 14. Decisions
 in section 11 of the design are made. Later phases start on a further go.
 
 ## Rules
@@ -54,7 +54,7 @@ field.
 
 | # | Task | Model |
 |---|---|---|
-| B1 | `window` read: validator fields; cutoff from the trigger time with rounding; goplane scan with a row filter; raw passthrough only on an `AlwaysTrue` residual; column type check. | opus |
+| B1 | `window` read: validator fields; cutoff from the trigger time with rounding; goplane scan with a row filter; raw passthrough only on an `AlwaysTrue` residual or our own statistics check (lower bound at or after the cutoff, no nulls); column type check. | opus |
 | B2 | Column types `date`, `timestamp`, `timestamptz` in declared columns; http-json-extractor parses ISO 8601 into them. | sonnet |
 | B3 | `replace`: empty result empties the table; `ReplaceFiles` removes delete files; only tables with an opened writer; the extractor opens a writer for an empty response. | sonnet |
 | B4 | `replace_partitions` in `pkg/icebergjob` and the commit pool; validator: partitioned table required, rejected with all-`new` inputs (accepted from phase D), rejected for a day or hour window into month or year partitions. | opus |
@@ -85,7 +85,7 @@ Exit: peak gateway memory with `clusterBy` measured with
 | D5 | `new` read: pin per input, append scan, rewrite and ancestry checks, `onRewrite`, advance only on a full read, `--full-refresh`; sql-transform keeps columns for an empty input and exposes the refresh flag. Validator accepts `new` and its pairing rules. | opus |
 | D6 | Snapshot expiry and orphan cleanup skip tables named in an unresolved intent. | sonnet |
 | D7 | `datuplet pipeline state` (show, `--reset`, `--abandon`), `trigger --full-refresh`, their API routes, UI run detail. | sonnet |
-| D8 | Failure-injection integration tests on real Lakekeeper: stop after prepare, after some tables, after all tables, after complete; two gateways carrying out one intent; pod retry after complete; dropped table gives a blocked intent. e2e: two runs, the second reads only new rows. Docs, including cancel after prepare. | opus |
+| D8 | Failure-injection integration tests on real Lakekeeper: stop after prepare, after some tables, after all tables, after complete; two gateways carrying out one intent; pod retry after complete; dropped table gives a blocked intent. The spike ran the two-gateway race for append and equality-delete upsert only; cover `replace`, `replace_partitions` and a process killed mid-commit here. e2e: two runs, the second reads only new rows. Docs, including cancel after prepare. | opus |
 
 Exit: every D8 case ends with each row present exactly once and the
 checkpoint matching the data.
@@ -98,13 +98,20 @@ checkpoint matching the data.
 | E2 | http-json-extractor cursor option; schema, sync, tests with the hermetic HTTP fixture. | sonnet |
 | E3 | e2e: second run requests only newer records; component-author skill and docs. | sonnet |
 
-## Phase F: upsert (design 5.4, final after phase 0)
+## Phase F: upsert (design 5.4, 5.5)
 
 | # | Task | Model |
 |---|---|---|
-| F1 | Upsert commit in `pkg/icebergjob` by the mechanism the spike chose: row lineage kept, existing deletes applied, replan on conflict, key cap, duplicate-key error. | opus |
-| F2 | Validator (key required, partition columns in key), gateway key collection, UI, docs. | sonnet |
-| F3 | Integration tests on real Lakekeeper, including a concurrent append and compaction during an upsert; e2e; memory measurement at the key cap. | opus |
+| F1 | goplane writes equality-delete files with Parquet field ids; key collection, non-null and duplicate-key checks, key cap. | opus |
+| F2 | `equality_delete` commit in `pkg/icebergjob` as one row delta; intent records content type and key field ids; recovery re-reads footers. | opus |
+| F3 | Gateway reader loads delete files once per read; pending-delete-key limit. | opus |
+| F4 | Compaction selects files with attached deletes and removes dead equality-delete files. | opus |
+| F5 | `copy_on_write` as our own rewrite (never `Transaction.Delete`): lineage kept, existing deletes applied, replan on conflict and on recovery. | opus |
+| F6 | Validator (key, strategy, partition columns in key, compaction warning), UI, docs, known-limitations. | sonnet |
+| F7 | Integration tests on real Lakekeeper for both strategies: read back through iceberg-go, the gateway and DuckDB; a concurrent append; compaction racing an upsert; expiry and orphan cleanup on a table with equality deletes; a partitioned table. e2e upsert pipeline. | opus |
+
+Exit: an upserted table reads the same through all three readers, before
+and after compaction.
 
 ## Final gate
 

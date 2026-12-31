@@ -168,6 +168,9 @@ read: { mode: window, column: order_ts, last: 7d }
   partition and by column statistics. A file is served raw only when
   iceberg-go proves that every row matches (the residual is `AlwaysTrue`); a
   missing residual is not proof. Every other file is decoded and filtered.
+  On an unpartitioned table iceberg-go never gives that proof, so the
+  gateway adds its own check on the file's statistics: lower bound at or
+  after the cutoff and no nulls in the column.
 
 **`window` with `replace_partitions` is a contract the platform cannot
 check.** `replace_partitions` replaces whole partitions, so the component
@@ -264,44 +267,74 @@ commit time.
 
 ### 5.4 `upsert`
 
+Final after the spike (section 14).
+
 ```yaml
-write: { mode: upsert, key: [order_id] }
+write: { mode: upsert, key: [order_id], strategy: equality_delete }
 ```
 
 A new row replaces the existing row with the same key; other rows stay.
+`strategy` is `equality_delete` (default) or `copy_on_write`.
 
-- **Copy-on-write.** The gateway finds existing data files that may contain a
-  key from the new rows (partition, then key statistics), rewrites those
-  files without the matching rows, and commits the rewritten and new files in
-  one overwrite. The alternative, equality-delete files, is cheaper to write
-  but every reader must apply the deletes: it would end raw-file passthrough
-  for such tables and depends on each engine's delete support.
-- **What the rewrite must get right** on these format-v3 tables: surviving
-  rows keep their row ids and sequence numbers; delete files that already
-  apply to a rewritten file are applied, and removed only when nothing else
-  needs them; fresh row ids are allocated on every commit attempt; a match
-  is confirmed on the key values, never on a hash alone. On a conflict the
-  plan is recomputed against the new table state, checking both that the
-  files are still live and that no delete file was added for them.
+Rules for both:
+
+- Key columns must be non-null.
+- On a partitioned table the partition source columns must be part of the
+  key; otherwise a row whose partition changes would exist twice.
+- Two new rows with the same key in one run is a user error. Neither
+  strategy removes such duplicates by itself, so the gateway checks while it
+  writes.
 - The keys of the new rows are held in memory. A cap
   (`gateway.upsertMaxKeys`, default 5 million) fails the commit with a
   message that points to partitioning.
-- On a partitioned table the partition source columns must be part of the
-  key; otherwise a row whose partition changes would exist twice.
-- Two new rows with the same key in one run is a user error.
 
-iceberg-go already has a copy-on-write `Delete` that handles lineage
-(`table/transaction.go:2901-2989`). The spike decides whether upsert can be
-that delete plus an append in one transaction, or needs its own rewrite.
-This section is finalised after the spike, before phase F starts.
+**`equality_delete`.** The gateway writes the new rows plus one delete file
+holding their keys, and commits both in one row delta. Nothing is rewritten:
+upserting 0.01% of 36 million rows took 0.1 s and wrote 0.2 MB, against 46 s
+and 1.56 GB for copy-on-write. The cost moves to readers and grows with
+every commit until compaction runs. It needs three things, all part of
+phase F:
+
+- Delete files carry Parquet field ids. Without them DuckDB ignores the
+  deletes and returns old rows with no error. A test reads an upserted
+  table through DuckDB.
+- Compaction rewrites data files that have deletes attached and removes
+  delete files nothing needs any more (5.5). A pipeline that upserts must
+  run it; the validator warns when a pipeline upserts into a table that no
+  `iceberg-maintenance` stage compacts.
+- The gateway reader loads a table's delete files once per read, and a
+  limit on pending deleted keys (`gateway.maxPendingDeleteKeys`) fails the
+  upsert with a message that says to compact.
+
+**`copy_on_write`.** The gateway finds the data files that contain a key
+from the new rows, rewrites them without those rows, and commits rewritten
+and new files in one overwrite. Readers pay nothing. It suits tables read
+far more often than written, or upserts that touch few files.
+
+- It is our own rewrite. iceberg-go's `Transaction.Delete` brought
+  previously deleted rows back on a table with equality deletes, and it
+  rewrote every file for a long key list.
+- Surviving rows keep their row ids and sequence numbers; delete files that
+  apply to a rewritten file are applied first; a match is confirmed on the
+  key values, never on a hash alone.
+- The rewrite is repeated on every commit conflict and on recovery, since
+  the set of files to rewrite depends on the table state.
+- Rewritten files hold the row-lineage columns and are no longer served raw
+  (about 8 s against 2 s for the test table). Compaction output has the same
+  cost already.
 
 ### 5.5 Compaction
 
-Compaction is abandoned today unless every snapshot since planning is a pure
-append (`pkg/icebergjob/compact.go:98-102`). Frequent `replace_partitions` or
-`upsert` commits would starve it. The check becomes per file: compaction
-proceeds if every file it planned to rewrite is still live and no delete
-file was added for any of them.
+Two changes:
+
+- Today compaction is abandoned unless every snapshot since planning is a
+  pure append (`pkg/icebergjob/compact.go:98-102`). Frequent
+  `replace_partitions` or `upsert` commits would starve it. The check
+  becomes per file: compaction proceeds if every file it planned to rewrite
+  is still live and no delete file was added for any of them.
+- Compaction selects data files that have delete files attached, applies
+  the deletes, and removes equality-delete files that no remaining data
+  file needs. Today it never removes them.
 
 ## 6. Commit protocol and stored state
 
@@ -340,7 +373,9 @@ also needs it at commit.
    - the component's next state;
    - for each output table: table UUID, write mode and key, the partition
      spec and schema the files were written against, and every file with its
-     typed partition values, row count and size.
+     content type (data or equality delete), typed partition values, row
+     count, size and, for a delete file, the key field ids. A commit rebuilt
+     from an intent re-reads the file footers for column statistics.
 5. The gateway commits every table and waits for every result. Submission
    blocks when the commit queue is full, where today it fails. The commit
    key in the snapshot summary is derived from the intent id and the table.
@@ -394,7 +429,8 @@ Things that must not undermine recovery:
   unresolved intent is refused, as are deleting the pipeline and resetting
   its state, each with the same pointer: run it once, or abandon.
 - **Snapshot expiry and orphan-file deletion** skip any table named in an
-  unresolved intent. Files written but not yet prepared are protected by the
+  unresolved intent. An empty `replace` of an already empty table makes
+  no snapshot and so stores no commit key; recovery treats it as done. Files written but not yet prepared are protected by the
   orphan cleanup's age threshold, as today.
 - **The reaper** may delete a run mid-commit. That is the crash case above.
 - **Cancel** after prepare does not stop the data from landing: the grants
@@ -496,13 +532,13 @@ The review answered several of these from the iceberg-go v0.7.0 source.
 
 | # | Question | State |
 |---|---|---|
-| 1 | A row filter prunes files and filters rows; a file is provably all-matching when its residual is `AlwaysTrue` | read (`table/scanner.go:1808-1814`, `table/partition_residual.go:276-283`) |
-| 2 | The append scan returns exactly the appended files; the snapshots in a range can be walked | read (`table/incremental_append_scan.go:212-277`, `table/snapshot_ancestry.go:103`) |
-| 3 | `ReplaceFiles` empties a table and removes delete files | read (`table/transaction.go:1772-1819`) |
-| 4 | A spec change, a sort-order change and a replace fit in one transaction | read (`table/update_spec.go:290-304`, `table/transaction.go:589-611`) |
-| 5 | A sort for an Arrow record batch exists | read (arrow-go `compute.SortRecordBatch`) |
-| 6 | Upsert by copy-on-write: which mechanism, and its cost and memory on a table of realistic size | open |
-| 7 | Rebuilding a commit from recorded paths and partition values on a partitioned format-v3 table, in another process | supported on paper; open |
+| 1 | A row filter prunes files and filters rows; a file is provably all-matching when its residual is `AlwaysTrue` | run: confirmed for partition filters; the residual never proves a match from column statistics |
+| 2 | The append scan returns exactly the appended files; the snapshots in a range can be walked | run: confirmed, including the silent skip of a rewrite and one accepted expired start |
+| 3 | `ReplaceFiles` empties a table and removes delete files | run: confirmed; on an already empty table it makes no snapshot |
+| 4 | A spec change, a sort-order change and a replace fit in one transaction | run: confirmed, one catalog commit |
+| 5 | A sort for an Arrow record batch exists | run: confirmed, 0.6 s and about 50 MB extra for 61 MB |
+| 6 | Upsert by copy-on-write: which mechanism, and its cost and memory on a table of realistic size | run: both strategies compared; equality deletes recommended, with conditions (section 14) |
+| 7 | Rebuilding a commit from recorded paths and partition values on a partitioned format-v3 table, in another process | run: confirmed, and 150 of 150 races committed once |
 
 The spike runs 1 to 5 and 7 once against a real Lakekeeper, as in the
 previous change, and investigates 6.
@@ -594,4 +630,117 @@ ten findings. All are folded in above.
 | 9 | Sorting inside a row group does not tighten its statistics | Sort a whole write buffer, then cut row groups (7) |
 | 10 | The `drop` processor is used by an example; bare-name resolution and preview remapping were undefined | Stated (3, 11) |
 
-Not re-reviewed after these changes.
+Not re-reviewed after these changes, nor after the spike changes in 5.4,
+5.5, 4.1 and 6.2.
+
+## 14. Spike results (2026-12-31)
+
+Run against Lakekeeper v0.15.3 with iceberg-go v0.7.0 and DuckDB 2.0.0, on
+4 CPUs with object storage on the same machine. Timings are single runs.
+
+**1. Window filter: confirmed, with a gap.** Files were pruned by partition
+and by statistics, and rows were right. The residual is `AlwaysTrue` only
+when the partition proves the match. On an unpartitioned table it is missing
+for every file, including fully covered ones, so all would be decoded. A
+small check of our own (lower bound at or above the cutoff, no nulls)
+classified every file correctly.
+
+**2. Append scan: confirmed.** It returned each appended file once and
+skipped compaction. It skipped a full load without an error, rejected equal
+endpoints and non-ancestors, and accepted an expired start that is the
+direct parent of the oldest kept snapshot. `table.AncestorsBetween` gives
+the operations for the walk in 4.2.
+
+**3. Empty replace: confirmed.** Data and delete files both go. On a table
+that is already empty no snapshot is made, so no commit key is stored.
+
+**4. Layout change with replace: confirmed.** One catalog commit for each of
+four layout changes, read back correctly.
+
+**5. Sort: confirmed.** 61 MB sorted in 0.6 s by one or two columns, 1.0 s by
+a string. Row-group ranges are ordered and share at most a boundary value;
+with two columns this holds only for the first. Values inside list, struct
+and map columns were null in the test, so only their types were checked.
+
+**6. Upsert.** 36 million rows, 60 files, 1.66 GB, unpartitioned. Random keys
+touch every file; recent keys touch one. Copy-on-write is our own rewrite
+with one worker. Before any upsert the gateway read took 2.1 s and DuckDB
+0.9 s.
+
+| Keys | Strategy | Time | Peak memory | Written | Files rewritten | Gateway read | DuckDB read |
+|---|---|---|---|---|---|---|---|
+| 0.01% random | equality delete | 0.10 s | 80 MB | 0.2 MB | 0 | 12.6 s | 1.2 s |
+| 0.01% random | copy-on-write | 45.9 s | 349 MB | 1557 MB | 60 | 8.1 s | 0.7 s |
+| 1% random | equality delete | 1.0 s | 286 MB | 21 MB | 0 | 25.3 s | 1.3 s |
+| 1% random | copy-on-write | 48.4 s | 383 MB | 1562 MB | 60 | 8.5 s | 0.7 s |
+| 0.01% recent | equality delete | 0.09 s | 79 MB | 0.2 MB | 0 | 2.2 s | 0.9 s |
+| 0.01% recent | copy-on-write | 0.90 s | 312 MB | 26 MB | 1 | 2.2 s | 1.0 s |
+| 1% recent | equality delete | 0.92 s | 265 MB | 18 MB | 0 | 2.5 s | 1.0 s |
+| 1% recent | copy-on-write | 1.3 s | 293 MB | 28 MB | 1 | 2.1 s | 1.0 s |
+| 20 commits of 0.01% random | equality delete | | | | 0 | 28.0 s | 1.4 s |
+| 20 commits of 1% random | equality delete | | | | 0 | 461 s | 4.3 s; out of memory at 1 GiB |
+
+- **Equality deletes** commit with the new rows in one `RowDelta`.
+  iceberg-go, the gateway and DuckDB read them correctly, but only if the
+  delete file carries Parquet field ids. The gateway's writer omits them, and
+  DuckDB then ignores the deletes and returns old rows without an error.
+- **iceberg-go's `Transaction.Delete` is unsafe on a table that has equality
+  deletes**: rows deleted earlier came back in all three readers. It also
+  rewrote all 60 files for 3,600 keys that live in one file, because key
+  lists over 200 are not used for pruning. Our own rewrite avoided both.
+- **Compaction** as built never removes equality-delete files. After 20
+  commits of 0.01% it left all 20, and the gateway read stayed at 25.9 s.
+  Rewriting every file with a delete and dropping the dead delete files took
+  62 s and brought the gateway read to 8.1 s.
+- **Rewritten files lose raw passthrough.** Copy-on-write and compaction
+  output holds the row-lineage columns, so the gateway decodes it: 8 s
+  against 2.1 s. Existing compaction already has this cost.
+- **A key that changes partition** leaves a duplicate with per-partition
+  deletes. A delete file written under an unpartitioned spec registered on
+  the table fixed it in all three readers (small test only).
+- **Two new rows with one key** are both kept by either strategy.
+- Row ids and sequence numbers of untouched rows survive both strategies and
+  compaction.
+
+**Recommendation: `equality_delete` as the default**, as preferred. For keys
+spread over the table it was about 460 times faster at 0.01% and 48 times at
+1%, and wrote 0.2 MB and 21 MB against 1.56 GB. It depends on the first
+three design changes below; without them reads are wrong in DuckDB or degrade
+without limit. `copy_on_write` suits tables that are read far more often than
+written, or whose upserts touch few files.
+
+**7. Rebuild in another process: confirmed.** The minimum to record is, per
+file: content type, path, spec id, typed partition values, row count, size
+and, for delete files, the key field ids; per table: UUID, schema id and
+mode. Row ids are assigned at commit. Without re-reading footers the result
+is correct, but files have no column statistics and are not pruned by them.
+Two processes carrying out the same intent, next to an unrelated writer,
+committed it exactly once in 150 of 150 rounds, over 351 conflicts, with no
+lost or repeated rows. The rounds covered append and equality-delete upsert.
+
+**Design changes this forces**
+
+1. **5.4, 7, 8:** the gateway writes equality-delete files with Parquet field
+   ids, and a test reads them through DuckDB.
+2. **5.5:** compaction selects files by attached deletes and removes dead
+   equality-delete files. Upsert tables need it on a schedule or a trigger.
+3. **4, 8:** the gateway reader loads delete files once per read, not once
+   per data file. On 20 commits of 0.01% that halved the time (14.8 s against
+   29.7 s). Memory for deletes still grows with their number, so the number
+   of pending deleted keys needs a limit.
+4. **5.4:** copy-on-write is our own rewrite, never `Transaction.Delete`.
+5. **5.4:** keep the rule that partition source columns are part of the key,
+   or adopt the unpartitioned delete spec after a larger test. The duplicate
+   key check stays in the gateway. Keys should be required to be non-null.
+6. **6.2, 6.3:** the intent also records content type and key field ids.
+   Recovery re-reads footers for statistics. A copy-on-write intent cannot
+   list its rewritten files, so recovery and every conflict repeat the
+   rewrite.
+7. **5.2, 6.3:** an empty replace of an empty table counts as done without a
+   commit key. Snapshot expiry must keep the snapshots that hold keys of
+   unresolved intents.
+8. **4.1:** add our own statistics check for raw serving.
+
+**Not run:** races with `replace` or copy-on-write; a process killed during a
+commit; compaction racing an upsert; expiry and orphan cleanup with equality
+deletes; a partitioned table at scale; object storage over a network.
