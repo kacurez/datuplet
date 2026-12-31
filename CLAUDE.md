@@ -156,7 +156,8 @@ on the same triggers; `release*.yml` is maintainer territory.
   [docs/troubleshooting.md](docs/troubleshooting.md).
 - Feature docs: [docs/secrets.md](docs/secrets.md),
   [docs/user-apps.md](docs/user-apps.md) (RFC 028),
-  [docs/ad-hoc-query.md](docs/ad-hoc-query.md).
+  [docs/ad-hoc-query.md](docs/ad-hoc-query.md),
+  [docs/incremental.md](docs/incremental.md) (window reads, write modes).
 - Project skills (committed in `.claude/skills/`): `datuplet-operator` for
   building, running and debugging pipelines from the CLI, and
   `datuplet-component-author` for adding a new component — use the skill
