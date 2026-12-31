@@ -106,6 +106,10 @@ Rules:
   side it allows reading any table in the bucket. `partitionBy`, `clusterBy`,
   `columns`, `alias` and `read` belong to table entries only.
 - `write.mode` defaults to `replace`, everywhere (decided, section 11).
+  One exception to the default, not to the mode: a component with a `new`
+  input must set `write.mode` on every output, and a component that stores
+  state fails at `Commit` if an output's mode was left to the default. A
+  defaulted `replace` would wipe what earlier increments wrote.
   `read.mode` defaults to `all`.
 - One table-name pattern, `^[a-z_][a-z0-9_]*$`, in the validator, the CRD and
   the built-in component schemas. Bucket names keep their pattern.
@@ -170,7 +174,9 @@ read: { mode: window, column: order_ts, last: 7d }
   missing residual is not proof. Every other file is decoded and filtered.
   On an unpartitioned table iceberg-go never gives that proof, so the
   gateway adds its own check on the file's statistics: lower bound at or
-  after the cutoff and no nulls in the column.
+  after the cutoff and a recorded null count of zero. Missing or undecodable
+  statistics mean the file is decoded. The existing conditions for raw
+  serving (`pkg/datagateway/goplane/eligibility.go:20-36`) still apply.
 
 **`window` with `replace_partitions` is a contract the platform cannot
 check.** `replace_partitions` replaces whole partitions, so the component
@@ -278,7 +284,8 @@ A new row replaces the existing row with the same key; other rows stay.
 
 Rules for both:
 
-- Key columns must be non-null.
+- Key columns must be non-null. The gateway checks the incoming rows of
+  every writer before prepare.
 - On a partitioned table the partition source columns must be part of the
   key; otherwise a row whose partition changes would exist twice.
 - Two new rows with the same key in one run is a user error. Neither
@@ -288,8 +295,13 @@ Rules for both:
   (`gateway.upsertMaxKeys`, default 5 million) fails the commit with a
   message that points to partitioning.
 
-**`equality_delete`.** The gateway writes the new rows plus one delete file
-holding their keys, and commits both in one row delta. Nothing is rewritten:
+**`equality_delete`.** The gateway writes the new rows plus delete files
+holding their keys, one per partition the new rows touch, each with that
+partition's spec and values, and commits all of it in one row delta. Data
+and delete files get the same fresh sequence number on every commit
+attempt; a delete applies only to older data, so it never hits the rows it
+arrived with. `replace` removes every delete file; `replace_partitions`
+removes those of the partitions it replaces. Nothing is rewritten:
 upserting 0.01% of 36 million rows took 0.1 s and wrote 0.2 MB, against 46 s
 and 1.56 GB for copy-on-write. The cost moves to readers and grows with
 every commit until compaction runs. It needs three things, all part of
@@ -302,9 +314,13 @@ phase F:
   delete files nothing needs any more (5.5). A pipeline that upserts must
   run it; the validator warns when a pipeline upserts into a table that no
   `iceberg-maintenance` stage compacts.
-- The gateway reader loads a table's delete files once per read, and a
-  limit on pending deleted keys (`gateway.maxPendingDeleteKeys`) fails the
-  upsert with a message that says to compact.
+- The gateway reader loads a table's delete files once per read.
+- A limit on pending delete records (`gateway.maxPendingDeleteKeys`,
+  default 2 million per table) is checked **before prepare**: live
+  equality-delete records from the table metadata plus the incoming ones.
+  Over the limit the run fails with a message that says to compact. Two
+  concurrent upserts may overshoot it together. Recovery and compaction
+  never check it, so a stored intent is never stranded.
 
 **`copy_on_write`.** The gateway finds the data files that contain a key
 from the new rows, rewrites them without those rows, and commits rewritten
@@ -373,8 +389,11 @@ also needs it at commit.
    - the component's next state;
    - for each output table: table UUID, write mode and key, the partition
      spec and schema the files were written against, and every file with its
-     content type (data or equality delete), typed partition values, row
-     count, size and, for a delete file, the key field ids. A commit rebuilt
+     path, content type (data or equality delete), spec id, sort-order id,
+     typed partition values, row count, size and, for a delete file, the key
+     field ids. Also the table identifier, the upsert strategy, and any
+     layout change a `replace` intends. A copy-on-write intent lists only
+     the incoming files. A commit rebuilt
      from an intent re-reads the file footers for column statistics.
 5. The gateway commits every table and waits for every result. Submission
    blocks when the commit queue is full, where today it fails. The commit
@@ -430,7 +449,9 @@ Things that must not undermine recovery:
   its state, each with the same pointer: run it once, or abandon.
 - **Snapshot expiry and orphan-file deletion** skip any table named in an
   unresolved intent. An empty `replace` of an already empty table makes
-  no snapshot and so stores no commit key; recovery treats it as done. Files written but not yet prepared are protected by the
+  no snapshot and so stores no commit key. Recovery does not guess: it
+  applies the replace to the table as it is then, like any replace that
+  commits late. Files written but not yet prepared are protected by the
   orphan cleanup's age threshold, as today.
 - **The reaper** may delete a run mid-commit. That is the crash case above.
 - **Cancel** after prepare does not stop the data from landing: the grants
@@ -744,3 +765,20 @@ lost or repeated rows. The rounds covered append and equality-delete upsert.
 **Not run:** races with `replace` or copy-on-write; a process killed during a
 commit; compaction racing an upsert; expiry and orphan cleanup with equality
 deletes; a partitioned table at scale; object storage over a network.
+
+## 15. Design review round 2 (after the spike)
+
+Codex reviewed the post-spike changes and the plan: "needs changes" for
+both, 11 Important and 2 Nits. Folded in:
+
+| # | Finding | Change |
+|---|---|---|
+| 1 | "Empty replace counts as done" could not be told from "never attempted" | Recovery re-applies the replace to the current table (6.3) |
+| 2 | One delete file cannot cover several partitions | One per touched partition; what `replace` and `replace_partitions` remove (5.4) |
+| 3 | Intent under-specified for upsert and layout | Contents extended; sequence numbers stated (5.4, 6.2) |
+| 4 | Pending-delete limit undefined, could strand an intent | Checked before prepare only; default and semantics stated (5.4) |
+| 5 | Default `replace` wipes incremental output | Explicit mode required for incremental components (3) |
+| 6-11, 13 | Plan: order, missing owners, fixtures, exits, gates, task sizes | Plan restructured |
+| 12 | Statistics check details | 4.1 |
+
+Not re-reviewed after these changes.
