@@ -208,12 +208,9 @@ func (s *ServerV2) carryOut(ctx context.Context, outputs []*outputTable, intent 
 		prepared.IntentID, prepared.Epoch = stored.IntentID, stored.Epoch
 		log.Printf("commit %s is recorded: %d tables", prepared.IntentID, len(intent.Tables))
 	}
-	jobs, err := commitJobs(prepared)
+	jobs, err := s.preparedJobs(prepared, s.config.GetRunID())
 	if err != nil { // the intent was just made here: a bug
 		return nil, "", status.Errorf(codes.Internal, "commit %s: %v", prepared.IntentID, err)
-	}
-	for i := range jobs {
-		jobs[i].Props = s.snapshotProps(prepared, i, s.config.GetRunID())
 	}
 	results := s.runCommits(ctx, jobs)
 	resp, outcome := commitResponse(outputs, results)
@@ -280,20 +277,35 @@ func (s *ServerV2) resolve(ctx context.Context, epoch int64, p *commitproto.Prep
 		if err := s.protocol.Block(ctx, commitproto.BlockRequest{Epoch: epoch, IntentID: p.IntentID, Reason: final.Error()}); err != nil {
 			return fmt.Errorf("commit %s cannot be carried out (%w), which was not recorded: %w", p.IntentID, final, err)
 		}
-		return bootUserError{fmt.Errorf("commit %s cannot be carried out: %w; %s", p.IntentID, final, s.abandonHint())}
+		return bootUserError(fmt.Errorf("commit %s cannot be carried out; %s", p.IntentID, s.abandonHint()))
 	}
 	return fmt.Errorf("%s %s", later, p.IntentID)
 }
 
-// snapshotProps are the summary entries of the snapshot of p's i-th table: who
-// made it, for which run and from what. runID is the run that prepared p.
-func (s *ServerV2) snapshotProps(p *commitproto.PreparedIntent, i int, runID string) iceberg.Properties {
-	props := iceberg.Properties{
-		"datuplet.component":  s.config.ComponentName,
-		"datuplet.write-mode": p.Intent.Tables[i].Mode,
-		"datuplet.intent-id":  p.IntentID.String(),
+// preparedJobs returns the commits of p, which runID prepared.
+func (s *ServerV2) preparedJobs(p *commitproto.PreparedIntent, runID string) ([]CommitJob, error) {
+	jobs, err := commitJobs(p)
+	for i := range jobs {
+		jobs[i].Props = s.snapshotProps(p, i, runID)
 	}
+	return jobs, err
+}
+
+// snapshotProps are the summary entries of the snapshot of p's i-th table: who
+// made it, for which run and from what. runID is the run that prepared p; what
+// the run token says is about this gateway's run.
+func (s *ServerV2) snapshotProps(p *commitproto.PreparedIntent, i int, runID string) iceberg.Properties {
+	props := iceberg.Properties{}
 	maps.Copy(props, s.auditProps)
+	if run := s.config.GetRunID(); run != runID {
+		delete(props, "datuplet.actor")
+		delete(props, "datuplet.run-mode")
+		props["datuplet.recovered-by"] = run
+	}
+	props["datuplet.run-id"] = runID
+	props["datuplet.component"] = s.config.ComponentName
+	props["datuplet.write-mode"] = p.Intent.Tables[i].Mode
+	props["datuplet.intent-id"] = p.IntentID.String()
 	if s.config.PipelineName != "" {
 		props["datuplet.pipeline"] = s.config.PipelineName
 	}
@@ -302,7 +314,6 @@ func (s *ServerV2) snapshotProps(p *commitproto.PreparedIntent, i int, runID str
 			props["datuplet.inputs"] = string(inputs)
 		}
 	}
-	props["datuplet.run-id"] = runID
 	return props
 }
 

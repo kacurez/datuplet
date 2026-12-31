@@ -493,6 +493,12 @@ a user-error condition (map it to `sdk.ExitUserError`, not `ExitAppError`).
 Both are the writer-side counterpart of that module's existing Arrow reader;
 base `sdk/go` stays Arrow-free.
 
+**End with `sdk.ExitStartError(err)` when `sdk.New` fails.** On a retry of a run
+that already committed the component, the error is `sdk.ErrAlreadyCommitted` and the
+component exits 0 with the status message `already committed`; the gateway would
+refuse all its reads and writes. `New` waits up to 15 minutes: the gateway may first
+wait for another run or finish the commit of an earlier one.
+
 **Close every writer, then call `Commit` once.** Nothing is committed before
 it, and a writer that was not closed, or lost a chunk, fails it with no table
 changed. On any earlier failure exit without `Commit`.

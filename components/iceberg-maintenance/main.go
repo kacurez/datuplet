@@ -16,7 +16,7 @@ func main() {
 
 	client, err := sdk.New(ctx)
 	if err != nil {
-		sdk.ExitAppError(fmt.Sprintf("failed to connect to gateway: %v", err))
+		sdk.ExitStartError(err)
 	}
 	defer client.Close()
 

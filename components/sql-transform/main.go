@@ -72,7 +72,7 @@ func run(ctx context.Context) error {
 
 	client, err := sdk.New(ctx)
 	if err != nil {
-		return fmt.Errorf("connect DataGateway: %w", err)
+		sdk.ExitStartError(err)
 	}
 	defer client.Close()
 

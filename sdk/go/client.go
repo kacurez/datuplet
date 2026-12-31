@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -16,7 +17,9 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 
 	pb "github.com/datuplet/datuplet/pkg/datagateway/proto/v2"
 )
@@ -25,9 +28,11 @@ import (
 // test clients. Sized so a 32-MiB IPC-encoded row group fits with headroom.
 const maxCallRecvMsgSize = 64 << 20
 
-// gatewayBootWait bounds how long New waits for the gateway sidecar to start
-// listening: Kubernetes may start the component container first.
-const gatewayBootWait = 60 * time.Second
+// gatewayBootWait bounds how long New waits for the gateway sidecar to start.
+// Kubernetes may start the component container first, and the gateway answers
+// only once no other run holds the component, for which it waits up to 5 minutes,
+// and the unfinished commit of an earlier attempt or run is carried out.
+const gatewayBootWait = 15 * time.Minute
 
 // Client connects to the Data Gateway and provides access to inputs/outputs.
 type Client struct {
@@ -92,6 +97,9 @@ type ColumnRef struct {
 
 // New creates a new Datuplet client. It connects to the gateway using
 // DATUPLET_GATEWAY_ADDR environment variable (default: localhost:50051).
+//
+// It fails with ErrAlreadyCommitted when there is nothing left to do. End the
+// component with ExitStartError on any error.
 func New(ctx context.Context) (*Client, error) {
 	addr := os.Getenv("DATUPLET_GATEWAY_ADDR")
 	if addr == "" {
@@ -120,6 +128,9 @@ func New(ctx context.Context) (*Client, error) {
 	config, err := client.GetConfig(cfgCtx, &pb.GetConfigRequest{}, grpc.WaitForReady(true))
 	if err != nil {
 		conn.Close()
+		if status.Code(err) == codes.AlreadyExists {
+			return nil, fmt.Errorf("%w: %s", ErrAlreadyCommitted, status.Convert(err).Message())
+		}
 		return nil, fmt.Errorf("failed to get config: %w", err)
 	}
 
@@ -1354,4 +1365,20 @@ func ExitUserError(message string) {
 func ExitAppError(message string) {
 	StatusMessage(message)
 	os.Exit(20)
+}
+
+// ExitStartError ends the component for an error of New: with 0 and a status
+// message when an earlier attempt of the run already committed it, so that a
+// retry does not do the work again, with ExitUserError when the user has to act
+// (IsUserError), and with ExitAppError otherwise.
+func ExitStartError(err error) {
+	switch message := "failed to connect to gateway: " + err.Error(); {
+	case errors.Is(err, ErrAlreadyCommitted):
+		StatusMessage(err.Error())
+		os.Exit(0)
+	case IsUserError(err):
+		ExitUserError(message)
+	default:
+		ExitAppError(message)
+	}
 }

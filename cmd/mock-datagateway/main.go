@@ -22,7 +22,8 @@
 //
 // It follows the commit protocol of the real gateway, on an in-memory store in
 // place of pipeline-api: GetConfig, a component's first call, begins an attempt,
-// and Commit prepares and completes it.
+// and Commit prepares and completes it. The mock is one run: a component that
+// starts again after a Commit is told that it already committed.
 //
 // Dev/test tool only — NOT a deployment surface.
 package main
@@ -93,7 +94,7 @@ func (g *mockGateway) begin(ctx context.Context) error {
 		return status.Errorf(codes.Unavailable, "gateway boot failed: %v", err)
 	}
 	if resp.AlreadyCommitted != nil {
-		return status.Error(codes.Unavailable, "gateway boot failed: this run already committed this component")
+		return status.Errorf(codes.AlreadyExists, "an earlier attempt of this run already committed this component (commit %s)", resp.AlreadyCommitted.IntentID)
 	}
 	g.epoch, g.writers = resp.Epoch, map[string]*writerState{}
 	return nil

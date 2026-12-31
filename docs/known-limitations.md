@@ -263,9 +263,22 @@ write with an error naming the partition field; it is never truncated.
 the audit properties in the snapshot summary. Tooling that listed them must read
 the snapshot instead.
 
-**Tables are committed one by one.** A component's `Commit` makes one snapshot
-per table, with no atomicity across tables: when one fails, the run fails, and
-the error names the tables that are already committed.
+**The tables of a component do not change at the same moment.** `Commit` makes one
+snapshot per table, so a reader can see some of the tables before and others after
+the commit. But they all change in the end: the commit is recorded at pipeline-api
+first, and when a run dies or fails in the middle, its retry or the pipeline's
+next run finishes the commit before it does anything else. Until then the tables
+stay as they are; cancelling the run does not undo the recorded commit.
+
+**A recorded commit can become impossible.** When a table of it was dropped,
+recreated or got another layout before the commit was finished, or a data file is
+gone, the component's runs fail with `FailedUser` until an operator drops the
+commit. Tables that were already committed keep their new data.
+
+**A snapshot must live until its commit is finished.** The gateway knows that a
+table already has a commit from the key in the snapshot's summary. If the
+snapshot is expired while the commit is still unfinished, the next run makes the
+commit again.
 
 **A component that ends without `Commit` leaves orphan files.** Nothing is
 committed before `Commit`, so a failed or cancelled component changes no table's

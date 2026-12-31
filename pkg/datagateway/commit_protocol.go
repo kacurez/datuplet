@@ -15,6 +15,8 @@ import (
 	"strings"
 	"time"
 
+	"google.golang.org/grpc/codes"
+
 	"github.com/datuplet/datuplet/pkg/commitproto"
 )
 
@@ -155,10 +157,31 @@ func (c *protocolClient) post(ctx context.Context, op string, payload []byte, ds
 	return time.Duration(seconds) * time.Second, &commitproto.Refusal{Kind: refusal.Kind, Message: message}
 }
 
-// bootUserError is a boot failure the user has to fix.
-type bootUserError struct{ error }
+// bootError is a boot failure that the component gets with the gRPC code: it
+// is not one of the platform.
+type bootError struct {
+	error
+	code codes.Code
+}
 
-func (e bootUserError) Unwrap() error { return e.error }
+func (e bootError) Unwrap() error { return e.error }
+
+// bootUserError is a boot failure the user has to fix.
+func bootUserError(err error) error { return bootError{err, codes.FailedPrecondition} }
+
+// bootCode returns the code of the bootError err wraps, else Unavailable.
+func bootCode(err error) codes.Code {
+	var e bootError
+	if errors.As(err, &e) {
+		return e.code
+	}
+	return codes.Unavailable
+}
+
+// IsAlreadyCommitted reports whether err, of NewServerV2, says that the run's
+// component committed in an earlier attempt: there is nothing left to do. The
+// component gets it as AlreadyExists, which the SDK ends it successfully for.
+func IsAlreadyCommitted(err error) bool { return bootCode(err) == codes.AlreadyExists }
 
 // beginSession begins the component's attempt before the gateway serves
 // anything. It ends early when the run is cancelled.
@@ -177,28 +200,65 @@ func (s *ServerV2) beginSession() error {
 	return err
 }
 
+// begin claims the component. A commit that an earlier attempt or run left
+// unfinished is carried out first, and ends the epoch: then it begins again.
 func (s *ServerV2) begin(ctx context.Context) error {
-	resp, err := s.protocol.Begin(ctx)
-	switch commitproto.KindOf(err) {
-	case commitproto.KindIntentBlocked:
-		return bootUserError{fmt.Errorf("%w; %s", err, s.abandonHint())}
-	case commitproto.KindUnknownComponent:
-		return bootUserError{err}
+	const rounds = 3 // one recovery is expected, and nobody else prepares in between
+	for range rounds {
+		resp, err := s.protocol.Begin(ctx)
+		switch commitproto.KindOf(err) {
+		case commitproto.KindIntentBlocked:
+			return bootUserError(fmt.Errorf("%w; %s", err, s.abandonHint()))
+		case commitproto.KindUnknownComponent:
+			return bootUserError(err)
+		}
+		if err != nil {
+			return err
+		}
+		if resp.AlreadyCommitted != nil {
+			return bootError{errors.New(alreadyCommitted(resp.AlreadyCommitted)), codes.AlreadyExists}
+		}
+		if resp.Preview != (s.config.Preview != nil) {
+			return fmt.Errorf("pipeline-api and the gateway configuration disagree whether run %s is a preview", s.config.GetRunID())
+		}
+		if resp.Recover == nil {
+			s.begun = resp
+			log.Printf("commit protocol: began component %q (epoch %d, %d checkpoints)", s.config.ComponentName, resp.Epoch, len(resp.Checkpoints))
+			return nil
+		}
+		if err := s.recoverIntent(ctx, resp.Epoch, resp.Recover); err != nil {
+			return err
+		}
 	}
+	return fmt.Errorf("component %q has an unfinished commit again after %d were carried out", s.config.ComponentName, rounds)
+}
+
+func alreadyCommitted(rec *commitproto.CommitRecord) string {
+	tables := make([]string, len(rec.Tables))
+	for i, t := range rec.Tables {
+		tables[i] = fmt.Sprintf("%s (%d rows)", t.Table, t.Rows)
+	}
+	return fmt.Sprintf("an earlier attempt of this run already committed this component (commit %s): %s", rec.IntentID, cmp.Or(strings.Join(tables, ", "), "no tables"))
+}
+
+// recoverIntent carries out p with nothing but p and this run's credentials.
+// A table that has p's commit key is done; the others get their commit.
+func (s *ServerV2) recoverIntent(ctx context.Context, epoch int64, p *commitproto.PreparedIntent) error {
+	log.Printf("commit %s of run %s is not finished: carrying it out (%d tables)", p.IntentID, p.RunID, len(p.Intent.Tables))
+	jobs, err := s.preparedJobs(p, p.RunID.String())
 	if err != nil {
+		return fmt.Errorf("commit %s of run %s: %w", p.IntentID, p.RunID, err)
+	}
+	results := s.runCommits(ctx, jobs)
+	if err := s.resolve(ctx, epoch, p, jobs, results); err != nil {
+		for _, r := range results {
+			if r.Err != nil {
+				err = fmt.Errorf("%w; table %s.%s: %w", err, r.Namespace, r.Table, r.Err)
+			}
+		}
 		return err
 	}
-	if resp.Preview != (s.config.Preview != nil) {
-		return fmt.Errorf("pipeline-api and the gateway configuration disagree whether run %s is a preview", s.config.GetRunID())
-	}
-	switch {
-	case resp.AlreadyCommitted != nil:
-		return errors.New("this run already committed this component")
-	case resp.Recover != nil:
-		return fmt.Errorf("commit %s of run %s is not finished", resp.Recover.IntentID, resp.Recover.RunID)
-	}
-	s.begun = resp
-	log.Printf("commit protocol: began component %q (epoch %d, %d checkpoints)", s.config.ComponentName, resp.Epoch, len(resp.Checkpoints))
+	log.Printf("commit %s of run %s is complete", p.IntentID, p.RunID)
 	return nil
 }
 

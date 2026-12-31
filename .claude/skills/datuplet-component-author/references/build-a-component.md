@@ -50,8 +50,11 @@ tables, write output tables, log, and signal status.
 - `client.Log(ctx, "INFO", "...")` — structured logs.
 - **Status / exit (critical):**
   - success → return normally / `os.Exit(0)`.
+  - `sdk.New` failed → `sdk.ExitStartError(err)`. It exits 0 with `already
+    committed` when an earlier attempt of the run already committed the component
+    (the gateway refuses to do it twice), else 1 or ≥20.
   - `sdk.ExitUserError("config.url is required")` → exit **1** (FailedUser).
-  - `sdk.ExitAppError("failed to connect to gateway: ...")` → exit **≥20**
+  - `sdk.ExitAppError("commit failed: ...")` → exit **≥20**
     (FailedApplication).
   These print the `DUPLET_STATUS_MESSAGE:` prefix and exit with the contract code
   so the run surfaces the right phase + message.
@@ -66,7 +69,7 @@ func main() {
 	ctx := context.Background()
 	client, err := sdk.New(ctx)
 	if err != nil {
-		sdk.ExitAppError(fmt.Sprintf("connect gateway: %v", err))
+		sdk.ExitStartError(err)
 	}
 	defer client.Close()
 
@@ -95,6 +98,13 @@ func main() {
 	}
 	if _, err := w.Close(ctx); err != nil { // Close returns (*CloseResult, error)
 		sdk.ExitAppError(fmt.Sprintf("close writer: %v", err))
+	}
+	result, err := client.Commit(ctx) // nothing is in the table before
+	if err != nil {
+		sdk.ExitAppError(fmt.Sprintf("commit: %v", err))
+	}
+	if !result.Success {
+		sdk.ExitAppError(result.FailureDetail())
 	}
 }
 ```

@@ -239,7 +239,18 @@ kubectl logs -n datuplet <component-pod-name> -c gateway
   `… a chunk was not written: …`. The component did not close every writer
   before `Commit`, or went on after a failed write. No table was changed.
 - `commit failed for <tables>; already committed: <tables>`. Tables are
-  committed independently; the error of each failed table follows.
+  committed independently; the error of each failed table follows. With `the next
+  attempt or run of this component carries out commit <id>` run the pipeline
+  again: it finishes that commit first.
+- `gateway boot failed: … another run of the pipeline is not finished`. Two runs of
+  a pipeline cannot run the same component at once. Wait for the other run, or
+  cancel it.
+- `commit <id> cannot be carried out` or `gateway boot failed: … an earlier commit
+  cannot be carried out`. A table of an unfinished commit was dropped, recreated or
+  got another layout, or a data file is gone. The component cannot run until an
+  operator drops that commit.
+- The gateway logs `commit protocol …: pipeline-api did not answer`. Component Pods
+  must reach pipeline-api at the URL the operator has as `PIPELINE_API_URL`.
 - No rows were produced for a table. This is expected when an upstream stage
   produced zero rows: an `append` or `replace_partitions` skips the commit, and a `replace` empties the
   table (or skips when it is empty already or does not exist). If you see this

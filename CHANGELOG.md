@@ -30,6 +30,11 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   and calls pipeline-api when it starts, so component Pods must reach it. Data
   file names contain a random part per attempt, and snapshot summaries name the
   pipeline, the component, the write mode and the intent.
+- **An unfinished commit is finished by the retry or by the pipeline's next run**,
+  before it does anything else, and a component commits at most once per run: a Pod
+  retried after its commit no longer appends the rows twice. It exits 0 with the
+  status message `already committed`. Components end a failed `sdk.New` with the
+  new `sdk.ExitStartError`.
 - **The Data Gateway refuses reads and writes of tables no entry covers.**
 - **`replace` changes an existing table's partitioning and sort order to the
   declared `partitionBy` and `clusterBy`**, in the same commit as the data. Under

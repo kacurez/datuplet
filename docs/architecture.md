@@ -227,7 +227,8 @@ authenticated with the run token; the URL is that of the JWKS endpoint):
 1. **begin**, before the gateway serves anything. It claims the component for the
    run and returns an epoch, which ends that of any earlier attempt. While another
    unfinished run holds the component the gateway waits up to 5 minutes. A failed
-   begin fails the gateway's boot.
+   begin fails the gateway's boot: as a user error for a blocked intent and for a
+   component the pipeline no longer has, else as an application error.
 2. **prepare**, in `Commit`, once all writers are valid. It stores the intent:
    per table its UUID, write mode, schema id, declared partition spec and sort
    order, and every file with its partition values, rows and size. If it is
@@ -241,6 +242,19 @@ authenticated with the run token; the URL is that of the JWKS endpoint):
 When a table can no longer take its files (it was dropped or recreated, its
 layout changed, a file is gone), the gateway **blocks** the intent, and an
 operator has to drop it. After any other failure the intent stays prepared.
+
+*Recovery.* When begin returns a prepared intent, of an earlier attempt or of an
+earlier run, the gateway carries it out before anything else, from the intent
+alone and with its own run's credentials: per table it looks for the commit key,
+and commits the files if no snapshot has it. Then it completes the intent, which is
+recorded for the run that prepared it, and begins again. Such a snapshot has the
+original run in `datuplet.run-id` and the other one in `datuplet.recovered-by`.
+
+*One commit per component and run.* When the run already committed the component
+(its Pod was retried after the commit), begin says so, and the gateway answers
+every call with `ALREADY_EXISTS`. The SDK's `New` then returns
+`sdk.ErrAlreadyCommitted`, and the component exits 0 without repeating the work.
+
 Previews only begin: they commit to their scratch tables without an intent.
 
 Snapshot summaries carry `datuplet.run-id`, `datuplet.pipeline`,

@@ -2,12 +2,18 @@ package sdk
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
+
+// ErrAlreadyCommitted is wrapped by the error of New when an earlier attempt of
+// this run already committed the component. The gateway refuses to read and write
+// then. See ExitStartError.
+var ErrAlreadyCommitted = errors.New("already committed")
 
 // refusedChunk is an answer other than 200 of the HTTP write endpoint.
 type refusedChunk struct {

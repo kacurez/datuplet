@@ -225,7 +225,10 @@ These are conventions a new contributor wouldn't infer from the code:
   unless every writer was closed and lost no chunk, has pipeline-api store the
   intent (`pkg/commitproto`: begin at boot, prepare, commits, complete), and then
   makes one commit per physical table, with the files of all its writers, from the
-  intent alone. The commit pool
+  intent alone. A prepared intent is final: a later gateway that gets it from
+  begin carries it out first (`recoverIntent`), a commit that can never be made is
+  blocked for an operator, and a run commits a component at most once
+  (`sdk.ErrAlreadyCommitted`, exit 0). The commit pool
   (`pkg/datagateway/commit_pool.go`) runs them through
   `icebergjob.CommitTableFiles`: 409-conflict retry, the intent's commit key in
   the snapshot summary. `append` uses `txn.AddFiles`; `replace` (the default)
