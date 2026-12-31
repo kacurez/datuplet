@@ -57,7 +57,9 @@ func TestCatalogCommitProbe(t *testing.T) {
 
 	probe := apihttp.NewCatalogCommitProbe(srv.URL,
 		func(context.Context) (string, error) { return "tok", nil },
-		func(context.Context, string) (lakekeeper.Warehouse, error) { return lakekeeper.Warehouse{Name: "wh"}, nil })
+		func(context.Context, string) (lakekeeper.Warehouse, error) {
+			return lakekeeper.Warehouse{Name: "wh"}, nil
+		})
 	out := make([]apihttp.TableOutcome, 4)
 	for i := range out {
 		out[i].Status = apihttp.TableUnknown

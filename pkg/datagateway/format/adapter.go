@@ -14,12 +14,12 @@ import (
 type DataFormat int
 
 const (
-	FormatUnknown DataFormat = iota
-	FormatCSV                // Comma-separated values
-	FormatJSON               // JSON array: [{...}, {...}]
-	FormatJSONL              // JSON Lines: {...}\n{...}\n
-	FormatParquet            // Apache Parquet (read-only in adapters)
-	FormatArrowIPC           // Arrow IPC format (future)
+	FormatUnknown  DataFormat = iota
+	FormatCSV                 // Comma-separated values
+	FormatJSON                // JSON array: [{...}, {...}]
+	FormatJSONL               // JSON Lines: {...}\n{...}\n
+	FormatParquet             // Apache Parquet (read-only in adapters)
+	FormatArrowIPC            // Arrow IPC format (future)
 )
 
 // String returns the string representation of the format.

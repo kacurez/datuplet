@@ -16,8 +16,8 @@ import (
 
 // CSVAdapter converts between CSV and Arrow RecordBatches.
 type CSVAdapter struct {
-	allocator    memory.Allocator
-	parseOpts    *ParseOptions
+	allocator     memory.Allocator
+	parseOpts     *ParseOptions
 	serializeOpts *SerializeOptions
 }
 

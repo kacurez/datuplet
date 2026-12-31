@@ -39,7 +39,7 @@ type runJSON struct {
 
 func runToJSON(v store.RunView) runJSON {
 	j := runJSON{
-		ID: v.ID.String(),
+		ID:    v.ID.String(),
 		Phase: v.Phase, CurrentStage: v.CurrentStage, Message: v.Message,
 		CreatedAt:    v.CreatedAt.Format("2006-01-02T15:04:05Z07:00"),
 		PipelineName: v.PipelineName,
