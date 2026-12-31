@@ -104,8 +104,8 @@ is rolled back: the answer lists each table as `committed`, `not_committed` or
 history <bucket>.<table>` for the run's id). Because the next run processes the
 same input again, a committed `append` table gets those rows twice: repair it
 before running again. `replace` and `replace_partitions` tables are just written
-again. A replace with no rows of an already empty table leaves no snapshot and
-reads as `not_committed`.
+again. A replace with no rows still leaves a snapshot carrying the commit key,
+so it reads as `committed` too.
 
 ## Not available yet
 
