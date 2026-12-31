@@ -229,5 +229,5 @@ func (s *ServerV2) checkPendingDeletes(ctx context.Context, t *outputTable) erro
 	case pending > limit-n:
 		return status.Errorf(codes.FailedPrecondition, "nothing was committed: table %s.%s has at least %d pending equality deletes, and this run would add %d: the limit is %d (gateway.maxPendingDeleteKeys), because every reader loads them; compact the table with the iceberg-maintenance component and run it again, or use write.strategy copy_on_write, which leaves no deletes", t.bucket, t.table, pending, n, limit)
 	}
-	return nil
+	return checkReadable(t, pending, t.keys.Len())
 }

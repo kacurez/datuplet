@@ -149,6 +149,13 @@ affected files through unchanged, so reads get slower with each upsert. Row
 counts taken from snapshot metadata (the table page of the UI) still include the
 replaced rows.
 
+A gateway holds each deleted key once per read, in at most 96 bytes whatever its
+length. `DATUPLET_GATEWAY_DELETED_KEY_BYTES` (default 384 MiB, 1 MiB - 64 GiB)
+limits their sum, by default to 4.19 million keys. An upsert that would leave more
+than a read can load is refused, so an operator who raises
+`maxPendingDeleteKeys` above that has to raise this too, to the same value for all
+gateways that share tables. Compaction has no such limit.
+
 **Compact upserted tables.** `iceberg-maintenance` compaction rewrites the files
 that have deleted rows and removes the delete files nothing needs any more. Run
 it in the pipeline or on a schedule; validation warns when a pipeline upserts

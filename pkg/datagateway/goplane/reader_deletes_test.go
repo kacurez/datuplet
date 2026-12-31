@@ -2,6 +2,7 @@ package goplane
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -275,7 +276,7 @@ func TestReadDeletesBudget(t *testing.T) {
 		}
 		return err
 	}
-	const need = 2 * (9 + deletedKeyOverhead)
+	const need = 2 * (9 + icebergjob.DeletedKeyBytes - sha256.Size) // short keys are held as they are
 	if err := read(need); !errors.Is(err, io.EOF) {
 		t.Errorf("within the budget: %v", err)
 	}
@@ -347,7 +348,7 @@ func BenchmarkReadDeletes(b *testing.B) {
 							}
 							rec.Release()
 						}
-						b.ReportMetric(float64(tr.(*reader).deletes.bytes)/(1<<20), "counted-MiB")
+						b.ReportMetric(float64(tr.(*reader).deletes.Bytes())/(1<<20), "counted-MiB")
 						tr.Close()
 					}
 					b.ReportMetric(peakRSSMiB(), "peak-RSS-MiB")

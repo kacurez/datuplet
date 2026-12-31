@@ -212,6 +212,52 @@ func TestCompactKeepsNeededDeletes(t *testing.T) {
 	}
 }
 
+// The rows of a v3 table keep their ids when deletes are applied to their files.
+func TestCompactUpsertedKeepsRowIDs(t *testing.T) {
+	pt := newPartTable(t, eventSchema)
+	pt.recreate("3", lakekeeper.Layout{})
+	rowIDs := func() []string {
+		t.Helper()
+		_, recs, err := pt.reload().Scan(table.WithRowLineage()).ToArrowRecords(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out []string
+		for rec, err := range recs {
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, name := range []string{"id", "_row_id", "_last_updated_sequence_number"} {
+				if len(rec.Schema().FieldIndices(name)) != 1 {
+					t.Fatalf("columns %v", rec.Schema())
+				}
+			}
+			for i := range int(rec.NumRows()) {
+				row := ""
+				for _, name := range []string{"id", "_row_id", "_last_updated_sequence_number"} {
+					row += name + "=" + rec.Column(rec.Schema().FieldIndices(name)[0]).ValueStr(i) + " "
+				}
+				out = append(out, row)
+			}
+			rec.Release()
+		}
+		slices.Sort(out)
+		return out
+	}
+	pt.appendRows(evRow{1, "a", 1}, evRow{2, "a", 1}, evRow{3, "a", 1})
+	pt.upsert([]string{"id"}, events(evRow{2, "a", 2}, evRow{4, "a", 2}))
+	before := rowIDs()
+	if len(before) != 4 || strings.Contains(fmt.Sprint(before), "null") {
+		t.Fatalf("precondition: %v", before)
+	}
+	if res := pt.compact(icebergjob.CompactOpts{}); res.Status != icebergjob.CompactCompacted {
+		t.Fatalf("CompactTable = %+v", res)
+	}
+	if got := rowIDs(); !slices.Equal(got, before) {
+		t.Errorf("after the compaction\n%v\nwant\n%v", got, before)
+	}
+}
+
 func TestCompactRefusesKeysOfOtherType(t *testing.T) {
 	longs := arrow.NewSchema([]arrow.Field{{Name: "k", Type: arrow.PrimitiveTypes.Int64, Nullable: true}}, nil)
 	ints := arrow.NewSchema([]arrow.Field{{Name: "k", Type: arrow.PrimitiveTypes.Int32, Nullable: true}}, nil)

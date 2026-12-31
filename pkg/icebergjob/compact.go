@@ -6,12 +6,14 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"iter"
 	"log/slog"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/catalog"
 	"github.com/apache/iceberg-go/catalog/rest"
@@ -29,12 +31,6 @@ const (
 	defaultCompactMaxInputFiles  = 2000
 	compactArrowBatchSize        = 32768
 	compactReloadTimeout         = 30 * time.Second
-
-	// compactMaxDeletedKeys bounds the keys that iceberg-go holds while it
-	// rewrites a group: those of every equality delete file, and again of every
-	// combination of them that applies to a data file. It is twice the default
-	// of gateway.maxPendingDeleteKeys, so one combination of all fits.
-	compactMaxDeletedKeys = 4_000_000
 )
 
 // CompactOpts tunes CompactTable. Zero values take the defaults: 128 MiB
@@ -169,6 +165,7 @@ func compactTable(ctx context.Context, cat catalog.Catalog, ident icebergtable.I
 	if err != nil {
 		return nil, fmt.Errorf("CompactTable: plan files: %w", err)
 	}
+	tasks = wholeFiles(tasks)
 	res.FilesBefore = len(tasks)
 	for _, t := range tasks {
 		res.BytesBefore += t.File.FileSizeBytes()
@@ -195,7 +192,6 @@ func compactTable(ctx context.Context, cat catalog.Catalog, ident icebergtable.I
 		return skip
 	})
 	groups, deferred := capGroups(plan.Groups, maxInputs, int(minInputs))
-	groups = splitByDeletes(groups, compactMaxDeletedKeys)
 	res.FilesDeferred = deferred
 	res.Groups = len(groups)
 	res.FilesAfter, res.BytesAfter = res.FilesBefore, res.BytesBefore
@@ -234,12 +230,13 @@ func compactTable(ctx context.Context, cat catalog.Catalog, ident icebergtable.I
 
 	var results []icebergtable.CompactionGroupResult
 	cleanup := func() { deleteWritten(ctx, tbl, results) }
+	in, err := withOneIO(ctx, tbl)
+	if err != nil {
+		return nil, fmt.Errorf("CompactTable: %w", err)
+	}
+	deletes := NewDeletedKeys(in, 0) // without a limit: this is the way out for readers that have one
 	for _, g := range groups {
-		gr, err := icebergtable.ExecuteCompactionGroup(ctx, tbl,
-			icebergtable.CompactionTaskGroup{PartitionKey: g.PartitionKey, Tasks: g.Tasks, TotalSizeBytes: g.TotalSizeBytes},
-			icebergtable.WithCompactionTargetFileSize(target),
-			icebergtable.WithCompactionScanConcurrency(1),
-			icebergtable.WithCompactionArrowBatchSize(compactArrowBatchSize))
+		gr, err := rewriteGroup(ctx, in, g, target, deletes)
 		// v1 removes no delete files: iceberg-go's safe sets include
 		// position-delete files that also cover files outside the rewrite.
 		gr.SafePosDeletes, gr.SafeDeletionVectors = nil, nil
@@ -378,15 +375,74 @@ func classifyUnsupported(err error) error {
 	return err
 }
 
-// capGroups takes whole groups until maxInputs input files, truncating the
-// group that crosses the cap when the rest still has minInputs files.
+// wholeFiles returns one task per data file of tasks. The scan splits large
+// files, but a rewrite removes whole ones: with some of its parts it would lose
+// the rows of the others.
+func wholeFiles(tasks []icebergtable.FileScanTask) []icebergtable.FileScanTask {
+	var out []icebergtable.FileScanTask
+	at := map[string]int{}
+	for _, t := range tasks {
+		path := t.File.FilePath()
+		i, ok := at[path]
+		if !ok {
+			at[path] = len(out)
+			t.Start, t.Length = 0, t.File.FileSizeBytes()
+			out = append(out, t)
+			continue
+		}
+		w := &out[i]
+		w.DeleteFiles = unionFiles(w.DeleteFiles, t.DeleteFiles)
+		w.EqualityDeleteFiles = unionFiles(w.EqualityDeleteFiles, t.EqualityDeleteFiles)
+		w.DeletionVectorFiles = unionFiles(w.DeletionVectorFiles, t.DeletionVectorFiles)
+	}
+	return out
+}
+
+// unionFiles returns a and the delete files of b that are not in it. Deletion
+// vectors can share a path.
+func unionFiles(a, b []iceberg.DataFile) []iceberg.DataFile {
+	same := func(x, y iceberg.DataFile) bool {
+		ox, oy := x.ContentOffset(), y.ContentOffset()
+		return x.FilePath() == y.FilePath() && (ox == nil) == (oy == nil) && (ox == nil || *ox == *oy)
+	}
+	a = slices.Clip(a)
+	for _, df := range b {
+		if !slices.ContainsFunc(a, func(have iceberg.DataFile) bool { return same(have, df) }) {
+			a = append(a, df)
+		}
+	}
+	return a
+}
+
+func hasDeletes(t icebergtable.FileScanTask) bool {
+	return len(t.DeleteFiles)+len(t.EqualityDeleteFiles)+len(t.DeletionVectorFiles) > 0
+}
+
+// capGroups takes groups until maxInputs input files, those with deletes first.
+// It truncates the group that crosses the cap, to its files with deletes first,
+// when the rest still has minInputs files or one with deletes.
 func capGroups(groups []compaction.Group, maxInputs, minInputs int) ([]compaction.Group, int) {
+	deletesFirst := func(a, b bool) int {
+		switch {
+		case a == b:
+			return 0
+		case a:
+			return -1
+		}
+		return 1
+	}
+	groups = slices.Clone(groups)
+	slices.SortStableFunc(groups, func(a, b compaction.Group) int {
+		return deletesFirst(slices.ContainsFunc(a.Tasks, hasDeletes), slices.ContainsFunc(b.Tasks, hasDeletes))
+	})
 	var out []compaction.Group
 	taken, deferred := 0, 0
 	for _, g := range groups {
 		room := maxInputs - taken
 		if room < len(g.Tasks) {
-			if room < minInputs {
+			g.Tasks = slices.Clone(g.Tasks)
+			slices.SortStableFunc(g.Tasks, func(a, b icebergtable.FileScanTask) int { return deletesFirst(hasDeletes(a), hasDeletes(b)) })
+			if room <= 0 || room < minInputs && !hasDeletes(g.Tasks[0]) {
 				deferred += len(g.Tasks)
 				continue
 			}
@@ -403,59 +459,96 @@ func capGroups(groups []compaction.Group, maxInputs, minInputs int) ([]compactio
 	return out, deferred
 }
 
-// splitByDeletes splits the groups for which iceberg-go would hold more than
-// maxKeys deleted keys (compactMaxDeletedKeys). A single task is never split.
-func splitByDeletes(groups []compaction.Group, maxKeys int64) []compaction.Group {
-	var out []compaction.Group
-	for _, g := range groups {
-		seen, keys := map[string]bool{}, int64(0)
-		part := compaction.Group{PartitionKey: g.PartitionKey}
+// withOneIO returns tbl with one IO for all its files. A table opens another for
+// every scan task, each with connections of its own.
+func withOneIO(ctx context.Context, tbl *icebergtable.Table) (*icebergtable.Table, error) {
+	fsys, err := tbl.FS(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("open table FS: %w", err)
+	}
+	return icebergtable.New(tbl.Identifier(), tbl.Metadata(), tbl.MetadataLocation(),
+		func(context.Context) (iceio.IO, error) { return fsys, nil }, nil), nil
+}
+
+// rewriteGroup writes the rows of g's data files that are not deleted to new
+// files. On an error the result has the files written so far.
+func rewriteGroup(ctx context.Context, tbl *icebergtable.Table, g compaction.Group, target int64, deletes *DeletedKeys) (icebergtable.CompactionGroupResult, error) {
+	if !slices.ContainsFunc(g.Tasks, func(t icebergtable.FileScanTask) bool { return len(t.EqualityDeleteFiles) > 0 }) {
+		return icebergtable.ExecuteCompactionGroup(ctx, tbl,
+			icebergtable.CompactionTaskGroup{PartitionKey: g.PartitionKey, Tasks: g.Tasks, TotalSizeBytes: g.TotalSizeBytes},
+			icebergtable.WithCompactionTargetFileSize(target),
+			icebergtable.WithCompactionScanConcurrency(1),
+			icebergtable.WithCompactionArrowBatchSize(compactArrowBatchSize))
+	}
+
+	// As ExecuteCompactionGroup does, but with DeletedKeys: iceberg-go would hold
+	// the values of all deleted keys, and again those of every combination of
+	// delete files that applies to a data file.
+	res := icebergtable.CompactionGroupResult{PartitionKey: g.PartitionKey, BytesBefore: g.TotalSizeBytes}
+	scanOpts := []icebergtable.ScanOption{icebergtable.WithMaxConcurrency(1), icebergtable.WithArrowBatchSize(compactArrowBatchSize)}
+	writeOpts := []icebergtable.WriteRecordOption{icebergtable.WithClusteredWrite(), icebergtable.WithTargetFileSize(target)}
+	schema := tbl.Schema()
+	if tbl.Metadata().Version() >= 3 && !slices.ContainsFunc(g.Tasks, func(t icebergtable.FileScanTask) bool { return t.FirstRowID == nil }) {
+		schema = iceberg.SchemaWithRowLineage(schema)
+		scanOpts = append(scanOpts, icebergtable.WithRowLineage())
+		writeOpts = append(writeOpts, icebergtable.WithPreserveRowLineage(schema))
+	}
+	arrowSchema, err := icebergtable.SchemaToArrowSchemaWithOptions(schema, icebergtable.ArrowSchemaOptions{
+		IncludeFieldIDs: true, TableProperties: tbl.Metadata().Properties()})
+	if err != nil {
+		return res, fmt.Errorf("arrow schema: %w", err)
+	}
+	scan := tbl.Scan(scanOpts...)
+	rows := func(yield func(arrow.RecordBatch, error) bool) {
 		for _, t := range g.Tasks {
-			added := missingKeys(seen, t)
-			if len(part.Tasks) > 0 && added > 0 && keys+added > maxKeys {
-				out = append(out, part)
-				part, seen, keys = compaction.Group{PartitionKey: g.PartitionKey}, map[string]bool{}, 0
-				added = missingKeys(seen, t)
+			for rec, err := range undeletedRows(ctx, scan, t, deletes) {
+				if err != nil {
+					err = fmt.Errorf("read %s: %w", t.File.FilePath(), err)
+				}
+				if !yield(rec, err) || err != nil {
+					return
+				}
 			}
-			for _, name := range deleteSets(t) {
-				seen[name] = true
-			}
-			keys += added
-			part.Tasks = append(part.Tasks, t)
-			part.TotalSizeBytes += t.File.FileSizeBytes()
-		}
-		out = append(out, part)
-	}
-	return out
-}
-
-// deleteSets names what iceberg-go loads for t: each equality delete file and,
-// last, their combination.
-func deleteSets(t icebergtable.FileScanTask) []string {
-	var names []string
-	for _, d := range t.EqualityDeleteFiles {
-		names = append(names, d.FilePath())
-	}
-	if len(names) > 1 {
-		slices.Sort(names)
-		names = append(names, strings.Join(names, "\n"))
-	}
-	return names
-}
-
-// missingKeys returns how many keys reading t adds to the sets seen.
-func missingKeys(seen map[string]bool, t icebergtable.FileScanTask) (keys int64) {
-	var all int64
-	for _, d := range t.EqualityDeleteFiles {
-		all += d.Count()
-		if !seen[d.FilePath()] {
-			keys += d.Count()
 		}
 	}
-	if names := deleteSets(t); len(names) > 1 && !seen[names[len(names)-1]] {
-		keys += all
+	for df, err := range icebergtable.WriteRecords(ctx, tbl, arrowSchema, rows, writeOpts...) {
+		if err != nil {
+			return res, fmt.Errorf("write compacted files of partition %q: %w", g.PartitionKey, err)
+		}
+		res.NewDataFiles = append(res.NewDataFiles, df)
+		res.BytesAfter += df.FileSizeBytes()
 	}
-	return keys
+	for _, t := range g.Tasks {
+		res.OldDataFiles = append(res.OldDataFiles, t.File)
+	}
+	return res, nil
+}
+
+// undeletedRows returns the rows of one data file that are not deleted.
+func undeletedRows(ctx context.Context, scan *icebergtable.Scan, t icebergtable.FileScanTask, deletes *DeletedKeys) iter.Seq2[arrow.RecordBatch, error] {
+	return func(yield func(arrow.RecordBatch, error) bool) {
+		filter, err := deletes.Take(ctx, &t)
+		if err != nil {
+			yield(nil, err)
+			return
+		}
+		_, recs, err := scan.ReadTasks(ctx, []icebergtable.FileScanTask{t})
+		if err != nil {
+			yield(nil, err)
+			return
+		}
+		for rec, err := range recs {
+			if err == nil && filter != nil {
+				if rec, err = filter.Apply(ctx, rec); err == nil && rec.NumRows() == 0 {
+					rec.Release() // a writer would make a file without rows
+					continue
+				}
+			}
+			if !yield(rec, err) || err != nil {
+				return
+			}
+		}
+	}
 }
 
 // checkKeyTypes checks the files of the groups with CheckKeyTypes, where

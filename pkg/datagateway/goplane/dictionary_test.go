@@ -192,13 +192,15 @@ func TestPartitionedWriterHeapBounded(t *testing.T) {
 		return max
 	}
 	runtime.GC()
+	var before runtime.MemStats // what other tests left is not the writer's
+	runtime.ReadMemStats(&before)
 	def := peak(parquet.DefaultDictionaryPageSizeLimit)
 	capped := peak(64 << 10)
 	t.Logf("peak live heap: default dictionary limit %d MiB, 64 KiB limit %d MiB", def>>20, capped>>20)
 	if def == 0 || capped == 0 {
 		t.Fatal("no heap samples")
 	}
-	if float64(capped) > 0.6*float64(def) {
-		t.Fatalf("64 KiB limit peak heap %d bytes is over 60%% of the default limit's %d", capped, def)
+	if base := float64(before.HeapInuse); float64(capped)-base > 0.6*(float64(def)-base) {
+		t.Fatalf("64 KiB limit peak heap %d bytes is over 60%% of the default limit's %d, both above %d", capped, def, before.HeapInuse)
 	}
 }

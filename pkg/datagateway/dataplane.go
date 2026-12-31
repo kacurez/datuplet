@@ -119,16 +119,7 @@ type WrittenFile struct {
 }
 
 // KeyType reports whether a column of type t can be in the key of an upsert.
-// Equality of floats is not that of their values, and the rest has no use as a
-// key.
-func KeyType(t iceberg.Type) bool {
-	switch t.(type) {
-	case iceberg.Int32Type, iceberg.Int64Type, iceberg.StringType, iceberg.BooleanType,
-		iceberg.DateType, iceberg.TimestampType, iceberg.TimestampTzType:
-		return true
-	}
-	return false
-}
+func KeyType(t iceberg.Type) bool { return icebergjob.KeyType(t) }
 
 // KeySetSpec describes the keys that the writers of one upserted table write.
 type KeySetSpec struct {

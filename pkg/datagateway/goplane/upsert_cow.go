@@ -5,13 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"slices"
 	"strings"
 	"sync"
 
 	"github.com/apache/arrow-go/v18/arrow"
-	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/iceberg-go"
 	iceio "github.com/apache/iceberg-go/io"
 	"github.com/apache/iceberg-go/table"
@@ -232,7 +230,7 @@ func (w *rewriter) rewrite(ctx context.Context, r *reader, tbl *table.Table, tas
 		if err != nil {
 			return nil, err
 		}
-		if rec, err = w.keys.filter.apply(ctx, rec); err != nil {
+		if rec, err = w.keys.filter.Apply(ctx, rec); err != nil {
 			return nil, err
 		}
 		if rec.NumRows() > 0 {
@@ -255,50 +253,53 @@ func (w *rewriter) rewrite(ctx context.Context, r *reader, tbl *table.Table, tas
 
 // runKeys are the keys of one run.
 type runKeys struct {
-	filter *rowFilter // drops the rows with one of them
-	table  *keyTable
-	types  []iceberg.Type            // of the key columns
+	filter *icebergjob.RowFilter // drops the rows with one of them
+	ids    []int                 // of the key columns
+	cols   []int                 // their positions in the table's schema
+	types  []iceberg.Type
 	parts  map[string][]columnValues // by icebergjob.PartitionKey, the values of each key column
 }
 
 func loadRunKeys(ctx context.Context, r *reader, tbl *table.Table, files []iceberg.DataFile) (*runKeys, error) {
-	if len(files) == 0 {
-		return nil, fmt.Errorf("goplane: upsert of %s.%s without key files", r.spec.Namespace, r.spec.Table)
-	}
-	// Nothing limits their memory here: the run that wrote them had them in
-	// memory, and without them the commit could never be made.
-	d := &deletedKeys{r: r, budget: math.MaxInt64}
-	t := &keyTable{ids: files[0].EqualityFieldIDs(), cols: d.keyColumns(files[0]), last: map[string]int64{}}
-	if len(t.cols) == 0 {
-		return nil, fmt.Errorf("goplane: the columns %v of the key files of %s.%s cannot be a key", t.ids, r.spec.Namespace, r.spec.Table)
-	}
-	d.r = nil // it ends before the keys do
-	k := &runKeys{filter: &rowFilter{d: d, tables: []*keyTable{t}}, table: t, parts: map[string][]columnValues{}}
-	for _, c := range t.cols {
-		k.types = append(k.types, tbl.Schema().Field(c).Type)
-	}
-	for _, f := range files {
+	k := &runKeys{parts: map[string][]columnValues{}}
+	ofFile := make([][]columnValues, len(files))
+	for i, f := range files {
 		part, err := icebergjob.PartitionKey(tbl.Spec(), f.Partition())
 		if err != nil {
 			return nil, fmt.Errorf("goplane: key file %s: %w", f.FilePath(), err)
 		}
-		values := k.parts[part]
-		if values == nil {
-			values = make([]columnValues, len(t.cols))
-			k.parts[part] = values
+		if k.parts[part] == nil {
+			k.parts[part] = make([]columnValues, len(f.EqualityFieldIDs()))
 		}
-		err = r.readKeys(ctx, f.FilePath(), t.ids, func(key []arrow.Array, rows int) error {
-			for j, a := range key {
-				if err := values[j].add(a); err != nil {
-					return err
-				}
+		ofFile[i] = k.parts[part]
+	}
+	if len(files) > 0 {
+		for _, id := range files[0].EqualityFieldIDs() {
+			f, ok := tbl.Schema().FindFieldByID(id)
+			if !ok {
+				return nil, fmt.Errorf("goplane: table %s.%s has no column with the field id %d of the key files", r.spec.Namespace, r.spec.Table, id)
 			}
-			return d.add(t, key, rows, 1) // above the sequence number of filter
-		})
-		if err != nil {
-			return nil, fmt.Errorf("goplane: keys of %s.%s: %w", r.spec.Namespace, r.spec.Table, err)
+			k.types = append(k.types, f.Type)
 		}
 	}
+	// Nothing limits their memory here: the run that wrote them had them in
+	// memory, and without them the commit could never be made.
+	var err error
+	k.filter, err = r.deletes.FilterOf(ctx, files, func(i int, key []byte) error {
+		for j, typ := range k.types {
+			n, s, rest, err := icebergjob.DecodeKeyValue(typ, key)
+			if err != nil {
+				return err
+			}
+			ofFile[i][j].add(typ, n, s)
+			key = rest
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("goplane: keys of %s.%s: %w", r.spec.Namespace, r.spec.Table, err)
+	}
+	k.ids, k.cols = k.filter.Key()
 	for _, values := range k.parts {
 		for j := range values {
 			values[j].sort()
@@ -312,7 +313,7 @@ func loadRunKeys(ctx context.Context, r *reader, tbl *table.Table, files []icebe
 // own partition, because the key has the columns the table is partitioned by.
 func (k *runKeys) mayHave(tbl *table.Table, df iceberg.DataFile) (bool, error) {
 	overlap := func(values []columnValues) bool {
-		for j, id := range k.table.ids {
+		for j, id := range k.ids {
 			if !values[j].overlap(k.types[j], df.LowerBoundValues()[id], df.UpperBoundValues()[id]) {
 				return false
 			}
@@ -339,8 +340,8 @@ func (k *runKeys) mayHave(tbl *table.Table, df iceberg.DataFile) (bool, error) {
 // reads only the key columns, and does not apply equality deletes: a rewrite for
 // the sake of a row that one of them removed does no harm.
 func (k *runKeys) in(ctx context.Context, tbl *table.Table, tasks []table.FileScanTask) (bool, error) {
-	names := make([]string, len(k.table.cols))
-	for j, c := range k.table.cols {
+	names := make([]string, len(k.cols))
+	for j, c := range k.cols {
 		names[j] = tbl.Schema().Field(c).Name
 	}
 	scan := tbl.Scan(table.WithMaxConcurrency(1), table.WithSelectedFields(names...))
@@ -378,18 +379,7 @@ func (k *runKeys) anyOf(rec arrow.RecordBatch, names []string) (bool, error) {
 		}
 		key[j] = rec.Column(at[0])
 	}
-	encode, err := keyEncoder(key)
-	if err != nil {
-		return false, err
-	}
-	var buf []byte
-	for i := range int(rec.NumRows()) {
-		buf = encode(buf[:0], i)
-		if _, ok := k.table.last[string(buf)]; ok {
-			return true, nil
-		}
-	}
-	return false, nil
+	return k.filter.MatchesAny(key, int(rec.NumRows()))
 }
 
 // columnValues are the values of one key column, in ints or in strs by the
@@ -399,29 +389,12 @@ type columnValues struct {
 	strs []string
 }
 
-func (v *columnValues) add(a arrow.Array) error {
-	for i := range a.Len() {
-		if a.IsNull(i) {
-			return errors.New("a key has a null")
-		}
-		switch a := a.(type) {
-		case *array.Int32:
-			v.ints = append(v.ints, int64(a.Value(i)))
-		case *array.Date32:
-			v.ints = append(v.ints, int64(a.Value(i)))
-		case *array.Int64:
-			v.ints = append(v.ints, a.Value(i))
-		case *array.Timestamp:
-			v.ints = append(v.ints, int64(a.Value(i)))
-		case *array.Boolean:
-			v.ints = append(v.ints, boolInt(a.Value(i)))
-		case *array.String:
-			v.strs = append(v.strs, strings.Clone(a.Value(i)))
-		default:
-			return fmt.Errorf("no key values of type %s", a.DataType())
-		}
+func (v *columnValues) add(typ iceberg.Type, n int64, s []byte) {
+	if _, ok := typ.(iceberg.StringType); ok {
+		v.strs = append(v.strs, string(s))
+		return
 	}
-	return nil
+	v.ints = append(v.ints, n)
 }
 
 func boolInt(b bool) int64 {

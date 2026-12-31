@@ -44,7 +44,7 @@ type Config struct {
 	// sort makes.
 	PartitionBufferBytes int64
 	// DeletedKeyBytes is the memory that the equality deletes of one read can
-	// take; <=0 means defaultDeletedKeyBytes.
+	// take; <=0 means datagateway.DefaultDeletedKeyBytes.
 	DeletedKeyBytes int64
 }
 
@@ -138,6 +138,9 @@ func New(cfg Config) *Plane {
 	if cfg.PartitionBufferBytes <= 0 {
 		cfg.PartitionBufferBytes = defaultPartitionBufferBytes
 	}
+	if cfg.DeletedKeyBytes <= 0 {
+		cfg.DeletedKeyBytes = datagateway.DefaultDeletedKeyBytes
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Plane{cfg: cfg, ctx: ctx, cancel: cancel, openSink: openIOSink, loadIO: iceio.LoadFS, readers: map[*reader]struct{}{}, closeWait: defaultCloseWait}
 }
@@ -145,7 +148,7 @@ func New(cfg Config) *Plane {
 // Factory builds the plane once boot validation has passed. With a
 // Lakekeeper URL, reads load tables through a lakekeeper.Resolver.
 func Factory(_ context.Context, boot datagateway.BootInfo) (datagateway.DataPlane, error) {
-	cfg := Config{MaxOpenPartitions: maxOpenPartitionsFromEnv(), PartitionBufferBytes: partitionBufferBytesFromEnv()}
+	cfg := Config{MaxOpenPartitions: maxOpenPartitionsFromEnv(), PartitionBufferBytes: partitionBufferBytesFromEnv(), DeletedKeyBytes: datagateway.DeletedKeyBudget()}
 	if boot.LakekeeperURL != "" {
 		r, err := lakekeeper.NewResolver(boot.LakekeeperURL, boot.Warehouse, boot.Token, boot.ProjectID)
 		if err != nil {

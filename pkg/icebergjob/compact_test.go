@@ -588,7 +588,7 @@ func TestCompactTable_SharedPositionDeleteKept(t *testing.T) {
 		t.Fatalf("precondition: want one position-delete file shared by the big file and an input, got %v", holders)
 	}
 
-	res, err := CompactTable(context.Background(), e.cat, e.ident, CompactOpts{TargetFileSizeBytes: skipTarget, MinInputFiles: 6, MaxInputFiles: 6}, audit(), "k-shared")
+	res, err := CompactTable(context.Background(), e.cat, e.ident, CompactOpts{TargetFileSizeBytes: skipTarget, MaxInputFiles: 1}, audit(), "k-shared")
 	if err != nil {
 		t.Fatalf("CompactTable: %v", err)
 	}
