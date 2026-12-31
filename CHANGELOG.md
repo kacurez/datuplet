@@ -80,7 +80,11 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   table was rewritten in between: `fail` (default), or `rebuild`, which reads
   everything again and replaces the `append` outputs. Such a component must set
   every `read.mode` and `write.mode`. The SDK's `Reader` has `Range()` and
-  `Refresh()`; see `docs/incremental.md`. Reload the CRDs.
+  `Refresh()`; see `docs/incremental.md`. Reload the CRDs. The component must be
+  the only writer of its `append` outputs: validation rejects another one in the
+  pipeline, and a rebuild refuses to replace rows of a writer outside it. A reader
+  counts as read once the component acknowledged it (`AckReader`), which the SDK
+  does at `io.EOF`.
 - **`datuplet trigger --full-refresh`** (`{"fullRefresh": true}` on the trigger
   API) reads every `read.mode: new` input of the run in full again and replaces
   the `append` outputs of those components. Run JSON and `…/runs/{id}/commits`

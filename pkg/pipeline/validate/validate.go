@@ -5,7 +5,9 @@
 package validate
 
 import (
+	"cmp"
 	"fmt"
+	"slices"
 
 	datupletv1 "github.com/datuplet/datuplet/pkg/k8s/api/v1"
 	"github.com/datuplet/datuplet/pkg/lib/secrets"
@@ -173,6 +175,7 @@ func ValidateTyped(p *datupletv1.Pipeline, reg RegistryView, pol *Policy) []Find
 	// Structural check — runs independent of registry wiring.
 	findings = append(findings, checkUniqueComponentNames(p)...)
 	findings = append(findings, checkIncrementSources(p)...)
+	findings = append(findings, checkSoleWriters(p)...)
 
 	// Secret-reference syntax validation (pkg/lib/secrets). $[name] markers are
 	// restricted to component.config — we walk only that subtree per component
@@ -238,6 +241,68 @@ func checkIncrementSources(p *datupletv1.Pipeline) []Finding {
 						"component %s: read.mode new fails if component %s writes table %q, because its output bucket %q has write.mode %s: a table that is rewritten has no new rows that can be told",
 						c.Name, out.component, in.Table, bucket, out.mode)})
 				}
+			}
+		}
+	}
+	return findings
+}
+
+// checkSoleWriters checks the append outputs of the components with an input in
+// read.mode new. When such a component starts over, on a full refresh or a
+// rebuild, it replaces them, and with them the rows of any other component. An
+// error if another one writes the same table, a warning if only a bucket entry
+// says that it may.
+func checkSoleWriters(p *datupletv1.Pipeline) []Finding {
+	type output struct {
+		component     string
+		bucket, table string // table is "" for a bucket entry
+	}
+	var all []output
+	for _, stage := range p.Spec.Stages {
+		for _, c := range stage.Components {
+			if c.Component == maintenanceComponent {
+				continue
+			}
+			for i := range c.Outputs {
+				bucket, table := c.Outputs[i].BucketAndTable()
+				all = append(all, output{c.Name, bucket, table})
+			}
+		}
+	}
+	var findings []Finding
+	for i, stage := range p.Spec.Stages {
+		for j, c := range stage.Components {
+			if !slices.ContainsFunc(c.Inputs, func(in iospec.Input) bool { return in.ReadMode() == iospec.ReadModeNew }) {
+				continue
+			}
+			for k := range c.Outputs {
+				out := &c.Outputs[k]
+				if out.WriteMode() != iospec.WriteModeAppend {
+					continue
+				}
+				bucket, table := out.BucketAndTable()
+				other, severity := "", ""
+				for _, o := range all {
+					switch {
+					case o.component == c.Name || o.bucket != bucket:
+					case o.table == "" || table == "":
+						if severity == "" {
+							other, severity = o.component, severityWarning
+						}
+					case o.table == table && severity != severityError:
+						other, severity = o.component, severityError
+					}
+				}
+				if severity == "" {
+					continue
+				}
+				writes := "also writes"
+				if severity == severityWarning {
+					writes = "may also write"
+				}
+				findings = append(findings, Finding{Path: fmt.Sprintf("stages[%d].components[%d].outputs[%d]", i, j, k), Severity: severity, Message: fmt.Sprintf(
+					"component %s: component %s %s its append output %q: a component with an input in read.mode new replaces its append outputs when it starts over (full refresh, onRewrite: rebuild), which loses the rows of any other writer; give each its own table",
+					c.Name, other, writes, cmp.Or(out.Table, out.Bucket))})
 			}
 		}
 	}

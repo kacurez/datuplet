@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -149,6 +150,41 @@ func TestParseInterspersed(t *testing.T) {
 		if !*full || !*wait || len(got) != 1 || got[0] != "p" {
 			t.Errorf("%v: full=%v wait=%v positional=%v", args, *full, *wait, got)
 		}
+	}
+}
+
+// Everything after -- is positional, also what looks like a flag.
+func TestParseInterspersedTerminator(t *testing.T) {
+	for _, tc := range []struct{ args, want []string }{
+		{[]string{"--", "p", "--full-refresh"}, []string{"p", "--full-refresh"}},
+		{[]string{"p", "--", "--full-refresh"}, []string{"p", "--full-refresh"}},
+		{[]string{"--wait", "--", "p", "--", "--full-refresh"}, []string{"p", "--", "--full-refresh"}},
+		{[]string{"--wait", "--", "p"}, []string{"p"}},
+	} {
+		fs := flag.NewFlagSet("trigger", flag.ContinueOnError)
+		full, _ := fs.Bool("full-refresh", false, ""), fs.Bool("wait", false, "")
+		if got := parseInterspersed(fs, tc.args); *full || !slices.Equal(got, tc.want) {
+			t.Errorf("%q: full=%v positional=%q, want %q", tc.args, *full, got, tc.want)
+		}
+	}
+}
+
+// A run that is not the full refresh asked for is an error that names it.
+func TestTriggerRefreshMismatch(t *testing.T) {
+	srv := newFakeServer(t, fakeBehaviour{
+		onTrigger: func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusCreated)
+			_, _ = io.WriteString(w, `{"id":"run-7"}`)
+		},
+		onGet: func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = io.WriteString(w, `{"id":"run-7","phase":"Succeeded","created_at":"2026-05-20T22:01:00Z"}`)
+		},
+	})
+	defer srv.Close()
+	t.Setenv(envAPIToken, "tok")
+	err := runTrigger(srv.URL, "", "proj-1", "p", true, false, time.Minute, true)
+	if err == nil || !strings.Contains(err.Error(), "run-7") {
+		t.Errorf("runTrigger = %v, want an error naming run-7", err)
 	}
 }
 

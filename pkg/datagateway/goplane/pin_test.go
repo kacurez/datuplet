@@ -1,14 +1,19 @@
 package goplane
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/apache/iceberg-go"
+	iceio "github.com/apache/iceberg-go/io"
 	"github.com/apache/iceberg-go/table"
 
 	"github.com/datuplet/datuplet/pkg/datagateway"
@@ -22,7 +27,8 @@ func TestCheckIncrement(t *testing.T) {
 		op         table.Operation
 		props      iceberg.Properties
 	}
-	appends := []logged{{id: 1, op: table.OpAppend}, {id: 2, op: table.OpAppend}, {id: 3, op: table.OpAppend}}
+	pure := iceberg.Properties{"added-delete-files": "0", "deleted-data-files": "0"}
+	appends := []logged{{id: 1, op: table.OpAppend}, {id: 2, op: table.OpAppend, props: pure}, {id: 3, op: table.OpAppend, props: pure}}
 	for _, tc := range []struct {
 		name     string
 		log      []logged
@@ -31,15 +37,15 @@ func TestCheckIncrement(t *testing.T) {
 	}{
 		{"appends", appends, 1, 3, ""},
 		{"nothing new", appends, 3, 3, ""},
-		{"compaction", []logged{{id: 1, op: table.OpAppend}, {id: 2, op: table.OpAppend}, {id: 3, op: table.OpReplace,
-			props: iceberg.Properties{"deleted-data-files": "2"}}, {id: 4, op: table.OpAppend}}, 1, 4, ""},
+		{"compaction", []logged{{id: 1, op: table.OpAppend}, {id: 2, op: table.OpAppend, props: pure}, {id: 3, op: table.OpReplace,
+			props: iceberg.Properties{"deleted-data-files": "2"}}, {id: 4, op: table.OpAppend, props: pure}}, 1, 4, ""},
 		{"overwrite", []logged{{id: 1, op: table.OpAppend}, {id: 2, op: table.OpOverwrite}, {id: 3, op: table.OpDelete}}, 1, 3, "snapshot 2 (operation overwrite)"},
 		{"delete", []logged{{id: 1, op: table.OpAppend}, {id: 2, op: table.OpDelete}, {id: 3, op: table.OpAppend}}, 1, 3, "snapshot 2 (operation delete)"},
 		{"unknown operation", []logged{{id: 1, op: table.OpAppend}, {id: 2, op: "merge"}}, 1, 2, "snapshot 2 (operation merge)"},
 		{"no summary", []logged{{id: 1, op: table.OpAppend}, {id: 2}}, 1, 2, "snapshot 2 does not say"},
 		{"append with delete files", []logged{{id: 1, op: table.OpAppend}, {id: 2, op: table.OpAppend,
 			props: iceberg.Properties{"added-delete-files": "1"}}}, 1, 2, "snapshot 2 (operation append) has added-delete-files 1"},
-		{"overwrite before the checkpoint", []logged{{id: 1, op: table.OpOverwrite}, {id: 2, op: table.OpOverwrite}, {id: 3, op: table.OpAppend}}, 2, 3, ""},
+		{"overwrite before the checkpoint", []logged{{id: 1, op: table.OpOverwrite}, {id: 2, op: table.OpOverwrite}, {id: 3, op: table.OpAppend, props: pure}}, 2, 3, ""},
 		{"checkpoint expired, its child kept", []logged{{id: 2, parent: 1, op: table.OpAppend}, {id: 3, op: table.OpAppend}}, 1, 3, "snapshot 1, up to which it was read, is expired"},
 		{"snapshot in between expired", []logged{{id: 1, op: table.OpAppend}, {id: 3, parent: 2, op: table.OpAppend}}, 1, 3, "not in the history"},
 		{"rolled back", []logged{{id: 1, op: table.OpAppend}, {id: 2, op: table.OpAppend}, {id: 3, parent: 1, op: table.OpAppend}}, 2, 3, "not in the history"},
@@ -62,9 +68,128 @@ func TestCheckIncrement(t *testing.T) {
 				}
 				byID[l.id], last = s, l.id
 			}
-			err := checkIncrement(tc.from, tc.to, func(id int64) *table.Snapshot { return byID[id] })
+			err, failed := checkIncrement(tc.from, tc.to, func(id int64) *table.Snapshot { return byID[id] },
+				func() (iceio.IO, error) { return nil, errors.New("the summaries tell") })
+			if failed != nil {
+				t.Fatal(failed)
+			}
 			if got := fmt.Sprint(err); tc.want == "" && err != nil || !strings.Contains(got, tc.want) {
 				t.Errorf("checkIncrement = %v, want %q", err, tc.want)
+			}
+		})
+	}
+}
+
+// An append whose summary has no counters is checked by its manifests.
+func TestCheckIncrementWithoutCounters(t *testing.T) {
+	const parent, self = int64(1), int64(2)
+	fsys := iceio.LocalFS{}
+	spec := *iceberg.UnpartitionedSpec
+	seq := int64(2)
+	path := func(t *testing.T) string { return filepath.Join(t.TempDir(), "m.avro") }
+	manifest := func(content iceberg.ManifestContent, by int64, added, deleted int32) func(*testing.T) iceberg.ManifestFile {
+		return func(*testing.T) iceberg.ManifestFile {
+			return iceberg.NewManifestFile(2, "unread.avro", 1, 0, by).Content(content).
+				AddedFiles(added).ExistingFiles(1).DeletedFiles(deleted).SequenceNum(seq, seq).Build()
+		}
+	}
+	// uncounted is a manifest whose list entry has no counts, with one entry.
+	uncounted := func(status iceberg.ManifestEntryStatus) func(*testing.T) iceberg.ManifestFile {
+		return func(t *testing.T) iceberg.ManifestFile {
+			df, err := iceberg.NewDataFileBuilder(spec, iceberg.EntryContentData, "a.parquet", iceberg.ParquetFile, nil, nil, nil, 1, 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			id := self
+			var buf bytes.Buffer
+			name := path(t)
+			if _, err := iceberg.WriteManifest(name, &buf, 1, spec, readSchema, self,
+				[]iceberg.ManifestEntry{iceberg.NewManifestEntry(status, &id, nil, nil, df.Build())}); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(name, buf.Bytes(), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			return iceberg.NewManifestFile(1, name, int64(buf.Len()), 0, self).AddedFiles(-1).ExistingFiles(-1).DeletedFiles(-1).Build()
+		}
+	}
+	for _, tc := range []struct {
+		name     string
+		version  int
+		manifest func(*testing.T) iceberg.ManifestFile
+		want     string
+	}{
+		{"new data", 2, manifest(iceberg.ManifestContentData, self, 1, 0), ""},
+		{"new delete files", 2, manifest(iceberg.ManifestContentDeletes, self, 1, 0), "added delete files"},
+		{"earlier delete files", 2, manifest(iceberg.ManifestContentDeletes, parent, 1, 0), ""},
+		{"removed data", 2, manifest(iceberg.ManifestContentData, self, 0, 1), "removed files"},
+		{"no counts, new data", 1, uncounted(iceberg.EntryStatusADDED), ""},
+		{"no counts, removed data", 1, uncounted(iceberg.EntryStatusDELETED), "removed files"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			list := path(t)
+			var buf bytes.Buffer
+			from := parent
+			if err := iceberg.WriteManifestList(tc.version, &buf, self, &from, &seq, 0, []iceberg.ManifestFile{tc.manifest(t)}); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(list, buf.Bytes(), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			log := map[int64]*table.Snapshot{
+				parent: {SnapshotID: parent, Summary: &table.Summary{Operation: table.OpAppend}},
+				self:   {SnapshotID: self, ParentSnapshotID: &from, ManifestList: list, Summary: &table.Summary{Operation: table.OpAppend}},
+			}
+			open := func() (iceio.IO, error) { return fsys, nil }
+			lookup := func(id int64) *table.Snapshot { return log[id] }
+			unusable, err := checkIncrement(parent, self, lookup, open)
+			if err != nil || (unusable == nil) != (tc.want == "") || tc.want != "" && !strings.Contains(unusable.Error(), tc.want) {
+				t.Errorf("checkIncrement = %v, %v; want %q", unusable, err, tc.want)
+			}
+			// What cannot be read is not a rewrite.
+			if err := os.Remove(list); err != nil {
+				t.Fatal(err)
+			}
+			if unusable, err := checkIncrement(parent, self, lookup, open); unusable != nil || err == nil {
+				t.Errorf("without the manifest list: %v, %v", unusable, err)
+			}
+		})
+	}
+}
+
+func TestOtherWriter(t *testing.T) {
+	by := func(pipeline, component, mode string) iceberg.Properties {
+		return iceberg.Properties{"datuplet.pipeline": pipeline, "datuplet.component": component, "datuplet.write-mode": mode}
+	}
+	own, other := by("p", "c", "append"), by("p", "d", "append")
+	type made struct {
+		op    table.Operation
+		props iceberg.Properties
+	}
+	for _, tc := range []struct {
+		name string
+		log  []made // oldest first
+		want string
+	}{
+		{"none", nil, ""},
+		{"own", []made{{table.OpAppend, own}, {table.OpAppend, own}}, ""},
+		{"another component", []made{{table.OpAppend, other}, {table.OpAppend, own}}, `component "d" of pipeline "p" (snapshot 1)`},
+		{"another pipeline", []made{{table.OpAppend, own}, {table.OpOverwrite, by("q", "c", "replace")}}, `component "c" of pipeline "q" (snapshot 2)`},
+		{"another engine", []made{{table.OpAppend, nil}, {table.OpAppend, own}}, "an unknown writer (snapshot 1)"},
+		{"replaced since", []made{{table.OpAppend, other}, {table.OpOverwrite, by("p", "c", "replace")}, {table.OpAppend, own}}, ""},
+		{"compaction and deletes", []made{{table.OpAppend, own}, {table.OpReplace, nil}, {table.OpDelete, nil}}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			log := map[int64]*table.Snapshot{}
+			for i, m := range tc.log {
+				s := &table.Snapshot{SnapshotID: int64(i + 1), Summary: &table.Summary{Operation: m.op, Properties: m.props}}
+				if parent := int64(i); parent != 0 {
+					s.ParentSnapshotID = &parent
+				}
+				log[s.SnapshotID] = s
+			}
+			if got := otherWriter(int64(len(tc.log)), "p", "c", func(id int64) *table.Snapshot { return log[id] }); got != tc.want {
+				t.Errorf("otherWriter = %q, want %q", got, tc.want)
 			}
 		})
 	}
@@ -93,15 +218,24 @@ func TestPinnedReader(t *testing.T) {
 		return r, readParts(t, r)
 	}
 
-	if empty := pin(); empty.SnapshotID() != 0 || empty.CheckIncrement(1) == nil {
-		t.Errorf("a table without snapshots: %d, %v", empty.SnapshotID(), empty.CheckIncrement(1))
+	check := func(p datagateway.PinnedTable, from int64) error {
+		t.Helper()
+		unusable, err := p.CheckIncrement(ctx, from)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return unusable
+	}
+
+	if empty := pin(); empty.SnapshotID() != 0 || check(empty, 1) == nil {
+		t.Errorf("a table without snapshots: %d", empty.SnapshotID())
 	}
 	f.addFiles(f.writeFile(0, 3, 0))
 	first := pin()
 	f.addFiles(f.writeFile(3, 2, 0))
 	f.addFiles(f.writeFile(5, 1, 0))
 	last := pin()
-	if err := last.CheckIncrement(first.SnapshotID()); err != nil {
+	if err := check(last, first.SnapshotID()); err != nil {
 		t.Fatal(err)
 	}
 	for _, raw := range []bool{true, false} {
@@ -137,7 +271,7 @@ func TestPinnedReader(t *testing.T) {
 	}
 
 	f.deleteWhere(iceberg.EqualTo(iceberg.Reference("id"), int64(0)))
-	if err := pin().CheckIncrement(last.SnapshotID()); err == nil {
+	if err := check(pin(), last.SnapshotID()); err == nil {
 		t.Error("an increment over deleted rows is accepted")
 	}
 }

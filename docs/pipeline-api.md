@@ -195,6 +195,9 @@ outputs:
   outputs in that run.
 - A table that a component of the same pipeline writes with `replace` or
   `replace_partitions` needs `onRewrite: rebuild`.
+- The component must be the only writer of its `append` outputs, because starting
+  over replaces them. An output of another component for the same table is an
+  error; one for the bucket is a warning.
 
 What advances the position, and how to go back:
 [incremental.md](incremental.md#only-new-rows-readmode-new).

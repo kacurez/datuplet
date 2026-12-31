@@ -145,7 +145,10 @@ func (s *scanner) value(t reflect.Type, depth int) error {
 			return err
 		}
 	case nil:
-		if t != nil && (t.Kind() == reflect.Int || t.Kind() == reflect.Int64) {
+		switch {
+		case t == reflect.TypeFor[[]File]():
+			return errors.New("null is not a list of files")
+		case t != nil && (t.Kind() == reflect.Int || t.Kind() == reflect.Int64):
 			return errors.New("null is not a number")
 		}
 		return nil
@@ -234,8 +237,11 @@ func (in *Intent) checkCounts() error {
 }
 
 func (r *InputRange) validate() error {
-	if r.Name == "" || r.Table == "" || r.TableUUID == uuid.Nil || r.ToSnapshotID == 0 {
-		return errors.New("name, table, table_uuid and to_snapshot_id are required")
+	if r.Name == "" || r.Table == "" || r.TableUUID == uuid.Nil {
+		return errors.New("name, table and table_uuid are required")
+	}
+	if r.ToSnapshotID == 0 && r.FromSnapshotID != 0 {
+		return errors.New("to_snapshot_id is required with from_snapshot_id")
 	}
 	return checkNames(r.Table, r.Name)
 }

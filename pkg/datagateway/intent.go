@@ -33,7 +33,7 @@ var intentModes = map[icebergjob.WriteMode]string{
 // intentTable starts the intent of a commit to ws's table, with the layout its
 // files are written for.
 func intentTable(t *outputTable, ws *writerState, layout *icebergjob.Layout) (commitproto.TableIntent, error) {
-	in := commitproto.TableIntent{Namespace: t.bucket, Table: t.table, TableUUID: ws.tableUUID, Mode: intentModes[t.mode]}
+	in := commitproto.TableIntent{Namespace: t.bucket, Table: t.table, TableUUID: ws.tableUUID, Mode: intentModes[t.mode], Files: []commitproto.File{}}
 	in.SchemaID = ws.schemaID()
 	if layout == nil {
 		return in, nil

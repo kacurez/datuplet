@@ -133,7 +133,11 @@ type PinnedTable interface {
 	// CheckIncrement returns why the rows added after the snapshot from cannot
 	// be read on their own, nil if they can: every later snapshot must only
 	// append rows, or rewrite files without changing rows as compaction does.
-	CheckIncrement(from int64) error
+	// err says that this could not be found out.
+	CheckIncrement(ctx context.Context, from int64) (unusable, err error)
+	// OtherWriter names a writer of rows that may be in the table other than the
+	// component of the pipeline, "" if the snapshots the table has show none.
+	OtherWriter(pipeline, component string) string
 	// OpenReader is as DataPlane.OpenTableReader.
 	OpenReader(ctx context.Context, spec ReaderSpec) (TableReader, error)
 }

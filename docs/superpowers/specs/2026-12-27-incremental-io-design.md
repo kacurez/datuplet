@@ -228,10 +228,17 @@ and one pinned snapshot, using iceberg-go's incremental append scan.
   what their earlier increments wrote.
 - **The component is told** the snapshot range and whether it is a full
   refresh. sql-transform exposes it as a variable.
-- **When a checkpoint advances.** Only for an input that was opened and read
-  to the end. An input the component did not open keeps its checkpoint. An
+- **The component is the only writer of its `append` outputs**, since starting
+  over replaces them. The validator rejects a second writer in the pipeline;
+  before a rebuild commits, the gateway refuses it if the output's history shows
+  another one.
+- **When a checkpoint advances.** Only for an input that was opened and whose
+  readers were all read to the end. The component acknowledges each with the
+  number of rows it received (`AckReader`); that the gateway sent them is not
+  enough. An input the component did not open keeps its checkpoint. An
   input opened and closed early makes `Commit` fail, since part of the range
-  was not consumed.
+  was not consumed. A table without a snapshot gets the checkpoint 0, from which
+  the next run reads everything without a rebuild.
 - **Consequence to state plainly:** a `new` input over a table written with
   `replace`, `replace_partitions` or `upsert` is never an increment. Within
   one pipeline the validator rejects that pairing unless `onRewrite:

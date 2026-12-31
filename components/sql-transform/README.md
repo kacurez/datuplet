@@ -56,7 +56,7 @@ The component is a thin shell around DuckDB. Before your SQL runs, the component
 **Inputs → DuckDB views.** Each declared input is registered as a DuckDB view. `<view_name>` is `alias` if set, otherwise the table name. Inputs are fetched from DataGateway as parquet and staged on the component's ephemeral disk; only one HTTP read buffer is in memory at a time. Internally:
 
 1. Component opens an `OpenReader(FORMAT_PARQUET)` on the input and takes the gateway's HTTP read endpoint from the reply (gRPC's 64 MiB message cap rules it out for large source files).
-2. It `GET`s the stream chunk by chunk, streaming each response body to its own parquet file under the work dir (`io.Copy`, ~32 KiB resident), until the gateway sets `X-Datuplet-Is-Last`.
+2. It `GET`s the stream chunk by chunk, streaming each response body to its own parquet file under the work dir (`io.Copy`, ~32 KiB resident), until the gateway sets `X-Datuplet-Is-Last`. Once all files are written it acknowledges a `new` input as read.
 3. It runs `CREATE VIEW <view_name> AS SELECT * FROM read_parquet([<chunk files>])` and then the user SQL; DuckDB scans the staged files lazily, row group by row group.
 
 Your SQL then uses `<view_name>` directly:

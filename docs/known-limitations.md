@@ -428,6 +428,13 @@ of the snapshot the component last read. There is no `upsert` and no stored
 component state yet: see the
 [design](superpowers/specs/2026-12-27-incremental-io-design.md).
 
+**A component with a `read.mode: new` input must own its `append` outputs.** A
+rebuild or a full refresh replaces them, which loses rows of any other writer.
+Validation rejects a second writer only within the pipeline. For writers outside
+it, the gateway refuses the replace if the output's snapshots show one, but not if
+those snapshots have expired or if the other commit lands at the same moment
+([incremental.md](incremental.md#only-new-rows-readmode-new)).
+
 **`window` with `append` writes the whole window again on every run.** A 7-day
 window that runs daily appends each row about seven times. With `replace` the
 output holds only the current window. `replace_partitions` replaces just the

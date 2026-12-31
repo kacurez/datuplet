@@ -129,7 +129,7 @@ func (x BucketCommitResult_Status) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use BucketCommitResult_Status.Descriptor instead.
 func (BucketCommitResult_Status) EnumDescriptor() ([]byte, []int) {
-	return file_gateway_proto_rawDescGZIP(), []int{24, 0}
+	return file_gateway_proto_rawDescGZIP(), []int{26, 0}
 }
 
 type TableCommitResult_Status int32
@@ -181,7 +181,7 @@ func (x TableCommitResult_Status) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use TableCommitResult_Status.Descriptor instead.
 func (TableCommitResult_Status) EnumDescriptor() ([]byte, []int) {
-	return file_gateway_proto_rawDescGZIP(), []int{25, 0}
+	return file_gateway_proto_rawDescGZIP(), []int{27, 0}
 }
 
 // Schema defines the structure of the data.
@@ -1519,6 +1519,96 @@ func (x *DataChunk) GetMetadata() map[string]string {
 	return nil
 }
 
+// AckReaderRequest is sent before CloseReader, after the last chunk was received
+// and processed. POST <http_endpoint>/ack with {"rows": N} is the same.
+type AckReaderRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	ReaderId      string                 `protobuf:"bytes,1,opt,name=reader_id,json=readerId,proto3" json:"reader_id,omitempty"`
+	Rows          int64                  `protobuf:"varint,2,opt,name=rows,proto3" json:"rows,omitempty"` // Sum of rows_in_chunk over the chunks received
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *AckReaderRequest) Reset() {
+	*x = AckReaderRequest{}
+	mi := &file_gateway_proto_msgTypes[20]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *AckReaderRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*AckReaderRequest) ProtoMessage() {}
+
+func (x *AckReaderRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_gateway_proto_msgTypes[20]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use AckReaderRequest.ProtoReflect.Descriptor instead.
+func (*AckReaderRequest) Descriptor() ([]byte, []int) {
+	return file_gateway_proto_rawDescGZIP(), []int{20}
+}
+
+func (x *AckReaderRequest) GetReaderId() string {
+	if x != nil {
+		return x.ReaderId
+	}
+	return ""
+}
+
+func (x *AckReaderRequest) GetRows() int64 {
+	if x != nil {
+		return x.Rows
+	}
+	return 0
+}
+
+type AckReaderResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *AckReaderResponse) Reset() {
+	*x = AckReaderResponse{}
+	mi := &file_gateway_proto_msgTypes[21]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *AckReaderResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*AckReaderResponse) ProtoMessage() {}
+
+func (x *AckReaderResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_gateway_proto_msgTypes[21]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use AckReaderResponse.ProtoReflect.Descriptor instead.
+func (*AckReaderResponse) Descriptor() ([]byte, []int) {
+	return file_gateway_proto_rawDescGZIP(), []int{21}
+}
+
 type CloseReaderRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	ReaderId      string                 `protobuf:"bytes,1,opt,name=reader_id,json=readerId,proto3" json:"reader_id,omitempty"`
@@ -1528,7 +1618,7 @@ type CloseReaderRequest struct {
 
 func (x *CloseReaderRequest) Reset() {
 	*x = CloseReaderRequest{}
-	mi := &file_gateway_proto_msgTypes[20]
+	mi := &file_gateway_proto_msgTypes[22]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1540,7 +1630,7 @@ func (x *CloseReaderRequest) String() string {
 func (*CloseReaderRequest) ProtoMessage() {}
 
 func (x *CloseReaderRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_gateway_proto_msgTypes[20]
+	mi := &file_gateway_proto_msgTypes[22]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1553,7 +1643,7 @@ func (x *CloseReaderRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CloseReaderRequest.ProtoReflect.Descriptor instead.
 func (*CloseReaderRequest) Descriptor() ([]byte, []int) {
-	return file_gateway_proto_rawDescGZIP(), []int{20}
+	return file_gateway_proto_rawDescGZIP(), []int{22}
 }
 
 func (x *CloseReaderRequest) GetReaderId() string {
@@ -1571,7 +1661,7 @@ type CloseReaderResponse struct {
 
 func (x *CloseReaderResponse) Reset() {
 	*x = CloseReaderResponse{}
-	mi := &file_gateway_proto_msgTypes[21]
+	mi := &file_gateway_proto_msgTypes[23]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1583,7 +1673,7 @@ func (x *CloseReaderResponse) String() string {
 func (*CloseReaderResponse) ProtoMessage() {}
 
 func (x *CloseReaderResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_gateway_proto_msgTypes[21]
+	mi := &file_gateway_proto_msgTypes[23]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1596,7 +1686,7 @@ func (x *CloseReaderResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CloseReaderResponse.ProtoReflect.Descriptor instead.
 func (*CloseReaderResponse) Descriptor() ([]byte, []int) {
-	return file_gateway_proto_rawDescGZIP(), []int{21}
+	return file_gateway_proto_rawDescGZIP(), []int{23}
 }
 
 type CommitRequest struct {
@@ -1607,7 +1697,7 @@ type CommitRequest struct {
 
 func (x *CommitRequest) Reset() {
 	*x = CommitRequest{}
-	mi := &file_gateway_proto_msgTypes[22]
+	mi := &file_gateway_proto_msgTypes[24]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1619,7 +1709,7 @@ func (x *CommitRequest) String() string {
 func (*CommitRequest) ProtoMessage() {}
 
 func (x *CommitRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_gateway_proto_msgTypes[22]
+	mi := &file_gateway_proto_msgTypes[24]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1632,7 +1722,7 @@ func (x *CommitRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CommitRequest.ProtoReflect.Descriptor instead.
 func (*CommitRequest) Descriptor() ([]byte, []int) {
-	return file_gateway_proto_rawDescGZIP(), []int{22}
+	return file_gateway_proto_rawDescGZIP(), []int{24}
 }
 
 type CommitResponse struct {
@@ -1646,7 +1736,7 @@ type CommitResponse struct {
 
 func (x *CommitResponse) Reset() {
 	*x = CommitResponse{}
-	mi := &file_gateway_proto_msgTypes[23]
+	mi := &file_gateway_proto_msgTypes[25]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1658,7 +1748,7 @@ func (x *CommitResponse) String() string {
 func (*CommitResponse) ProtoMessage() {}
 
 func (x *CommitResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_gateway_proto_msgTypes[23]
+	mi := &file_gateway_proto_msgTypes[25]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1671,7 +1761,7 @@ func (x *CommitResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CommitResponse.ProtoReflect.Descriptor instead.
 func (*CommitResponse) Descriptor() ([]byte, []int) {
-	return file_gateway_proto_rawDescGZIP(), []int{23}
+	return file_gateway_proto_rawDescGZIP(), []int{25}
 }
 
 func (x *CommitResponse) GetSuccess() bool {
@@ -1709,7 +1799,7 @@ type BucketCommitResult struct {
 
 func (x *BucketCommitResult) Reset() {
 	*x = BucketCommitResult{}
-	mi := &file_gateway_proto_msgTypes[24]
+	mi := &file_gateway_proto_msgTypes[26]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1721,7 +1811,7 @@ func (x *BucketCommitResult) String() string {
 func (*BucketCommitResult) ProtoMessage() {}
 
 func (x *BucketCommitResult) ProtoReflect() protoreflect.Message {
-	mi := &file_gateway_proto_msgTypes[24]
+	mi := &file_gateway_proto_msgTypes[26]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1734,7 +1824,7 @@ func (x *BucketCommitResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BucketCommitResult.ProtoReflect.Descriptor instead.
 func (*BucketCommitResult) Descriptor() ([]byte, []int) {
-	return file_gateway_proto_rawDescGZIP(), []int{24}
+	return file_gateway_proto_rawDescGZIP(), []int{26}
 }
 
 func (x *BucketCommitResult) GetBucket() string {
@@ -1782,7 +1872,7 @@ type TableCommitResult struct {
 
 func (x *TableCommitResult) Reset() {
 	*x = TableCommitResult{}
-	mi := &file_gateway_proto_msgTypes[25]
+	mi := &file_gateway_proto_msgTypes[27]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1794,7 +1884,7 @@ func (x *TableCommitResult) String() string {
 func (*TableCommitResult) ProtoMessage() {}
 
 func (x *TableCommitResult) ProtoReflect() protoreflect.Message {
-	mi := &file_gateway_proto_msgTypes[25]
+	mi := &file_gateway_proto_msgTypes[27]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1807,7 +1897,7 @@ func (x *TableCommitResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TableCommitResult.ProtoReflect.Descriptor instead.
 func (*TableCommitResult) Descriptor() ([]byte, []int) {
-	return file_gateway_proto_rawDescGZIP(), []int{25}
+	return file_gateway_proto_rawDescGZIP(), []int{27}
 }
 
 func (x *TableCommitResult) GetTable() string {
@@ -1883,7 +1973,7 @@ type CompactTableRequest struct {
 
 func (x *CompactTableRequest) Reset() {
 	*x = CompactTableRequest{}
-	mi := &file_gateway_proto_msgTypes[26]
+	mi := &file_gateway_proto_msgTypes[28]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1895,7 +1985,7 @@ func (x *CompactTableRequest) String() string {
 func (*CompactTableRequest) ProtoMessage() {}
 
 func (x *CompactTableRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_gateway_proto_msgTypes[26]
+	mi := &file_gateway_proto_msgTypes[28]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1908,7 +1998,7 @@ func (x *CompactTableRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CompactTableRequest.ProtoReflect.Descriptor instead.
 func (*CompactTableRequest) Descriptor() ([]byte, []int) {
-	return file_gateway_proto_rawDescGZIP(), []int{26}
+	return file_gateway_proto_rawDescGZIP(), []int{28}
 }
 
 func (x *CompactTableRequest) GetBucket() string {
@@ -1976,7 +2066,7 @@ type CompactTableResponse struct {
 
 func (x *CompactTableResponse) Reset() {
 	*x = CompactTableResponse{}
-	mi := &file_gateway_proto_msgTypes[27]
+	mi := &file_gateway_proto_msgTypes[29]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1988,7 +2078,7 @@ func (x *CompactTableResponse) String() string {
 func (*CompactTableResponse) ProtoMessage() {}
 
 func (x *CompactTableResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_gateway_proto_msgTypes[27]
+	mi := &file_gateway_proto_msgTypes[29]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2001,7 +2091,7 @@ func (x *CompactTableResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CompactTableResponse.ProtoReflect.Descriptor instead.
 func (*CompactTableResponse) Descriptor() ([]byte, []int) {
-	return file_gateway_proto_rawDescGZIP(), []int{27}
+	return file_gateway_proto_rawDescGZIP(), []int{29}
 }
 
 func (x *CompactTableResponse) GetStatus() string {
@@ -2109,7 +2199,7 @@ type RewriteManifestsRequest struct {
 
 func (x *RewriteManifestsRequest) Reset() {
 	*x = RewriteManifestsRequest{}
-	mi := &file_gateway_proto_msgTypes[28]
+	mi := &file_gateway_proto_msgTypes[30]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2121,7 +2211,7 @@ func (x *RewriteManifestsRequest) String() string {
 func (*RewriteManifestsRequest) ProtoMessage() {}
 
 func (x *RewriteManifestsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_gateway_proto_msgTypes[28]
+	mi := &file_gateway_proto_msgTypes[30]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2134,7 +2224,7 @@ func (x *RewriteManifestsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RewriteManifestsRequest.ProtoReflect.Descriptor instead.
 func (*RewriteManifestsRequest) Descriptor() ([]byte, []int) {
-	return file_gateway_proto_rawDescGZIP(), []int{28}
+	return file_gateway_proto_rawDescGZIP(), []int{30}
 }
 
 func (x *RewriteManifestsRequest) GetBucket() string {
@@ -2180,7 +2270,7 @@ type RewriteManifestsResponse struct {
 
 func (x *RewriteManifestsResponse) Reset() {
 	*x = RewriteManifestsResponse{}
-	mi := &file_gateway_proto_msgTypes[29]
+	mi := &file_gateway_proto_msgTypes[31]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2192,7 +2282,7 @@ func (x *RewriteManifestsResponse) String() string {
 func (*RewriteManifestsResponse) ProtoMessage() {}
 
 func (x *RewriteManifestsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_gateway_proto_msgTypes[29]
+	mi := &file_gateway_proto_msgTypes[31]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2205,7 +2295,7 @@ func (x *RewriteManifestsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RewriteManifestsResponse.ProtoReflect.Descriptor instead.
 func (*RewriteManifestsResponse) Descriptor() ([]byte, []int) {
-	return file_gateway_proto_rawDescGZIP(), []int{29}
+	return file_gateway_proto_rawDescGZIP(), []int{31}
 }
 
 func (x *RewriteManifestsResponse) GetStatus() string {
@@ -2265,7 +2355,7 @@ type ExpireSnapshotsRequest struct {
 
 func (x *ExpireSnapshotsRequest) Reset() {
 	*x = ExpireSnapshotsRequest{}
-	mi := &file_gateway_proto_msgTypes[30]
+	mi := &file_gateway_proto_msgTypes[32]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2277,7 +2367,7 @@ func (x *ExpireSnapshotsRequest) String() string {
 func (*ExpireSnapshotsRequest) ProtoMessage() {}
 
 func (x *ExpireSnapshotsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_gateway_proto_msgTypes[30]
+	mi := &file_gateway_proto_msgTypes[32]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2290,7 +2380,7 @@ func (x *ExpireSnapshotsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ExpireSnapshotsRequest.ProtoReflect.Descriptor instead.
 func (*ExpireSnapshotsRequest) Descriptor() ([]byte, []int) {
-	return file_gateway_proto_rawDescGZIP(), []int{30}
+	return file_gateway_proto_rawDescGZIP(), []int{32}
 }
 
 func (x *ExpireSnapshotsRequest) GetBucket() string {
@@ -2348,7 +2438,7 @@ type ExpireSnapshotsResponse struct {
 
 func (x *ExpireSnapshotsResponse) Reset() {
 	*x = ExpireSnapshotsResponse{}
-	mi := &file_gateway_proto_msgTypes[31]
+	mi := &file_gateway_proto_msgTypes[33]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2360,7 +2450,7 @@ func (x *ExpireSnapshotsResponse) String() string {
 func (*ExpireSnapshotsResponse) ProtoMessage() {}
 
 func (x *ExpireSnapshotsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_gateway_proto_msgTypes[31]
+	mi := &file_gateway_proto_msgTypes[33]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2373,7 +2463,7 @@ func (x *ExpireSnapshotsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ExpireSnapshotsResponse.ProtoReflect.Descriptor instead.
 func (*ExpireSnapshotsResponse) Descriptor() ([]byte, []int) {
-	return file_gateway_proto_rawDescGZIP(), []int{31}
+	return file_gateway_proto_rawDescGZIP(), []int{33}
 }
 
 func (x *ExpireSnapshotsResponse) GetStatus() string {
@@ -2440,7 +2530,7 @@ type DeleteOrphanFilesRequest struct {
 
 func (x *DeleteOrphanFilesRequest) Reset() {
 	*x = DeleteOrphanFilesRequest{}
-	mi := &file_gateway_proto_msgTypes[32]
+	mi := &file_gateway_proto_msgTypes[34]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2452,7 +2542,7 @@ func (x *DeleteOrphanFilesRequest) String() string {
 func (*DeleteOrphanFilesRequest) ProtoMessage() {}
 
 func (x *DeleteOrphanFilesRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_gateway_proto_msgTypes[32]
+	mi := &file_gateway_proto_msgTypes[34]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2465,7 +2555,7 @@ func (x *DeleteOrphanFilesRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteOrphanFilesRequest.ProtoReflect.Descriptor instead.
 func (*DeleteOrphanFilesRequest) Descriptor() ([]byte, []int) {
-	return file_gateway_proto_rawDescGZIP(), []int{32}
+	return file_gateway_proto_rawDescGZIP(), []int{34}
 }
 
 func (x *DeleteOrphanFilesRequest) GetBucket() string {
@@ -2517,7 +2607,7 @@ type DeleteOrphanFilesResponse struct {
 
 func (x *DeleteOrphanFilesResponse) Reset() {
 	*x = DeleteOrphanFilesResponse{}
-	mi := &file_gateway_proto_msgTypes[33]
+	mi := &file_gateway_proto_msgTypes[35]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2529,7 +2619,7 @@ func (x *DeleteOrphanFilesResponse) String() string {
 func (*DeleteOrphanFilesResponse) ProtoMessage() {}
 
 func (x *DeleteOrphanFilesResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_gateway_proto_msgTypes[33]
+	mi := &file_gateway_proto_msgTypes[35]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2542,7 +2632,7 @@ func (x *DeleteOrphanFilesResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteOrphanFilesResponse.ProtoReflect.Descriptor instead.
 func (*DeleteOrphanFilesResponse) Descriptor() ([]byte, []int) {
-	return file_gateway_proto_rawDescGZIP(), []int{33}
+	return file_gateway_proto_rawDescGZIP(), []int{35}
 }
 
 func (x *DeleteOrphanFilesResponse) GetStatus() string {
@@ -2591,7 +2681,7 @@ type LogRequest struct {
 
 func (x *LogRequest) Reset() {
 	*x = LogRequest{}
-	mi := &file_gateway_proto_msgTypes[34]
+	mi := &file_gateway_proto_msgTypes[36]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2603,7 +2693,7 @@ func (x *LogRequest) String() string {
 func (*LogRequest) ProtoMessage() {}
 
 func (x *LogRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_gateway_proto_msgTypes[34]
+	mi := &file_gateway_proto_msgTypes[36]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2616,7 +2706,7 @@ func (x *LogRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use LogRequest.ProtoReflect.Descriptor instead.
 func (*LogRequest) Descriptor() ([]byte, []int) {
-	return file_gateway_proto_rawDescGZIP(), []int{34}
+	return file_gateway_proto_rawDescGZIP(), []int{36}
 }
 
 func (x *LogRequest) GetLevel() string {
@@ -2648,7 +2738,7 @@ type LogResponse struct {
 
 func (x *LogResponse) Reset() {
 	*x = LogResponse{}
-	mi := &file_gateway_proto_msgTypes[35]
+	mi := &file_gateway_proto_msgTypes[37]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2660,7 +2750,7 @@ func (x *LogResponse) String() string {
 func (*LogResponse) ProtoMessage() {}
 
 func (x *LogResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_gateway_proto_msgTypes[35]
+	mi := &file_gateway_proto_msgTypes[37]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2673,7 +2763,7 @@ func (x *LogResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use LogResponse.ProtoReflect.Descriptor instead.
 func (*LogResponse) Descriptor() ([]byte, []int) {
-	return file_gateway_proto_rawDescGZIP(), []int{35}
+	return file_gateway_proto_rawDescGZIP(), []int{37}
 }
 
 type ShutdownRequest struct {
@@ -2684,7 +2774,7 @@ type ShutdownRequest struct {
 
 func (x *ShutdownRequest) Reset() {
 	*x = ShutdownRequest{}
-	mi := &file_gateway_proto_msgTypes[36]
+	mi := &file_gateway_proto_msgTypes[38]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2696,7 +2786,7 @@ func (x *ShutdownRequest) String() string {
 func (*ShutdownRequest) ProtoMessage() {}
 
 func (x *ShutdownRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_gateway_proto_msgTypes[36]
+	mi := &file_gateway_proto_msgTypes[38]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2709,7 +2799,7 @@ func (x *ShutdownRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ShutdownRequest.ProtoReflect.Descriptor instead.
 func (*ShutdownRequest) Descriptor() ([]byte, []int) {
-	return file_gateway_proto_rawDescGZIP(), []int{36}
+	return file_gateway_proto_rawDescGZIP(), []int{38}
 }
 
 type ShutdownResponse struct {
@@ -2720,7 +2810,7 @@ type ShutdownResponse struct {
 
 func (x *ShutdownResponse) Reset() {
 	*x = ShutdownResponse{}
-	mi := &file_gateway_proto_msgTypes[37]
+	mi := &file_gateway_proto_msgTypes[39]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2732,7 +2822,7 @@ func (x *ShutdownResponse) String() string {
 func (*ShutdownResponse) ProtoMessage() {}
 
 func (x *ShutdownResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_gateway_proto_msgTypes[37]
+	mi := &file_gateway_proto_msgTypes[39]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2745,7 +2835,7 @@ func (x *ShutdownResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ShutdownResponse.ProtoReflect.Descriptor instead.
 func (*ShutdownResponse) Descriptor() ([]byte, []int) {
-	return file_gateway_proto_rawDescGZIP(), []int{37}
+	return file_gateway_proto_rawDescGZIP(), []int{39}
 }
 
 // StorageBootstrap provides resolved storage locations and credentials
@@ -2764,7 +2854,7 @@ type StorageBootstrap struct {
 
 func (x *StorageBootstrap) Reset() {
 	*x = StorageBootstrap{}
-	mi := &file_gateway_proto_msgTypes[38]
+	mi := &file_gateway_proto_msgTypes[40]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2776,7 +2866,7 @@ func (x *StorageBootstrap) String() string {
 func (*StorageBootstrap) ProtoMessage() {}
 
 func (x *StorageBootstrap) ProtoReflect() protoreflect.Message {
-	mi := &file_gateway_proto_msgTypes[38]
+	mi := &file_gateway_proto_msgTypes[40]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2789,7 +2879,7 @@ func (x *StorageBootstrap) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StorageBootstrap.ProtoReflect.Descriptor instead.
 func (*StorageBootstrap) Descriptor() ([]byte, []int) {
-	return file_gateway_proto_rawDescGZIP(), []int{38}
+	return file_gateway_proto_rawDescGZIP(), []int{40}
 }
 
 func (x *StorageBootstrap) GetInputs() []*ResolvedInput {
@@ -2827,7 +2917,7 @@ type ResolvedInput struct {
 
 func (x *ResolvedInput) Reset() {
 	*x = ResolvedInput{}
-	mi := &file_gateway_proto_msgTypes[39]
+	mi := &file_gateway_proto_msgTypes[41]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2839,7 +2929,7 @@ func (x *ResolvedInput) String() string {
 func (*ResolvedInput) ProtoMessage() {}
 
 func (x *ResolvedInput) ProtoReflect() protoreflect.Message {
-	mi := &file_gateway_proto_msgTypes[39]
+	mi := &file_gateway_proto_msgTypes[41]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2852,7 +2942,7 @@ func (x *ResolvedInput) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ResolvedInput.ProtoReflect.Descriptor instead.
 func (*ResolvedInput) Descriptor() ([]byte, []int) {
-	return file_gateway_proto_rawDescGZIP(), []int{39}
+	return file_gateway_proto_rawDescGZIP(), []int{41}
 }
 
 func (x *ResolvedInput) GetBucket() string {
@@ -2902,7 +2992,7 @@ type ResolvedOutput struct {
 
 func (x *ResolvedOutput) Reset() {
 	*x = ResolvedOutput{}
-	mi := &file_gateway_proto_msgTypes[40]
+	mi := &file_gateway_proto_msgTypes[42]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2914,7 +3004,7 @@ func (x *ResolvedOutput) String() string {
 func (*ResolvedOutput) ProtoMessage() {}
 
 func (x *ResolvedOutput) ProtoReflect() protoreflect.Message {
-	mi := &file_gateway_proto_msgTypes[40]
+	mi := &file_gateway_proto_msgTypes[42]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2927,7 +3017,7 @@ func (x *ResolvedOutput) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ResolvedOutput.ProtoReflect.Descriptor instead.
 func (*ResolvedOutput) Descriptor() ([]byte, []int) {
-	return file_gateway_proto_rawDescGZIP(), []int{40}
+	return file_gateway_proto_rawDescGZIP(), []int{42}
 }
 
 func (x *ResolvedOutput) GetBucket() string {
@@ -2970,7 +3060,7 @@ type S3Credentials struct {
 
 func (x *S3Credentials) Reset() {
 	*x = S3Credentials{}
-	mi := &file_gateway_proto_msgTypes[41]
+	mi := &file_gateway_proto_msgTypes[43]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2982,7 +3072,7 @@ func (x *S3Credentials) String() string {
 func (*S3Credentials) ProtoMessage() {}
 
 func (x *S3Credentials) ProtoReflect() protoreflect.Message {
-	mi := &file_gateway_proto_msgTypes[41]
+	mi := &file_gateway_proto_msgTypes[43]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2995,7 +3085,7 @@ func (x *S3Credentials) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use S3Credentials.ProtoReflect.Descriptor instead.
 func (*S3Credentials) Descriptor() ([]byte, []int) {
-	return file_gateway_proto_rawDescGZIP(), []int{41}
+	return file_gateway_proto_rawDescGZIP(), []int{43}
 }
 
 func (x *S3Credentials) GetAccessKeyId() string {
@@ -3082,7 +3172,7 @@ type ColumnConfig struct {
 
 func (x *ColumnConfig) Reset() {
 	*x = ColumnConfig{}
-	mi := &file_gateway_proto_msgTypes[42]
+	mi := &file_gateway_proto_msgTypes[44]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3094,7 +3184,7 @@ func (x *ColumnConfig) String() string {
 func (*ColumnConfig) ProtoMessage() {}
 
 func (x *ColumnConfig) ProtoReflect() protoreflect.Message {
-	mi := &file_gateway_proto_msgTypes[42]
+	mi := &file_gateway_proto_msgTypes[44]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3107,7 +3197,7 @@ func (x *ColumnConfig) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ColumnConfig.ProtoReflect.Descriptor instead.
 func (*ColumnConfig) Descriptor() ([]byte, []int) {
-	return file_gateway_proto_rawDescGZIP(), []int{42}
+	return file_gateway_proto_rawDescGZIP(), []int{44}
 }
 
 func (x *ColumnConfig) GetName() string {
@@ -3240,7 +3330,11 @@ const file_gateway_proto_rawDesc = "" +
 	"\bmetadata\x18\x05 \x03(\v2,.datuplet.gateway.v2.DataChunk.MetadataEntryR\bmetadata\x1a;\n" +
 	"\rMetadataEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"1\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"C\n" +
+	"\x10AckReaderRequest\x12\x1b\n" +
+	"\treader_id\x18\x01 \x01(\tR\breaderId\x12\x12\n" +
+	"\x04rows\x18\x02 \x01(\x03R\x04rows\"\x13\n" +
+	"\x11AckReaderResponse\"1\n" +
 	"\x12CloseReaderRequest\x12\x1b\n" +
 	"\treader_id\x18\x01 \x01(\tR\breaderId\"\x15\n" +
 	"\x13CloseReaderResponse\"\x15\n" +
@@ -3399,8 +3493,7 @@ const file_gateway_proto_rawDesc = "" +
 	"\vFORMAT_JSON\x10\x02\x12\x10\n" +
 	"\fFORMAT_JSONL\x10\x03\x12\x12\n" +
 	"\x0eFORMAT_PARQUET\x10\x04\x12\x14\n" +
-	"\x10FORMAT_ARROW_IPC\x10\x052\xcc\n" +
-	"\n" +
+	"\x10FORMAT_ARROW_IPC\x10\x052\xa8\v\n" +
 	"\vDataGateway\x12X\n" +
 	"\tGetConfig\x12%.datuplet.gateway.v2.GetConfigRequest\x1a$.datuplet.gateway.v2.ComponentConfig\x12W\n" +
 	"\bShutdown\x12$.datuplet.gateway.v2.ShutdownRequest\x1a%.datuplet.gateway.v2.ShutdownResponse\x12]\n" +
@@ -3411,7 +3504,8 @@ const file_gateway_proto_rawDesc = "" +
 	"\vCloseWriter\x12'.datuplet.gateway.v2.CloseWriterRequest\x1a(.datuplet.gateway.v2.CloseWriterResponse\x12]\n" +
 	"\n" +
 	"OpenReader\x12&.datuplet.gateway.v2.OpenReaderRequest\x1a'.datuplet.gateway.v2.OpenReaderResponse\x12T\n" +
-	"\tReadChunk\x12%.datuplet.gateway.v2.ReadChunkRequest\x1a\x1e.datuplet.gateway.v2.DataChunk0\x01\x12`\n" +
+	"\tReadChunk\x12%.datuplet.gateway.v2.ReadChunkRequest\x1a\x1e.datuplet.gateway.v2.DataChunk0\x01\x12Z\n" +
+	"\tAckReader\x12%.datuplet.gateway.v2.AckReaderRequest\x1a&.datuplet.gateway.v2.AckReaderResponse\x12`\n" +
 	"\vCloseReader\x12'.datuplet.gateway.v2.CloseReaderRequest\x1a(.datuplet.gateway.v2.CloseReaderResponse\x12Q\n" +
 	"\x06Commit\x12\".datuplet.gateway.v2.CommitRequest\x1a#.datuplet.gateway.v2.CommitResponse\x12c\n" +
 	"\fCompactTable\x12(.datuplet.gateway.v2.CompactTableRequest\x1a).datuplet.gateway.v2.CompactTableResponse\x12o\n" +
@@ -3433,7 +3527,7 @@ func file_gateway_proto_rawDescGZIP() []byte {
 }
 
 var file_gateway_proto_enumTypes = make([]protoimpl.EnumInfo, 3)
-var file_gateway_proto_msgTypes = make([]protoimpl.MessageInfo, 48)
+var file_gateway_proto_msgTypes = make([]protoimpl.MessageInfo, 50)
 var file_gateway_proto_goTypes = []any{
 	(DataFormat)(0),                   // 0: datuplet.gateway.v2.DataFormat
 	(BucketCommitResult_Status)(0),    // 1: datuplet.gateway.v2.BucketCommitResult.Status
@@ -3458,45 +3552,47 @@ var file_gateway_proto_goTypes = []any{
 	(*SnapshotRange)(nil),             // 20: datuplet.gateway.v2.SnapshotRange
 	(*ReadChunkRequest)(nil),          // 21: datuplet.gateway.v2.ReadChunkRequest
 	(*DataChunk)(nil),                 // 22: datuplet.gateway.v2.DataChunk
-	(*CloseReaderRequest)(nil),        // 23: datuplet.gateway.v2.CloseReaderRequest
-	(*CloseReaderResponse)(nil),       // 24: datuplet.gateway.v2.CloseReaderResponse
-	(*CommitRequest)(nil),             // 25: datuplet.gateway.v2.CommitRequest
-	(*CommitResponse)(nil),            // 26: datuplet.gateway.v2.CommitResponse
-	(*BucketCommitResult)(nil),        // 27: datuplet.gateway.v2.BucketCommitResult
-	(*TableCommitResult)(nil),         // 28: datuplet.gateway.v2.TableCommitResult
-	(*CompactTableRequest)(nil),       // 29: datuplet.gateway.v2.CompactTableRequest
-	(*CompactTableResponse)(nil),      // 30: datuplet.gateway.v2.CompactTableResponse
-	(*RewriteManifestsRequest)(nil),   // 31: datuplet.gateway.v2.RewriteManifestsRequest
-	(*RewriteManifestsResponse)(nil),  // 32: datuplet.gateway.v2.RewriteManifestsResponse
-	(*ExpireSnapshotsRequest)(nil),    // 33: datuplet.gateway.v2.ExpireSnapshotsRequest
-	(*ExpireSnapshotsResponse)(nil),   // 34: datuplet.gateway.v2.ExpireSnapshotsResponse
-	(*DeleteOrphanFilesRequest)(nil),  // 35: datuplet.gateway.v2.DeleteOrphanFilesRequest
-	(*DeleteOrphanFilesResponse)(nil), // 36: datuplet.gateway.v2.DeleteOrphanFilesResponse
-	(*LogRequest)(nil),                // 37: datuplet.gateway.v2.LogRequest
-	(*LogResponse)(nil),               // 38: datuplet.gateway.v2.LogResponse
-	(*ShutdownRequest)(nil),           // 39: datuplet.gateway.v2.ShutdownRequest
-	(*ShutdownResponse)(nil),          // 40: datuplet.gateway.v2.ShutdownResponse
-	(*StorageBootstrap)(nil),          // 41: datuplet.gateway.v2.StorageBootstrap
-	(*ResolvedInput)(nil),             // 42: datuplet.gateway.v2.ResolvedInput
-	(*ResolvedOutput)(nil),            // 43: datuplet.gateway.v2.ResolvedOutput
-	(*S3Credentials)(nil),             // 44: datuplet.gateway.v2.S3Credentials
-	(*ColumnConfig)(nil),              // 45: datuplet.gateway.v2.ColumnConfig
-	nil,                               // 46: datuplet.gateway.v2.ComponentConfig.InputsEntry
-	nil,                               // 47: datuplet.gateway.v2.ComponentConfig.OutputsEntry
-	nil,                               // 48: datuplet.gateway.v2.DataChunk.MetadataEntry
-	nil,                               // 49: datuplet.gateway.v2.LogRequest.FieldsEntry
-	nil,                               // 50: datuplet.gateway.v2.StorageBootstrap.BucketCredentialsEntry
+	(*AckReaderRequest)(nil),          // 23: datuplet.gateway.v2.AckReaderRequest
+	(*AckReaderResponse)(nil),         // 24: datuplet.gateway.v2.AckReaderResponse
+	(*CloseReaderRequest)(nil),        // 25: datuplet.gateway.v2.CloseReaderRequest
+	(*CloseReaderResponse)(nil),       // 26: datuplet.gateway.v2.CloseReaderResponse
+	(*CommitRequest)(nil),             // 27: datuplet.gateway.v2.CommitRequest
+	(*CommitResponse)(nil),            // 28: datuplet.gateway.v2.CommitResponse
+	(*BucketCommitResult)(nil),        // 29: datuplet.gateway.v2.BucketCommitResult
+	(*TableCommitResult)(nil),         // 30: datuplet.gateway.v2.TableCommitResult
+	(*CompactTableRequest)(nil),       // 31: datuplet.gateway.v2.CompactTableRequest
+	(*CompactTableResponse)(nil),      // 32: datuplet.gateway.v2.CompactTableResponse
+	(*RewriteManifestsRequest)(nil),   // 33: datuplet.gateway.v2.RewriteManifestsRequest
+	(*RewriteManifestsResponse)(nil),  // 34: datuplet.gateway.v2.RewriteManifestsResponse
+	(*ExpireSnapshotsRequest)(nil),    // 35: datuplet.gateway.v2.ExpireSnapshotsRequest
+	(*ExpireSnapshotsResponse)(nil),   // 36: datuplet.gateway.v2.ExpireSnapshotsResponse
+	(*DeleteOrphanFilesRequest)(nil),  // 37: datuplet.gateway.v2.DeleteOrphanFilesRequest
+	(*DeleteOrphanFilesResponse)(nil), // 38: datuplet.gateway.v2.DeleteOrphanFilesResponse
+	(*LogRequest)(nil),                // 39: datuplet.gateway.v2.LogRequest
+	(*LogResponse)(nil),               // 40: datuplet.gateway.v2.LogResponse
+	(*ShutdownRequest)(nil),           // 41: datuplet.gateway.v2.ShutdownRequest
+	(*ShutdownResponse)(nil),          // 42: datuplet.gateway.v2.ShutdownResponse
+	(*StorageBootstrap)(nil),          // 43: datuplet.gateway.v2.StorageBootstrap
+	(*ResolvedInput)(nil),             // 44: datuplet.gateway.v2.ResolvedInput
+	(*ResolvedOutput)(nil),            // 45: datuplet.gateway.v2.ResolvedOutput
+	(*S3Credentials)(nil),             // 46: datuplet.gateway.v2.S3Credentials
+	(*ColumnConfig)(nil),              // 47: datuplet.gateway.v2.ColumnConfig
+	nil,                               // 48: datuplet.gateway.v2.ComponentConfig.InputsEntry
+	nil,                               // 49: datuplet.gateway.v2.ComponentConfig.OutputsEntry
+	nil,                               // 50: datuplet.gateway.v2.DataChunk.MetadataEntry
+	nil,                               // 51: datuplet.gateway.v2.LogRequest.FieldsEntry
+	nil,                               // 52: datuplet.gateway.v2.StorageBootstrap.BucketCredentialsEntry
 }
 var file_gateway_proto_depIdxs = []int32{
 	4,  // 0: datuplet.gateway.v2.Schema.columns:type_name -> datuplet.gateway.v2.ColumnDef
 	7,  // 1: datuplet.gateway.v2.ComponentConfig.input_tables:type_name -> datuplet.gateway.v2.InputTableConfig
 	8,  // 2: datuplet.gateway.v2.ComponentConfig.output_config:type_name -> datuplet.gateway.v2.OutputConfig
-	41, // 3: datuplet.gateway.v2.ComponentConfig.storage_bootstrap:type_name -> datuplet.gateway.v2.StorageBootstrap
-	46, // 4: datuplet.gateway.v2.ComponentConfig.inputs:type_name -> datuplet.gateway.v2.ComponentConfig.InputsEntry
-	47, // 5: datuplet.gateway.v2.ComponentConfig.outputs:type_name -> datuplet.gateway.v2.ComponentConfig.OutputsEntry
+	43, // 3: datuplet.gateway.v2.ComponentConfig.storage_bootstrap:type_name -> datuplet.gateway.v2.StorageBootstrap
+	48, // 4: datuplet.gateway.v2.ComponentConfig.inputs:type_name -> datuplet.gateway.v2.ComponentConfig.InputsEntry
+	49, // 5: datuplet.gateway.v2.ComponentConfig.outputs:type_name -> datuplet.gateway.v2.ComponentConfig.OutputsEntry
 	9,  // 6: datuplet.gateway.v2.OutputConfig.buckets:type_name -> datuplet.gateway.v2.BucketOutputConfig
 	10, // 7: datuplet.gateway.v2.OutputConfig.tables:type_name -> datuplet.gateway.v2.TableOutputConfig
-	45, // 8: datuplet.gateway.v2.TableOutputConfig.columns:type_name -> datuplet.gateway.v2.ColumnConfig
+	47, // 8: datuplet.gateway.v2.TableOutputConfig.columns:type_name -> datuplet.gateway.v2.ColumnConfig
 	0,  // 9: datuplet.gateway.v2.OpenWriterRequest.input_format:type_name -> datuplet.gateway.v2.DataFormat
 	3,  // 10: datuplet.gateway.v2.OpenWriterRequest.schema:type_name -> datuplet.gateway.v2.Schema
 	3,  // 11: datuplet.gateway.v2.OpenWriterResponse.inferred_schema:type_name -> datuplet.gateway.v2.Schema
@@ -3506,46 +3602,48 @@ var file_gateway_proto_depIdxs = []int32{
 	3,  // 15: datuplet.gateway.v2.OpenReaderResponse.schema:type_name -> datuplet.gateway.v2.Schema
 	20, // 16: datuplet.gateway.v2.OpenReaderResponse.range:type_name -> datuplet.gateway.v2.SnapshotRange
 	0,  // 17: datuplet.gateway.v2.DataChunk.format:type_name -> datuplet.gateway.v2.DataFormat
-	48, // 18: datuplet.gateway.v2.DataChunk.metadata:type_name -> datuplet.gateway.v2.DataChunk.MetadataEntry
-	27, // 19: datuplet.gateway.v2.CommitResponse.buckets:type_name -> datuplet.gateway.v2.BucketCommitResult
+	50, // 18: datuplet.gateway.v2.DataChunk.metadata:type_name -> datuplet.gateway.v2.DataChunk.MetadataEntry
+	29, // 19: datuplet.gateway.v2.CommitResponse.buckets:type_name -> datuplet.gateway.v2.BucketCommitResult
 	1,  // 20: datuplet.gateway.v2.BucketCommitResult.status:type_name -> datuplet.gateway.v2.BucketCommitResult.Status
-	28, // 21: datuplet.gateway.v2.BucketCommitResult.tables:type_name -> datuplet.gateway.v2.TableCommitResult
+	30, // 21: datuplet.gateway.v2.BucketCommitResult.tables:type_name -> datuplet.gateway.v2.TableCommitResult
 	2,  // 22: datuplet.gateway.v2.TableCommitResult.status:type_name -> datuplet.gateway.v2.TableCommitResult.Status
-	49, // 23: datuplet.gateway.v2.LogRequest.fields:type_name -> datuplet.gateway.v2.LogRequest.FieldsEntry
-	42, // 24: datuplet.gateway.v2.StorageBootstrap.inputs:type_name -> datuplet.gateway.v2.ResolvedInput
-	43, // 25: datuplet.gateway.v2.StorageBootstrap.outputs:type_name -> datuplet.gateway.v2.ResolvedOutput
-	50, // 26: datuplet.gateway.v2.StorageBootstrap.bucket_credentials:type_name -> datuplet.gateway.v2.StorageBootstrap.BucketCredentialsEntry
-	44, // 27: datuplet.gateway.v2.StorageBootstrap.BucketCredentialsEntry.value:type_name -> datuplet.gateway.v2.S3Credentials
+	51, // 23: datuplet.gateway.v2.LogRequest.fields:type_name -> datuplet.gateway.v2.LogRequest.FieldsEntry
+	44, // 24: datuplet.gateway.v2.StorageBootstrap.inputs:type_name -> datuplet.gateway.v2.ResolvedInput
+	45, // 25: datuplet.gateway.v2.StorageBootstrap.outputs:type_name -> datuplet.gateway.v2.ResolvedOutput
+	52, // 26: datuplet.gateway.v2.StorageBootstrap.bucket_credentials:type_name -> datuplet.gateway.v2.StorageBootstrap.BucketCredentialsEntry
+	46, // 27: datuplet.gateway.v2.StorageBootstrap.BucketCredentialsEntry.value:type_name -> datuplet.gateway.v2.S3Credentials
 	5,  // 28: datuplet.gateway.v2.DataGateway.GetConfig:input_type -> datuplet.gateway.v2.GetConfigRequest
-	39, // 29: datuplet.gateway.v2.DataGateway.Shutdown:input_type -> datuplet.gateway.v2.ShutdownRequest
+	41, // 29: datuplet.gateway.v2.DataGateway.Shutdown:input_type -> datuplet.gateway.v2.ShutdownRequest
 	11, // 30: datuplet.gateway.v2.DataGateway.OpenWriter:input_type -> datuplet.gateway.v2.OpenWriterRequest
 	13, // 31: datuplet.gateway.v2.DataGateway.WriteChunk:input_type -> datuplet.gateway.v2.WriteChunkRequest
 	15, // 32: datuplet.gateway.v2.DataGateway.CloseWriter:input_type -> datuplet.gateway.v2.CloseWriterRequest
 	18, // 33: datuplet.gateway.v2.DataGateway.OpenReader:input_type -> datuplet.gateway.v2.OpenReaderRequest
 	21, // 34: datuplet.gateway.v2.DataGateway.ReadChunk:input_type -> datuplet.gateway.v2.ReadChunkRequest
-	23, // 35: datuplet.gateway.v2.DataGateway.CloseReader:input_type -> datuplet.gateway.v2.CloseReaderRequest
-	25, // 36: datuplet.gateway.v2.DataGateway.Commit:input_type -> datuplet.gateway.v2.CommitRequest
-	29, // 37: datuplet.gateway.v2.DataGateway.CompactTable:input_type -> datuplet.gateway.v2.CompactTableRequest
-	31, // 38: datuplet.gateway.v2.DataGateway.RewriteManifests:input_type -> datuplet.gateway.v2.RewriteManifestsRequest
-	33, // 39: datuplet.gateway.v2.DataGateway.ExpireSnapshots:input_type -> datuplet.gateway.v2.ExpireSnapshotsRequest
-	35, // 40: datuplet.gateway.v2.DataGateway.DeleteOrphanFiles:input_type -> datuplet.gateway.v2.DeleteOrphanFilesRequest
-	37, // 41: datuplet.gateway.v2.DataGateway.Log:input_type -> datuplet.gateway.v2.LogRequest
-	6,  // 42: datuplet.gateway.v2.DataGateway.GetConfig:output_type -> datuplet.gateway.v2.ComponentConfig
-	40, // 43: datuplet.gateway.v2.DataGateway.Shutdown:output_type -> datuplet.gateway.v2.ShutdownResponse
-	12, // 44: datuplet.gateway.v2.DataGateway.OpenWriter:output_type -> datuplet.gateway.v2.OpenWriterResponse
-	14, // 45: datuplet.gateway.v2.DataGateway.WriteChunk:output_type -> datuplet.gateway.v2.WriteChunkResponse
-	16, // 46: datuplet.gateway.v2.DataGateway.CloseWriter:output_type -> datuplet.gateway.v2.CloseWriterResponse
-	19, // 47: datuplet.gateway.v2.DataGateway.OpenReader:output_type -> datuplet.gateway.v2.OpenReaderResponse
-	22, // 48: datuplet.gateway.v2.DataGateway.ReadChunk:output_type -> datuplet.gateway.v2.DataChunk
-	24, // 49: datuplet.gateway.v2.DataGateway.CloseReader:output_type -> datuplet.gateway.v2.CloseReaderResponse
-	26, // 50: datuplet.gateway.v2.DataGateway.Commit:output_type -> datuplet.gateway.v2.CommitResponse
-	30, // 51: datuplet.gateway.v2.DataGateway.CompactTable:output_type -> datuplet.gateway.v2.CompactTableResponse
-	32, // 52: datuplet.gateway.v2.DataGateway.RewriteManifests:output_type -> datuplet.gateway.v2.RewriteManifestsResponse
-	34, // 53: datuplet.gateway.v2.DataGateway.ExpireSnapshots:output_type -> datuplet.gateway.v2.ExpireSnapshotsResponse
-	36, // 54: datuplet.gateway.v2.DataGateway.DeleteOrphanFiles:output_type -> datuplet.gateway.v2.DeleteOrphanFilesResponse
-	38, // 55: datuplet.gateway.v2.DataGateway.Log:output_type -> datuplet.gateway.v2.LogResponse
-	42, // [42:56] is the sub-list for method output_type
-	28, // [28:42] is the sub-list for method input_type
+	23, // 35: datuplet.gateway.v2.DataGateway.AckReader:input_type -> datuplet.gateway.v2.AckReaderRequest
+	25, // 36: datuplet.gateway.v2.DataGateway.CloseReader:input_type -> datuplet.gateway.v2.CloseReaderRequest
+	27, // 37: datuplet.gateway.v2.DataGateway.Commit:input_type -> datuplet.gateway.v2.CommitRequest
+	31, // 38: datuplet.gateway.v2.DataGateway.CompactTable:input_type -> datuplet.gateway.v2.CompactTableRequest
+	33, // 39: datuplet.gateway.v2.DataGateway.RewriteManifests:input_type -> datuplet.gateway.v2.RewriteManifestsRequest
+	35, // 40: datuplet.gateway.v2.DataGateway.ExpireSnapshots:input_type -> datuplet.gateway.v2.ExpireSnapshotsRequest
+	37, // 41: datuplet.gateway.v2.DataGateway.DeleteOrphanFiles:input_type -> datuplet.gateway.v2.DeleteOrphanFilesRequest
+	39, // 42: datuplet.gateway.v2.DataGateway.Log:input_type -> datuplet.gateway.v2.LogRequest
+	6,  // 43: datuplet.gateway.v2.DataGateway.GetConfig:output_type -> datuplet.gateway.v2.ComponentConfig
+	42, // 44: datuplet.gateway.v2.DataGateway.Shutdown:output_type -> datuplet.gateway.v2.ShutdownResponse
+	12, // 45: datuplet.gateway.v2.DataGateway.OpenWriter:output_type -> datuplet.gateway.v2.OpenWriterResponse
+	14, // 46: datuplet.gateway.v2.DataGateway.WriteChunk:output_type -> datuplet.gateway.v2.WriteChunkResponse
+	16, // 47: datuplet.gateway.v2.DataGateway.CloseWriter:output_type -> datuplet.gateway.v2.CloseWriterResponse
+	19, // 48: datuplet.gateway.v2.DataGateway.OpenReader:output_type -> datuplet.gateway.v2.OpenReaderResponse
+	22, // 49: datuplet.gateway.v2.DataGateway.ReadChunk:output_type -> datuplet.gateway.v2.DataChunk
+	24, // 50: datuplet.gateway.v2.DataGateway.AckReader:output_type -> datuplet.gateway.v2.AckReaderResponse
+	26, // 51: datuplet.gateway.v2.DataGateway.CloseReader:output_type -> datuplet.gateway.v2.CloseReaderResponse
+	28, // 52: datuplet.gateway.v2.DataGateway.Commit:output_type -> datuplet.gateway.v2.CommitResponse
+	32, // 53: datuplet.gateway.v2.DataGateway.CompactTable:output_type -> datuplet.gateway.v2.CompactTableResponse
+	34, // 54: datuplet.gateway.v2.DataGateway.RewriteManifests:output_type -> datuplet.gateway.v2.RewriteManifestsResponse
+	36, // 55: datuplet.gateway.v2.DataGateway.ExpireSnapshots:output_type -> datuplet.gateway.v2.ExpireSnapshotsResponse
+	38, // 56: datuplet.gateway.v2.DataGateway.DeleteOrphanFiles:output_type -> datuplet.gateway.v2.DeleteOrphanFilesResponse
+	40, // 57: datuplet.gateway.v2.DataGateway.Log:output_type -> datuplet.gateway.v2.LogResponse
+	43, // [43:58] is the sub-list for method output_type
+	28, // [28:43] is the sub-list for method input_type
 	28, // [28:28] is the sub-list for extension type_name
 	28, // [28:28] is the sub-list for extension extendee
 	0,  // [0:28] is the sub-list for field type_name
@@ -3562,7 +3660,7 @@ func file_gateway_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_gateway_proto_rawDesc), len(file_gateway_proto_rawDesc)),
 			NumEnums:      3,
-			NumMessages:   48,
+			NumMessages:   50,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

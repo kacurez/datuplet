@@ -510,7 +510,11 @@ it, and a writer that was not closed, or lost a chunk, fails it with no table
 changed. On any earlier failure exit without `Commit`.
 
 **Read every `read.mode: new` input you open to the end**, or `Commit` fails: it
-records the input as consumed. `Reader.Range()` returns the table snapshots such an
+records the input as consumed. The end is the `io.EOF` of `NextChunk` (or
+`NextChunkTo`, which streams a chunk to a writer), not `Chunk.IsLast`: with that
+call the SDK acknowledges the read, so make it only when all chunks before are
+processed. Without the SDK, call `AckReader` or `POST <http_endpoint>/ack` with
+`{"rows": N}`, the sum of the chunks' rows. `Reader.Range()` returns the table snapshots such an
 input covers, and `Reader.Refresh()` whether the component starts over and has to
 drop what it kept from earlier runs. See
 [incremental.md](incremental.md#only-new-rows-readmode-new).

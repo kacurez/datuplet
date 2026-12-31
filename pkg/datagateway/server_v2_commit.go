@@ -34,7 +34,6 @@ import (
 // success a repeated Commit returns the same response; after a failure it is
 // refused.
 func (s *ServerV2) Commit(ctx context.Context, _ *pb.CommitRequest) (*pb.CommitResponse, error) {
-	s.awaitDeliveries(ctx)
 	s.mu.Lock()
 	if s.session == sessionCommitted {
 		defer s.mu.Unlock()
@@ -208,6 +207,9 @@ func (s *ServerV2) carryOut(ctx context.Context, outputs []*outputTable, intent 
 	prepared := &commitproto.PreparedIntent{IntentID: uuid.New(), Intent: *intent}
 	preview := s.config.Preview != nil
 	if !preview {
+		if err := s.checkSoleWriter(ctx, outputs, intent); err != nil {
+			return nil, "", err
+		}
 		stored, err := s.protocol.Prepare(ctx, commitproto.PrepareRequest{Epoch: s.begun.Epoch, Intent: intent})
 		if err != nil {
 			return nil, "", prepareFailure(ctx, err)

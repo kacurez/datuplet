@@ -5,10 +5,13 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/apache/iceberg-go"
+	iceio "github.com/apache/iceberg-go/io"
 	"github.com/apache/iceberg-go/table"
 	"github.com/google/uuid"
 
 	"github.com/datuplet/datuplet/pkg/datagateway"
+	"github.com/datuplet/datuplet/pkg/pipeline/iospec"
 )
 
 // pinnedTable is a loaded table, which is not loaded again.
@@ -41,8 +44,19 @@ func (pt *pinnedTable) SnapshotID() int64 {
 	return 0
 }
 
-func (pt *pinnedTable) CheckIncrement(from int64) error {
-	return checkIncrement(from, pt.SnapshotID(), pt.t.SnapshotByID)
+func (pt *pinnedTable) CheckIncrement(ctx context.Context, from int64) (unusable, err error) {
+	cctx, stop := callContext(ctx, pt.p.ctx)
+	defer stop()
+	return checkIncrement(from, pt.SnapshotID(), pt.t.SnapshotByID, func() (iceio.IO, error) {
+		if err := cctx.Err(); err != nil {
+			return nil, err
+		}
+		return openIO(cctx, pt.p.loadIO, pt.creds, pt.t.Location())
+	})
+}
+
+func (pt *pinnedTable) OtherWriter(pipeline, component string) string {
+	return otherWriter(pt.SnapshotID(), pipeline, component, pt.t.SnapshotByID)
 }
 
 func (pt *pinnedTable) OpenReader(ctx context.Context, spec datagateway.ReaderSpec) (datagateway.TableReader, error) {
@@ -56,43 +70,120 @@ func (pt *pinnedTable) OpenReader(ctx context.Context, spec datagateway.ReaderSp
 // checkIncrement walks the snapshots after from up to to. The incremental scan
 // does not replace it: that skips a snapshot which changes rows, and accepts an
 // expired from in one case.
-func checkIncrement(from, to int64, lookup table.SnapshotLookup) error {
+func checkIncrement(from, to int64, lookup table.SnapshotLookup, openFS func() (iceio.IO, error)) (unusable, err error) {
 	if to == 0 {
-		return fmt.Errorf("it was read up to snapshot %d, and now has no snapshot", from)
+		return fmt.Errorf("it was read up to snapshot %d, and now has no snapshot", from), nil
 	}
 	if lookup(from) == nil {
-		return fmt.Errorf("snapshot %d, up to which it was read, is expired", from)
+		return fmt.Errorf("snapshot %d, up to which it was read, is expired", from), nil
 	}
 	between, found := table.AncestorsBetween(to, from, lookup)
 	if !found {
-		return fmt.Errorf("snapshot %d, up to which it was read, is not in the history of the current snapshot %d: the table was rolled back, or snapshots in between are expired", from, to)
+		return fmt.Errorf("snapshot %d, up to which it was read, is not in the history of the current snapshot %d: the table was rolled back, or snapshots in between are expired", from, to), nil
 	}
 	for i := len(between) - 1; i >= 0; i-- {
-		if err := checkAppends(&between[i]); err != nil {
-			return err
+		if unusable, err := checkAppends(&between[i], openFS); unusable != nil || err != nil {
+			return unusable, err
 		}
 	}
-	return nil
+	return nil, nil
 }
 
-// checkAppends fails unless the snapshot only adds rows, or replaces files with
-// others that hold the same rows (operation replace: compaction, a rewrite of
-// manifests).
-func checkAppends(s *table.Snapshot) error {
+// checkAppends returns why the snapshot is not one that only adds rows, or
+// replaces files with others that hold the same rows (operation replace:
+// compaction, a rewrite of manifests).
+func checkAppends(s *table.Snapshot, openFS func() (iceio.IO, error)) (unusable, err error) {
 	if s.Summary == nil {
-		return fmt.Errorf("snapshot %d does not say what it did", s.SnapshotID)
+		return fmt.Errorf("snapshot %d does not say what it did", s.SnapshotID), nil
 	}
 	switch op := s.Summary.Operation; op {
 	case table.OpReplace:
-		return nil
+		return nil, nil
 	case table.OpAppend:
+		counted := true
 		for _, key := range []string{"added-delete-files", "deleted-data-files"} {
-			if n := s.Summary.Properties[key]; n != "" && n != "0" {
-				return fmt.Errorf("snapshot %d (operation %s) has %s %s", s.SnapshotID, op, key, n)
+			switch n := s.Summary.Properties[key]; n {
+			case "0":
+			case "":
+				counted = false
+			default:
+				return fmt.Errorf("snapshot %d (operation %s) has %s %s", s.SnapshotID, op, key, n), nil
 			}
 		}
-		return nil
+		if counted {
+			return nil, nil
+		}
+		fsys, err := openFS()
+		if err != nil {
+			return nil, err
+		}
+		return checkManifests(s, fsys)
 	default:
-		return fmt.Errorf("snapshot %d (operation %s) replaced or deleted rows", s.SnapshotID, op)
+		return fmt.Errorf("snapshot %d (operation %s) replaced or deleted rows", s.SnapshotID, op), nil
 	}
+}
+
+// checkManifests does what the counters of an append do, which are optional: a
+// writer leaves them out when they are 0, or altogether. The manifests that the
+// snapshot added must have no new delete file and no removed file. Where they
+// have no counts either, which format version 1 allows, their entries tell.
+func checkManifests(s *table.Snapshot, fsys iceio.IO) (unusable, err error) {
+	list, err := s.Manifests(fsys)
+	if err != nil {
+		return nil, fmt.Errorf("read the manifest list of snapshot %d: %w", s.SnapshotID, err)
+	}
+	for _, m := range list {
+		if m.SnapshotID() != s.SnapshotID {
+			continue
+		}
+		added, removed := m.AddedDataFiles(), m.DeletedDataFiles()
+		if added < 0 || removed < 0 {
+			added, removed = 0, 0
+			for e, err := range m.Entries(fsys, false) {
+				if err != nil {
+					return nil, fmt.Errorf("read a manifest of snapshot %d: %w", s.SnapshotID, err)
+				}
+				switch {
+				case e.SnapshotID() != s.SnapshotID:
+				case e.Status() == iceberg.EntryStatusADDED:
+					added++
+				case e.Status() == iceberg.EntryStatusDELETED:
+					removed++
+				}
+			}
+		}
+		switch {
+		case removed > 0:
+			return fmt.Errorf("snapshot %d (operation %s) removed files", s.SnapshotID, s.Summary.Operation), nil
+		case added > 0 && m.ManifestContent() == iceberg.ManifestContentDeletes:
+			return fmt.Errorf("snapshot %d (operation %s) added delete files", s.SnapshotID, s.Summary.Operation), nil
+		}
+	}
+	return nil, nil
+}
+
+// otherWriter names who, other than the component of the pipeline, made a
+// snapshot whose rows may still be in the table: one that added rows, back to
+// where the component itself replaced everything. A snapshot that does not say
+// who made it counts as another writer's. Expired ones are not seen.
+func otherWriter(current int64, pipeline, component string, lookup table.SnapshotLookup) string {
+	for _, s := range table.AncestorsOf(current, lookup) {
+		if s.Summary == nil {
+			return fmt.Sprintf("an unknown writer (snapshot %d)", s.SnapshotID)
+		}
+		p := s.Summary.Properties
+		name, known := p["datuplet.component"]
+		switch op := s.Summary.Operation; {
+		case known && name == component && p["datuplet.pipeline"] == pipeline:
+			if p["datuplet.write-mode"] == iospec.WriteModeReplace {
+				return ""
+			}
+		case op == table.OpReplace || op == table.OpDelete: // added no rows
+		case known:
+			return fmt.Sprintf("component %q of pipeline %q (snapshot %d)", name, p["datuplet.pipeline"], s.SnapshotID)
+		default:
+			return fmt.Sprintf("an unknown writer (snapshot %d)", s.SnapshotID)
+		}
+	}
+	return ""
 }

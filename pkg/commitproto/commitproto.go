@@ -87,9 +87,10 @@ type BeginResponse struct {
 
 // Checkpoint is the last snapshot of an input table a component consumed.
 type Checkpoint struct {
-	Table      string    `json:"table"` // <bucket>.<table>
-	TableUUID  uuid.UUID `json:"table_uuid"`
-	SnapshotID int64     `json:"snapshot_id,string"`
+	Table     string    `json:"table"` // <bucket>.<table>
+	TableUUID uuid.UUID `json:"table_uuid"`
+	// SnapshotID is 0 when the table had none: nothing of it was consumed.
+	SnapshotID int64 `json:"snapshot_id,string" required:"true"`
 }
 
 // PrepareRequest stores Intent as the commit of this attempt. Repeating it with
@@ -137,7 +138,8 @@ type InputRange struct {
 	TableUUID uuid.UUID `json:"table_uuid"`
 	// FromSnapshotID is exclusive; 0 means the whole table was read.
 	FromSnapshotID int64 `json:"from_snapshot_id,string,omitempty"`
-	ToSnapshotID   int64 `json:"to_snapshot_id,string"`
+	// ToSnapshotID is 0 for a table that has no snapshot, which has no rows.
+	ToSnapshotID int64 `json:"to_snapshot_id,string" required:"true"`
 }
 
 // TableIntent is the one commit of an output table.
@@ -159,7 +161,9 @@ type TableIntent struct {
 	DeclaresSpec  bool            `json:"declares_spec,omitempty"`
 	DeclaresOrder bool            `json:"declares_order,omitempty"`
 
-	Files []File `json:"files,omitempty"`
+	// Files is empty, but not null, when there are none: a replace then empties
+	// the table.
+	Files []File `json:"files" required:"true"`
 }
 
 // Name returns <bucket>.<table>.
@@ -278,8 +282,8 @@ func NewPreparedIntent(id, runID uuid.UUID, epoch int64, in Intent) *PreparedInt
 }
 
 // Decode reads the single JSON value in r, a message of this package, into v.
-// It rejects unknown, misspelled and repeated fields, a null for a number, the
-// absence of a field tagged as required, whose zero value means something, and,
+// It rejects unknown, misspelled and repeated fields, a null for a number or for
+// the files of a table, the absence of a field tagged as required, whose zero value means something, and,
 // before it allocates
 // them, more list entries than the limits allow (ErrTooLarge). It holds all of r
 // in memory; the caller bounds that.
@@ -377,6 +381,9 @@ func (t *TableIntent) validate() error {
 	}
 	if err := checkDepth("sort_order", t.SortOrder); err != nil {
 		return err
+	}
+	if t.Files == nil {
+		return errors.New("files is required, [] when there are none")
 	}
 	for i, f := range t.Files {
 		switch {

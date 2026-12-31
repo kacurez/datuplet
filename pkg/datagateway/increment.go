@@ -8,7 +8,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"time"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -142,16 +141,17 @@ func (s *ServerV2) planIncrements(ctx context.Context) *incrementPlan {
 			continue
 		}
 		cp, ok := begun.Checkpoints[in.Name()]
-		if !ok || s.isScratch(inc.bucket) && cp.Table != inc.name() {
-			continue
+		if !ok || cp.SnapshotID == 0 || s.isScratch(inc.bucket) && cp.Table != inc.name() {
+			continue // nothing of the table was consumed
 		}
 		var unusable error
 		if cp.TableUUID != inc.pin.UUID() {
 			unusable = fmt.Errorf("the table was created again (it was %s with UUID %s, now it has %s)", cp.Table, cp.TableUUID, inc.pin.UUID())
 		} else {
-			unusable = inc.pin.CheckIncrement(cp.SnapshotID)
+			unusable, inc.err = inc.pin.CheckIncrement(ctx, cp.SnapshotID)
 		}
 		switch {
+		case inc.err != nil:
 		case unusable == nil:
 			inc.from = cp.SnapshotID
 		case in.OnRewrite() == iospec.OnRewriteRebuild:
@@ -202,46 +202,12 @@ func (p *incrementPlan) log() {
 	}
 }
 
-// deliveryWait bounds awaitDeliveries.
-const deliveryWait = 10 * time.Second
-
-// awaitDeliveries waits for the chunks that are being served of inputs in
-// read.mode new: a component can have the whole last chunk, and call Commit, a
-// moment before the gateway notes that it was delivered.
-func (s *ServerV2) awaitDeliveries(ctx context.Context) {
-	plan := s.increments.plan.Load()
-	if plan == nil {
-		return
-	}
-	ctx, cancel := context.WithTimeout(ctx, deliveryWait)
-	defer cancel()
-	for _, inc := range plan.inputs {
-		s.mu.RLock()
-		readers := inc.readers
-		s.mu.RUnlock()
-		for _, rs := range readers {
-			rs.awaitDelivery(ctx)
-		}
-	}
-}
-
-func (rs *readerState) awaitDelivery(ctx context.Context) {
-	for !rs.consumed.Load() && ctx.Err() == nil {
-		if rs.serveMu.TryLock() {
-			rs.serveMu.Unlock()
-			return
-		}
-		select {
-		case <-time.After(5 * time.Millisecond):
-		case <-ctx.Done():
-		}
-	}
-}
-
 // commitIncrements returns the inputs whose checkpoints the commit advances:
-// those that were read to the end. One that was not opened keeps its
-// checkpoint; one that was opened and left early fails the commit, which would
-// otherwise hold rows that the next run reads again.
+// those all of whose readers were read to the end, as the component acknowledged.
+// One that was not opened keeps its checkpoint; one with a reader that was left
+// early fails the commit, which would otherwise hold rows that the next run reads
+// again. A table without a snapshot is a position too: a checkpoint of the table
+// it replaced would make every run start over.
 //
 // When the component starts over, its append outputs become replace here. The
 // caller holds s.mu.
@@ -265,12 +231,12 @@ func (s *ServerV2) commitIncrements() ([]commitproto.InputRange, error) {
 			unread = in.Name()
 			continue
 		}
-		if !slices.ContainsFunc(inc.readers, func(rs *readerState) bool { return rs.consumed.Load() }) {
-			return nil, refused("input %q (read.mode new) was opened but not read to the end", in.Name())
+		for _, rs := range inc.readers {
+			if !rs.acked.Load() {
+				return nil, refused("input %q (read.mode new) was opened but not read to the end: every reader of it must be read until the end of data, which the SDK then acknowledges", in.Name())
+			}
 		}
-		if to := inc.pin.SnapshotID(); to != 0 {
-			ranges = append(ranges, commitproto.InputRange{Name: in.Name(), Table: inc.name(), TableUUID: inc.pin.UUID(), FromSnapshotID: inc.from, ToSnapshotID: to})
-		}
+		ranges = append(ranges, commitproto.InputRange{Name: in.Name(), Table: inc.name(), TableUUID: inc.pin.UUID(), FromSnapshotID: inc.from, ToSnapshotID: inc.pin.SnapshotID()})
 	}
 	refresh := plan != nil && plan.refresh || plan == nil && unread != "" && s.begun != nil && s.begun.FullRefresh
 	if !refresh {
@@ -284,7 +250,29 @@ func (s *ServerV2) commitIncrements() ([]commitproto.InputRange, error) {
 			return nil, refused("the component starts over, so its append output %s.%s is replaced, but it did not read input %q (read.mode new), whose earlier rows would be lost", t.bucket, t.table, unread)
 		}
 		log.Printf("table=%s.%s is replaced, not appended to: the inputs in read.mode new were read in full again", t.bucket, t.table)
-		t.mode = icebergjob.WriteModeFullLoad
+		t.mode, t.rebuilt = icebergjob.WriteModeFullLoad, true
 	}
 	return ranges, nil
+}
+
+// checkSoleWriter fails if an append output that the component replaces, because
+// it starts over, has rows of another writer: nothing would write those again.
+// It sees the commits that the table still has snapshots of.
+func (s *ServerV2) checkSoleWriter(ctx context.Context, outputs []*outputTable, intent *commitproto.Intent) error {
+	for _, t := range outputs {
+		name := t.bucket + "." + t.table
+		if !t.rebuilt || !slices.ContainsFunc(intent.Tables, func(in commitproto.TableIntent) bool { return in.Name() == name }) {
+			continue
+		}
+		pin, err := s.plane.PinTable(ctx, t.bucket, t.table)
+		if err != nil {
+			return status.Errorf(codes.Unavailable, "nothing was committed: load table %s to see who wrote it: %v", name, err)
+		}
+		if other := pin.OtherWriter(s.config.PipelineName, s.config.ComponentName); other != "" {
+			return status.Errorf(codes.FailedPrecondition,
+				"nothing was committed: the component starts over, which replaces its append output %s, but the table also has rows of %s, which would be lost. "+
+					"Let only one component write an output that can be rebuilt; if these rows may go, run once with write.mode: replace on it", name, other)
+		}
+	}
+	return nil
 }

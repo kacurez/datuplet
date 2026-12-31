@@ -440,7 +440,7 @@ func TestCommitRoutes_AcceptedIntentCanComplete(t *testing.T) {
 	in := &commitproto.Intent{}
 	var results []commitproto.TableResult
 	for i := range commitproto.MaxTables + 1 {
-		tbl := commitproto.TableIntent{Namespace: strings.Repeat("b", 63), Table: fmt.Sprintf("t%0127d", i), TableUUID: uuid.New(), Mode: "append"}
+		tbl := commitproto.TableIntent{Namespace: strings.Repeat("b", 63), Table: fmt.Sprintf("t%0127d", i), TableUUID: uuid.New(), Mode: "append", Files: []commitproto.File{}}
 		in.Tables = append(in.Tables, tbl)
 		results = append(results, commitproto.TableResult{Table: tbl.Name(), SnapshotID: math.MinInt64, Files: math.MaxInt64, Rows: math.MaxInt64})
 	}
@@ -461,6 +461,7 @@ func TestCommitRoutes_HostileText(t *testing.T) {
 		"input name": func(in *commitproto.Intent) { in.Inputs[0].Name = "a\x00b" },
 		"namespace":  func(in *commitproto.Intent) { in.Tables[0].Namespace = "ma\x00rt" },
 		"path":       func(in *commitproto.Intent) { in.Tables[0].Files[0].Path = "s3://b/\x00" },
+		"null files": func(in *commitproto.Intent) { in.Tables[0].Mode, in.Tables[0].Files = "replace", nil },
 	} {
 		in := testIntent()
 		change(in)

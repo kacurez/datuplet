@@ -5,9 +5,9 @@ package main
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"io"
-	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -70,12 +70,10 @@ func registerInput(ctx context.Context, conn *sql.Conn, client *sdk.Client, work
 	// files). The HTTP /data/read/{readerID} endpoint has no
 	// message-size cap — each GET returns one chunk; the gateway sets
 	// X-Datuplet-Is-Last on the final response to terminate the loop.
-	endpoint := sdkReader.HTTPEndpoint()
-	if endpoint == "" {
+	if sdkReader.HTTPEndpoint() == "" {
 		sdkReader.Close(ctx) //nolint:errcheck
 		return info, nil, fmt.Errorf("OpenReader: gateway returned empty HTTP endpoint (required for parquet passthrough — large source files exceed gRPC 64 MiB cap)")
 	}
-	httpClient := &http.Client{}
 	info = inputInfo{name: userName, refresh: sdkReader.Refresh()}
 	info.from, info.to, info.increment = sdkReader.Range()
 
@@ -95,15 +93,16 @@ func registerInput(ctx context.Context, conn *sql.Conn, client *sdk.Client, work
 	}
 
 	for {
-		isLast, n, err := readNextChunkToFile(ctx, httpClient, endpoint, workdir, userName, len(stagedFiles))
+		path := filepath.Join(workdir, fmt.Sprintf("in_%s_%04d.parquet", userName, len(stagedFiles)))
+		n, err := stageNextChunk(ctx, sdkReader, path)
+		if errors.Is(err, io.EOF) {
+			break
+		}
 		if err != nil {
 			return info, nil, failStage(err, "parquet stream")
 		}
 		if n > 0 {
-			stagedFiles = append(stagedFiles, filepath.Join(workdir, fmt.Sprintf("in_%s_%04d.parquet", userName, len(stagedFiles))))
-		}
-		if isLast {
-			break
+			stagedFiles = append(stagedFiles, path)
 		}
 	}
 	// Close the sdk.Reader so the gateway drops the readerState entry
@@ -200,63 +199,24 @@ func setInputVariables(ctx context.Context, conn *sql.Conn, inputs []inputInfo) 
 	return nil
 }
 
-// readNextChunkToFile GETs one chunk from the gateway's HTTP read
-// endpoint and streams the response body straight to disk. Returns
-// (isLast, bytesWritten, error). bytesWritten is 0 when the gateway
-// signals end-of-stream with an empty body (X-Datuplet-Is-Last=true and
-// no content); in that case no file is created and the caller should
-// just terminate the loop.
-//
-// Streaming via io.Copy keeps component memory bounded — even on a
-// 250 MiB source parquet file we only hold the HTTP transport's
-// internal read buffer (~32 KiB) plus the os.File buffer in memory,
-// not the whole file. This is the key memory win vs. a naive
-// http.ReadAll → os.WriteFile loop.
-func readNextChunkToFile(ctx context.Context, hc *http.Client, endpoint, workdir, userName string, idx int) (isLast bool, n int64, err error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
-	if err != nil {
-		return false, 0, fmt.Errorf("build GET %s: %w", endpoint, err)
-	}
-	resp, err := hc.Do(req)
-	if err != nil {
-		return false, 0, fmt.Errorf("GET %s: %w", endpoint, err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		// Drain a small amount of the body for the error message
-		// without copying multi-MB of error pages into memory.
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return false, 0, fmt.Errorf("GET %s: status %d body=%q", endpoint, resp.StatusCode, string(body))
-	}
-	isLast = resp.Header.Get("X-Datuplet-Is-Last") == "true"
-
-	// Special case: gateway signals end-of-stream with isLast=true and
-	// no body (Content-Length=0). Don't create a zero-byte file in
-	// that case — DuckDB rejects empty parquet (no footer).
-	if resp.ContentLength == 0 {
-		return isLast, 0, nil
-	}
-
-	path := filepath.Join(workdir, fmt.Sprintf("in_%s_%04d.parquet", userName, idx))
+// stageNextChunk streams the next chunk of r to a file at path and returns its
+// size; memory stays bounded however large the chunk is. It returns io.EOF when
+// all chunks are read, which also tells the gateway that they were staged: each
+// file is written and closed before the next call. Without data, as at the end,
+// there is no file: DuckDB rejects an empty one.
+func stageNextChunk(ctx context.Context, r *sdk.Reader, path string) (int64, error) {
 	f, err := os.Create(path)
 	if err != nil {
-		return false, 0, fmt.Errorf("create %s: %w", path, err)
+		return 0, fmt.Errorf("create %s: %w", path, err)
 	}
-	n, err = io.Copy(f, resp.Body)
-	if cerr := f.Close(); err == nil {
-		err = cerr
+	n, err := r.NextChunkTo(ctx, f)
+	if cerr := f.Close(); err == nil && cerr != nil {
+		err = fmt.Errorf("write %s: %w", path, cerr)
 	}
-	if err != nil {
+	if err != nil || n == 0 {
 		os.Remove(path) //nolint:errcheck
-		return false, 0, fmt.Errorf("write %s: %w", path, err)
 	}
-	if n == 0 {
-		// Header said body, gateway sent nothing — same handling as
-		// ContentLength=0: don't keep the empty file.
-		os.Remove(path) //nolint:errcheck
-		return isLast, 0, nil
-	}
-	return isLast, n, nil
+	return n, err
 }
 
 // nullTypeRe matches DuckDB's untyped-NULL type name, top-level or nested, but

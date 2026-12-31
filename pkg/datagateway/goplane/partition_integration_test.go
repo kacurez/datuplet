@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -243,6 +244,7 @@ func serverRead(t *testing.T, srv *datagateway.ServerV2, ns, tbl string) (map[in
 	hc := &http.Client{Timeout: 2 * time.Minute}
 	dir := t.TempDir()
 	read := map[int64]int{}
+	var rows int64
 	for i := 0; ; i++ {
 		if i > 100 {
 			t.Fatal("no last chunk after 100 GETs")
@@ -263,9 +265,17 @@ func serverRead(t *testing.T, srv *datagateway.ServerV2, ns, tbl string) (map[in
 			}
 			readStagedChunk(t, path, read)
 		}
+		n, err := strconv.ParseInt(resp.Header.Get("X-Datuplet-Rows"), 10, 64)
+		if err != nil {
+			t.Fatalf("GET chunk %d: X-Datuplet-Rows: %v", i, err)
+		}
+		rows += n
 		if resp.Header.Get("X-Datuplet-Is-Last") == "true" {
 			break
 		}
+	}
+	if _, err := srv.AckReader(ctx, &pb.AckReaderRequest{ReaderId: open.ReaderId, Rows: rows}); err != nil {
+		t.Fatalf("AckReader: %v", err)
 	}
 	return read, open
 }

@@ -80,7 +80,12 @@ func (g *grpcRecordReader) Next() bool {
 		}
 		if !rdr.Next() {
 			// Empty chunk (no record batches in IPC stream) — try next.
+			err := rdr.Err()
 			rdr.Release()
+			if err != nil && !errors.Is(err, io.EOF) {
+				g.err = fmt.Errorf("ipc read: %w", err)
+				return false
+			}
 			continue
 		}
 		if !rdr.Schema().Equal(g.targetSchema) {

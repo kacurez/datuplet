@@ -149,9 +149,13 @@ func (r *reader) init(ctx context.Context, loader TableLoader, pinned *pinnedTab
 // openIO builds an IO for location with credentials current now. The props
 // carry secrets and never reach a log or an error.
 func (r *reader) openIO(ctx context.Context, location string) (iceio.IO, error) {
+	return openIO(ctx, r.loadIO, r.creds, location)
+}
+
+func openIO(ctx context.Context, load ioLoader, creds datagateway.CredsSource, location string) (iceio.IO, error) {
 	props := map[string]string{}
-	if r.creds != nil {
-		c, err := currentCreds(ctx, r.creds)
+	if creds != nil {
+		c, err := currentCreds(ctx, creds)
 		if err != nil {
 			return nil, err
 		}
@@ -159,7 +163,7 @@ func (r *reader) openIO(ctx context.Context, location string) (iceio.IO, error) 
 			return nil, err
 		}
 	}
-	fsys, err := r.loadIO(ctx, props, location)
+	fsys, err := load(ctx, props, location)
 	if err != nil {
 		return nil, fmt.Errorf("goplane: load IO for %s: %w", location, err)
 	}

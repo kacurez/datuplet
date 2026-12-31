@@ -35,6 +35,8 @@ type incrementGateway struct {
 
 	mu      sync.Mutex
 	written map[string][]byte // by table
+	acks    []int64           // rows of each acknowledged read
+	cut     bool              // the last chunk breaks off
 }
 
 func (g *incrementGateway) GetConfig(context.Context, *pb.GetConfigRequest) (*pb.ComponentConfig, error) {
@@ -60,6 +62,13 @@ func (g *incrementGateway) OpenReader(context.Context, *pb.OpenReaderRequest) (*
 		Range:       &pb.SnapshotRange{FromSnapshotId: 7301234567890123456, ToSnapshotId: 7301234567890123457},
 		FullRefresh: true,
 	}, nil
+}
+
+func (g *incrementGateway) AckReader(_ context.Context, req *pb.AckReaderRequest) (*pb.AckReaderResponse, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.acks = append(g.acks, req.Rows)
+	return &pb.AckReaderResponse{}, nil
 }
 
 func (g *incrementGateway) CloseReader(context.Context, *pb.CloseReaderRequest) (*pb.CloseReaderResponse, error) {
@@ -108,7 +117,11 @@ func (g *incrementGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	w.Header().Set("X-Datuplet-Is-Last", "true")
-	w.Header().Set("Content-Length", strconv.Itoa(body.Len()))
+	if g.cut {
+		w.Header().Set("Content-Length", strconv.Itoa(body.Len()+1))
+	} else {
+		w.Header().Set("Content-Length", strconv.Itoa(body.Len()))
+	}
 	_, _ = w.Write(body.Bytes())
 }
 
@@ -131,8 +144,16 @@ func TestEmptyIncrement(t *testing.T) {
 			defer gs.Stop()
 			t.Setenv("DATUPLET_GATEWAY_ADDR", lis.Addr().String())
 
+			g.cut = true
+			if err := run(context.Background()); err == nil || len(g.acks) != 0 {
+				t.Fatalf("a chunk that breaks off: %v, acknowledged %v", err, g.acks)
+			}
+			g.cut = false
 			if err := run(context.Background()); err != nil {
 				t.Fatal(err)
+			}
+			if len(g.acks) != 1 || g.acks[0] != 0 {
+				t.Errorf("acknowledged %v, want once 0 rows", g.acks)
 			}
 
 			db, err := sql.Open("duckdb", "")

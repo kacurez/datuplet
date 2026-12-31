@@ -36,22 +36,22 @@ const gatewayBootWait = 15 * time.Minute
 
 // Client connects to the Data Gateway and provides access to inputs/outputs.
 type Client struct {
-	conn       *grpc.ClientConn
-	client     pb.DataGatewayClient
-	config     *pb.ComponentConfig
-	httpClient *http.Client
-	gatewayHost  string // Hostname of gateway (for HTTP endpoint rewriting)
+	conn        *grpc.ClientConn
+	client      pb.DataGatewayClient
+	config      *pb.ComponentConfig
+	httpClient  *http.Client
+	gatewayHost string // Hostname of gateway (for HTTP endpoint rewriting)
 }
 
 // Config holds the component configuration.
 type Config struct {
 	ExecutionID   string
-	DefaultBucket string          // Default bucket for writes (if configured)
-	InputBuckets  []string        // Buckets available for reading
-	OutputBuckets []string        // Buckets available for writing
-	InputTables   []TableRef      // Specific input tables
+	DefaultBucket string           // Default bucket for writes (if configured)
+	InputBuckets  []string         // Buckets available for reading
+	OutputBuckets []string         // Buckets available for writing
+	InputTables   []TableRef       // Specific input tables
 	OutputTables  []OutputTableRef // Specific output tables (declared in CRD)
-	Raw           json.RawMessage // Component-specific configuration
+	Raw           json.RawMessage  // Component-specific configuration
 
 	// PreviewRowLimit is the per-output-table row cap of a preview run, 0
 	// outside previews. Producers that know it up front can stop early
@@ -135,11 +135,11 @@ func New(ctx context.Context) (*Client, error) {
 	}
 
 	return &Client{
-		conn:       conn,
-		client:     client,
-		config:     config,
-		httpClient: &http.Client{},
-		gatewayHost:  gatewayHost,
+		conn:        conn,
+		client:      client,
+		config:      config,
+		httpClient:  &http.Client{},
+		gatewayHost: gatewayHost,
 	}, nil
 }
 
@@ -762,7 +762,10 @@ func WithOutputFormat(f pb.DataFormat) ReaderOption {
 // Reader
 // =============================================================================
 
-// Reader provides chunked reading from an input.
+// Reader provides chunked reading from an input. Read it until io.EOF: asking for
+// more after the last chunk says that every chunk was processed, and only then
+// does an input in read.mode new count as read. Chunk.IsLast is not enough, nor
+// is Close.
 type Reader struct {
 	client       pb.DataGatewayClient
 	httpClient   *http.Client
@@ -774,7 +777,8 @@ type Reader struct {
 	schema       *pb.Schema
 	snapshots    *pb.SnapshotRange // read.mode new only
 	refresh      bool
-	isLast       bool // Track if last chunk received via HTTP
+	isLast       bool  // Track if last chunk received via HTTP
+	rows         int64 // of the chunks received
 }
 
 // OpenReader opens a reader for a declared input table. With an empty bucket,
@@ -846,7 +850,7 @@ func (r *Reader) Range() (from, to int64, ok bool) {
 // are read in full again and its append outputs are replaced. Drop whatever was
 // kept from earlier runs. It is false on the first run.
 //
-// Read every input in read.mode new that is opened to its end: Commit fails
+// Read every reader of an input in read.mode new to io.EOF: Commit fails
 // otherwise.
 func (r *Reader) Refresh() bool { return r.refresh }
 
@@ -884,7 +888,8 @@ type Chunk struct {
 	IsLast bool
 }
 
-// NextChunk reads the next chunk of data. Returns io.EOF when done.
+// NextChunk reads the next chunk of data. Returns io.EOF when done, which also
+// tells the gateway that all chunks before were processed.
 func (r *Reader) NextChunk() (*Chunk, error) {
 	// Use HTTP if endpoint is available
 	if r.httpEndpoint != "" {
@@ -897,12 +902,55 @@ func (r *Reader) NextChunk() (*Chunk, error) {
 
 // nextChunkHTTP reads next chunk via HTTP GET.
 func (r *Reader) nextChunkHTTP() (*Chunk, error) {
-	// Check if already received last chunk
+	var data bytes.Buffer
+	chunk, err := r.fetchChunk(context.Background(), &data)
+	if err != nil {
+		return nil, err
+	}
+	chunk.Data = data.Bytes()
+	return chunk, nil
+}
+
+// NextChunkTo is NextChunk that writes the chunk's data to w, without holding it
+// in memory when the gateway serves HTTP, and returns its size. Call it again
+// only once what was written is safe: at the end that returns io.EOF and tells
+// the gateway so. An empty last chunk is io.EOF at once.
+func (r *Reader) NextChunkTo(ctx context.Context, w io.Writer) (int64, error) {
+	if r.httpEndpoint == "" {
+		chunk, err := r.nextChunkGRPC()
+		if err != nil {
+			return 0, err
+		}
+		n, err := w.Write(chunk.Data)
+		if err != nil {
+			r.rows -= chunk.Rows // lost: the read cannot be acknowledged
+		}
+		return int64(n), err
+	}
+	n := &countingWriter{w: w}
+	_, err := r.fetchChunk(ctx, n)
+	return n.n, err
+}
+
+type countingWriter struct {
+	w io.Writer
+	n int64
+}
+
+func (c *countingWriter) Write(p []byte) (int, error) {
+	n, err := c.w.Write(p)
+	c.n += int64(n)
+	return n, err
+}
+
+// fetchChunk GETs the next chunk and copies its data to w. After the last one,
+// and when that has no data, it acknowledges the read and returns io.EOF.
+func (r *Reader) fetchChunk(ctx context.Context, w io.Writer) (*Chunk, error) {
 	if r.isLast {
-		return nil, io.EOF
+		return nil, r.eof(ctx)
 	}
 
-	req, err := http.NewRequest(http.MethodGet, r.httpEndpoint, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, r.httpEndpoint, nil)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create HTTP request: %w", err)
 	}
@@ -914,47 +962,54 @@ func (r *Reader) nextChunkHTTP() (*Chunk, error) {
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		return nil, fmt.Errorf("HTTP read failed: %s - %s", resp.Status, string(body))
 	}
 
-	// Parse response headers
-	isLast := resp.Header.Get("X-Datuplet-Is-Last") == "true"
-	var rows int64
-	fmt.Sscanf(resp.Header.Get("X-Datuplet-Rows"), "%d", &rows)
+	chunk := &Chunk{IsLast: resp.Header.Get("X-Datuplet-Is-Last") == "true"}
+	fmt.Sscanf(resp.Header.Get("X-Datuplet-Rows"), "%d", &chunk.Rows)
 
-	// Read body
-	data, err := io.ReadAll(resp.Body)
+	n, err := io.Copy(w, resp.Body)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read HTTP response body: %w", err)
 	}
 
-	// Mark as last for subsequent calls
-	if isLast {
-		r.isLast = true
+	r.rows += chunk.Rows
+	r.isLast = chunk.IsLast
+	if n == 0 && chunk.IsLast {
+		return nil, r.eof(ctx)
 	}
+	return chunk, nil
+}
 
-	// If no data and isLast, return EOF
-	if len(data) == 0 && isLast {
-		return nil, io.EOF
+// ackTimeout bounds the acknowledgement of a read.
+const ackTimeout = 30 * time.Second
+
+// eof ends the read: it tells the gateway that every chunk was received and
+// processed, and returns io.EOF, or why the read does not count. Only an input in
+// read.mode new needs that.
+func (r *Reader) eof(ctx context.Context) error {
+	if r.snapshots == nil {
+		return io.EOF
 	}
-
-	return &Chunk{
-		Data:   data,
-		Rows:   rows,
-		IsLast: isLast,
-	}, nil
+	ctx, cancel := context.WithTimeout(ctx, ackTimeout)
+	defer cancel()
+	if _, err := r.client.AckReader(ctx, &pb.AckReaderRequest{ReaderId: r.readerID, Rows: r.rows}); err != nil {
+		return fmt.Errorf("acknowledge the read: %w", err)
+	}
+	return io.EOF
 }
 
 // nextChunkGRPC reads next chunk via gRPC stream.
 func (r *Reader) nextChunkGRPC() (*Chunk, error) {
 	chunk, err := r.stream.Recv()
 	if err == io.EOF {
-		return nil, io.EOF
+		return nil, r.eof(context.Background())
 	}
 	if err != nil {
 		return nil, fmt.Errorf("read error: %w", err)
 	}
+	r.rows += chunk.RowsInChunk
 
 	return &Chunk{
 		Data:   chunk.Data,
@@ -964,7 +1019,7 @@ func (r *Reader) nextChunkGRPC() (*Chunk, error) {
 	}, nil
 }
 
-// Close closes the reader.
+// Close closes the reader. It does not acknowledge the read, see Reader.
 func (r *Reader) Close(ctx context.Context) error {
 	_, err := r.client.CloseReader(ctx, &pb.CloseReaderRequest{ReaderId: r.readerID})
 	return err
@@ -1350,14 +1405,37 @@ func NewWithDialer(t TestingT, dialer func(ctx context.Context, addr string) (ne
 // sdk/go/arrow sub-module. Always uses gRPC (ignoring any HTTP endpoint),
 // because the arrow IPC stream isn't compatible with the HTTP one-chunk-per-GET
 // shape. If OpenReader already pre-opened a stream (httpEndpoint == ""),
-// hand that one over rather than opening a redundant second stream.
+// hand that one over rather than opening a redundant second stream. The end of
+// the stream acknowledges the read, as in NextChunk: call Recv again only once
+// the chunk before is processed.
 func (r *Reader) OpenGRPCReadChunk(ctx context.Context) (pb.DataGateway_ReadChunkClient, error) {
 	if r.stream != nil {
 		s := r.stream
 		r.stream = nil
-		return s, nil
+		return &ackedStream{s, r}, nil
 	}
-	return r.client.ReadChunk(ctx, &pb.ReadChunkRequest{ReaderId: r.readerID})
+	s, err := r.client.ReadChunk(ctx, &pb.ReadChunkRequest{ReaderId: r.readerID})
+	if err != nil {
+		return nil, err
+	}
+	return &ackedStream{s, r}, nil
+}
+
+// ackedStream acknowledges the read when the stream ends.
+type ackedStream struct {
+	pb.DataGateway_ReadChunkClient
+	r *Reader
+}
+
+func (s *ackedStream) Recv() (*pb.DataChunk, error) {
+	chunk, err := s.DataGateway_ReadChunkClient.Recv()
+	if err == io.EOF {
+		return nil, s.r.eof(context.Background())
+	}
+	if err == nil {
+		s.r.rows += chunk.RowsInChunk
+	}
+	return chunk, err
 }
 
 // =============================================================================

@@ -67,7 +67,10 @@ func (h *incrementHarness) add(table string, ids ...int64) {
 
 func (h *incrementHarness) snapshot(table string) int64 {
 	h.t.Helper()
-	return loadLK(h.t, h.r, h.src, table).CurrentSnapshot().SnapshotID
+	if s := loadLK(h.t, h.r, h.src, table).CurrentSnapshot(); s != nil {
+		return s.SnapshotID
+	}
+	return 0
 }
 
 func (h *incrementHarness) compact(table string) {
@@ -310,6 +313,71 @@ func TestIntegrationReadNewRewrite(t *testing.T) {
 			h.copied(append(tc.want, 20)...)
 		})
 	}
+}
+
+// A table that is created again and still empty is read from its beginning by the
+// run after the rebuild, which does not start over once more.
+func TestIntegrationReadNewRecreatedEmpty(t *testing.T) {
+	ctx := context.Background()
+	h := newIncrementHarness(t, "inc4", readNew("inc4-src.events", "rebuild"))
+	h.add("events", 1, 2)
+	srv, _ := h.start()
+	h.copy(srv, h.read(srv, "events", 0, false, 1, 2))
+	h.commit(srv)
+
+	cat, err := h.r.Catalog(ctx)
+	h.must(err)
+	ident := catalog.ToIdentifier(h.src, "events")
+	schema := loadLK(t, h.r, h.src, "events").Schema()
+	h.must(cat.DropTable(ctx, ident))
+	_, err = cat.CreateTable(ctx, ident, schema)
+	h.must(err)
+	srv, _ = h.start()
+	h.copy(srv, h.read(srv, "events", 0, true))
+	h.commit(srv)
+	h.copied()
+	h.checkpoints(map[string]int64{"events": 0})
+
+	h.add("events", 3)
+	srv, _ = h.start()
+	h.copy(srv, h.read(srv, "events", 0, false, 3))
+	h.commit(srv)
+	h.copied(3)
+	h.checkpoints(map[string]int64{"events": h.snapshot("events")})
+}
+
+// A rebuild does not replace rows that another component wrote.
+func TestIntegrationRebuildKeepsOtherWriters(t *testing.T) {
+	h := newIncrementHarness(t, "inc5", readNew("inc5-src.events", "rebuild"))
+	h.add("events", 1)
+	srv, _ := h.start()
+	h.copy(srv, h.read(srv, "events", 0, false, 1))
+	h.commit(srv)
+	before := h.snapshot("events")
+
+	bucket, table := h.out.BucketAndTable()
+	tbl := loadLK(t, h.r, bucket, table)
+	txn := tbl.NewTransaction()
+	h.must(txn.AddFiles(context.Background(), []string{h.dataFile(tbl)}, iceberg.Properties{"datuplet.component": "other", "datuplet.pipeline": "daily"}, true))
+	_, err := txn.Commit(context.Background())
+	h.must(err)
+
+	h.write(icebergjob.WriteModeFullLoad, "events", 7)
+	srv, _ = h.start()
+	h.copy(srv, h.read(srv, "events", 0, true, 7))
+	if resp, err := srv.Commit(context.Background(), &pb.CommitRequest{}); status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), `component "other"`) {
+		t.Errorf("Commit = %+v, %v", resp, err)
+	}
+	h.copied(1, 1)
+	h.checkpoints(map[string]int64{"events": before})
+}
+
+// dataFile is the path of a data file of the table.
+func (h *incrementHarness) dataFile(tbl *icebergtable.Table) string {
+	h.t.Helper()
+	tasks, err := tbl.Scan().PlanFiles(context.Background())
+	h.must(err)
+	return tasks[0].File.FilePath()
 }
 
 // snapshotBefore is the parent of a table's current snapshot.

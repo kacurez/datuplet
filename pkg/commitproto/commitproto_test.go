@@ -86,7 +86,8 @@ func TestIntentValidate(t *testing.T) {
 		want   string
 	}{
 		"input twice":         {func(in *Intent) { in.Inputs = append(in.Inputs, in.Inputs[0]) }, "listed twice"},
-		"input without pin":   {func(in *Intent) { in.Inputs[0].ToSnapshotID = 0 }, "to_snapshot_id"},
+		"input to nothing":    {func(in *Intent) { in.Inputs[0].ToSnapshotID = 0 }, "to_snapshot_id"},
+		"no files field":      {func(in *Intent) { in.Tables[0].Files = nil }, "files is required"},
 		"state not an object": {func(in *Intent) { in.State = json.RawMessage(`[1]`) }, "JSON object"},
 		"state too large": {func(in *Intent) {
 			in.State = json.RawMessage(`{"a":"` + strings.Repeat("x", MaxStateBytes) + `"}`)
@@ -118,6 +119,59 @@ func TestIntentValidate(t *testing.T) {
 		if err := in.Validate(); err == nil || !strings.Contains(err.Error(), c.want) {
 			t.Errorf("%s: err = %v, want %q", name, err, c.want)
 		}
+	}
+}
+
+// Files that are not told are not no files: a replace would empty the table.
+func TestFilesAreRequired(t *testing.T) {
+	in := validIntent()
+	in.Tables[0].Mode, in.Tables[0].Files = "replace", []File{}
+	raw, err := json.Marshal(PrepareRequest{Epoch: 1, Intent: &in})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const none = `"files":[]`
+	if !strings.Contains(string(raw), none) {
+		t.Fatalf("%s has no %s", raw, none)
+	}
+	for body, ok := range map[string]bool{
+		string(raw): true,
+		strings.Replace(string(raw), ","+none, "", 1):         false,
+		strings.Replace(string(raw), none, `"files":null`, 1): false,
+	} {
+		var got PrepareRequest
+		err := Decode(strings.NewReader(body), &got)
+		if (err == nil) != ok {
+			t.Errorf("Decode(%s) = %v", body, err)
+		}
+		if ok && got.Intent.Validate() != nil {
+			t.Errorf("Validate = %v", got.Intent.Validate())
+		}
+	}
+}
+
+// A table that exists without a snapshot is a position: nothing of it was read.
+func TestInputWithoutSnapshot(t *testing.T) {
+	in := validIntent()
+	in.Inputs[0].FromSnapshotID, in.Inputs[0].ToSnapshotID = 0, 0
+	if err := in.Validate(); err != nil {
+		t.Error(err)
+	}
+	raw, err := json.Marshal(PrepareRequest{Epoch: 1, Intent: &in})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got PrepareRequest
+	if err := Decode(strings.NewReader(string(raw)), &got); err != nil || !reflect.DeepEqual(got.Intent, &in) {
+		t.Errorf("round trip = %+v, %v", got.Intent, err)
+	}
+	const zero = `,"to_snapshot_id":"0"`
+	if body := strings.Replace(string(raw), zero, "", 1); body == string(raw) || Decode(strings.NewReader(body), &got) == nil {
+		t.Errorf("a missing to_snapshot_id reads as no snapshot: %s", body)
+	}
+	begin := `{"epoch":1,"checkpoints":{"a":{"table":"raw.a","table_uuid":"aaaaaaaa-0000-0000-0000-000000000001"}}}`
+	if err := Decode(strings.NewReader(begin), new(BeginResponse)); err == nil {
+		t.Error("a checkpoint without snapshot_id is accepted")
 	}
 }
 
@@ -188,7 +242,7 @@ func TestDecodeBoundsEntries(t *testing.T) {
 		body  func(n int) string
 		limit int
 	}{
-		"tables": {func(n int) string { return intent(`"tables":` + list(`{"schema_id":0}`, n)) }, MaxTables},
+		"tables": {func(n int) string { return intent(`"tables":` + list(`{"schema_id":0,"files":[]}`, n)) }, MaxTables},
 		"inputs": {func(n int) string { return intent(`"inputs":` + list("null", n)) }, MaxInputs},
 		"files": {func(n int) string {
 			return intent(`"tables":[{"schema_id":0,"files":[{"spec_id":0}]},{"schema_id":0,"files":` + list(`{"spec_id":0}`, n-1) + `}]`)
@@ -199,7 +253,7 @@ func TestDecodeBoundsEntries(t *testing.T) {
 		"equality ids": {func(n int) string {
 			return intent(`"tables":[{"schema_id":0,"files":[{"spec_id":0,"equality_ids":` + list("1", n) + `}]}]`)
 		}, MaxEqualityIDs},
-		"key columns": {func(n int) string { return intent(`"tables":[{"schema_id":0,"key":` + list(`""`, n) + `}]`) }, MaxKeyColumns},
+		"key columns": {func(n int) string { return intent(`"tables":[{"schema_id":0,"files":[],"key":` + list(`""`, n) + `}]`) }, MaxKeyColumns},
 	} {
 		if err := Decode(strings.NewReader(c.body(c.limit)), new(PrepareRequest)); err != nil {
 			t.Errorf("%s: at the limit: %v", name, err)

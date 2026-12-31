@@ -27,6 +27,9 @@ service DataGateway {
   // Always explicit: OpenReader with bucket + table
   rpc OpenReader(OpenReaderRequest) returns (OpenReaderResponse);
   rpc ReadChunk(ReadChunkRequest) returns (stream DataChunk);
+  // AckReader says that the component has processed everything the reader has.
+  // Without it an input in read.mode new does not count as read.
+  rpc AckReader(AckReaderRequest) returns (AckReaderResponse);
   rpc CloseReader(CloseReaderRequest) returns (CloseReaderResponse);
 
   // Commit
@@ -255,6 +258,15 @@ message DataChunk {
   bool is_last = 4;
   map<string, string> metadata = 5;
 }
+
+// AckReaderRequest is sent before CloseReader, after the last chunk was received
+// and processed. POST <http_endpoint>/ack with {"rows": N} is the same.
+message AckReaderRequest {
+  string reader_id = 1;
+  int64 rows = 2;                         // Sum of rows_in_chunk over the chunks received
+}
+
+message AckReaderResponse {}
 
 message CloseReaderRequest {
   string reader_id = 1;

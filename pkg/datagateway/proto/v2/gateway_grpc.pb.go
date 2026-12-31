@@ -26,6 +26,7 @@ const (
 	DataGateway_CloseWriter_FullMethodName       = "/datuplet.gateway.v2.DataGateway/CloseWriter"
 	DataGateway_OpenReader_FullMethodName        = "/datuplet.gateway.v2.DataGateway/OpenReader"
 	DataGateway_ReadChunk_FullMethodName         = "/datuplet.gateway.v2.DataGateway/ReadChunk"
+	DataGateway_AckReader_FullMethodName         = "/datuplet.gateway.v2.DataGateway/AckReader"
 	DataGateway_CloseReader_FullMethodName       = "/datuplet.gateway.v2.DataGateway/CloseReader"
 	DataGateway_Commit_FullMethodName            = "/datuplet.gateway.v2.DataGateway/Commit"
 	DataGateway_CompactTable_FullMethodName      = "/datuplet.gateway.v2.DataGateway/CompactTable"
@@ -61,6 +62,9 @@ type DataGatewayClient interface {
 	// Always explicit: OpenReader with bucket + table
 	OpenReader(ctx context.Context, in *OpenReaderRequest, opts ...grpc.CallOption) (*OpenReaderResponse, error)
 	ReadChunk(ctx context.Context, in *ReadChunkRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[DataChunk], error)
+	// AckReader says that the component has processed everything the reader has.
+	// Without it an input in read.mode new does not count as read.
+	AckReader(ctx context.Context, in *AckReaderRequest, opts ...grpc.CallOption) (*AckReaderResponse, error)
 	CloseReader(ctx context.Context, in *CloseReaderRequest, opts ...grpc.CallOption) (*CloseReaderResponse, error)
 	// Commit
 	Commit(ctx context.Context, in *CommitRequest, opts ...grpc.CallOption) (*CommitResponse, error)
@@ -162,6 +166,16 @@ func (c *dataGatewayClient) ReadChunk(ctx context.Context, in *ReadChunkRequest,
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type DataGateway_ReadChunkClient = grpc.ServerStreamingClient[DataChunk]
 
+func (c *dataGatewayClient) AckReader(ctx context.Context, in *AckReaderRequest, opts ...grpc.CallOption) (*AckReaderResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(AckReaderResponse)
+	err := c.cc.Invoke(ctx, DataGateway_AckReader_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *dataGatewayClient) CloseReader(ctx context.Context, in *CloseReaderRequest, opts ...grpc.CallOption) (*CloseReaderResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(CloseReaderResponse)
@@ -258,6 +272,9 @@ type DataGatewayServer interface {
 	// Always explicit: OpenReader with bucket + table
 	OpenReader(context.Context, *OpenReaderRequest) (*OpenReaderResponse, error)
 	ReadChunk(*ReadChunkRequest, grpc.ServerStreamingServer[DataChunk]) error
+	// AckReader says that the component has processed everything the reader has.
+	// Without it an input in read.mode new does not count as read.
+	AckReader(context.Context, *AckReaderRequest) (*AckReaderResponse, error)
 	CloseReader(context.Context, *CloseReaderRequest) (*CloseReaderResponse, error)
 	// Commit
 	Commit(context.Context, *CommitRequest) (*CommitResponse, error)
@@ -300,6 +317,9 @@ func (UnimplementedDataGatewayServer) OpenReader(context.Context, *OpenReaderReq
 }
 func (UnimplementedDataGatewayServer) ReadChunk(*ReadChunkRequest, grpc.ServerStreamingServer[DataChunk]) error {
 	return status.Error(codes.Unimplemented, "method ReadChunk not implemented")
+}
+func (UnimplementedDataGatewayServer) AckReader(context.Context, *AckReaderRequest) (*AckReaderResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method AckReader not implemented")
 }
 func (UnimplementedDataGatewayServer) CloseReader(context.Context, *CloseReaderRequest) (*CloseReaderResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method CloseReader not implemented")
@@ -462,6 +482,24 @@ func _DataGateway_ReadChunk_Handler(srv interface{}, stream grpc.ServerStream) e
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type DataGateway_ReadChunkServer = grpc.ServerStreamingServer[DataChunk]
 
+func _DataGateway_AckReader_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(AckReaderRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(DataGatewayServer).AckReader(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: DataGateway_AckReader_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(DataGatewayServer).AckReader(ctx, req.(*AckReaderRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _DataGateway_CloseReader_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(CloseReaderRequest)
 	if err := dec(in); err != nil {
@@ -618,6 +656,10 @@ var DataGateway_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "OpenReader",
 			Handler:    _DataGateway_OpenReader_Handler,
+		},
+		{
+			MethodName: "AckReader",
+			Handler:    _DataGateway_AckReader_Handler,
 		},
 		{
 			MethodName: "CloseReader",

@@ -187,6 +187,7 @@ type outputTable struct {
 	bucket, table string
 	mode          icebergjob.WriteMode
 	writers       []*writerState
+	rebuilt       bool // an append output that is replaced: see commitIncrements
 }
 
 // writerState holds the state for an active writer.

@@ -123,9 +123,8 @@ func runTrigger(remoteFlag, tokenFileFlag, projectFlag, pipelineName string, ful
 	if err != nil {
 		return fmt.Errorf("fetch run after trigger: %w", err)
 	}
-	// A server that predates full refresh ignores the request body.
 	if fullRefresh && !first.FullRefresh {
-		fmt.Fprintf(os.Stderr, "WARN: run %s is not a full refresh: pipeline-api does not support --full-refresh\n", runID)
+		return fmt.Errorf("run %s was started, but not as the full refresh asked for", runID)
 	}
 
 	if !wait {

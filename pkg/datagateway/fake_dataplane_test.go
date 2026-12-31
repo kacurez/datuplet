@@ -73,7 +73,9 @@ type fakePin struct {
 	plane    *fakeDataPlane
 	uuid     uuid.UUID
 	snapshot int64
-	rewrite  error // of CheckIncrement
+	rewrite  error  // of CheckIncrement
+	failed   error  // of CheckIncrement
+	other    string // of OtherWriter
 }
 
 func (p *fakeDataPlane) PinTable(_ context.Context, ns, table string) (PinnedTable, error) {
@@ -88,9 +90,10 @@ func (p *fakeDataPlane) PinTable(_ context.Context, ns, table string) (PinnedTab
 	return pin, nil
 }
 
-func (f fakePin) UUID() uuid.UUID            { return f.uuid }
-func (f fakePin) SnapshotID() int64          { return f.snapshot }
-func (f fakePin) CheckIncrement(int64) error { return f.rewrite }
+func (f fakePin) UUID() uuid.UUID                                      { return f.uuid }
+func (f fakePin) SnapshotID() int64                                    { return f.snapshot }
+func (f fakePin) CheckIncrement(context.Context, int64) (error, error) { return f.rewrite, f.failed }
+func (f fakePin) OtherWriter(string, string) string                    { return f.other }
 func (f fakePin) OpenReader(ctx context.Context, spec ReaderSpec) (TableReader, error) {
 	return f.plane.OpenTableReader(ctx, spec)
 }

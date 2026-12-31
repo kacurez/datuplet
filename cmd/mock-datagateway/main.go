@@ -20,6 +20,15 @@
 // types, and order must match exactly, so a broken extractor emitting the
 // wrong schema fails the local run instead of silently passing.
 //
+// It may also carry a top-level "inputs" array, mock-only too, of the tables that
+// the component can read:
+//
+//	{"table":"raw.events", "alias":"ev", "file":"events.jsonl", "range":{"from":3,"to":5}, "refresh":false}
+//
+// The rows come from the file (CSV, JSON, JSONL, Parquet or Arrow, by extension)
+// or from "rows", an array of objects. An input with a range is one in read.mode
+// new: Commit fails if it was opened and its reader not acknowledged.
+//
 // It follows the commit protocol of the real gateway, on an in-memory store in
 // place of pipeline-api: GetConfig, a component's first call, begins an attempt,
 // and Commit prepares and completes it. The mock is one run: a component that
@@ -79,6 +88,8 @@ type mockGateway struct {
 	httpBase     string
 	nextID       int
 	writers      map[string]*writerState
+	inputs       []*mockInput
+	readers      map[string]*readerState
 	expectCols   []string // from the config's fields[].name; empty = names not enforced
 	protocol     *memproto.Session
 	epoch        int64                   // of the attempt
@@ -96,7 +107,7 @@ func (g *mockGateway) begin(ctx context.Context) error {
 	if resp.AlreadyCommitted != nil {
 		return status.Errorf(codes.AlreadyExists, "an earlier attempt of this run already committed this component (commit %s)", resp.AlreadyCommitted.IntentID)
 	}
-	g.epoch, g.writers = resp.Epoch, map[string]*writerState{}
+	g.epoch, g.writers, g.readers = resp.Epoch, map[string]*writerState{}, map[string]*readerState{}
 	return nil
 }
 
@@ -109,6 +120,7 @@ func (g *mockGateway) GetConfig(ctx context.Context, _ *pb.GetConfigRequest) (*p
 		ComponentName: "http-json-extractor",
 		Config:        g.cfgBytes,
 		ChunkSize:     32 * 1024 * 1024,
+		InputTables:   g.inputTables(),
 		OutputConfig: &pb.OutputConfig{
 			DefaultBucket: g.bucket,
 			Buckets:       []*pb.BucketOutputConfig{{Name: g.bucket, WriteMode: g.writeMode}},
@@ -170,6 +182,9 @@ func (g *mockGateway) Commit(ctx context.Context, _ *pb.CommitRequest) (*pb.Comm
 			return nil, status.Errorf(codes.FailedPrecondition, "nothing was committed: table %s.%s: writer %s was not closed", ws.bucket, ws.table, id)
 		}
 	}
+	if name := g.unread(); name != "" {
+		return nil, status.Errorf(codes.FailedPrecondition, "nothing was committed: input %q has a range and was opened but not read to the end", name)
+	}
 	intent := &commitproto.Intent{}
 	tables := map[string]int{} // index in intent.Tables
 	for _, id := range slices.Sorted(maps.Keys(g.writers)) {
@@ -180,7 +195,7 @@ func (g *mockGateway) Commit(ctx context.Context, _ *pb.CommitRequest) (*pb.Comm
 			i = len(intent.Tables)
 			tables[name] = i
 			intent.Tables = append(intent.Tables, commitproto.TableIntent{Namespace: ws.bucket, Table: ws.table,
-				TableUUID: uuid.NewSHA1(uuid.NameSpaceURL, []byte(name)), Mode: cmp.Or(g.writeMode, iospec.WriteModeReplace)})
+				TableUUID: uuid.NewSHA1(uuid.NameSpaceURL, []byte(name)), Mode: cmp.Or(g.writeMode, iospec.WriteModeReplace), Files: []commitproto.File{}})
 		}
 		if ws.batches > 0 {
 			t := &intent.Tables[i]
@@ -509,9 +524,13 @@ func main() {
 			Name string `json:"name"`
 			Type string `json:"type"`
 		} `json:"output_columns"`
+		Inputs []*mockInput `json:"inputs"`
 	}
 	if err := json.Unmarshal(cfgBytes, &cfgFields); err != nil {
 		log.Fatalf("parse config: %v", err)
+	}
+	if err := loadInputs(cfgFields.Inputs); err != nil {
+		log.Fatal(err)
 	}
 	expectCols := make([]string, 0, len(cfgFields.Fields))
 	for _, f := range cfgFields.Fields {
@@ -550,6 +569,7 @@ func main() {
 		protocol:     memproto.New().Session("local-mock", "http-json-extractor", false),
 		expectCols:   expectCols,
 		outputTables: outputTables,
+		inputs:       cfgFields.Inputs,
 	}
 	if len(outputTables) > 0 {
 		log.Printf("mock-dg: serving declared output_columns mapping for table %q: %+v", outputTable, cfgFields.OutputColumns)
@@ -575,6 +595,7 @@ func main() {
 	log.Printf("mock-dg: gRPC on %s, HTTP data plane on %s (config=%s bucket=%s)", *grpcAddr, *httpAddr, *configPath, *bucket)
 
 	http.HandleFunc("/data/write/", g.handleHTTPWrite)
+	http.HandleFunc("/data/read/", g.handleHTTPRead)
 	if err := http.ListenAndServe(*httpAddr, nil); err != nil {
 		log.Fatalf("http serve: %v", err)
 	}

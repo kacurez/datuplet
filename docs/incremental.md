@@ -73,6 +73,22 @@ outputs:
     write: {mode: append}
 ```
 
+> **The component must be the only writer of its `append` outputs.** When it
+> starts over (`onRewrite: rebuild` or a full refresh), it **replaces** them with
+> what it writes in that run. Rows that another component, another pipeline or
+> another engine wrote there would be lost, and nothing writes them again. Give
+> each producer its own table.
+>
+> - Within a pipeline, validation rejects another component with an output entry
+>   for the same table, and warns if one covers only its bucket.
+> - Across pipelines nothing is checked when a pipeline is saved. When the
+>   component starts over, the gateway looks for commits of another writer in the
+>   output's snapshots since the component last replaced it, and `Commit` fails
+>   without changing anything if there is one. It does not see snapshots that
+>   expired, nor a commit made at the same moment.
+> - A renamed component or pipeline counts as another writer. If the table may be
+>   replaced, run once with `write.mode: replace` on that output.
+
 - **What is new.** The gateway remembers the snapshot of the table that the
   component consumed, its *checkpoint*, and reads the files that later snapshots
   appended. The first open of a `new` input fixes the end of the range for
@@ -106,11 +122,13 @@ outputs:
   `onRewrite: rebuild`, and warns if only an output entry for its bucket could
   write it. Use `window` on a column with the time of the update instead.
 - **What advances a checkpoint.** The component's `Commit`, together with its
-  tables, and only for inputs read to the end. An input the component did not
-  open keeps its checkpoint. One that was opened but not read to the end makes
-  `Commit` fail. A run that fails before `Commit` advances nothing, so the next
+  tables, and only for inputs read to the end, which the component acknowledges
+  (the SDK does it when the reader returns `io.EOF`). An input the component did
+  not open keeps its checkpoint. If any reader of an input was opened but not
+  read to the end, `Commit` fails. A run that fails before `Commit` advances nothing, so the next
   one reads the same rows and more. `Commit` advances checkpoints also when no
-  output was written.
+  output was written. The checkpoint of a table that has no snapshot yet is `0`:
+  the next run reads whatever the table has then.
 - **Previews** read what the next run would read, and advance nothing. An input
   that an earlier stage of the preview wrote is read in full.
 - **Snapshot expiry.** Keep snapshots longer than the longest pause between two

@@ -51,7 +51,7 @@ func TestProtocolClientValidatesReplies(t *testing.T) {
 		return "{" + strings.Join(out, ",") + "}"
 	}
 	table := func(name string) commitproto.TableIntent {
-		return commitproto.TableIntent{Namespace: "raw", Table: name, TableUUID: uuid.New(), Mode: "append"}
+		return commitproto.TableIntent{Namespace: "raw", Table: name, TableUUID: uuid.New(), Mode: "append", Files: []commitproto.File{}}
 	}
 	intent := &commitproto.Intent{Tables: []commitproto.TableIntent{table("a"), table("b")}}
 	prepare := func(c *protocolClient) error {
@@ -107,6 +107,7 @@ func TestProtocolClientValidatesReplies(t *testing.T) {
 		"begin: preview and recover":     {begin, strings.Replace(goodRecover, `"epoch":3`, `"preview":true`, 1), false},
 		"begin: preview with an epoch":   {begin, `{"epoch":3,"preview":true}`, false},
 		"recover":                        {begin, goodRecover, true},
+		"recover: an empty replace":      {begin, strings.Replace(goodRecover, validTable, validReplace, 1), true},
 		"recover: with a state":          {begin, strings.Replace(goodRecover, `"run_id"`, `"state":"completed","run_id"`, 1), false},
 		"recover: nil id":                {begin, recover(uuid.Nil, run, 2, keys(uuid.Nil, "raw.a")), false},
 		"recover: nil run":               {begin, recover(id, uuid.Nil, 2, keys(id, "raw.a")), false},
@@ -128,6 +129,9 @@ func TestProtocolClientValidatesReplies(t *testing.T) {
 const validTable = `{"namespace":"raw","table":"a","table_uuid":"aaaaaaaa-0000-0000-0000-000000000001","mode":"append","schema_id":0,` +
 	`"files":[{"path":"s3://b/a.parquet","content":"data","spec_id":0,"rows":1,"bytes":9}]}`
 
+// validReplace is one that empties the table.
+const validReplace = `{"namespace":"raw","table":"a","table_uuid":"aaaaaaaa-0000-0000-0000-000000000001","mode":"replace","schema_id":0,"files":[]}`
+
 // An intent that lacks what its commit needs is neither committed nor blocked:
 // the table is not known to be another one.
 func TestMalformedRecovery(t *testing.T) {
@@ -142,9 +146,15 @@ func TestMalformedRecovery(t *testing.T) {
 		"null schema":  {`"schema_id":0`, `"schema_id":null`},
 		"no spec id":   {`"spec_id":0,`, ``},
 		"no layout":    {`"schema_id":0`, `"schema_id":0,"declares_spec":true`},
+		"no files":     {validReplace, strings.Replace(validReplace, `,"files":[]`, ``, 1)},
+		"null files":   {validReplace, strings.Replace(validReplace, `[]`, `null`, 1)},
 	} {
-		table := strings.Replace(validTable, change[0], change[1], 1)
-		if table == validTable {
+		valid := validTable
+		if change[0] == validReplace {
+			valid = validReplace
+		}
+		table := strings.Replace(valid, change[0], change[1], 1)
+		if table == valid {
 			t.Fatalf("%s changes nothing", name)
 		}
 		var ops []string

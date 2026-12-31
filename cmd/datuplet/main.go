@@ -215,13 +215,14 @@ func main() {
 }
 
 // parseInterspersed parses fs from args, in which flags may also follow the
-// positional arguments, and returns the latter. fs must exit on an error.
+// positional arguments, and returns the latter. After -- all are positional. fs
+// must exit on an error.
 func parseInterspersed(fs *flag.FlagSet, args []string) []string {
 	var positional []string
 	for {
 		_ = fs.Parse(args)
-		if fs.NArg() == 0 {
-			return positional
+		if parsed := len(args) - fs.NArg(); fs.NArg() == 0 || parsed > 0 && args[parsed-1] == "--" {
+			return append(positional, fs.Args()...)
 		}
 		positional = append(positional, fs.Arg(0))
 		args = fs.Args()[1:]

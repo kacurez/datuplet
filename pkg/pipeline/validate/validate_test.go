@@ -737,3 +737,52 @@ func TestValidateIncrementSources(t *testing.T) {
 		})
 	}
 }
+
+// A component that may start over replaces its append outputs, so no other
+// component may write them.
+func TestValidateSoleWriter(t *testing.T) {
+	table := func(name, mode string) iospec.Output {
+		return iospec.Output{Table: name, Write: &iospec.Write{Mode: mode}}
+	}
+	bucket := func(mode string) iospec.Output {
+		return iospec.Output{Bucket: "mart", Write: &iospec.Write{Mode: mode}}
+	}
+	for _, tc := range []struct {
+		name  string
+		mode  string // read.mode of the component
+		out   iospec.Output
+		by    string // component type of the other
+		other iospec.Output
+		want  string // severity, "" for none
+	}{
+		{"append", "new", table("mart.sums", "append"), "sql", table("mart.sums", "append"), "error"},
+		{"replace", "new", table("mart.sums", "append"), "sql", table("mart.sums", "replace"), "error"},
+		{"replace partitions", "new", table("mart.sums", "append"), "sql", table("mart.sums", "replace_partitions"), "error"},
+		{"another table", "new", table("mart.sums", "append"), "sql", table("mart.users", "append"), ""},
+		{"the bucket", "new", table("mart.sums", "append"), "sql", bucket("append"), "warning"},
+		{"a table of its bucket", "new", bucket("append"), "sql", table("mart.sums", "append"), "warning"},
+		{"both the bucket", "new", bucket("append"), "sql", bucket("replace"), "warning"},
+		{"its output is replaced", "new", table("mart.sums", "replace"), "sql", table("mart.sums", "append"), ""},
+		{"it reads everything", "all", table("mart.sums", "append"), "sql", table("mart.sums", "append"), ""},
+		{"maintenance", "new", table("mart.sums", "append"), "iceberg-maintenance", iospec.Output{Table: "mart.sums"}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &datupletv1.Pipeline{}
+			p.Name = "p"
+			p.Spec.Stages = []datupletv1.StageSpec{{Name: "a", Components: []datupletv1.ComponentSpec{
+				{Name: "other", Component: tc.by, Outputs: []iospec.Output{tc.other}},
+				{Name: "sum", Component: "sql", Outputs: []iospec.Output{tc.out},
+					Inputs: []iospec.Input{{Table: "raw.orders", Read: &iospec.Read{Mode: tc.mode}}}},
+			}}}
+			got := ""
+			for _, f := range ValidateTyped(p, nil, nil) {
+				if f.Path == "stages[0].components[1].outputs[0]" {
+					got += f.Severity
+				}
+			}
+			if got != tc.want {
+				t.Errorf("findings %q, want %q", got, tc.want)
+			}
+		})
+	}
+}

@@ -89,7 +89,9 @@ every table input and `write.mode` on every output of the component; normally
 `append`, never `replace_partitions` when all inputs are `new`. If the input was
 replaced, updated, recreated or its snapshot expired, the run fails, or with
 `onRewrite: rebuild` reads everything again and replaces the `append` outputs. A
-table that this pipeline writes with `replace` needs `rebuild`. To process
+table that this pipeline writes with `replace` needs `rebuild`. No other component
+or pipeline may write the `append` outputs of such a component: they are lost when
+it starts over. To process
 everything again and replace the `append` outputs: `datuplet trigger <name>
 --full-refresh` (`docs/incremental.md`, "Full refresh"). `sql-transform` SQL can
 read `getvariable('datuplet_refresh')` and, per `new` input,

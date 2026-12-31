@@ -51,9 +51,9 @@ type readerState struct {
 	// close does not take it.
 	serveMu sync.Mutex
 
-	// consumed is set when the last chunk was delivered whole: every row the
-	// reader has was read.
-	consumed atomic.Bool
+	// acked is set when the component said that it processed every row the
+	// reader has. That a chunk was sent does not say that it was received.
+	acked atomic.Bool
 
 	// mu guards the fields below.
 	mu      sync.Mutex
@@ -449,7 +449,23 @@ func (rs *readerState) finishOK() {
 	rs.mu.Lock()
 	defer rs.mu.Unlock()
 	rs.stats.finishLocked("ok")
-	rs.consumed.Store(true)
+}
+
+// acknowledge records that the component processed the whole read, in which it
+// counted rows rows.
+func (rs *readerState) acknowledge(rows int64) error {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	switch {
+	case rs.err != nil:
+		return fmt.Errorf("the read of %s failed: %w", rs.inputName, rs.err)
+	case !rs.done:
+		return fmt.Errorf("%s was not read to the end", rs.inputName)
+	case rows != rs.stats.rows:
+		return fmt.Errorf("of the %d rows of %s the component received %d", rs.stats.rows, rs.inputName, rows)
+	}
+	rs.acked.Store(true)
+	return nil
 }
 
 // failServed records a failure met while delivering an already produced
@@ -552,6 +568,18 @@ func (s *ServerV2) sendNextChunk(rs *readerState, stream pb.DataGateway_ReadChun
 		rs.finishOK()
 	}
 	return chunk.last, nil
+}
+
+// AckReader records that the component processed everything a reader has.
+func (s *ServerV2) AckReader(_ context.Context, req *pb.AckReaderRequest) (*pb.AckReaderResponse, error) {
+	rs, ok := s.lookupReader(req.ReaderId)
+	if !ok {
+		return nil, status.Errorf(codes.NotFound, "unknown reader: %s", req.ReaderId)
+	}
+	if err := rs.acknowledge(req.Rows); err != nil {
+		return nil, status.Error(codes.FailedPrecondition, err.Error())
+	}
+	return &pb.AckReaderResponse{}, nil
 }
 
 func (s *ServerV2) CloseReader(ctx context.Context, req *pb.CloseReaderRequest) (*pb.CloseReaderResponse, error) {

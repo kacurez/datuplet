@@ -3,10 +3,11 @@ package datagateway
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/google/uuid"
 	"google.golang.org/grpc/codes"
@@ -107,7 +108,20 @@ func (f *incrementFixture) read(table string, from, to int64, refresh bool) {
 	if got := specs[len(specs)-1].FromSnapshotID; got != from {
 		f.t.Errorf("%s: read after snapshot %d, want %d", table, got, from)
 	}
-	drainHTTP(f.t, f.s, resp.ReaderId)
+	if err := f.finish(resp.ReaderId); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+// finish reads a reader to the end and acknowledges it, as the SDK does.
+func (f *incrementFixture) finish(reader string) error {
+	f.t.Helper()
+	var rows int64
+	for _, c := range drainHTTP(f.t, f.s, reader) {
+		rows += c.rows
+	}
+	_, err := f.s.AckReader(context.Background(), &pb.AckReaderRequest{ReaderId: reader, Rows: rows})
+	return err
 }
 
 func (f *incrementFixture) commit() {
@@ -193,7 +207,7 @@ func TestIncrementAdvances(t *testing.T) {
 	f.checkpoints(map[string]int64{"orders": 11, "users": 21})
 }
 
-// An input opened and left early fails the commit, unless another reader of it
+// An input opened and left early fails the commit, also if another reader of it
 // got to the end.
 func TestIncrementPartlyRead(t *testing.T) {
 	f := newIncrementFixture(t)
@@ -215,27 +229,82 @@ func TestIncrementPartlyRead(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.read("orders", 0, 10, false)
-	f.commit()
-	f.checkpoints(map[string]int64{"orders": 10})
+	f.refused(`input "orders" (read.mode new) was opened but not read to the end`)
+	f.checkpoints(nil)
 }
 
-// A Commit that arrives before the gateway noted the delivery of the last chunk
-// waits for it.
-func TestIncrementCommitAwaitsDelivery(t *testing.T) {
-	f := newIncrementFixture(t)
-	f.begin()
-	resp, err := f.open("orders")
-	if err != nil {
-		t.Fatal(err)
+// That every chunk was sent does not make an input read: only the component's
+// acknowledgement of all its rows does, over either transport. For an input in
+// another mode it does not matter.
+func TestIncrementNeedsAcknowledgement(t *testing.T) {
+	ctx := context.Background()
+	overHTTP := func(s *ServerV2, method, reader, body string) int {
+		rec := httptest.NewRecorder()
+		s.handleRead(rec, httptest.NewRequest(method, "/data/read/"+reader+"/ack", strings.NewReader(body)))
+		return rec.Code
 	}
-	rs, _ := f.s.lookupReader(resp.ReaderId)
-	rs.serveMu.Lock()
-	time.AfterFunc(50*time.Millisecond, func() {
-		rs.finishOK()
-		rs.serveMu.Unlock()
-	})
-	f.commit()
-	f.checkpoints(map[string]int64{"orders": 10})
+	overGRPC := func(s *ServerV2, reader string, rows int64) codes.Code {
+		_, err := s.AckReader(ctx, &pb.AckReaderRequest{ReaderId: reader, Rows: rows})
+		return status.Code(err)
+	}
+	for _, transport := range []string{"http", "grpc"} {
+		for _, acked := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, acknowledged %v", transport, acked), func(t *testing.T) {
+				f := newIncrementFixture(t)
+				every := iospec.Input{Table: "raw.orders", Alias: "every", Read: &iospec.Read{Mode: "all"}}
+				f.inputs = append(f.inputs, every)
+				f.begin()
+				for _, name := range []string{"every", "orders"} {
+					resp, err := f.open(name)
+					if err != nil {
+						t.Fatal(err)
+					}
+					id := resp.ReaderId
+					if got := overGRPC(f.s, id, 0); got != codes.FailedPrecondition {
+						t.Errorf("acknowledged before the read: %v", got)
+					}
+					if transport == "http" {
+						drainHTTP(t, f.s, id)
+					} else if err := f.s.ReadChunk(&pb.ReadChunkRequest{ReaderId: id}, &mockReadChunkStream{ctx: ctx}); err != nil {
+						t.Fatal(err)
+					}
+					if name == "every" || !acked {
+						continue
+					}
+					if transport == "grpc" {
+						if got := overGRPC(f.s, id, 1); got != codes.FailedPrecondition {
+							t.Errorf("one of two rows: %v", got)
+						}
+						if got := overGRPC(f.s, "r-404", 2); got != codes.NotFound {
+							t.Errorf("unknown reader: %v", got)
+						}
+						if got := overGRPC(f.s, id, 2); got != codes.OK {
+							t.Errorf("ack: %v", got)
+						}
+						continue
+					}
+					for _, tc := range []struct {
+						method, reader, body string
+						want                 int
+					}{
+						{"GET", id, ``, 405}, {"POST", id, `{}`, 400}, {"POST", id, `{"rows":1}`, 409},
+						{"POST", "r-404", `{"rows":2}`, 404}, {"POST", id, `{"rows":2}`, 204},
+					} {
+						if got := overHTTP(f.s, tc.method, tc.reader, tc.body); got != tc.want {
+							t.Errorf("%s %s %s = %d, want %d", tc.method, tc.reader, tc.body, got, tc.want)
+						}
+					}
+				}
+				if !acked {
+					f.refused(`input "orders"`)
+					f.checkpoints(nil)
+					return
+				}
+				f.commit()
+				f.checkpoints(map[string]int64{"orders": 10})
+			})
+		}
+	}
 }
 
 // All readers of a table that an input in mode new names read one snapshot,
@@ -320,6 +389,15 @@ func TestIncrementRebuild(t *testing.T) {
 		f.read("users", 0, 21, true)
 		f.read("orders", 0, to, true)
 		writeAndClose(t, f.s, "append")
+		f.set("raw.append", func(p *fakePin) { p.other = `component "other"` })
+		f.refused(`raw.append, but the table also has rows of component "other"`)
+		f.checkpoints(map[string]int64{"orders": 10, "users": 20})
+		f.set("raw.append", func(p *fakePin) { p.other = "" })
+
+		f.begin()
+		f.read("users", 0, 21, true)
+		f.read("orders", 0, to, true)
+		writeAndClose(t, f.s, "append")
 		writeAndClose(t, f.s, "replace_partitions")
 		f.commit()
 		f.checkpoints(map[string]int64{"orders": to, "users": 21})
@@ -343,14 +421,52 @@ func TestIncrementRefreshUnread(t *testing.T) {
 	f.refused("did not read input")
 }
 
-// A table without a snapshot has no rows and no position to remember.
+// A table without a snapshot is a position, from which the next run reads
+// whatever the table has then. A checkpoint of the table it replaced is gone, so
+// that one rebuild is enough.
 func TestIncrementNoSnapshot(t *testing.T) {
 	f := newIncrementFixture(t)
+	f.inputs[0].Read.OnRewrite = "rebuild"
+	f.firstRun()
+	f.set("raw.orders", func(p *fakePin) { p.snapshot, p.uuid = 0, uuid.New() })
+	f.begin()
+	f.read("orders", 0, 0, true)
+	f.read("users", 0, 20, true)
+	f.commit()
+	f.checkpoints(map[string]int64{"orders": 0, "users": 20})
+
+	f.set("raw.orders", func(p *fakePin) { p.snapshot = 1 })
+	f.begin()
+	f.read("orders", 0, 1, false)
+	f.read("users", 20, 20, false)
+	f.commit()
+	f.checkpoints(map[string]int64{"orders": 1, "users": 20})
+
+	// Nothing was read of an empty table that is created again.
+	f = newIncrementFixture(t)
 	f.set("raw.orders", func(p *fakePin) { p.snapshot = 0 })
 	f.begin()
 	f.read("orders", 0, 0, false)
 	f.commit()
-	f.checkpoints(nil)
+	f.set("raw.orders", func(p *fakePin) { p.snapshot, p.uuid = 3, uuid.New() })
+	f.begin()
+	f.read("orders", 0, 3, false)
+	f.commit()
+	f.checkpoints(map[string]int64{"orders": 3})
+}
+
+// That the history could not be checked is not a rewrite: it does not rebuild.
+func TestIncrementCheckFails(t *testing.T) {
+	f := newIncrementFixture(t)
+	f.inputs[0].Read.OnRewrite = "rebuild"
+	f.firstRun()
+	f.set("raw.orders", func(p *fakePin) { p.snapshot, p.failed = 11, errors.New("storage is down") })
+	f.begin()
+	if _, err := f.open("orders"); err == nil || status.Code(err) == codes.FailedPrecondition || !strings.Contains(err.Error(), "storage is down") {
+		t.Errorf("open = %v", err)
+	}
+	f.set("raw.orders", func(p *fakePin) { p.failed = nil })
+	f.read("orders", 10, 11, false)
 }
 
 // A preview reads what the next run would, except of the preview's own tables,

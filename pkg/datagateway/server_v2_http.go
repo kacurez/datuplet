@@ -498,6 +498,10 @@ func (s *ServerV2) ensureTableWriter(ctx context.Context, ws *writerState, infer
 // chunk). Bytes net/http still buffers after the handler returns are not
 // observed: a failure to deliver them is not seen here.
 func (s *ServerV2) handleRead(w http.ResponseWriter, r *http.Request) {
+	if id, ok := strings.CutSuffix(strings.TrimPrefix(r.URL.Path, "/data/read/"), "/ack"); ok {
+		s.handleAck(w, r, id)
+		return
+	}
 	if r.Method != http.MethodGet {
 		s.httpError(w, http.StatusMethodNotAllowed, "method not allowed", "METHOD_NOT_ALLOWED")
 		return
@@ -575,6 +579,32 @@ func (s *ServerV2) handleRead(w http.ResponseWriter, r *http.Request) {
 	if chunk.last {
 		rs.finishOK()
 	}
+}
+
+// handleAck is AckReader over HTTP: POST /data/read/{readerID}/ack with the body
+// {"rows": N}. It answers 204, or 409 when the read is not complete.
+func (s *ServerV2) handleAck(w http.ResponseWriter, r *http.Request, readerID string) {
+	if r.Method != http.MethodPost {
+		s.httpError(w, http.StatusMethodNotAllowed, "method not allowed", "METHOD_NOT_ALLOWED")
+		return
+	}
+	var ack struct {
+		Rows *int64 `json:"rows"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&ack); err != nil || ack.Rows == nil {
+		s.httpError(w, http.StatusBadRequest, `the body must be {"rows": <number of rows received>}`, "INVALID_ACK")
+		return
+	}
+	rs, ok := s.lookupReader(readerID)
+	if !ok {
+		s.httpError(w, http.StatusNotFound, fmt.Sprintf("unknown reader: %s", readerID), "READER_NOT_FOUND")
+		return
+	}
+	if err := rs.acknowledge(*ack.Rows); err != nil {
+		s.httpError(w, http.StatusConflict, err.Error(), "READ_INCOMPLETE")
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 // httpError sends an HTTP error response.
