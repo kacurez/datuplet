@@ -685,18 +685,36 @@ func currentSnapshotFiles(ctx context.Context, tbl *icebergtable.Table) (data, d
 	if tbl == nil {
 		return nil, nil, errors.New("currentSnapshotFiles: nil table")
 	}
+	entries, err := currentSnapshotEntries(ctx, tbl)
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, entry := range entries {
+		if df := entry.DataFile(); df.ContentType() == iceberg.EntryContentData {
+			data = append(data, df)
+		} else {
+			deletes = append(deletes, df)
+		}
+	}
+	return data, deletes, nil
+}
+
+// currentSnapshotEntries returns the live manifest entries of the table's
+// current snapshot, none when it has no snapshot.
+func currentSnapshotEntries(ctx context.Context, tbl *icebergtable.Table) ([]iceberg.ManifestEntry, error) {
 	snap := tbl.CurrentSnapshot()
 	if snap == nil {
-		return nil, nil, nil
+		return nil, nil
 	}
 	fs, err := tbl.FS(ctx)
 	if err != nil {
-		return nil, nil, fmt.Errorf("open table FS: %w", err)
+		return nil, fmt.Errorf("open table FS: %w", err)
 	}
 	manifests, err := snap.Manifests(fs)
 	if err != nil {
-		return nil, nil, fmt.Errorf("read manifest list: %w", err)
+		return nil, fmt.Errorf("read manifest list: %w", err)
 	}
+	var out []iceberg.ManifestEntry
 	for _, mf := range manifests {
 		// discardDeleted=true: skip manifest entries marked DELETED so a
 		// previous overwrite-style commit's tombstones don't get
@@ -704,17 +722,11 @@ func currentSnapshotFiles(ctx context.Context, tbl *icebergtable.Table) (data, d
 		// existingManifests() walk in snapshot_producers.go.
 		entries, err := mf.FetchEntries(fs, true)
 		if err != nil {
-			return nil, nil, fmt.Errorf("fetch manifest entries: %w", err)
+			return nil, fmt.Errorf("fetch manifest entries: %w", err)
 		}
-		for _, entry := range entries {
-			if df := entry.DataFile(); df.ContentType() == iceberg.EntryContentData {
-				data = append(data, df)
-			} else {
-				deletes = append(deletes, df)
-			}
-		}
+		out = append(out, entries...)
 	}
-	return data, deletes, nil
+	return out, nil
 }
 
 // snapshotIDOrEmpty returns the table's current snapshot ID as a

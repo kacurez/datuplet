@@ -451,39 +451,79 @@ func TestCompactTable_ConcurrentAppendRestaged(t *testing.T) {
 	}
 }
 
-func TestCompactTable_NonAppendSuperseded(t *testing.T) {
-	e := newCmpEnv(t, "replace_race", false, nil)
-	e.seed(6)
-	big := e.seedSkipped()
-	repl := e.writeFile("replacement.parquet", []int64{7000, 7001, 7002}, "x")
-	objsBefore := e.dataObjects()
-	var replSnap int64
-	cat := &hookCatalog{Catalog: e.cat, commit: func(n int, next func() (icebergtable.Metadata, string, error)) (icebergtable.Metadata, string, error) {
-		if n == 1 {
-			txn := e.load().NewTransaction()
-			if err := txn.ReplaceDataFiles(context.Background(), []string{big}, []string{repl}, nil); err != nil {
-				t.Fatalf("ReplaceDataFiles: %v", err)
+// TestCompactTable_ConcurrentChange commits a change between staging and the
+// compaction's commit. Compaction plans the 6 files of partition a (ids 0-51);
+// partition b has one file (ids 100, 101).
+func TestCompactTable_ConcurrentChange(t *testing.T) {
+	replace := func(mode WriteMode, id int64, name string) func(*testing.T, *cmpEnv) {
+		return func(t *testing.T, e *cmpEnv) {
+			path := e.writeFile("name="+name+"/new.parquet", []int64{id}, name)
+			if _, err := CommitTableFiles(context.Background(), e.cat, e.ident, []string{path}, tuples(name), mode, nil, "k-concurrent"); err != nil {
+				t.Fatalf("%s: %v", mode, err)
 			}
-			out, err := txn.Commit(context.Background())
-			if err != nil {
-				t.Fatalf("replace commit: %v", err)
-			}
-			replSnap = out.CurrentSnapshot().SnapshotID
 		}
-		return next()
-	}}
-	res, err := CompactTable(context.Background(), cat, e.ident, CompactOpts{TargetFileSizeBytes: skipTarget}, audit(), "k-replace")
-	if err != nil {
-		t.Fatalf("CompactTable: %v", err)
 	}
-	if res.Status != CompactSuperseded || res.SnapshotAfter != replSnap || e.snapshotID() != replSnap {
-		t.Fatalf("result %+v, current snapshot %d, replacement %d", res, e.snapshotID(), replSnap)
+	deleteRow := func(id int64, name string) func(*testing.T, *cmpEnv) {
+		return func(t *testing.T, e *cmpEnv) { equalityDelete(t, e.cat, e.ident, id, name) }
 	}
-	if left := newObjects(objsBefore, e.dataObjects()); len(left) != 0 {
-		t.Fatalf("written files left behind: %v", left)
-	}
-	if got := e.rows(); len(got) != 12+3 || !got[7000] {
-		t.Fatalf("rows %d, want the 12 seeded + the replacement's 3", len(got))
+	planned := []int64{0, 1, 10, 11, 20, 21, 30, 31, 40, 41, 50, 51}
+	for _, c := range []struct {
+		name   string
+		change func(*testing.T, *cmpEnv)
+		status CompactStatus
+		rows   []int64
+		files  int
+	}{
+		{"replace_other_partition", replace(WriteModeReplacePartitions, 200, "b"), CompactCompacted, append(planned[:12:12], 200), 2},
+		{"delete_other_partition", deleteRow(100, "b"), CompactCompacted, append(planned[:12:12], 101), 2},
+		{"replace_planned_partition", replace(WriteModeReplacePartitions, 200, "a"), CompactSuperseded, []int64{100, 101, 200}, 2},
+		{"replace_table", replace(WriteModeFullLoad, 200, "a"), CompactSuperseded, []int64{200}, 1},
+		{"delete_planned_partition", deleteRow(21, "a"), CompactSuperseded, []int64{0, 1, 10, 11, 20, 30, 31, 40, 41, 50, 51, 100, 101}, 7},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			e := newCmpEnv(t, "race_"+c.name, true, nil)
+			for i := int64(0); i < 6; i++ {
+				e.appendRows([]int64{i * 10, i*10 + 1}, "a")
+			}
+			e.appendRows([]int64{100, 101}, "b")
+			objsBefore := e.dataObjects()
+			var changed int64
+			cat := &hookCatalog{Catalog: e.cat, commit: func(n int, next func() (icebergtable.Metadata, string, error)) (icebergtable.Metadata, string, error) {
+				if n == 1 {
+					c.change(t, e)
+					changed = e.snapshotID()
+				}
+				return next()
+			}}
+			res, err := CompactTable(context.Background(), cat, e.ident, CompactOpts{}, audit(), "k-race")
+			if err != nil {
+				t.Fatalf("CompactTable: %v", err)
+			}
+			commits := 1
+			if c.status == CompactCompacted {
+				commits = 2
+			}
+			if res.Status != c.status || cat.commits != commits || (c.status == CompactSuperseded && (res.SnapshotAfter != changed || e.snapshotID() != changed)) {
+				t.Fatalf("result %+v after %d commits, current snapshot %d, concurrent one %d", res, cat.commits, e.snapshotID(), changed)
+			}
+			if got := scanIDs(t, e.load()); !slices.Equal(got, c.rows) {
+				t.Fatalf("rows %v, want %v", got, c.rows)
+			}
+			if live := e.livePaths(); len(live) != c.files {
+				t.Fatalf("live files %v, want %d", live, c.files)
+			}
+			_, deletes, err := currentSnapshotFiles(context.Background(), e.load())
+			if err != nil {
+				t.Fatal(err)
+			}
+			ref := e.referenced()
+			for _, d := range deletes {
+				ref[d.FilePath()] = true
+			}
+			if left := unreferenced(newObjects(objsBefore, e.dataObjects()), ref); len(left) != 0 {
+				t.Fatalf("written files left behind: %v", left)
+			}
+		})
 	}
 }
 

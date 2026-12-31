@@ -63,7 +63,7 @@ type CompactResult struct {
 }
 
 var (
-	// ErrHistoryUnverifiable: the snapshots committed since planning could
+	// ErrHistoryUnverifiable: the changes committed since planning could
 	// not be read, so whether the rewrite is still safe is unknown. Nothing
 	// was committed and the written files were deleted.
 	ErrHistoryUnverifiable = errors.New("icebergjob: could not verify concurrent changes")
@@ -96,9 +96,9 @@ func CompactOperationKey(runID, componentName, bucket, tableName string) string 
 // datuplet.compaction.* counters (spec 2026-11-08-table-compaction §5, §6).
 //
 // A snapshot already carrying operationKey yields ALREADY_COMMITTED. Before
-// every commit attempt the table is reloaded and every snapshot since the
-// planning baseline must be a pure append; otherwise the result is
-// SUPERSEDED. Written files are deleted only when no commit was submitted
+// every commit attempt the table is reloaded: when a planned input is no
+// longer live, or a delete file that can apply to one was added since
+// planning, the result is SUPERSEDED. Written files are deleted only when no commit was submitted
 // or every submission was rejected with a 409.
 func CompactTable(ctx context.Context, cat catalog.Catalog, ident icebergtable.Identifier, opts CompactOpts, auditProps iceberg.Properties, operationKey string) (*CompactResult, error) {
 	start := time.Now()
@@ -199,9 +199,11 @@ func compactTable(ctx context.Context, cat catalog.Catalog, ident icebergtable.I
 			return nil, fmt.Errorf("CompactTable: %w", classifyUnsupported(err))
 		}
 	}
+	var planned []iceberg.DataFile
 	var removed, added int
 	var bytesRemoved, bytesAdded int64
 	for _, gr := range results {
+		planned = append(planned, gr.OldDataFiles...)
 		removed += len(gr.OldDataFiles)
 		added += len(gr.NewDataFiles)
 		bytesRemoved += gr.BytesBefore
@@ -223,7 +225,7 @@ func compactTable(ctx context.Context, cat catalog.Catalog, ident icebergtable.I
 			hit = s
 			return errIdempotencyHit
 		}
-		ok, err := appendOnlySince(ctx, fresh, base.SnapshotID)
+		ok, err := planStillValid(ctx, fresh, base, planned)
 		if err != nil {
 			return fmt.Errorf("%w: %w", ErrHistoryUnverifiable, err)
 		}
@@ -338,52 +340,85 @@ func capGroups(groups []compaction.Group, maxInputs, minInputs int) ([]compactio
 	return out, deferred
 }
 
-// appendOnlySince reports whether every snapshot from tbl's current snapshot
-// back to (excluding) baseline is a pure append. A baseline outside the
-// current ancestry (rollback, branch reset, expired snapshots) is not.
-func appendOnlySince(ctx context.Context, tbl *icebergtable.Table, baseline int64) (bool, error) {
+// planStillValid reports whether a rewrite of the planned files, read at
+// base, may be committed on tbl: every one of them is still live, and no
+// delete file that can apply to one was added since. A base outside the
+// current ancestry (rollback, branch reset, expired snapshots) makes it
+// invalid: the deletes applied at base may be undone.
+func planStillValid(ctx context.Context, tbl *icebergtable.Table, base *icebergtable.Snapshot, planned []iceberg.DataFile) (bool, error) {
 	cur := tbl.CurrentSnapshot()
 	if cur == nil {
 		return false, nil
 	}
-	between, found := icebergtable.AncestorsBetween(cur.SnapshotID, baseline, tbl.Metadata().SnapshotByID)
+	between, found := icebergtable.AncestorsBetween(cur.SnapshotID, base.SnapshotID, tbl.Metadata().SnapshotByID)
 	if !found {
 		return false, nil
 	}
 	if len(between) == 0 {
 		return true, nil
 	}
-	fs, err := tbl.FS(ctx)
+	entries, err := currentSnapshotEntries(ctx, tbl)
 	if err != nil {
-		return false, fmt.Errorf("open table FS: %w", err)
+		return false, err
 	}
-	for _, s := range between {
-		if s.Summary == nil || s.Summary.Operation != icebergtable.OpAppend {
-			return false, nil
-		}
-		mfs, err := s.Manifests(fs)
-		if err != nil {
-			return false, fmt.Errorf("read manifests of snapshot %d: %w", s.SnapshotID, err)
-		}
-		if !pureAppend(s, mfs) {
-			return false, nil
-		}
-	}
-	return true, nil
+	return plannedUntouched(entries, planned, base.SequenceNumber, tbl.Metadata().PartitionSpecs())
 }
 
-// pureAppend decides from the manifests, not the summary counters (iceberg-go
-// omits zero counters): an append adding no deletes manifest.
-func pureAppend(s icebergtable.Snapshot, mfs []iceberg.ManifestFile) bool {
-	if s.Summary == nil || s.Summary.Operation != icebergtable.OpAppend {
-		return false
+// plannedUntouched is planStillValid's check of a snapshot's live entries.
+// Of the delete files newer than baseSeq only those of one other partition or
+// one other data file are harmless.
+func plannedUntouched(entries []iceberg.ManifestEntry, planned []iceberg.DataFile, baseSeq int64, specs []iceberg.PartitionSpec) (bool, error) {
+	specByID := make(map[int]iceberg.PartitionSpec, len(specs))
+	for _, spec := range specs {
+		specByID[spec.ID()] = spec
 	}
-	for _, mf := range mfs {
-		if mf.SnapshotID() == s.SnapshotID && mf.ManifestContent() == iceberg.ManifestContentDeletes {
-			return false
+	partitionOf := func(df iceberg.DataFile) (string, error) {
+		spec, ok := specByID[int(df.SpecID())]
+		if !ok {
+			return "", fmt.Errorf("file %s has unknown partition spec id %d", df.FilePath(), df.SpecID())
+		}
+		key, err := partitionKey(spec, df.Partition())
+		if err != nil {
+			return "", fmt.Errorf("file %s: %w", df.FilePath(), err)
+		}
+		return key, nil
+	}
+
+	paths, partitions := make(map[string]bool, len(planned)), map[string]bool{}
+	for _, df := range planned {
+		key, err := partitionOf(df)
+		if err != nil {
+			return false, err
+		}
+		paths[df.FilePath()], partitions[key] = true, true
+	}
+	live := 0
+	for _, e := range entries {
+		df := e.DataFile()
+		if df.ContentType() == iceberg.EntryContentData {
+			if paths[df.FilePath()] {
+				live++
+			}
+			continue
+		}
+		if seq := e.FileSequenceNum(); seq != nil && *seq <= baseSeq {
+			continue
+		}
+		if ref := df.ReferencedDataFile(); ref != nil {
+			if paths[*ref] {
+				return false, nil
+			}
+			continue
+		}
+		key, err := partitionOf(df)
+		if err != nil {
+			return false, err
+		}
+		if spec := specByID[int(df.SpecID())]; spec.IsUnpartitioned() || partitions[key] {
+			return false, nil
 		}
 	}
-	return true
+	return live == len(paths), nil
 }
 
 // isMissingInput recognises iceberg-go's staging error for a file to delete

@@ -538,9 +538,11 @@ named future work in the design spec (§10), not oversights.
   written Parquet files unreferenced; they are kept rather than risk deleting
   committed data. The `delete_orphan_files` task of `iceberg-maintenance`
   removes them (see [Table maintenance](#table-maintenance)).
-- **Duplicate work.** A concurrent non-append commit (`replace`, delete,
-  another compaction) makes it end `SUPERSEDED`; concurrent appends are
-  tolerated and the compaction re-stages on top of them. The `409 compaction_running` gate covers
+- **Duplicate work.** A concurrent commit that removes a file the compaction is
+  rewriting, or adds a delete file that could apply to one (a delete file of an
+  unpartitioned spec always counts), makes the whole run end `SUPERSEDED`: a
+  `replace`, or a `replace_partitions` of one partition it compacts. After
+  appends and changes to other partitions the compaction re-stages and commits. The `409 compaction_running` gate covers
   on-demand runs only; a pipeline-stage compactor is not serialised against
   other runs of the same table.
 - **Mixed row lineage.** Compacting files with mixed row lineage drops the
