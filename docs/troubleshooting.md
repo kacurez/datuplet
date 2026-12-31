@@ -344,11 +344,14 @@ kubectl logs -n datuplet <component-pod-name> -c gateway
   - `is more than this gateway allows`: lower the setting in the pipeline, or
     have the operator raise the environment variable the message names.
   - `has at least N pending equality deletes, and this run would add M: the limit
-    is L`: compact the table with `iceberg-maintenance` and run again.
-  - `this run would add M keys, more than the L that can be pending`: split the
-    rows into smaller runs, or load with `replace`.
+    is L`: compact the table with `iceberg-maintenance` and run again, or use
+    `write.strategy: copy_on_write`.
+  - `this run would add M keys, more than the L that can be pending`: use
+    `write.strategy: copy_on_write`, split the rows into smaller runs, or load
+    with `replace`.
   - `table has files under an older partition spec`: run once with
-    `write.mode: replace`, then upsert again. A commit already recorded is marked
+    `write.mode: replace` or upsert with `write.strategy: copy_on_write`, then
+    upsert again. A commit already recorded is marked
     blocked and has to be abandoned (section 13).
 
 ---

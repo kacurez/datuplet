@@ -21,6 +21,7 @@ import (
 
 	"github.com/datuplet/datuplet/pkg/datagateway"
 	pb "github.com/datuplet/datuplet/pkg/datagateway/proto/v2"
+	"github.com/datuplet/datuplet/pkg/icebergjob"
 )
 
 // nopPlane is a data plane that only records Close.
@@ -29,6 +30,7 @@ type nopPlane struct{ closed atomic.Bool }
 func (p *nopPlane) OpenKeySet(datagateway.KeySetSpec) (datagateway.KeySet, error) {
 	return nil, errors.New("nopPlane")
 }
+func (p *nopPlane) OpenRewriter(string, string) icebergjob.Rewriter { return nil }
 func (p *nopPlane) OpenTableWriter(context.Context, datagateway.WriterSpec) (datagateway.TableWriter, error) {
 	return nil, errors.New("nopPlane")
 }

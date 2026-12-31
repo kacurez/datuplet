@@ -210,7 +210,8 @@ Responsibilities per commit (RFC 021 — inline, no separate Job):
   (`pkg/datagateway/commit_pool.go`) and waits for every result. Cancelling the
   call or the run keeps waiting commits from starting. A commit whose outcome
   is unknown is a failure.
-  `DATUPLET_GATEWAY_COMMIT_TIMEOUT` (default 5m, 10s-1h) bounds each commit. A repeated `Commit` returns the first result, or is
+  `DATUPLET_GATEWAY_COMMIT_TIMEOUT` (default 5m, 10s-1h) bounds each commit; an
+  `upsert` by `copy_on_write`, which rewrites files in it, gets at least 30m. A repeated `Commit` returns the first result, or is
   refused when the first failed.
 - Each commit opens an Iceberg transaction at Lakekeeper via the
   `pkg/icebergjob` library: `txn.AddFiles` (`append`) or
@@ -224,6 +225,11 @@ Responsibilities per commit (RFC 021 — inline, no separate Job):
   differs from the table's, the same transaction changes the table.
   `replace_partitions` uses `txn.ReplaceFiles` with the data and delete files
   of the partitions the new files are in, selected again on every attempt.
+  `upsert` adds the rows and equality delete files with their keys as one row
+  delta. By `copy_on_write` those files are only stored in the intent: every
+  attempt finds the live data files with one of the keys, has the data plane
+  write their other rows to new files (`goplane/upsert_cow.go`), and swaps them
+  with `txn.ReplaceFiles`.
 - New tables are created as Iceberg format-version 3 (existing tables keep
   their version). On v3, partitioned commits assign each file's `first_row_id`
   per attempt and require `commit.retry.num-retries` of 0, so iceberg-go's

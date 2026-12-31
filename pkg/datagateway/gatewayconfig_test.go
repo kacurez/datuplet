@@ -145,7 +145,7 @@ func TestLoadConfigFile_Errors(t *testing.T) {
 		{"negative buffer", "gateway: {buffer_size: -1}\n", "gateway.buffer_size=-1 is not in 1048576-1073741824"},
 		{"buffer too large", "gateway: {buffer_size: 1073741825}\n", "gateway.buffer_size=1073741825 is not in"},
 		{"bad entry", "inputs: [{table: users}]\n", `inputs[0].table: table "users" must be <bucket>.<table>`},
-		{"unavailable strategy", "outputs: [{table: raw.a, write: {mode: upsert, key: [id], strategy: copy_on_write}}]\n", `outputs[0].write.strategy: write.strategy copy_on_write is not available yet`},
+		{"unknown strategy", "outputs: [{table: raw.a, write: {mode: upsert, key: [id], strategy: merge}}]\n", `outputs[0].write.strategy: invalid write.strategy "merge"`},
 		{"upsert without key", "outputs: [{table: raw.a, write: {mode: upsert}}]\n", "outputs[0].write.key: write.mode upsert needs write.key"},
 		{"negative key cap", "gateway: {upsert_max_keys: -1}\n", "gateway.upsert_max_keys=-1 is not in"},
 		{"zero key cap", "gateway: {upsert_max_keys: 0}\n", "gateway.upsert_max_keys=0 is not in"},

@@ -349,7 +349,7 @@ func (s *ServerV2) registerWriter(ws *writerState) error {
 	i := slices.IndexFunc(s.outputs, func(t *outputTable) bool { return t.bucket == ws.bucket && t.table == ws.table })
 	if i < 0 {
 		i = len(s.outputs)
-		s.outputs = append(s.outputs, &outputTable{bucket: ws.bucket, table: ws.table, mode: mode, key: ws.output.Key()})
+		s.outputs = append(s.outputs, &outputTable{bucket: ws.bucket, table: ws.table, mode: mode, key: ws.output.Key(), strategy: ws.output.Strategy()})
 	}
 	t := s.outputs[i]
 	if t.mode != mode {
@@ -357,6 +357,9 @@ func (s *ServerV2) registerWriter(ws *writerState) error {
 	}
 	if !slices.Equal(t.key, ws.output.Key()) {
 		return status.Errorf(codes.FailedPrecondition, "table %s.%s already has a writer with another write.key in this component: two outputs entries cover the table; give them the same write.key, or write through one of them", ws.bucket, ws.table)
+	}
+	if t.strategy != ws.output.Strategy() {
+		return status.Errorf(codes.FailedPrecondition, "table %s.%s already has a writer with another write.strategy in this component: two outputs entries cover the table; give them the same write.strategy, or write through one of them", ws.bucket, ws.table)
 	}
 	s.writerCounter++
 	ws.writerID = fmt.Sprintf("w%d", s.writerCounter)

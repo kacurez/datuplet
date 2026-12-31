@@ -315,6 +315,7 @@ func (k *keySet) WriteDeletes(ctx context.Context) ([]datagateway.WrittenFile, e
 	if err := g.Wait(); err != nil {
 		return nil, fmt.Errorf("equality deletes of table %s: %w", k.spec.Table, err)
 	}
+	k.seen, k.parts, k.order = nil, nil, nil // the commit takes memory too
 	return files, nil
 }
 

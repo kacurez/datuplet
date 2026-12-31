@@ -31,13 +31,19 @@ var intentModes = map[icebergjob.WriteMode]string{
 	icebergjob.WriteModeUpsert:            iospec.WriteModeUpsert,
 }
 
+// keyContents is the content of the key files of each strategy of an upsert.
+var keyContents = map[string]string{
+	iospec.StrategyEqualityDelete: commitproto.ContentEqualityDelete,
+	iospec.StrategyCopyOnWrite:    commitproto.ContentKeys,
+}
+
 // intentTable starts the intent of a commit to ws's table, with the layout its
 // files are written for.
 func intentTable(t *outputTable, ws *writerState, layout *icebergjob.Layout) (commitproto.TableIntent, error) {
 	in := commitproto.TableIntent{Namespace: t.bucket, Table: t.table, TableUUID: ws.tableUUID, Mode: intentModes[t.mode], Files: []commitproto.File{}}
 	in.SchemaID = ws.schemaID()
 	if t.mode == icebergjob.WriteModeUpsert {
-		in.Key, in.Strategy = t.key, iospec.StrategyEqualityDelete
+		in.Key, in.Strategy = t.key, t.strategy
 	}
 	if layout == nil {
 		return in, nil
@@ -54,7 +60,8 @@ func intentTable(t *outputTable, ws *writerState, layout *icebergjob.Layout) (co
 }
 
 // intentFile records f, which was written for the table schema sc under spec.
-// Both are nil without a catalog.
+// Both are nil without a catalog. A file with keys is recorded as an equality
+// delete.
 func intentFile(f WrittenFile, sc *iceberg.Schema, spec *iceberg.PartitionSpec) (commitproto.File, error) {
 	out := commitproto.File{Path: f.Path, Content: commitproto.ContentData, SpecID: f.SpecID, SortOrderID: f.SortOrderID, Rows: f.Rows, Bytes: f.Bytes}
 	if f.EqualityIDs != nil {
@@ -133,7 +140,7 @@ func commitJobs(p *commitproto.PreparedIntent) ([]CommitJob, error) {
 }
 
 func commitJob(t *commitproto.TableIntent) (CommitJob, error) {
-	job := CommitJob{Namespace: t.Namespace, Table: t.Table, TableUUID: t.TableUUID, SchemaID: t.SchemaID}
+	job := CommitJob{Namespace: t.Namespace, Table: t.Table, TableUUID: t.TableUUID, SchemaID: t.SchemaID, Strategy: t.Strategy}
 	for mode, name := range intentModes {
 		if name == t.Mode {
 			job.Mode = mode
@@ -156,7 +163,8 @@ func commitJob(t *commitproto.TableIntent) (CommitJob, error) {
 		return job, nil
 	}
 	upsert := job.Mode == icebergjob.WriteModeUpsert
-	if upsert && t.Strategy != iospec.StrategyEqualityDelete {
+	keys, ok := keyContents[t.Strategy]
+	if upsert && !ok {
 		return job, fmt.Errorf("write strategy %q is not supported", t.Strategy)
 	}
 	sorted := slices.ContainsFunc(t.Files, func(f commitproto.File) bool { return f.SortOrderID != 0 })
@@ -168,7 +176,7 @@ func commitJob(t *commitproto.TableIntent) (CommitJob, error) {
 		switch {
 		case f.Content == commitproto.ContentData:
 			job.Rows += f.Rows
-		case !upsert || f.Content != commitproto.ContentEqualityDelete:
+		case !upsert || f.Content != keys:
 			return job, fmt.Errorf("data file %s: content %q is not supported", f.Path, f.Content)
 		}
 		job.DataPaths = append(job.DataPaths, f.Path)

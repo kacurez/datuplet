@@ -430,14 +430,16 @@ func TestUpsertKeyTypes(t *testing.T) {
 				sch := arrow.NewSchema([]arrow.Field{{Name: "k", Type: dt, Nullable: true}, {Name: "n", Type: arrow.PrimitiveTypes.Int32, Nullable: true}}, nil)
 				return array.NewRecordBatch(sch, []arrow.Array{k, b.NewArray()}, int64(k.Len()))
 			}
-			pt := newPartTable(t, batch(tc.table, `[]`, 0).Schema())
-			pt.upsert([]string{"k"}, batch(tc.table, tc.old, 1))
-			pt.upsert([]string{"k"}, batch(tc.rows, tc.next, 2))
-			pt.upsert([]string{"k"}, batch(tc.table, tc.next, 3))
-			got := pt.rows()
-			if len(got) != 2 || !slices.ContainsFunc(got, func(r string) bool { return strings.HasSuffix(r, "|1") }) ||
-				!slices.ContainsFunc(got, func(r string) bool { return strings.HasSuffix(r, "|3") }) {
-				t.Errorf("rows %q", got)
+			for strategy, upsert := range map[string]func(*ptab, []string, ...arrow.RecordBatch){"equality_delete": (*ptab).upsert, "copy_on_write": (*ptab).upsertCOW} {
+				pt := newPartTable(t, batch(tc.table, `[]`, 0).Schema())
+				upsert(pt, []string{"k"}, batch(tc.table, tc.old, 1))
+				upsert(pt, []string{"k"}, batch(tc.rows, tc.next, 2))
+				upsert(pt, []string{"k"}, batch(tc.table, tc.next, 3))
+				got := pt.rows()
+				if len(got) != 2 || !slices.ContainsFunc(got, func(r string) bool { return strings.HasSuffix(r, "|1") }) ||
+					!slices.ContainsFunc(got, func(r string) bool { return strings.HasSuffix(r, "|3") }) {
+					t.Errorf("%s: rows %q", strategy, got)
+				}
 			}
 		})
 	}

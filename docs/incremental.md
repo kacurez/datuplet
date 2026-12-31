@@ -94,12 +94,23 @@ compacts the table.
   fields) in `key`: a row that moved to another partition would otherwise exist
   twice. This also holds for the partitioning an existing table has.
 - **An existing table** must be of format version 2 or later (tables the gateway
-  creates are), and all its data files must be under its current partition spec if
-  it is partitioned. After a change of partitioning, run a `replace` first.
+  creates are). If it is partitioned, `equality_delete` also needs all its data
+  files under its current partition spec: after a change of partitioning, run a
+  `replace` first.
 - **`strategy: equality_delete`** commits, in one snapshot, the new rows and
   delete files with their keys. Nothing is rewritten, so a small upsert into a
-  large table is cheap to write. `copy_on_write` is coming; validation rejects it
-  for now.
+  large table is cheap to write; readers pay for it until compaction.
+- **`strategy: copy_on_write`** rewrites every data file that has one of the keys,
+  without those rows, and adds the new rows in the same snapshot. It leaves no
+  deletes, so reads stay fast and any engine can read the table. The cost is in
+  the commit: files are first ruled out by partition and column bounds, then by
+  reading their key columns, and one matching row is enough to rewrite a file.
+  Choose it for tables read much more often than written, or when the keys fall
+  into few files.
+- **The strategy can change between runs.** `copy_on_write` applies the deletes
+  that earlier upserts left in the files it rewrites, and removes those nothing
+  needs any more; the others wait for compaction. Two `outputs` entries that write
+  one table in the same run need the same strategy.
 
 ### Limits
 
@@ -120,11 +131,18 @@ The keys of a run are held in gateway memory. The pending limit counts the delet
 records the table has plus the keys of the run, also when the table is still
 empty, so **an upsert of more than 2 million rows is refused** by default. For a
 first load that large use `write.mode: replace`, then switch to `upsert`. Two
-concurrent upserts may overshoot the pending limit together.
+concurrent upserts may overshoot the pending limit together. `copy_on_write`
+leaves no deletes, so only the limits on the keys of a run apply to it.
+
+The commit of a `copy_on_write` upsert may take 30 minutes (longer if
+`DATUPLET_GATEWAY_COMMIT_TIMEOUT` is). If another commit changed the table
+meanwhile, it plans again and rewrites only the files that are new to it; after
+five attempts it fails, and the next run carries it out.
 
 ### What readers see, and compaction
 
-After the commit a reader sees one row per upserted key. The gateway and the
+This section is about `equality_delete`. After the commit a reader sees one row
+per upserted key. The gateway and the
 query engine (DuckDB) apply the delete files; another engine must support Iceberg
 equality deletes. Every read loads the pending deletes and can no longer pass the
 affected files through unchanged, so reads get slower with each upsert. Row
@@ -401,10 +419,6 @@ same input again, a committed `append` table gets those rows twice: repair it
 before running again. `replace`, `replace_partitions` and `upsert` tables are just written
 again. A replace with no rows still leaves a snapshot carrying the commit key,
 so it reads as `committed` too.
-
-## Not available yet
-
-- `write.strategy: copy_on_write` for `upsert`.
 
 See [known-limitations.md](known-limitations.md) and the
 [design](superpowers/specs/2026-12-27-incremental-io-design.md).

@@ -179,7 +179,14 @@ func (t *TableIntent) Name() string { return t.Namespace + "." + t.Table }
 const (
 	ContentData           = "data"
 	ContentEqualityDelete = "equality_delete"
+	// ContentKeys is a file like an equality delete, with the keys of an upsert by
+	// copy_on_write: its commit finds the rows to replace with it, and does not add
+	// it to the table.
+	ContentKeys = "keys"
 )
+
+// keyContents is the content of the key files of each strategy.
+var keyContents = map[string]string{StrategyEqualityDelete: ContentEqualityDelete, StrategyCopyOnWrite: ContentKeys}
 
 // File is one Parquet file of a commit.
 type File struct {
@@ -190,7 +197,7 @@ type File struct {
 	Partition   []PartitionValue `json:"partition,omitempty"`
 	Rows        int64            `json:"rows"`
 	Bytes       int64            `json:"bytes"`
-	EqualityIDs []int            `json:"equality_ids,omitempty"` // key field ids of an equality delete
+	EqualityIDs []int            `json:"equality_ids,omitempty"` // field ids of the key, of an equality delete or a key file
 }
 
 // PartitionValue is one field of a file's partition tuple.
@@ -398,12 +405,14 @@ func (t *TableIntent) validate() error {
 		switch {
 		case f.Path == "":
 			return fmt.Errorf("files[%d]: path is required", i)
-		case f.Content != ContentData && f.Content != ContentEqualityDelete:
+		case !slices.Contains([]string{ContentData, ContentEqualityDelete, ContentKeys}, f.Content):
 			return fmt.Errorf("files[%d]: unknown content %q", i, f.Content)
-		case (f.Content == ContentEqualityDelete) != (len(f.EqualityIDs) > 0):
-			return fmt.Errorf("files[%d]: equality_ids belong to equality deletes, which need them", i)
-		case f.Content == ContentEqualityDelete && (t.Strategy != StrategyEqualityDelete || len(f.EqualityIDs) != len(t.Key)):
-			return fmt.Errorf("files[%d]: equality_ids must be those of the key of an upsert by equality_delete", i)
+		case (f.Content != ContentData) != (len(f.EqualityIDs) > 0):
+			return fmt.Errorf("files[%d]: equality_ids belong to equality deletes and keys, which need them", i)
+		case f.Content != ContentData && f.Content != keyContents[t.Strategy]:
+			return fmt.Errorf("files[%d]: content %q does not belong to an upsert with strategy %q", i, f.Content, t.Strategy)
+		case f.Content != ContentData && len(f.EqualityIDs) != len(t.Key):
+			return fmt.Errorf("files[%d]: equality_ids must be those of the key of the upsert", i)
 		case f.SpecID < 0 || f.SortOrderID < 0 || f.Rows < 0 || f.Bytes < 0:
 			return fmt.Errorf("files[%d]: spec_id, sort_order_id, rows and bytes must not be negative", i)
 		}
@@ -424,7 +433,7 @@ func (t *TableIntent) validate() error {
 }
 
 // checkUpsert checks the key and the strategy, and that an upsert which adds
-// rows by equality deletes has them: without, it would keep the old rows.
+// rows has the files with their keys: without, it would keep the old rows.
 func (t *TableIntent) checkUpsert() error {
 	if t.Mode != "upsert" {
 		if t.Strategy != "" {
@@ -439,16 +448,13 @@ func (t *TableIntent) checkUpsert() error {
 		}
 		seen[c] = true
 	}
-	switch t.Strategy {
-	case StrategyCopyOnWrite:
-		return nil
-	case StrategyEqualityDelete:
-	default:
+	keys := keyContents[t.Strategy]
+	if keys == "" {
 		return fmt.Errorf("unknown strategy %q of an upsert", t.Strategy)
 	}
 	is := func(content string) func(File) bool { return func(f File) bool { return f.Content == content } }
-	if len(t.Files) > 0 && !(slices.ContainsFunc(t.Files, is(ContentData)) && slices.ContainsFunc(t.Files, is(ContentEqualityDelete))) {
-		return errors.New("files: an upsert by equality_delete needs data files and equality deletes")
+	if len(t.Files) > 0 && !(slices.ContainsFunc(t.Files, is(ContentData)) && slices.ContainsFunc(t.Files, is(keys))) {
+		return fmt.Errorf("files: an upsert by %s needs files with content %q and %q", t.Strategy, ContentData, keys)
 	}
 	return nil
 }

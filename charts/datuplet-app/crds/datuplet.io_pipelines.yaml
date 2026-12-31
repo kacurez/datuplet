@@ -365,8 +365,8 @@ spec:
                                       type: string
                                     strategy:
                                       description: Strategy says how mode upsert replaces rows,
-                                        equality_delete (the default) or copy_on_write, which is
-                                        not available yet
+                                        equality_delete (the default) or copy_on_write, which
+                                        rewrites their files
                                       enum:
                                       - copy_on_write
                                       - equality_delete

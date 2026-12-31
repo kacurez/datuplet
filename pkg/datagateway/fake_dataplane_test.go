@@ -15,6 +15,8 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/google/uuid"
+
+	"github.com/datuplet/datuplet/pkg/icebergjob"
 )
 
 // fakeDataPlane is an in-memory DataPlane for tests of everything above the
@@ -161,6 +163,9 @@ func (p *fakeDataPlane) OpenTableWriter(_ context.Context, spec WriterSpec) (Tab
 
 // OpenKeySet returns a set that is always empty.
 func (p *fakeDataPlane) OpenKeySet(KeySetSpec) (KeySet, error) { return fakeKeySet{}, nil }
+
+// OpenRewriter is not faked: these planes commit to no catalog.
+func (p *fakeDataPlane) OpenRewriter(string, string) icebergjob.Rewriter { return nil }
 
 type fakeKeySet struct{}
 

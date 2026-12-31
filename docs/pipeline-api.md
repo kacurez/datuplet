@@ -107,7 +107,7 @@ stages:
 | `read.onRewrite` | inputs | table | With `new` only: `fail` (the default) or `rebuild`, see below. |
 | `write.mode` | outputs | both | `replace` (the default), `append`, `replace_partitions` or `upsert` (the last two: table entries only). |
 | `write.key` | outputs | table | With `upsert` only, and required there: the columns that identify a row, see [incremental.md](incremental.md#upsert). |
-| `write.strategy` | outputs | table | With `upsert` only: `equality_delete` (the default). `copy_on_write` is not available yet. |
+| `write.strategy` | outputs | table | With `upsert` only: `equality_delete` (the default) or `copy_on_write`, which rewrites the files with replaced rows. |
 | `partitionBy` | outputs | table | Partition spec, see [Output partitioning](#output-partitioning-partitionby). |
 | `clusterBy` | outputs | table | Sort order, see [Output clustering](#output-clustering-clusterby). |
 | `columns` | outputs | table | Column mapping, see [Output column mapping](#output-column-mapping-columns). |

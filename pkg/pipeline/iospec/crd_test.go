@@ -300,6 +300,7 @@ func TestCRDEntryRulesMatchValidator(t *testing.T) {
 			entries[`{table: raw.a, write: {key: [id]}}`] = false
 			entries[`{table: raw.a, write: {mode: upsert, key: [id]}}`] = true
 			entries[`{table: raw.a, write: {mode: upsert, key: [id, day], strategy: equality_delete}}`] = true
+			entries[`{table: raw.a, write: {mode: upsert, key: [id], strategy: copy_on_write}}`] = true
 			entries[`{table: raw.a, write: {mode: upsert}}`] = false
 			entries[`{table: raw.a, write: {mode: upsert, key: []}}`] = false
 			entries[`{table: raw.a, write: {mode: upsert, key: [a.b]}}`] = false

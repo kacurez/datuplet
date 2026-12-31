@@ -171,9 +171,7 @@ func validateUpsert(path string, out *Output) []Finding {
 		return findings
 	}
 	switch out.Strategy() {
-	case StrategyEqualityDelete:
-	case StrategyCopyOnWrite:
-		findings = append(findings, errorf(path+".write.strategy", "write.strategy copy_on_write is not available yet; use equality_delete")) // delete this line when copy_on_write is implemented
+	case StrategyEqualityDelete, StrategyCopyOnWrite:
 	default:
 		findings = append(findings, errorf(path+".write.strategy", "invalid write.strategy %q (supported: %s, %s)", w.Strategy, StrategyEqualityDelete, StrategyCopyOnWrite))
 	}

@@ -29,11 +29,7 @@ func checkUpsert(out *iospec.Output, bucket, table string, sch *schema.Schema) e
 	if out.WriteMode() != iospec.WriteModeUpsert {
 		return nil
 	}
-	switch out.Strategy() {
-	case iospec.StrategyEqualityDelete:
-	case iospec.StrategyCopyOnWrite:
-		return status.Errorf(codes.Unimplemented, "table %s.%s: write.strategy copy_on_write is not available yet; use equality_delete", bucket, table)
-	default:
+	if keyContents[out.Strategy()] == "" {
 		return invalidKey("table %s.%s: unknown write.strategy %q", bucket, table, out.Strategy())
 	}
 	key := out.Key()
@@ -153,9 +149,11 @@ func (s *ServerV2) maxPendingDeleteKeys() int64 {
 	return cmp.Or(s.pendingDeletes, iospec.DefaultMaxPendingDeleteKeys)
 }
 
-// addDeletes writes the equality delete files of the upserted tables of intent
-// and adds them to it. An error means that nothing is committed.
-func (s *ServerV2) addDeletes(ctx context.Context, outputs []*outputTable, intent *commitproto.Intent) error {
+// addKeyFiles writes the keys of the upserted tables of intent, one equality
+// delete file per partition, and adds the files to it. By copy-on-write they are
+// not committed: they tell the commit, whoever makes it, which rows to replace.
+// An error means that nothing is committed.
+func (s *ServerV2) addKeyFiles(ctx context.Context, outputs []*outputTable, intent *commitproto.Intent) error {
 	type upsert struct {
 		to   *commitproto.TableIntent
 		from *outputTable
@@ -171,6 +169,9 @@ func (s *ServerV2) addDeletes(ctx context.Context, outputs []*outputTable, inten
 	}
 	// All of them first: a refusal then leaves no delete file behind.
 	for _, u := range upserts {
+		if u.to.Strategy != iospec.StrategyEqualityDelete {
+			continue // leaves no deletes
+		}
 		if err := s.checkPendingDeletes(ctx, u.from); err != nil {
 			return err
 		}
@@ -189,6 +190,7 @@ func (s *ServerV2) addDeletes(ctx context.Context, outputs []*outputTable, inten
 			if err != nil {
 				return status.Errorf(codes.FailedPrecondition, "nothing was committed: table %s: %v", u.to.Name(), err)
 			}
+			file.Content = keyContents[u.to.Strategy]
 			u.to.Files = append(u.to.Files, file)
 		}
 	}
@@ -223,9 +225,9 @@ func (s *ServerV2) checkPendingDeletes(ctx context.Context, t *outputTable) erro
 	case err != nil:
 		return unavailable(err)
 	case n > limit:
-		return status.Errorf(codes.FailedPrecondition, "nothing was committed: table %s.%s: this run would add %d keys, more than the %d that can be pending (gateway.maxPendingDeleteKeys), because every reader loads them; split the rows into smaller runs, or load a new table with write.mode replace", t.bucket, t.table, n, limit)
+		return status.Errorf(codes.FailedPrecondition, "nothing was committed: table %s.%s: this run would add %d keys, more than the %d that can be pending (gateway.maxPendingDeleteKeys), because every reader loads them; use write.strategy copy_on_write, which leaves no deletes, split the rows into smaller runs, or load a new table with write.mode replace", t.bucket, t.table, n, limit)
 	case pending > limit-n:
-		return status.Errorf(codes.FailedPrecondition, "nothing was committed: table %s.%s has at least %d pending equality deletes, and this run would add %d: the limit is %d (gateway.maxPendingDeleteKeys), because every reader loads them; compact the table with the iceberg-maintenance component and run it again", t.bucket, t.table, pending, n, limit)
+		return status.Errorf(codes.FailedPrecondition, "nothing was committed: table %s.%s has at least %d pending equality deletes, and this run would add %d: the limit is %d (gateway.maxPendingDeleteKeys), because every reader loads them; compact the table with the iceberg-maintenance component and run it again, or use write.strategy copy_on_write, which leaves no deletes", t.bucket, t.table, pending, n, limit)
 	}
 	return nil
 }

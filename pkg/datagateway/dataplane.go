@@ -13,6 +13,7 @@ import (
 
 	"github.com/datuplet/datuplet/pkg/catalogwriter"
 	dglakekeeper "github.com/datuplet/datuplet/pkg/datagateway/lakekeeper"
+	"github.com/datuplet/datuplet/pkg/icebergjob"
 )
 
 // ErrInvalidPartition marks a partitioning the gateway cannot write; it is
@@ -149,7 +150,9 @@ type KeySetSpec struct {
 type KeySet interface {
 	Len() int64
 	// WriteDeletes writes one equality delete file per partition, with the keys
-	// written to it. It is called once, after every writer of the set is closed.
+	// written to it. An upsert by copy-on-write commits none of them, but its
+	// commit reads the keys from them. It is called once, after every writer of the
+	// set is closed.
 	WriteDeletes(ctx context.Context) ([]WrittenFile, error)
 }
 
@@ -245,6 +248,9 @@ type TableReader interface {
 type DataPlane interface {
 	OpenTableWriter(ctx context.Context, spec WriterSpec) (TableWriter, error)
 	OpenKeySet(spec KeySetSpec) (KeySet, error)
+	// OpenRewriter returns the rewriter for one commit of an upsert by
+	// copy-on-write. It reads and writes for as long as the plane is open.
+	OpenRewriter(namespace, table string) icebergjob.Rewriter
 	OpenTableReader(ctx context.Context, spec ReaderSpec) (TableReader, error)
 	PinTable(ctx context.Context, namespace, table string) (PinnedTable, error)
 	// Interrupt aborts every in-flight statement (cancel annotation).

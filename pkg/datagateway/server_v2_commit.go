@@ -209,7 +209,7 @@ func (s *ServerV2) carryOut(ctx context.Context, outputs []*outputTable, intent 
 			return nil, "", err
 		}
 	}
-	if err := s.addDeletes(ctx, outputs, intent); err != nil {
+	if err := s.addKeyFiles(ctx, outputs, intent); err != nil {
 		return nil, "", err
 	}
 	prepared := &commitproto.PreparedIntent{IntentID: uuid.New(), Intent: *intent}

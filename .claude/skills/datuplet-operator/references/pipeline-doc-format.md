@@ -124,7 +124,8 @@ has no alias (see `docs/pipeline-api.md`).
   `partitionBy` columns must be in the key. Add an `iceberg-maintenance`
   component for the table (`examples/pipelines/upsert.yaml`), or deletes pile
   up. A run takes at most 2 million keys by default; load more with `replace`.
-  `strategy` defaults to `equality_delete`; `copy_on_write` is not available yet.
+  `strategy` defaults to `equality_delete`; `copy_on_write` rewrites the files
+  with replaced rows instead: a slower commit, no deletes and no need to compact.
 
 Nothing is visible before the component's `Commit`.
 

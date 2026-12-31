@@ -169,9 +169,7 @@ func TestValidateOutputs(t *testing.T) {
 			Write:       &Write{Mode: "upsert", Key: []string{"id"}},
 			PartitionBy: []PartitionField{{Column: "day", Transform: "month"}, {Column: "id", Transform: "bucket[4]"}, {Column: "day"}},
 		}}, []want{{"[0].write.key", "missing: day)"}}},
-		// The next task, which implements copy_on_write, makes this one valid.
-		{"upsert copy_on_write", []Output{{Table: "raw.a", Write: &Write{Mode: "upsert", Key: []string{"id"}, Strategy: "copy_on_write"}}},
-			[]want{{"[0].write.strategy", "copy_on_write is not available yet"}}},
+		{"upsert copy_on_write", []Output{{Table: "raw.a", Write: &Write{Mode: "upsert", Key: []string{"id"}, Strategy: "copy_on_write"}}}, nil},
 		{"upsert unknown strategy", []Output{{Table: "raw.a", Write: &Write{Mode: "upsert", Key: []string{"id"}, Strategy: "merge"}}},
 			[]want{{"[0].write.strategy", `invalid write.strategy "merge"`}}},
 		{"key and strategy of another mode", []Output{{Table: "raw.a", Write: &Write{Mode: "append", Key: []string{"id"}, Strategy: "copy_on_write"}}},

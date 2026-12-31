@@ -198,6 +198,7 @@ type outputTable struct {
 	mode          icebergjob.WriteMode
 	writers       []*writerState
 	key           []string // of an upsert
+	strategy      string   // of an upsert
 	keys          KeySet   // of an upsert, once a plane writer is opened; guarded by mu
 	rebuilt       bool     // an append output that is replaced: see commitIncrements
 }
@@ -302,7 +303,8 @@ func joinStoragePath(basePath, filename string) string {
 
 // NewServerV2 creates a new v2 gateway server: it resolves secret refs,
 // validates the run token, builds the lakekeeper resolver and commit pool,
-// begins the component's attempt at pipeline-api, then calls newPlane exactly once and only then starts the cancel watcher.
+// calls newPlane exactly once, begins the component's attempt at pipeline-api
+// and only then starts the cancel watcher.
 // Boot failures are returned (the binary exits with an application code).
 func NewServerV2(cfg *Config, newPlane DataPlaneFactory) (*ServerV2, error) {
 	if newPlane == nil {
@@ -412,6 +414,9 @@ func NewServerV2(cfg *Config, newPlane DataPlaneFactory) (*ServerV2, error) {
 				if j.Before != nil {
 					opts = append(opts, icebergjob.BeforeCommit(j.Before))
 				}
+				if j.Strategy == iospec.StrategyCopyOnWrite {
+					opts = append(opts, icebergjob.WithRewriter(s.plane.OpenRewriter(j.Namespace, j.Table)))
+				}
 				return icebergjob.CommitTableFiles(ctx, icebergjob.PinTable(cat, j.TableUUID), icebergtable.Identifier{j.Namespace, j.Table},
 					j.DataPaths, j.Partition, j.Mode, j.Props, j.Key, opts...)
 			},
@@ -462,15 +467,9 @@ func NewServerV2(cfg *Config, newPlane DataPlaneFactory) (*ServerV2, error) {
 		})
 	}
 
-	if err := s.beginSession(); err != nil {
-		if s.commitPool != nil {
-			s.commitPool.Cancel()
-		}
-		return nil, fmt.Errorf("data gateway: %w", err)
-	}
-
 	// The plane is built after token validation (a reader's catalog ATTACH
-	// needs the validated claims) and published BEFORE the cancel watcher
+	// needs the validated claims), before the session begins, which can carry out
+	// a commit that rewrites files, and published BEFORE the cancel watcher
 	// starts, so a cancel annotation already present at boot interrupts it.
 	boot := BootInfo{RunID: cfg.GetRunID(), LakekeeperURL: cfg.LakekeeperURL, Token: runToken}
 	if validatedClaims != nil {
@@ -488,6 +487,14 @@ func NewServerV2(cfg *Config, newPlane DataPlaneFactory) (*ServerV2, error) {
 		return nil, fmt.Errorf("data gateway: data plane: %w", err)
 	}
 	s.plane = plane
+
+	if err := s.beginSession(); err != nil {
+		if s.commitPool != nil {
+			s.commitPool.Cancel()
+		}
+		_ = plane.Close()
+		return nil, fmt.Errorf("data gateway: %w", err)
+	}
 
 	// Kick off the in-band cancel watcher. WatchCancelAnnotation only
 	// waits for ctx when PodAnnotationsPath is empty (non-K8s).

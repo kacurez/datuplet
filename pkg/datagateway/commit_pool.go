@@ -23,6 +23,7 @@ import (
 
 	"github.com/datuplet/datuplet/pkg/catalogwriter"
 	"github.com/datuplet/datuplet/pkg/icebergjob"
+	"github.com/datuplet/datuplet/pkg/pipeline/iospec"
 )
 
 // commitGrace is how long a cancelled Commit, and Close, wait for the commits
@@ -36,6 +37,9 @@ const (
 	minCommitTimeout     = 10 * time.Second
 	maxCommitTimeout     = time.Hour
 	commitTimeoutEnv     = "DATUPLET_GATEWAY_COMMIT_TIMEOUT"
+	// rewriteTimeout is the least time a copy-on-write upsert gets: its commit
+	// rewrites data files, and one that never ends in time could never be made.
+	rewriteTimeout = 30 * time.Minute
 )
 
 // commitTimeoutFromEnv reads DATUPLET_GATEWAY_COMMIT_TIMEOUT: a Go duration in
@@ -65,11 +69,12 @@ type CommitJob struct {
 	TableUUID        uuid.UUID
 	SchemaID         int // the table's schema the files were written for
 	Mode             icebergjob.WriteMode
-	DataPaths        []string // with the equality delete files of an upsert
+	Strategy         string   // of an upsert
+	DataPaths        []string // with the key files of an upsert
 	Rows             int64    // of the data files
 	// Partition carries the files' spec id, per-file tuples (parallel to
 	// DataPaths) for a partitioned table, the files' sort order ids, the
-	// equality ids of delete files and the
+	// equality ids of key files and the
 	// layout an output declares; nil without files and a declared layout.
 	Partition *icebergjob.PartitionedFiles
 	// Key is the commit key: a snapshot of the table that carries it is this
@@ -200,7 +205,11 @@ func (p *CommitPool) commit(ctx context.Context, j CommitJob) CommitResult {
 	cr := CommitResult{Namespace: j.Namespace, Table: j.Table}
 
 	// Not derived from ctx: a cancelled Commit waits for the commits in flight.
-	jobCtx, cancel := context.WithTimeout(p.ctx, p.cfg.Timeout)
+	timeout := p.cfg.Timeout
+	if j.Strategy == iospec.StrategyCopyOnWrite {
+		timeout = max(timeout, rewriteTimeout)
+	}
+	jobCtx, cancel := context.WithTimeout(p.ctx, timeout)
 	defer cancel()
 	cat, err := p.cfg.CatalogFn(jobCtx)
 	if err == nil {
@@ -216,7 +225,7 @@ func (p *CommitPool) commit(ctx context.Context, j CommitJob) CommitResult {
 			// Its last request may have reached the catalog.
 			switch {
 			case errors.Is(jobCtx.Err(), context.DeadlineExceeded):
-				err = fmt.Errorf("%w: it did not end within %s (%s): %w", errCommitUnknown, p.cfg.Timeout, commitTimeoutEnv, err)
+				err = fmt.Errorf("%w: it did not end within %s (%s): %w", errCommitUnknown, timeout, commitTimeoutEnv, err)
 			case jobCtx.Err() != nil:
 				err = fmt.Errorf("%w: it was cancelled: %w", errCommitUnknown, err)
 			case catalogwriter.IsCommitStateUnknown(err):

@@ -46,7 +46,7 @@ func TestCheckUpsert(t *testing.T) {
 		"column twice":    {upsertOutput("id", "id"), `"id" is in write.key twice`},
 		"no such column":  {upsertOutput("nope"), `no column "nope"`},
 		"float":           {upsertOutput("id", "price"), `column "price" has type`},
-		"copy_on_write":   {with(upsertOutput("id"), func(o *iospec.Output) { o.Write.Strategy = iospec.StrategyCopyOnWrite }), "copy_on_write is not available yet"},
+		"copy_on_write":   {with(upsertOutput("id"), func(o *iospec.Output) { o.Write.Strategy = iospec.StrategyCopyOnWrite }), ""},
 		"other strategy":  {with(upsertOutput("id"), func(o *iospec.Output) { o.Write.Strategy = "merge" }), `unknown write.strategy "merge"`},
 		"partition":       {with(upsertOutput("id", "day"), parts(iospec.PartitionField{Column: "day", Transform: "month"})), ""},
 		"other partition": {with(upsertOutput("id"), parts(iospec.PartitionField{Column: "id", Transform: "bucket[4]"}, iospec.PartitionField{Column: "day", Transform: "month"})), "partitioned by day, which write.key does not have"},
@@ -89,14 +89,20 @@ func TestCheckUpsertTarget(t *testing.T) {
 	}
 }
 
-// The row delta is the same after the intent went to pipeline-api and back.
+// The commit is the same after the intent went to pipeline-api and back.
 func TestUpsertJobFromStoredIntent(t *testing.T) {
+	for strategy, content := range map[string]string{"equality_delete": "equality_delete", "copy_on_write": "keys"} {
+		t.Run(strategy, func(t *testing.T) { testUpsertJobFromStoredIntent(t, strategy, content) })
+	}
+}
+
+func testUpsertJobFromStoredIntent(t *testing.T, strategy, content string) {
 	sc := iceberg.NewSchema(3, iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64})
 	spec := iceberg.NewPartitionSpecID(4, iceberg.PartitionField{SourceIDs: []int{1}, FieldID: 1001, Name: "b", Transform: iceberg.BucketTransform{NumBuckets: 8}})
 	tuple := map[int]any{1001: int32(3)}
 	ws := &writerState{tableUUID: uuid.New(), basePath: "x", partSpec: &spec, tableSchema: sc,
 		files: []WrittenFile{{Path: "s3://b/t/a.parquet", Rows: 5, Bytes: 50, SpecID: 4, Partition: tuple}}}
-	table, _, err := (&outputTable{bucket: "raw", table: "t", mode: icebergjob.WriteModeUpsert, key: []string{"id"}, writers: []*writerState{ws}}).intent()
+	table, _, err := (&outputTable{bucket: "raw", table: "t", mode: icebergjob.WriteModeUpsert, key: []string{"id"}, strategy: strategy, writers: []*writerState{ws}}).intent()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -104,6 +110,7 @@ func TestUpsertJobFromStoredIntent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	deletes.Content = keyContents[strategy]
 	table.Files = append(table.Files, deletes)
 	intent := commitproto.Intent{Tables: []commitproto.TableIntent{table}}
 	if err := intent.Validate(); err != nil {
@@ -117,7 +124,7 @@ func TestUpsertJobFromStoredIntent(t *testing.T) {
 	if err := commitproto.Decode(bytes.NewReader(raw), &stored); err != nil {
 		t.Fatal(err)
 	}
-	if in := stored.Intent.Tables[0]; in.Strategy != "equality_delete" || !reflect.DeepEqual(in.Key, []string{"id"}) {
+	if in := stored.Intent.Tables[0]; in.Strategy != strategy || in.Files[1].Content != content || !reflect.DeepEqual(in.Key, []string{"id"}) {
 		t.Errorf("intent %+v", in)
 	}
 	jobs, err := commitJobs(&stored)
@@ -125,17 +132,43 @@ func TestUpsertJobFromStoredIntent(t *testing.T) {
 		t.Fatalf("jobs = %+v, %v", jobs, err)
 	}
 	j := jobs[0]
-	if j.Mode != icebergjob.WriteModeUpsert || j.Rows != 5 || len(j.DataPaths) != 2 || !reflect.DeepEqual(j.Partition.EqualityIDs, [][]int{nil, {1}}) ||
+	if j.Mode != icebergjob.WriteModeUpsert || j.Strategy != strategy || j.Rows != 5 || len(j.DataPaths) != 2 || !reflect.DeepEqual(j.Partition.EqualityIDs, [][]int{nil, {1}}) ||
 		!reflect.DeepEqual(j.Partition.Tuples, []map[int]any{tuple, tuple}) {
 		t.Errorf("job = %+v, partition %+v", j, j.Partition)
 	}
 
-	stored.Intent.Tables[0].Strategy = "copy_on_write"
+	for other := range keyContents {
+		stored.Intent.Tables[0].Strategy = other
+		if _, err := commitJobs(&stored); (err == nil) != (other == strategy) {
+			t.Errorf("as an intent by %s: %v", other, err)
+		}
+	}
+	stored.Intent.Tables[0].Strategy = "merge"
 	if _, err := commitJobs(&stored); err == nil {
-		t.Error("a copy_on_write intent became a job")
+		t.Error("an intent of an unknown strategy became a job")
 	}
 	stored.Intent.Tables[0].Mode, stored.Intent.Tables[0].Strategy = "append", ""
 	if _, err := commitJobs(&stored); err == nil {
 		t.Error("an append with equality deletes became a job")
+	}
+}
+
+func TestWritersOfOneUpsert(t *testing.T) {
+	writer := func(key, strategy string) *writerState {
+		out := upsertOutput(key)
+		out.Write.Strategy = strategy
+		return &writerState{bucket: "raw", table: "t", output: out}
+	}
+	s := &ServerV2{writers: map[string]*writerState{}}
+	for _, step := range []struct{ key, strategy, want string }{
+		{"id", "copy_on_write", ""},
+		{"id", "copy_on_write", ""},
+		{"id", "equality_delete", "another write.strategy"},
+		{"id", "", "another write.strategy"},
+		{"day", "copy_on_write", "another write.key"},
+	} {
+		if err := s.registerWriter(writer(step.key, step.strategy)); step.want == "" && err != nil || step.want != "" && (err == nil || !strings.Contains(err.Error(), step.want)) {
+			t.Errorf("%+v: %v", step, err)
+		}
 	}
 }

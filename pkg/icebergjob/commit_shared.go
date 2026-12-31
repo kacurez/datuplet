@@ -56,7 +56,8 @@ const (
 	// new files are in; other partitions keep theirs.
 	WriteModeReplacePartitions WriteMode = "REPLACE_PARTITIONS"
 	// WriteModeUpsert adds new data files, and equality delete files that remove
-	// the older rows with the same keys.
+	// the older rows with the same keys, or rewrites the files that have them (see
+	// WithRewriter).
 	WriteModeUpsert WriteMode = "UPSERT"
 )
 
@@ -215,6 +216,7 @@ type CommitOption func(*commitConditions)
 type commitConditions struct {
 	schemaID *int
 	before   func(context.Context) error
+	rewriter Rewriter
 }
 
 // WithSchemaID is for files that were written for the table schema id. An
@@ -292,7 +294,7 @@ var assignFirstRowIDs = func(builders []*iceberg.DataFileBuilder, files []iceber
 // replaced.
 //
 // UPSERT needs part with the EqualityIDs of the files, some of which are data
-// files and some equality delete files. See stageUpsert.
+// files and some equality delete files. See stageUpsert, and WithRewriter.
 //
 // idempotencyKey, when non-empty, is (a) checked against existing
 // snapshot summaries (key "datuplet.commit-key") on every attempt — a
@@ -407,7 +409,7 @@ func CommitTableFiles(
 		if spec == nil {
 			return nil, specIDChanged(part.SpecID, tbl)
 		}
-		if dataFiles, builders, err = buildDataFiles(ctx, tbl, *spec, dataPaths, part.Tuples, part.SortOrderIDs, part.EqualityIDs); err != nil {
+		if dataFiles, builders, err = buildDataFiles(ctx, tbl, tbl.Schema(), *spec, dataPaths, part.Tuples, part.SortOrderIDs, part.EqualityIDs); err != nil {
 			return nil, missingFile(ctx, tbl, dataPaths, err)
 		}
 	}
@@ -419,6 +421,7 @@ func CommitTableFiles(
 		tuples = part.Tuples
 	}
 
+	cow := copyOnWrite{rewriter: conds.rewriter, files: map[string]iceberg.DataFile{}, builders: map[string]*iceberg.DataFileBuilder{}}
 	var unknown error // the last attempt the catalog answered with a 5xx
 	retry := catalogwriter.RetryOpts{Retryable: func(err error) bool {
 		return catalogwriter.IsCommitConflict(err) || idempotencyKey != "" && catalogwriter.IsCommitStateUnknown(err)
@@ -451,7 +454,7 @@ func CommitTableFiles(
 			if part == nil && len(dataPaths) > 0 && len(oldDeletes) > 0 {
 				spec := fresh.Spec()
 				flat := &PartitionedFiles{SpecID: spec.ID(), Tuples: make([]map[int]any, len(dataPaths))}
-				if dataFiles, builders, err = buildDataFiles(ctx, fresh, spec, dataPaths, flat.Tuples, nil, nil); err != nil {
+				if dataFiles, builders, err = buildDataFiles(ctx, fresh, fresh.Schema(), spec, dataPaths, flat.Tuples, nil, nil); err != nil {
 					return err
 				}
 				part = flat
@@ -492,7 +495,7 @@ func CommitTableFiles(
 						}
 					}
 				}
-				if dataFiles, builders, err = buildDataFiles(ctx, fresh, spec, dataPaths, tuples, orderIDs, part.EqualityIDs); err != nil {
+				if dataFiles, builders, err = buildDataFiles(ctx, fresh, fresh.Schema(), spec, dataPaths, tuples, orderIDs, part.EqualityIDs); err != nil {
 					return err
 				}
 				builtSpec, builtOrder = &spec, orderID
@@ -558,7 +561,13 @@ func CommitTableFiles(
 				return err
 			}
 		case WriteModeUpsert:
-			rows, _, deletes := part.split(dataFiles, builders)
+			rows, rowBuilders, deletes := part.split(dataFiles, builders)
+			if conds.rewriter != nil {
+				if err := cow.stage(ctx, fresh, txn, rows, rowBuilders, deletes, props); err != nil {
+					return err
+				}
+				break
+			}
 			if err := stageUpsert(ctx, fresh, txn, rows, deletes, props); err != nil {
 				return err
 			}
@@ -710,13 +719,14 @@ func flatSpec(tbl *icebergtable.Table) bool {
 }
 
 // buildDataFiles builds the DataFile of each path, which the commit attempts
-// share while spec stays the same: metrics from the file's footer
+// share while spec stays the same: metrics from the file's footer, read by sc,
+// the schema of the files
 // (table.FileToDataFile with the unpartitioned spec, as AddFiles computes them)
 // plus the file's explicit tuple under spec. Tuples are never
 // inferred from statistics (FileToDataFile panics for bucket; truncated
 // string bounds are unsafe). The builders are returned too: Build returns the
 // builder's own DataFile, so a v3 commit sets first_row_id on each attempt.
-func buildDataFiles(ctx context.Context, tbl *icebergtable.Table, spec iceberg.PartitionSpec, paths []string, tuples []map[int]any, sortOrderIDs []int, equalityIDs [][]int) ([]iceberg.DataFile, []*iceberg.DataFileBuilder, error) {
+func buildDataFiles(ctx context.Context, tbl *icebergtable.Table, sc *iceberg.Schema, spec iceberg.PartitionSpec, paths []string, tuples []map[int]any, sortOrderIDs []int, equalityIDs [][]int) ([]iceberg.DataFile, []*iceberg.DataFileBuilder, error) {
 	if len(tuples) != len(paths) {
 		return nil, nil, fmt.Errorf("CommitTableFiles: %d partition tuples for %d files", len(tuples), len(paths))
 	}
@@ -728,7 +738,6 @@ func buildDataFiles(ctx context.Context, tbl *icebergtable.Table, spec iceberg.P
 	if sortOrderIDs != nil && len(sortOrderIDs) != len(paths) {
 		return nil, nil, fmt.Errorf("CommitTableFiles: %d sort order ids for %d files", len(sortOrderIDs), len(paths))
 	}
-	sc := tbl.Schema()
 	fs, err := tbl.FS(ctx)
 	if err != nil {
 		return nil, nil, fmt.Errorf("open table FS: %w", err)

@@ -396,7 +396,7 @@ func (r *reader) Close() error {
 
 func (r *reader) newStream(tasks []table.FileScanTask) (*taskStream, error) {
 	ctx, cancel := context.WithCancel(r.ctx)
-	s := &taskStream{r: r, tasks: tasks, ctx: ctx, cancel: cancel}
+	s := &taskStream{r: r, scan: r.scan, schema: r.schema, tasks: tasks, ctx: ctx, cancel: cancel}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.closed {
@@ -411,6 +411,8 @@ func (r *reader) newStream(tasks []table.FileScanTask) (*taskStream, error) {
 // so every task's IO carries the credentials current at its start.
 type taskStream struct {
 	r      *reader
+	scan   *table.Scan
+	schema *arrow.Schema // of scan; starts with the columns of the table
 	tasks  []table.FileScanTask
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -424,7 +426,7 @@ type taskStream struct {
 	err     error // sticky: io.EOF, a failure, or errStreamClosed
 }
 
-func (s *taskStream) Schema() *arrow.Schema { return s.r.schema }
+func (s *taskStream) Schema() *arrow.Schema { return s.schema }
 
 // tasksStarted reports how many tasks have begun decoding.
 func (s *taskStream) tasksStarted() int { return int(s.started.Load()) }
@@ -461,7 +463,7 @@ func (s *taskStream) Next(ctx context.Context) (arrow.RecordBatch, error) {
 			if s.filter, err = s.r.deletes.take(s.ctx, &task); err != nil {
 				return nil, s.fail(err, ctx)
 			}
-			_, seq, err := s.r.scan.ReadTasks(s.ctx, []table.FileScanTask{task})
+			_, seq, err := s.scan.ReadTasks(s.ctx, []table.FileScanTask{task})
 			if err != nil {
 				return nil, s.fail(fmt.Errorf("goplane: read %s: %w", task.File.FilePath(), err), ctx)
 			}
@@ -478,7 +480,7 @@ func (s *taskStream) Next(ctx context.Context) (arrow.RecordBatch, error) {
 			}
 			return nil, s.fail(fmt.Errorf("goplane: read %s: %w", s.tasks[s.i-1].File.FilePath(), err), ctx)
 		}
-		out, err := conform(rec, s.r.schema)
+		out, err := conform(rec, s.schema)
 		if err != nil {
 			return nil, s.fail(err, ctx)
 		}

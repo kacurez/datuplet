@@ -129,18 +129,32 @@ func TestValidateUpsert(t *testing.T) {
 		change func(*TableIntent)
 		want   string // "" for a valid one
 	}{
-		"rows and deletes": {func(*TableIntent) {}, ""},
-		"no files":         {func(t *TableIntent) { t.Files = []File{} }, ""},
-		"copy_on_write":    {func(t *TableIntent) { t.Strategy, t.Files = StrategyCopyOnWrite, []File{data} }, ""},
-		"no strategy":      {func(t *TableIntent) { t.Strategy = "" }, "unknown strategy"},
-		"unknown strategy": {func(t *TableIntent) { t.Strategy = "merge" }, "unknown strategy"},
-		"column twice":     {func(t *TableIntent) { t.Key = []string{"id", "id"} }, "listed twice"},
-		"other mode":       {func(t *TableIntent) { t.Mode = "append" }, "strategy belongs to an upsert"},
-		"no deletes":       {func(t *TableIntent) { t.Files = []File{data} }, "needs data files and equality deletes"},
-		"only deletes":     {func(t *TableIntent) { t.Files = []File{deletes} }, "needs data files and equality deletes"},
-		"part of the key":  {func(t *TableIntent) { t.Files[1].EqualityIDs = []int{1} }, "equality_ids must be those of the key"},
-		"deletes of copy_on_write": {func(t *TableIntent) { t.Strategy = StrategyCopyOnWrite },
-			"equality_ids must be those of the key"},
+		"rows and deletes":        {func(*TableIntent) {}, ""},
+		"no files":                {func(t *TableIntent) { t.Files = []File{} }, ""},
+		"copy_on_write":           {func(t *TableIntent) { t.Strategy, t.Files[1].Content = StrategyCopyOnWrite, ContentKeys }, ""},
+		"copy_on_write, no files": {func(t *TableIntent) { t.Strategy, t.Files = StrategyCopyOnWrite, []File{} }, ""},
+		"copy_on_write, no keys":  {func(t *TableIntent) { t.Strategy, t.Files = StrategyCopyOnWrite, []File{data} }, `needs files with content "data" and "keys"`},
+		"keys without ids": {func(t *TableIntent) {
+			t.Strategy, t.Files[1].Content, t.Files[1].EqualityIDs = StrategyCopyOnWrite, ContentKeys, nil
+		}, "equality_ids belong to"},
+		"no strategy":              {func(t *TableIntent) { t.Strategy = "" }, "unknown strategy"},
+		"unknown strategy":         {func(t *TableIntent) { t.Strategy = "merge" }, "unknown strategy"},
+		"column twice":             {func(t *TableIntent) { t.Key = []string{"id", "id"} }, "listed twice"},
+		"other mode":               {func(t *TableIntent) { t.Mode = "append" }, "strategy belongs to an upsert"},
+		"no deletes":               {func(t *TableIntent) { t.Files = []File{data} }, `needs files with content "data" and "equality_delete"`},
+		"only deletes":             {func(t *TableIntent) { t.Files = []File{deletes} }, `needs files with content "data" and "equality_delete"`},
+		"part of the key":          {func(t *TableIntent) { t.Files[1].EqualityIDs = []int{1} }, "equality_ids must be those of the key"},
+		"deletes of copy_on_write": {func(t *TableIntent) { t.Strategy = StrategyCopyOnWrite }, `needs files with content "data" and "keys"`},
+		"both of copy_on_write": {func(t *TableIntent) {
+			keys := deletes
+			keys.Content = ContentKeys
+			t.Strategy, t.Files = StrategyCopyOnWrite, append(t.Files, keys)
+		}, `content "equality_delete" does not belong`},
+		"keys of equality_delete": {func(t *TableIntent) {
+			keys := deletes
+			keys.Content = ContentKeys
+			t.Files = append(t.Files, keys)
+		}, `content "keys" does not belong`},
 	} {
 		in := validIntent()
 		in.Tables[0].Mode, in.Tables[0].Key, in.Tables[0].Strategy = "upsert", []string{"id", "day"}, StrategyEqualityDelete

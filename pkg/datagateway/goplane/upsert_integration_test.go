@@ -528,4 +528,18 @@ func TestIntegrationUpsertRefusals(t *testing.T) {
 	if _, ids := lkScan(t, loadLK(t, resolver(t, fx), ns, "t"), nil); !slices.Equal(ids, []int64{1, 2, 3, 4, 5}) {
 		t.Errorf("ids after the compaction %v", ids)
 	}
+	// The limit is not for copy_on_write, which leaves no deletes.
+	if got := load(1, 2, 3); got != "" {
+		t.Fatalf("up to the limit: %q", got)
+	}
+	if got := load(6); !strings.Contains(got, "or use write.strategy copy_on_write") {
+		t.Errorf("above the limit: %q", got)
+	}
+	upsert.Write = &iospec.Write{Mode: "upsert", Key: []string{"id"}, Strategy: iospec.StrategyCopyOnWrite}
+	if got := load(6, 4); got != "" {
+		t.Errorf("by copy_on_write: %q", got)
+	}
+	if _, ids := lkScan(t, loadLK(t, resolver(t, fx), ns, "t"), nil); !slices.Equal(ids, []int64{1, 2, 3, 4, 5, 6}) {
+		t.Errorf("ids after copy_on_write %v", ids)
+	}
 }

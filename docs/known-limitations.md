@@ -437,18 +437,28 @@ too.
 
 **`upsert` has limits** ([incremental.md](incremental.md#upsert)):
 
-- Only `strategy: equality_delete`; `copy_on_write` is not available yet.
-- The keys of a run are held in gateway memory (512 MiB at most), and a run is
+- The keys of a run are held in gateway memory (512 MiB at most), and with
+  `strategy: equality_delete` a run is
   refused when the table's pending deletes plus its keys would pass
   `gateway.maxPendingDeleteKeys` (2 million, the most unless the operator raises
   it), even into an empty table. Load more than
   that with `replace`.
-- Without compaction deletes pile up: reads get slower, then upserts are refused.
-  The validator only sees the pipeline being validated.
-- Row counts from snapshot metadata include replaced rows until compaction.
+- `strategy: copy_on_write` rewrites whole files for one changed row, inside the
+  commit. A rewrite that takes longer than 30 minutes, or than
+  `DATUPLET_GATEWAY_COMMIT_TIMEOUT` if that is more, fails, and so does every
+  later run that carries the commit out, until the operator raises the timeout.
+  Rewritten files that a repeated attempt does not use stay behind until orphan
+  cleanup, as do the files with the run's keys. In a table of format version 3
+  rewritten files keep the row lineage in columns of their own, so the gateway
+  decodes them instead of passing them through.
+- With `equality_delete` and without compaction, deletes pile up: reads get
+  slower, then upserts are refused. The validator only sees the pipeline being
+  validated.
+- Row counts from snapshot metadata include rows replaced by `equality_delete`
+  until compaction.
 - A key column cannot be a float, decimal, binary or nested type.
-- Other engines must support Iceberg equality deletes to read the table
-  correctly.
+- Other engines must support Iceberg equality deletes to read a table upserted by
+  `equality_delete` correctly.
 
 **A component with a `read.mode: new` input must own its `append` outputs.** A
 rebuild or a full refresh replaces them, which loses rows of any other writer.
