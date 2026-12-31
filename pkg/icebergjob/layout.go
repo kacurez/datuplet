@@ -43,12 +43,12 @@ func (l *Layout) Stage(tbl *icebergtable.Table) (*icebergtable.Transaction, *ice
 	txn := tbl.NewTransaction()
 	if l.DeclaresSpec {
 		if err := stageSpec(txn, tbl, l.PartitionSpec); err != nil {
-			return nil, nil, fmt.Errorf("change the partition spec: %w", err)
+			return nil, nil, notApplicable("change the partition spec: %w", err)
 		}
 	}
 	if l.DeclaresOrder {
 		if err := txn.ReplaceSortOrder(l.SortOrder); err != nil {
-			return nil, nil, fmt.Errorf("change the sort order: %w", err)
+			return nil, nil, notApplicable("change the sort order: %w", err)
 		}
 	}
 	staged, err := txn.StagedTable()
@@ -64,18 +64,18 @@ func (l *Layout) check(tbl *icebergtable.Table) error {
 		return specChanged(l.PartitionSpec, spec)
 	}
 	if order := tbl.SortOrder(); l.DeclaresOrder && !SameOrder(l.SortOrder, order) {
-		return fmt.Errorf("the table's sort order changed during the run (%s → %s); run it again", orderText(l.SortOrder), orderText(order))
+		return notApplicable("the table's sort order changed during the run (%s → %s); run it again", orderText(l.SortOrder), orderText(order))
 	}
 	return nil
 }
 
 func specChanged(from, to iceberg.PartitionSpec) error {
-	return fmt.Errorf("partition spec changed during the run (%s → %s); run it again", specText(from), specText(to))
+	return notApplicable("partition spec changed during the run (%s → %s); run it again", specText(from), specText(to))
 }
 
 // specIDChanged is specChanged for files of which only the spec id is known.
 func specIDChanged(from int, tbl *icebergtable.Table) error {
-	return fmt.Errorf("partition spec changed during the run (spec id %d → %d %s); run it again", from, tbl.Metadata().DefaultPartitionSpec(), specText(tbl.Spec()))
+	return notApplicable("partition spec changed during the run (spec id %d → %d %s); run it again", from, tbl.Metadata().DefaultPartitionSpec(), specText(tbl.Spec()))
 }
 
 // specText is spec on one line, columns by id: [bucket[4](1), day(2)].
@@ -204,12 +204,12 @@ func checkTuple(spec iceberg.PartitionSpec, tuple map[int]any) error {
 	for _, f := range spec.Fields() {
 		known[f.FieldID] = true
 		if _, ok := tuple[f.FieldID]; !ok {
-			return fmt.Errorf("the partition tuple %v of a file has no value for field %d (%s)", tuple, f.FieldID, f.Name)
+			return notApplicable("the partition tuple %v of a file has no value for field %d (%s)", tuple, f.FieldID, f.Name)
 		}
 	}
 	for id := range tuple {
 		if !known[id] {
-			return fmt.Errorf("the partition tuple %v of a file has a value for the unknown field %d", tuple, id)
+			return notApplicable("the partition tuple %v of a file has a value for the unknown field %d", tuple, id)
 		}
 	}
 	return nil

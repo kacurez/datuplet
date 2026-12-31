@@ -1,30 +1,38 @@
 package datagateway
 
 import (
+	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
-	"slices"
+	"maps"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/apache/iceberg-go"
+	"github.com/google/uuid"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/datuplet/datuplet/pkg/commitproto"
 	pb "github.com/datuplet/datuplet/pkg/datagateway/proto/v2"
 	"github.com/datuplet/datuplet/pkg/icebergjob"
 )
 
 // Commit is the barrier of the write session: nothing is committed to the
 // catalog before it. It ends the session for writes, requires every writer to
-// be closed with all its chunks, and only then makes one commit per table and
-// waits for all of them. It succeeds only when every one is known to have.
+// be closed with all its chunks, and only then has pipeline-api record what to
+// commit, makes one commit per table and waits for all of them. It succeeds only
+// when every one is known to have and pipeline-api has recorded that.
 //
-// Tables are committed independently: when one fails, the response tells which
-// were committed. After success a repeated Commit returns the same response;
-// after a failure it is refused.
+// Nothing is committed unless the record was made. Once it is, it is carried
+// out, by this gateway or by the next one of the component. Tables are committed
+// independently: when one fails, the response tells which were committed. After
+// success a repeated Commit returns the same response; after a failure it is
+// refused.
 func (s *ServerV2) Commit(ctx context.Context, _ *pb.CommitRequest) (*pb.CommitResponse, error) {
 	s.mu.Lock()
 	if s.session == sessionCommitted {
@@ -35,7 +43,7 @@ func (s *ServerV2) Commit(ctx context.Context, _ *pb.CommitRequest) (*pb.CommitR
 		s.mu.Unlock()
 		return nil, err
 	}
-	jobs, err := s.commitJobs(ctx)
+	intent, err := s.commitIntent(ctx)
 	if err != nil {
 		s.failSession(status.Convert(err).Message())
 		unfinished := s.unfinishedWriters()
@@ -47,10 +55,14 @@ func (s *ServerV2) Commit(ctx context.Context, _ *pb.CommitRequest) (*pb.CommitR
 	outputs := s.outputs // read-only from here on
 	s.mu.Unlock()
 
-	resp, outcome := commitResponse(outputs, s.runCommits(ctx, jobs))
+	resp, outcome, err := s.carryOut(ctx, outputs, intent)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err != nil {
+		s.failSession(status.Convert(err).Message())
+		return nil, err
+	}
 	if ctx.Err() != nil {
 		err := commitCancelled(ctx.Err(), outcome)
 		s.failSession(status.Convert(err).Message())
@@ -83,11 +95,11 @@ func commitCancelled(err error, outcome string) error {
 	return status.Errorf(status.FromContextError(err).Code(), "commit: %v; %s", err, outcome)
 }
 
-// commitJobs validates every writer and returns the commit of each table that
-// needs one. An error means nothing may be committed. The caller holds s.mu,
-// under which chunks and closes are admitted: a closed writer without an error
-// has no chunk in progress and gets no further one.
-func (s *ServerV2) commitJobs(ctx context.Context) ([]CommitJob, error) {
+// commitIntent validates every writer and returns the commit of the session,
+// with the tables that need one. An error means nothing may be committed. The
+// caller holds s.mu, under which chunks and closes are admitted: a closed
+// writer without an error has no chunk in progress and gets no further one.
+func (s *ServerV2) commitIntent(ctx context.Context) (*commitproto.Intent, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, commitCancelled(err, "nothing was committed")
 	}
@@ -109,78 +121,189 @@ func (s *ServerV2) commitJobs(ctx context.Context) ([]CommitJob, error) {
 		return nil, status.Errorf(codes.FailedPrecondition, "nothing was committed: %s", strings.Join(refused, "; "))
 	}
 
-	var jobs []CommitJob
+	intent := &commitproto.Intent{}
 	for _, t := range s.outputs {
-		job, ok, err := t.commitJob()
+		table, ok, err := t.intent()
 		if err != nil {
 			return nil, err
 		}
 		if ok {
-			job.RunID, job.Component = s.config.GetRunID(), s.config.ComponentName
-			jobs = append(jobs, job)
+			intent.Tables = append(intent.Tables, table)
 		}
 	}
-	return jobs, nil
+	if s.config.Preview == nil { // a preview's is never sent
+		if err := intent.Validate(); err != nil {
+			return nil, status.Errorf(codes.FailedPrecondition, "nothing was committed: %v", err)
+		}
+	}
+	return intent, nil
 }
 
-// commitJob merges the files of the table's writers into one commit. ok is
+// intent merges the files of the table's writers into one commit. ok is
 // false when there is nothing to commit: no rows, unless a replace empties an
 // existing table. The writers, also those without files, must have written for
-// one layout; the job carries it when an output declares a part of it, and
-// otherwise the spec id of the files.
-func (t *outputTable) commitJob() (job CommitJob, ok bool, err error) {
-	job = CommitJob{Namespace: t.bucket, Table: t.table, Mode: t.mode}
-	changed := func() (CommitJob, bool, error) {
-		return job, false, status.Errorf(codes.FailedPrecondition, "nothing was committed: the layout of table %s.%s changed while it was written: its writers wrote for different ones; run it again", t.bucket, t.table)
+// one table and one layout, which the intent carries.
+func (t *outputTable) intent() (in commitproto.TableIntent, ok bool, err error) {
+	changed := func(what string) (commitproto.TableIntent, bool, error) {
+		return in, false, status.Errorf(codes.FailedPrecondition, "nothing was committed: %s table %s.%s changed while it was written: its writers wrote for different ones; run it again", what, t.bucket, t.table)
 	}
-	exists, seen := false, false
+	var first *writerState // that found the table
 	var files []WrittenFile
 	var layout *icebergjob.Layout
+	exists := false
 	for _, ws := range t.writers {
 		if ws.basePath == "" && len(ws.files) == 0 { // the table does not exist for it
 			continue
 		}
-		if !seen {
-			layout, seen = ws.layout, true
+		if first == nil {
+			first, layout = ws, ws.layout
+		} else if ws.tableUUID != first.tableUUID {
+			return changed("the")
 		} else if layout, ok = layout.Merge(ws.layout); !ok {
-			return changed()
+			return changed("the layout of")
 		}
 		for _, f := range ws.files {
 			if ws.layout != nil && f.SpecID != ws.layout.PartitionSpec.ID() {
-				return changed()
+				return changed("the layout of")
 			}
 		}
 		exists = exists || ws.basePath != ""
 		files = append(files, ws.files...)
 	}
-	if layout != nil && (layout.DeclaresSpec || layout.DeclaresOrder) {
-		job.Partition = &icebergjob.PartitionedFiles{SpecID: layout.PartitionSpec.ID(), Layout: layout}
-	}
-	if len(files) == 0 {
+	if len(files) == 0 && (!exists || t.mode != icebergjob.WriteModeFullLoad) {
 		if !exists {
 			log.Printf("table=%s.%s closed without rows and without a schema: the table does not exist and is not created", t.bucket, t.table)
 		}
-		return job, exists && t.mode == icebergjob.WriteModeFullLoad, nil
+		return in, false, nil
 	}
-	first := files[0]
-	sorted := slices.ContainsFunc(files, func(f WrittenFile) bool { return f.SortOrderID != 0 })
-	perFile := job.Partition != nil || first.Partition != nil || sorted
-	if job.Partition == nil {
-		job.Partition = &icebergjob.PartitionedFiles{SpecID: first.SpecID}
-	}
-	for _, f := range files {
-		if f.SpecID != first.SpecID || (f.Partition == nil) != (first.Partition == nil) {
-			return changed()
-		}
-		job.DataPaths = append(job.DataPaths, f.Path)
-		if perFile {
-			job.Partition.Tuples = append(job.Partition.Tuples, f.Partition)
-			if sorted {
-				job.Partition.SortOrderIDs = append(job.Partition.SortOrderIDs, f.SortOrderID)
+	if in, err = intentTable(t, first, layout); err == nil {
+		for _, f := range files {
+			if f.SpecID != files[0].SpecID || (f.Partition == nil) != (files[0].Partition == nil) {
+				return changed("the layout of")
 			}
+			var file commitproto.File
+			if file, err = intentFile(f, first.tableSchema, first.partSpec); err != nil {
+				break
+			}
+			in.Files = append(in.Files, file)
 		}
 	}
-	return job, true, nil
+	if err != nil {
+		return in, false, status.Errorf(codes.FailedPrecondition, "nothing was committed: table %s.%s: %v", t.bucket, t.table, err)
+	}
+	return in, true, nil
+}
+
+// carryOut has the intent recorded, commits its tables and reports the end to
+// pipeline-api. An error means that nothing was committed by this gateway. A
+// preview only commits, to its scratch tables: nothing carries it out later.
+func (s *ServerV2) carryOut(ctx context.Context, outputs []*outputTable, intent *commitproto.Intent) (*pb.CommitResponse, string, error) {
+	prepared := &commitproto.PreparedIntent{IntentID: uuid.New(), Intent: *intent}
+	preview := s.config.Preview != nil
+	if !preview {
+		stored, err := s.protocol.Prepare(ctx, commitproto.PrepareRequest{Epoch: s.begun.Epoch, Intent: intent})
+		if err != nil {
+			return nil, "", prepareFailure(ctx, err)
+		}
+		prepared.IntentID, prepared.Epoch = stored.IntentID, stored.Epoch
+		log.Printf("commit %s is recorded: %d tables", prepared.IntentID, len(intent.Tables))
+	}
+	jobs, err := commitJobs(prepared)
+	if err != nil { // the intent was just made here: a bug
+		return nil, "", status.Errorf(codes.Internal, "commit %s: %v", prepared.IntentID, err)
+	}
+	for i := range jobs {
+		jobs[i].Props = s.snapshotProps(prepared, i, s.config.GetRunID())
+	}
+	results := s.runCommits(ctx, jobs)
+	resp, outcome := commitResponse(outputs, results)
+	if !preview {
+		if err := s.resolve(ctx, s.begun.Epoch, prepared, jobs, results); err != nil {
+			resp.Success = false
+			resp.Error = outcome + "; " + err.Error()
+			outcome = resp.Error
+		}
+	}
+	return resp, outcome, nil
+}
+
+// prepareFailure maps a failed prepare to the status of the Commit.
+func prepareFailure(ctx context.Context, err error) error {
+	const maybe = "nothing is committed yet, but the commit may have been recorded: then the next attempt or run of this component carries it out"
+	switch {
+	case ctx.Err() != nil:
+		return commitCancelled(ctx.Err(), maybe)
+	case errors.Is(err, errNoAnswer):
+		return status.Errorf(codes.Unavailable, "%v; %s", err, maybe)
+	case commitproto.KindOf(err) == commitproto.KindInvalidRequest:
+		return status.Errorf(codes.FailedPrecondition, "nothing was committed: %v", err)
+	}
+	return status.Errorf(codes.Aborted, "nothing was committed: %v", err)
+}
+
+// resolveTimeout bounds the report of a commit that ended. It does not end with
+// the Commit call: the tables are committed whether the component waits or not.
+const resolveTimeout = 2 * time.Minute
+
+// resolve tells pipeline-api how the commits of p ended: complete when all are
+// made, block when one cannot be made at all. Otherwise, such as when an outcome
+// is not known, p stays recorded and is carried out later. The error, nil when p
+// is complete, says what becomes of it.
+func (s *ServerV2) resolve(ctx context.Context, epoch int64, p *commitproto.PreparedIntent, jobs []CommitJob, results []CommitResult) error {
+	stopped := ctx.Err() != nil || s.isCancelled() || s.commitPool != nil && s.commitPool.ctx.Err() != nil
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), resolveTimeout)
+	defer cancel()
+
+	var failed, final error
+	tables := make([]commitproto.TableResult, len(results))
+	for i, r := range results {
+		if r.Err != nil {
+			err := fmt.Errorf("table %s.%s: %w", r.Namespace, r.Table, r.Err)
+			failed = cmp.Or(failed, err)
+			if icebergjob.IsNotApplicable(r.Err) && !errors.Is(r.Err, errCommitUnknown) {
+				final = cmp.Or(final, err)
+			}
+			continue
+		}
+		snapshot, _ := strconv.ParseInt(r.SnapshotIDAfter, 10, 64)
+		tables[i] = commitproto.TableResult{Table: r.Namespace + "." + r.Table, SnapshotID: snapshot, Files: int64(r.DataFilesAdded), Rows: jobs[i].Rows}
+	}
+	const later = "the next attempt or run of this component carries out commit"
+	switch {
+	case failed == nil:
+		if err := s.protocol.Complete(ctx, commitproto.CompleteRequest{Epoch: epoch, IntentID: p.IntentID, Tables: tables}); err != nil {
+			return fmt.Errorf("the end of the commit was not recorded: %w; %s %s, which finds the tables committed", err, later, p.IntentID)
+		}
+		return nil
+	// A cancelled run has lost its grants, and to it a table can look dropped.
+	case final != nil && !stopped:
+		if err := s.protocol.Block(ctx, commitproto.BlockRequest{Epoch: epoch, IntentID: p.IntentID, Reason: final.Error()}); err != nil {
+			return fmt.Errorf("commit %s cannot be carried out (%w), which was not recorded: %w", p.IntentID, final, err)
+		}
+		return bootUserError{fmt.Errorf("commit %s cannot be carried out: %w; %s", p.IntentID, final, s.abandonHint())}
+	}
+	return fmt.Errorf("%s %s", later, p.IntentID)
+}
+
+// snapshotProps are the summary entries of the snapshot of p's i-th table: who
+// made it, for which run and from what. runID is the run that prepared p.
+func (s *ServerV2) snapshotProps(p *commitproto.PreparedIntent, i int, runID string) iceberg.Properties {
+	props := iceberg.Properties{
+		"datuplet.component":  s.config.ComponentName,
+		"datuplet.write-mode": p.Intent.Tables[i].Mode,
+		"datuplet.intent-id":  p.IntentID.String(),
+	}
+	maps.Copy(props, s.auditProps)
+	if s.config.PipelineName != "" {
+		props["datuplet.pipeline"] = s.config.PipelineName
+	}
+	if len(p.Intent.Inputs) > 0 {
+		if inputs, err := json.Marshal(p.Intent.Inputs); err == nil {
+			props["datuplet.inputs"] = string(inputs)
+		}
+	}
+	props["datuplet.run-id"] = runID
+	return props
 }
 
 // runCommits runs jobs in the pool. Without one (tests) every job succeeds.
@@ -190,7 +313,7 @@ func (s *ServerV2) runCommits(ctx context.Context, jobs []CommitJob) []CommitRes
 	}
 	results := make([]CommitResult, len(jobs))
 	for i, j := range jobs {
-		results[i] = CommitResult{Namespace: j.Namespace, Table: j.Table, DataFilesAdded: len(j.DataPaths)}
+		results[i] = CommitResult{Namespace: j.Namespace, Table: j.Table, DataFilesAdded: len(j.DataPaths), SnapshotIDAfter: "1"}
 	}
 	return results
 }

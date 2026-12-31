@@ -51,7 +51,7 @@ func TestRewriteManifests_MergesAndKeepsRows(t *testing.T) {
 	defer p.Close()
 	r := resolver(t, fx)
 	sch, inputs := allTypesSchema(t)
-	const ns, tbl = "gw_it", "rewrite_merge"
+	const ns, tbl = "gw-it", "rewrite_merge"
 	target := createTable(t, r, ns, tbl, sch)
 	for i := 1; i <= 10; i++ {
 		files := writeRun(t, p, target, fmt.Sprintf("part-run%05d-w1", i), sch, inputs, 1, target.VendedCreds, 0)
@@ -93,7 +93,7 @@ func TestRewriteManifests_DryRunCommitsNothing(t *testing.T) {
 	defer p.Close()
 	r := resolver(t, fx)
 	sch, inputs := allTypesSchema(t)
-	const ns, tbl = "gw_it", "rewrite_dry"
+	const ns, tbl = "gw-it", "rewrite_dry"
 	target := createTable(t, r, ns, tbl, sch)
 	for i := 1; i <= 5; i++ {
 		files := writeRun(t, p, target, fmt.Sprintf("part-run%05d-w1", i), sch, inputs, 1, target.VendedCreds, 0)
@@ -121,7 +121,7 @@ func TestRewriteManifests_EmptyTable_NothingToDo(t *testing.T) {
 	fx := sharedFixture(t)
 	r := resolver(t, fx)
 	sch, _ := allTypesSchema(t)
-	const ns, tbl = "gw_it", "rewrite_empty"
+	const ns, tbl = "gw-it", "rewrite_empty"
 	createTable(t, r, ns, tbl, sch)
 	ctx := context.Background()
 	cat, err := r.Catalog(ctx)
@@ -190,7 +190,7 @@ func seedAppends(t *testing.T, fx *fixture, ns, tbl string, n int) (*lakekeeper.
 
 func TestExpire_CompactedFilesFreed(t *testing.T) {
 	fx := sharedFixture(t)
-	const ns, tbl = "gw_it", "expire_compacted"
+	const ns, tbl = "gw-it", "expire_compacted"
 	r, written := seedAppends(t, fx, ns, tbl, 6)
 	rowsBefore, _ := scanRows(t, r, ns, tbl)
 	ctx := context.Background()
@@ -237,7 +237,7 @@ func TestExpire_CompactedFilesFreed(t *testing.T) {
 
 func TestExpire_ReaderProtection_KeepsRecentlySuperseded(t *testing.T) {
 	fx := sharedFixture(t)
-	const ns, tbl = "gw_it", "expire_reader"
+	const ns, tbl = "gw-it", "expire_reader"
 	r, _ := seedAppends(t, fx, ns, tbl, 2)
 	time.Sleep(2 * time.Second)
 	seedMore := func() {
@@ -284,7 +284,7 @@ func TestExpire_ReaderProtection_KeepsRecentlySuperseded(t *testing.T) {
 
 func TestExpire_RefRetentionOverride_Refused(t *testing.T) {
 	fx := sharedFixture(t)
-	const ns, tbl = "gw_it", "expire_refoverride"
+	const ns, tbl = "gw-it", "expire_refoverride"
 	r, _ := seedAppends(t, fx, ns, tbl, 3)
 	ctx := context.Background()
 	cat, err := r.Catalog(ctx)
@@ -334,7 +334,7 @@ func (c *appendBeforeFirstCommit) CommitTable(ctx context.Context, ident table.I
 
 func TestExpire_ConcurrentAppend_Recomputes(t *testing.T) {
 	fx := sharedFixture(t)
-	const ns, tbl = "gw_it", "expire_concurrent"
+	const ns, tbl = "gw-it", "expire_concurrent"
 	r, _ := seedAppends(t, fx, ns, tbl, 3)
 	ctx := context.Background()
 	cat, err := r.Catalog(ctx)
@@ -381,7 +381,7 @@ func TestExpire_ConcurrentAppend_Recomputes(t *testing.T) {
 
 func TestExpire_SingleSnapshot_NothingToDo(t *testing.T) {
 	fx := sharedFixture(t)
-	const ns, tbl = "gw_it", "expire_single"
+	const ns, tbl = "gw-it", "expire_single"
 	r, written := seedAppends(t, fx, ns, tbl, 1)
 	ctx := context.Background()
 	cat, err := r.Catalog(ctx)
@@ -399,7 +399,7 @@ func TestExpire_SingleSnapshot_NothingToDo(t *testing.T) {
 
 func TestExpire_DryRun_DeletesNothing(t *testing.T) {
 	fx := sharedFixture(t)
-	const ns, tbl = "gw_it", "expire_dry"
+	const ns, tbl = "gw-it", "expire_dry"
 	r, written := seedAppends(t, fx, ns, tbl, 4)
 	ctx := context.Background()
 	cat, err := r.Catalog(ctx)
@@ -430,7 +430,7 @@ func TestExpire_DryRun_DeletesNothing(t *testing.T) {
 
 func TestExpire_GCDisabled_Refused(t *testing.T) {
 	fx := sharedFixture(t)
-	const ns, tbl = "gw_it", "expire_nogc"
+	const ns, tbl = "gw-it", "expire_nogc"
 	r, _ := seedAppends(t, fx, ns, tbl, 2)
 	ctx := context.Background()
 	cat, err := r.Catalog(ctx)
@@ -466,7 +466,7 @@ func setProps(t *testing.T, cat catalog.Catalog, ns, tbl string, props iceberg.P
 
 func TestExpire_RefMaxAge_Refused(t *testing.T) {
 	fx := sharedFixture(t)
-	const ns, tbl = "gw_it", "expire_refage"
+	const ns, tbl = "gw-it", "expire_refage"
 	r, _ := seedAppends(t, fx, ns, tbl, 2)
 	ctx := context.Background()
 	cat, err := r.Catalog(ctx)
@@ -550,7 +550,7 @@ func (c *failAfterCommit) CommitTable(ctx context.Context, ident table.Identifie
 
 func TestExpire_DeletionSetUnreadable_FilesLeftUnknown(t *testing.T) {
 	fx := sharedFixture(t)
-	const ns, tbl = "gw_it", "expire_unreadable"
+	const ns, tbl = "gw-it", "expire_unreadable"
 	r, written := seedAppends(t, fx, ns, tbl, 3)
 	ctx := context.Background()
 	cat, err := r.Catalog(ctx)
@@ -619,7 +619,7 @@ func allExist(t *testing.T, cat catalog.Catalog, ns, tbl string, ps []string) {
 
 func TestOrphans_DeletesOldUncommitted(t *testing.T) {
 	fx := sharedFixture(t)
-	const ns, tbl = "gw_it", "orph_delete"
+	const ns, tbl = "gw-it", "orph_delete"
 	r, cat, written, target := orphanSeed(t, fx, ns, tbl)
 	orphans := writeUncommitted(t, target, "part-orphan-w", 1)
 	rowsBefore, _ := scanRows(t, r, ns, tbl)
@@ -646,7 +646,7 @@ func TestOrphans_DeletesOldUncommitted(t *testing.T) {
 
 func TestOrphans_RerunNoop(t *testing.T) {
 	fx := sharedFixture(t)
-	const ns, tbl = "gw_it", "orph_rerun"
+	const ns, tbl = "gw-it", "orph_rerun"
 	_, cat, _, target := orphanSeed(t, fx, ns, tbl)
 	writeUncommitted(t, target, "part-orphan-w", 1)
 	ctx := context.Background()
@@ -662,7 +662,7 @@ func TestOrphans_RerunNoop(t *testing.T) {
 
 func TestOrphans_YoungFileKept(t *testing.T) {
 	fx := sharedFixture(t)
-	const ns, tbl = "gw_it", "orph_young"
+	const ns, tbl = "gw-it", "orph_young"
 	_, cat, _, target := orphanSeed(t, fx, ns, tbl)
 	orphans := writeUncommitted(t, target, "part-orphan-w", 1)
 	res, err := icebergjob.DeleteTableOrphanFiles(context.Background(), cat, catalog.ToIdentifier(ns, tbl), icebergjob.OrphanOpts{OlderThan: time.Hour, MaxFiles: 100})
@@ -681,7 +681,7 @@ func TestOrphans_YoungFileKept(t *testing.T) {
 // detects a sibling-prefix listing bug.
 func TestOrphans_SiblingTableUntouched(t *testing.T) {
 	fx := sharedFixture(t)
-	const ns, tbl, sib = "gw_it", "orph_sib", "orph_sib_v2"
+	const ns, tbl, sib = "gw-it", "orph_sib", "orph_sib_v2"
 	r, cat, _, target := orphanSeed(t, fx, ns, tbl)
 	ctx := context.Background()
 	tb, err := cat.LoadTable(ctx, catalog.ToIdentifier(ns, tbl))
@@ -708,7 +708,7 @@ func TestOrphans_SiblingTableUntouched(t *testing.T) {
 
 func TestOrphans_MaxFilesRefused(t *testing.T) {
 	fx := sharedFixture(t)
-	const ns, tbl = "gw_it", "orph_maxfiles"
+	const ns, tbl = "gw-it", "orph_maxfiles"
 	_, cat, _, target := orphanSeed(t, fx, ns, tbl)
 	orphans := writeUncommitted(t, target, "part-orphan-w", 3)
 	if len(orphans) != 3 {
@@ -723,7 +723,7 @@ func TestOrphans_MaxFilesRefused(t *testing.T) {
 
 func TestOrphans_DryRun(t *testing.T) {
 	fx := sharedFixture(t)
-	const ns, tbl = "gw_it", "orph_dry"
+	const ns, tbl = "gw-it", "orph_dry"
 	_, cat, _, target := orphanSeed(t, fx, ns, tbl)
 	orphans := writeUncommitted(t, target, "part-orphan-w", 1)
 	res, err := icebergjob.DeleteTableOrphanFiles(context.Background(), cat, catalog.ToIdentifier(ns, tbl), icebergjob.OrphanOpts{OlderThan: time.Nanosecond, MaxFiles: 100, DryRun: true})
@@ -735,7 +735,7 @@ func TestOrphans_DryRun(t *testing.T) {
 
 func TestOrphans_GCDisabled_Refused(t *testing.T) {
 	fx := sharedFixture(t)
-	const ns, tbl = "gw_it", "orph_gc_off"
+	const ns, tbl = "gw-it", "orph_gc_off"
 	_, cat, _, target := orphanSeed(t, fx, ns, tbl)
 	orphans := writeUncommitted(t, target, "part-orphan-w", 1)
 	setProps(t, cat, ns, tbl, iceberg.Properties{"gc.enabled": "false"})

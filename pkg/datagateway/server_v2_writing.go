@@ -11,6 +11,7 @@ import (
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/iceberg-go"
+	"github.com/google/uuid"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
@@ -106,6 +107,7 @@ func declaredLayout(out *iospec.Output) dglakekeeper.Layout {
 // adoptTarget records a resolved write target on ws.
 func adoptTarget(ws *writerState, target *dglakekeeper.WriterTarget) {
 	ws.basePath = target.BasePath
+	ws.tableUUID = target.TableUUID
 	ws.creds = credsSource(target.VendedCreds)
 	spec := target.Spec
 	ws.partSpec = &spec
@@ -204,6 +206,7 @@ func (s *ServerV2) openWriter(ctx context.Context, req *pb.OpenWriterRequest) (*
 	temporalCols := configuredTemporalColumns(out)
 	var target *dglakekeeper.WriterTarget
 	var localBase string
+	var localUUID uuid.UUID
 	switch {
 	case s.lakekeeperResolver != nil:
 		var sp dglakekeeper.SchemaProvider
@@ -226,6 +229,7 @@ func (s *ServerV2) openWriter(ctx context.Context, req *pb.OpenWriterRequest) (*
 		}
 	case s.config.LocalDataDir != "":
 		localBase = joinStoragePath(s.config.LocalDataDir, bucket+"/"+table+"/data/")
+		localUUID = uuid.NewSHA1(uuid.NameSpaceURL, []byte(localBase))
 	default:
 		return nil, fmt.Errorf("no storage backend configured (need lakekeeper resolver or local data dir)")
 	}
@@ -272,6 +276,7 @@ func (s *ServerV2) openWriter(ctx context.Context, req *pb.OpenWriterRequest) (*
 		table:          table,
 		output:         out,
 		basePath:       localBase,
+		tableUUID:      localUUID,
 		inputFormat:    inputFormat,
 		adapter:        adapter,
 		schema:         sch,
@@ -488,13 +493,14 @@ func credsSource(vc *catalogwriter.VendedCreds) CredsSource {
 	return vc
 }
 
-// filePrefix is the run-scoped file name prefix part-<run8>-<writerID>, so
-// writers of different runs never collide in a shared data/ directory.
-func filePrefix(runID, writerID string) string {
+// filePrefix is the file name prefix part-<run8>-<attempt>-<writerID>. The
+// attempt is random per gateway process, so that no other run and no retry of
+// this one writes a file of the same name to the table's data directory.
+func filePrefix(runID, attempt, writerID string) string {
 	if len(runID) > 8 {
 		runID = runID[:8]
 	}
-	return fmt.Sprintf("part-%s-%s", runID, writerID)
+	return fmt.Sprintf("part-%s-%s-%s", runID, attempt, writerID)
 }
 
 // acceptRecordTypes checks the schema got of a record before the plane sees it:

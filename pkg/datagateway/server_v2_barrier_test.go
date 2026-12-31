@@ -387,6 +387,16 @@ func TestWritersOfATableShareTheMode(t *testing.T) {
 	}
 }
 
+// commitJob is the commit made from the table's intent.
+func (t *outputTable) commitJob() (CommitJob, bool, error) {
+	in, ok, err := t.intent()
+	if err != nil || !ok {
+		return CommitJob{}, ok, err
+	}
+	job, err := commitJob(&in)
+	return job, true, err
+}
+
 // The merged commit keeps every file's partition tuple, and refuses files of
 // two partition specs.
 func TestCommitJobMergesPartitions(t *testing.T) {
@@ -421,7 +431,7 @@ func TestCommitJobMergesPartitions(t *testing.T) {
 
 	// A change of the layout is part of the job, also without rows.
 	layout := func(id, field int, declared bool) *icebergjob.Layout {
-		return &icebergjob.Layout{PartitionSpec: iceberg.NewPartitionSpecID(id, iceberg.PartitionField{SourceIDs: []int{1}, FieldID: field, Name: "k", Transform: iceberg.IdentityTransform{}}), DeclaresSpec: declared}
+		return &icebergjob.Layout{SortOrder: icebergtable.UnsortedSortOrder, PartitionSpec: iceberg.NewPartitionSpecID(id, iceberg.PartitionField{SourceIDs: []int{1}, FieldID: field, Name: "k", Transform: iceberg.IdentityTransform{}}), DeclaresSpec: declared}
 	}
 	empty := func(l *icebergjob.Layout) *writerState { return &writerState{basePath: "x", layout: l} }
 	full := func(l *icebergjob.Layout, spec int) *writerState {
@@ -490,7 +500,7 @@ func TestCommitReportsPartialFailure(t *testing.T) {
 	writeAndClose(t, s, "replace")
 	writeAndClose(t, s, "append")
 	resp, err := commit(s)
-	if err != nil || resp.Success || resp.Error != "commit failed for raw.append; already committed: raw.replace" ||
+	if err != nil || resp.Success || !strings.HasPrefix(resp.Error, "commit failed for raw.append; already committed: raw.replace; the next attempt or run of this component carries out commit ") ||
 		resp.Buckets[0].Status != pb.BucketCommitResult_STATUS_FAILED {
 		t.Errorf("Commit = %+v, %v", resp, err)
 	}
@@ -656,7 +666,7 @@ func TestStalledCatalogRequestFailsCommit(t *testing.T) {
 	s.setCommitPoolForTest(pool)
 	writeAndClose(t, s, "append")
 	resp, err := commit(s)
-	if err != nil || resp.Success || resp.Error != "commit failed for raw.append (outcome unknown); no other table was committed" {
+	if err != nil || resp.Success || !strings.HasPrefix(resp.Error, "commit failed for raw.append (outcome unknown); no other table was committed; the next attempt or run ") {
 		t.Fatalf("Commit = %+v, %v", resp, err)
 	}
 	if msg := resp.Buckets[0].Tables[0].Error; !strings.Contains(msg, "outcome of the commit is unknown") || !strings.Contains(msg, "10ms") {
@@ -751,12 +761,11 @@ func recordCommits(s *ServerV2) func() []string {
 	var got []string
 	s.setCommitPoolForTest(NewCommitPool(CommitPoolConfig{
 		Workers: 1, CatalogFn: okCatalogFn,
-		CommitFn: func(_ context.Context, _ catalog.Catalog, ident icebergtable.Identifier,
-			paths []string, _ *icebergjob.PartitionedFiles, mode icebergjob.WriteMode, _ string) (*icebergjob.CommitResult, error) {
+		CommitFn: func(_ context.Context, _ catalog.Catalog, job CommitJob) (*icebergjob.CommitResult, error) {
 			mu.Lock()
 			defer mu.Unlock()
-			got = append(got, strings.Join(ident, ".")+" "+string(mode)+" "+strings.Join(paths, ","))
-			return &icebergjob.CommitResult{DataFilesAdded: len(paths), SnapshotIDAfter: "1"}, nil
+			got = append(got, job.Namespace+"."+job.Table+" "+string(job.Mode)+" "+strings.Join(job.DataPaths, ","))
+			return &icebergjob.CommitResult{DataFilesAdded: len(job.DataPaths), SnapshotIDAfter: "1"}, nil
 		},
 	}))
 	return func() []string {

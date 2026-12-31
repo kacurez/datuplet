@@ -26,6 +26,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   closed (open `append` writers used to be closed for the component) or lost a
   chunk. After `Commit` the gateway refuses further writes; all writers of a
   table need the same write mode. `TableCommitResult.snapshot_id` is now filled.
+- **The Data Gateway records every commit at pipeline-api before it makes it**
+  and calls pipeline-api when it starts, so component Pods must reach it. Data
+  file names contain a random part per attempt, and snapshot summaries name the
+  pipeline, the component, the write mode and the intent.
 - **The Data Gateway refuses reads and writes of tables no entry covers.**
 - **`replace` changes an existing table's partitioning and sort order to the
   declared `partitionBy` and `clusterBy`**, in the same commit as the data. Under

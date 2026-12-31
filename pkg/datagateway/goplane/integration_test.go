@@ -275,7 +275,7 @@ func TestIntegrationWriteAndCommit(t *testing.T) {
 	defer p.Close()
 	r := resolver(t, fx)
 	sch, inputs := allTypesSchema(t)
-	const ns, tbl = "gw_it", "all_types"
+	const ns, tbl = "gw-it", "all_types"
 	target := createTable(t, r, ns, tbl, sch)
 	t.Logf("data prefix %s, %d columns", target.BasePath, sch.NumFields())
 
@@ -348,7 +348,7 @@ func TestIntegrationCredsInvalidateBetweenFiles(t *testing.T) {
 	defer p.Close()
 	r := resolver(t, fx)
 	sch, inputs := allTypesSchema(t)
-	const ns, tbl = "gw_it", "rotating"
+	const ns, tbl = "gw-it", "rotating"
 	target := createTable(t, r, ns, tbl, sch)
 	creds := &invalidatingCreds{vc: target.VendedCreds}
 	files := writeRun(t, p, target, "part-run00009-w1", sch, inputs, 3, creds, 1) // every batch ends a file
@@ -385,13 +385,13 @@ func TestIntegrationAddFilesPerType(t *testing.T) {
 			continue
 		}
 		sch := arrow.NewSchema([]arrow.Field{{Name: "v", Type: in.dt, Nullable: true}}, nil)
-		target := createTable(t, r, "gw_types", in.name, sch)
+		target := createTable(t, r, "gw-types", in.name, sch)
 		files := writeRun(t, p, target, "part-types00-w1", sch, []goldenInput{in}, 1, target.VendedCreds, 0)
 		cat, err := r.Catalog(context.Background())
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, err = icebergjob.CommitTableFiles(context.Background(), cat, catalog.ToIdentifier("gw_types", in.name),
+		_, err = icebergjob.CommitTableFiles(context.Background(), cat, catalog.ToIdentifier("gw-types", in.name),
 			paths(files), nil, icebergjob.WriteModeAppend, nil, "k")
 		want, rejected := addFilesRejects[in.name]
 		switch {
@@ -400,7 +400,7 @@ func TestIntegrationAddFilesPerType(t *testing.T) {
 		case rejected && (err == nil || !strings.Contains(err.Error(), want)):
 			t.Errorf("%s: AddFiles = %v, want rejection %q", in.name, err, want)
 		case !rejected:
-			if n, _ := scanRows(t, r, "gw_types", in.name); n != 6 {
+			if n, _ := scanRows(t, r, "gw-types", in.name); n != 6 {
 				t.Errorf("%s: %d rows committed, want 6", in.name, n)
 			}
 		}
@@ -418,7 +418,7 @@ func TestIntegrationAbortLeavesNoS3Object(t *testing.T) {
 	defer p.Close()
 	r := resolver(t, fx)
 	sch := arrow.NewSchema([]arrow.Field{{Name: "blob", Type: arrow.BinaryTypes.Binary, Nullable: true}}, nil)
-	const ns, tbl = "gw_it", "aborted"
+	const ns, tbl = "gw-it", "aborted"
 	target := createTable(t, r, ns, tbl, sch)
 	const filePrefix = "part-abort000-w1"
 	path := target.BasePath + filePrefix + "-00000.parquet"
@@ -675,7 +675,7 @@ func TestIntegrationReadRawAndDecoded(t *testing.T) {
 	r := resolver(t, fx)
 	p := New(Config{Tables: ResolverTables{Resolver: r}})
 	defer p.Close()
-	const ns, tbl = "gw_read", "raw_and_decoded"
+	const ns, tbl = "gw-read", "raw_and_decoded"
 	target := createReadTable(t, r, ns, tbl)
 	clean := writeIDs(t, p, target, "part-read0001-w1", testSchema, 0, 100)
 	dirty := writeIDs(t, p, target, "part-read0001-w2", testSchema, 100, 100)
@@ -753,7 +753,7 @@ func TestIntegrationReadAfterSchemaEvolution(t *testing.T) {
 	r := resolver(t, fx)
 	p := New(Config{Tables: ResolverTables{Resolver: r}})
 	defer p.Close()
-	const ns, tbl = "gw_read", "evolved"
+	const ns, tbl = "gw-read", "evolved"
 	target := createReadTable(t, r, ns, tbl)
 	old := writeIDs(t, p, target, "part-evol0001-w1", testSchema, 0, 10)
 	commit(t, r, ns, tbl, []datagateway.WrittenFile{old}, icebergjob.WriteModeAppend, "key-evol1")
@@ -817,7 +817,7 @@ func TestIntegrationReadCredsInvalidate(t *testing.T) {
 	loader := &countingLoader{r: r}
 	p := New(Config{Tables: loader})
 	defer p.Close()
-	const ns, tbl = "gw_read", "creds"
+	const ns, tbl = "gw-read", "creds"
 	target := createReadTable(t, r, ns, tbl)
 	f1 := writeIDs(t, p, target, "part-creds001-w1", testSchema, 0, 10)
 	f2 := writeIDs(t, p, target, "part-creds001-w2", testSchema, 10, 10)

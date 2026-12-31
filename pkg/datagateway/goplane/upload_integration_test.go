@@ -34,7 +34,7 @@ func TestIntegrationPartitionedUploadSmallParts(t *testing.T) {
 		{Name: "k", Type: arrow.BinaryTypes.String, Nullable: true},
 		{Name: "blob", Type: arrow.BinaryTypes.Binary, Nullable: true},
 	}, nil)
-	const ns, tbl = "gw_it", "small_parts"
+	const ns, tbl = "gw-it", "small_parts"
 	gw, err := dgschema.NewSchemaFromArrow(sch)
 	if err != nil {
 		t.Fatal(err)

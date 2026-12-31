@@ -192,7 +192,8 @@ Responsibilities per commit (RFC 021 — inline, no separate Job):
   the uploads and records the writer's files.
 - `Commit` is a barrier. From then on the gateway refuses new writers, chunks
   and closes. If a writer was not closed, or lost a chunk, the call fails and
-  nothing is committed. Otherwise it makes one commit per table, with the files
+  nothing is committed. Otherwise pipeline-api stores the commit (see the commit
+  protocol below), and the gateway makes one commit per table, with the files
   of all the table's writers, in a worker pool
   (`pkg/datagateway/commit_pool.go`) and waits for every result. Cancelling the
   call or the run keeps waiting commits from starting. A commit whose outcome
@@ -201,8 +202,8 @@ Responsibilities per commit (RFC 021 — inline, no separate Job):
   refused when the first failed.
 - Each commit opens an Iceberg transaction at Lakekeeper via the
   `pkg/icebergjob` library: `txn.AddFiles` (`append`) or
-  `txn.ReplaceDataFiles` (`replace`, the default), retried on 409 conflict with exponential backoff, with an
-  idempotency key stamped into the snapshot summary. A partitioned table's
+  `txn.ReplaceDataFiles` (`replace`, the default), retried on 409 conflict with exponential backoff, with the
+  intent's commit key stamped into the snapshot summary. A partitioned table's
   files are committed with their explicit tuples through `txn.AddDataFiles` /
   `txn.ReplaceFiles`, after checking that the table's spec did not change
   since the write. `replace` also removes the table's delete files (through
@@ -217,6 +218,36 @@ Responsibilities per commit (RFC 021 — inline, no separate Job):
   internal retry cannot overlap row-id ranges. A VARIANT column is written
   unshredded in v3 tables only (see
   [known-limitations.md](known-limitations.md)).
+
+**Commit protocol.** A gateway coordinates its component's commit with
+pipeline-api (`pkg/commitproto`, `POST
+/internal/v1/runs/{run}/components/{component}/{begin,prepare,complete,block}`,
+authenticated with the run token; the URL is that of the JWKS endpoint):
+
+1. **begin**, before the gateway serves anything. It claims the component for the
+   run and returns an epoch, which ends that of any earlier attempt. While another
+   unfinished run holds the component the gateway waits up to 5 minutes. A failed
+   begin fails the gateway's boot.
+2. **prepare**, in `Commit`, once all writers are valid. It stores the intent:
+   per table its UUID, write mode, schema id, declared partition spec and sort
+   order, and every file with its partition values, rows and size. If it is
+   refused, nothing is committed. Once it is stored, the commit is final.
+3. The commits at Lakekeeper. A table's commit key is derived from the intent id
+   and the table (`commitproto.CommitKey`). Every attempt first looks for a
+   snapshot with the key, so a table never gets the same commit twice.
+4. **complete**, with the snapshot of each table. Only then does `Commit`
+   succeed.
+
+When a table can no longer take its files (it was dropped or recreated, its
+layout changed, a file is gone), the gateway **blocks** the intent, and an
+operator has to drop it. After any other failure the intent stays prepared.
+Previews only begin: they commit to their scratch tables without an intent.
+
+Snapshot summaries carry `datuplet.run-id`, `datuplet.pipeline`,
+`datuplet.component`, `datuplet.write-mode`, `datuplet.intent-id` and
+`datuplet.commit-key`. Data files are named
+`part-<run8>-<attempt>-<writer>-NNNNN.parquet`; the attempt is random per gateway
+process, so a retry never writes over a file of the attempt before.
 
 The gateway only opens readers and writers for tables the component's `inputs`
 and `outputs` cover. Entry types, validation and name resolution live in

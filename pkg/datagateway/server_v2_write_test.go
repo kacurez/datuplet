@@ -22,10 +22,11 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/ipc"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/apache/iceberg-go/catalog"
-	icebergtable "github.com/apache/iceberg-go/table"
+	"github.com/google/uuid"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/datuplet/datuplet/pkg/commitproto/memproto"
 	dglakekeeper "github.com/datuplet/datuplet/pkg/datagateway/lakekeeper"
 	pb "github.com/datuplet/datuplet/pkg/datagateway/proto/v2"
 	"github.com/datuplet/datuplet/pkg/datagateway/schema"
@@ -88,7 +89,7 @@ func (r *fakeResolver) LoadOrCreateForWrite(ctx context.Context, ns, tbl string,
 	r.mu.Lock()
 	r.creates = append(r.creates, sch)
 	r.mu.Unlock()
-	return &dglakekeeper.WriterTarget{BasePath: "s3://warehouse/" + ns + "/" + tbl + "/data/"}, nil
+	return &dglakekeeper.WriterTarget{BasePath: "s3://warehouse/" + ns + "/" + tbl + "/data/", TableUUID: uuid.NewSHA1(uuid.NameSpaceURL, []byte(ns+"."+tbl))}, nil
 }
 
 func (r *fakeResolver) Catalog(context.Context) (catalog.Catalog, error) { return nil, nil }
@@ -273,12 +274,7 @@ func TestFactoryReceivesValidatedClaims(t *testing.T) {
 	const kid, runID, warehouse, projectID = "k1", "run-claims-1", "wh-claims", "0a1b2c3d-1111-4222-8333-444455556666"
 	const datupletProjectID = "7d9f3a52-1111-4222-8333-444455556666"
 	priv := rfc017GenKey(t)
-	jwksBody := rfc017MakeJWKS(kid, &priv.PublicKey)
-	jwksSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		w.Write(jwksBody) //nolint:errcheck
-	}))
-	defer jwksSrv.Close()
+	jwksURL := pipelineAPI(t, rfc017MakeJWKS(kid, &priv.PublicKey), memproto.New())
 	token := rfc017MintToken(t, priv, kid, runID, warehouse, projectID)
 	tokenFile := filepath.Join(t.TempDir(), "token")
 	if err := os.WriteFile(tokenFile, []byte(token+"\n"), 0o600); err != nil {
@@ -288,13 +284,17 @@ func TestFactoryReceivesValidatedClaims(t *testing.T) {
 
 	s, p := newWriteTestServer(t, &Config{
 		RunID:              runID,
+		ComponentName:      "loader",
 		ProjectID:          datupletProjectID,
 		LakekeeperURL:      "http://lakekeeper.invalid/catalog",
 		RunTokenPath:       tokenFile,
-		PipelineAPIJWKSURL: jwksSrv.URL,
+		PipelineAPIJWKSURL: jwksURL,
 	})
 	if s.commitPool == nil {
 		t.Error("commit pool not built with a LakekeeperURL")
+	}
+	if s.begun == nil || s.begun.Epoch != 1 {
+		t.Errorf("begun = %+v, want epoch 1 from pipeline-api", s.begun)
 	}
 	p.mu.Lock()
 	calls := p.factoryCalls
@@ -457,12 +457,11 @@ func TestCloseWriterRecordsWrittenFiles(t *testing.T) {
 	s.setCommitPoolForTest(NewCommitPool(CommitPoolConfig{
 		Workers:   1,
 		CatalogFn: func(context.Context) (catalog.Catalog, error) { return nil, nil },
-		CommitFn: func(_ context.Context, _ catalog.Catalog, _ icebergtable.Identifier,
-			paths []string, _ *icebergjob.PartitionedFiles, _ icebergjob.WriteMode, _ string) (*icebergjob.CommitResult, error) {
+		CommitFn: func(_ context.Context, _ catalog.Catalog, job CommitJob) (*icebergjob.CommitResult, error) {
 			mu.Lock()
-			dispatched = append(dispatched, paths)
+			dispatched = append(dispatched, job.DataPaths)
 			mu.Unlock()
-			return &icebergjob.CommitResult{DataFilesAdded: len(paths), SnapshotIDAfter: "1"}, nil
+			return &icebergjob.CommitResult{DataFilesAdded: len(job.DataPaths), SnapshotIDAfter: "1"}, nil
 		},
 	}))
 	ctx := context.Background()
@@ -483,9 +482,9 @@ func TestCloseWriterRecordsWrittenFiles(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CloseWriter: %v", err)
 	}
-	wantPath := dir + "/raw/orders/data/part-01234567-" + open.WriterId + "-00000.parquet"
+	wantPath := dir + "/raw/orders/data/part-01234567-" + s.attempt + "-" + open.WriterId + "-00000.parquet"
 	w := p.writers[0]
-	if w.spec.FilePrefix != "part-01234567-"+open.WriterId || w.spec.DataPrefix != dir+"/raw/orders/data/" {
+	if w.spec.FilePrefix != "part-01234567-"+s.attempt+"-"+open.WriterId || w.spec.DataPrefix != dir+"/raw/orders/data/" {
 		t.Errorf("spec prefixes = %q / %q", w.spec.DataPrefix, w.spec.FilePrefix)
 	}
 	w.mu.Lock()

@@ -29,7 +29,7 @@ func TestIntegrationClusterBy(t *testing.T) {
 	fx := sharedFixture(t)
 	r := resolver(t, fx)
 	ctx := context.Background()
-	const ns, tbl, rows = "gw_cluster", "events", 6000
+	const ns, tbl, rows = "gw-cluster", "events", 6000
 
 	n := 0
 	server := func(mode string, by []iospec.PartitionField, clusterBy ...string) *datagateway.ServerV2 {

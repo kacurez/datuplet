@@ -31,7 +31,7 @@ import (
 // table alone.
 func TestIntegrationHTTPJSONExtractorEmptyResponse(t *testing.T) {
 	fx := sharedFixture(t)
-	const ns = "gw_extractor_empty"
+	const ns = "gw-extractor-empty"
 	ctx := context.Background()
 
 	var body string // of the first page; every later one is empty
@@ -78,7 +78,7 @@ func TestIntegrationHTTPJSONExtractorEmptyResponse(t *testing.T) {
 			ComponentCfg:       compCfg,
 			Outputs:            []iospec.Output{{Table: ns + "." + tbl, Write: &iospec.Write{Mode: mode}, Columns: cols}},
 			LakekeeperURL:      fx.catalogURL(),
-			PipelineAPIJWKSURL: iss.jwks.URL,
+			PipelineAPIJWKSURL: iss.jwksURL,
 			RunTokenPath:       tokenPath,
 			HTTPAddr:           httpAddr,
 		}, Factory)

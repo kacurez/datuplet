@@ -80,7 +80,7 @@ func TestIntegrationReplacePartitionsByDay(t *testing.T) {
 	r := resolver(t, fx)
 	p := New(Config{})
 	defer p.Close()
-	const ns, tbl = "gw_replace_part", "by_day"
+	const ns, tbl = "gw-replace-part", "by_day"
 	byDay := []lakekeeper.PartitionField{{SourceColumn: "ts", Transform: "day"}}
 	day1 := lkAppend(t, r, p, ns, tbl, byDay, windowRow{10, jan(1, 0)}, windowRow{11, jan(1, 23)})
 	lkAppend(t, r, p, ns, tbl, byDay, windowRow{20, jan(2, 0)}, windowRow{21, jan(2, 23)})
@@ -109,7 +109,7 @@ func TestIntegrationReplacePartitionsTransforms(t *testing.T) {
 	r := resolver(t, fx)
 	p := New(Config{})
 	defer p.Close()
-	const ns = "gw_replace_part"
+	const ns = "gw-replace-part"
 	for name, fields := range map[string][]lakekeeper.PartitionField{
 		"identity_bucket": {{SourceColumn: "d", Transform: "identity"}, {SourceColumn: "id", Transform: "bucket[4]"}},
 		"identity_ts":     {{SourceColumn: "local", Transform: "identity"}, {SourceColumn: "ts", Transform: "identity"}},
@@ -144,7 +144,7 @@ func TestIntegrationWindowReplacePartitionsRerun(t *testing.T) {
 	p := New(Config{})
 	defer p.Close()
 	ctx := context.Background()
-	const ns, src, dst = "gw_replace_part", "rerun_src", "rerun_dst"
+	const ns, src, dst = "gw-replace-part", "rerun_src", "rerun_dst"
 	byDay := []lakekeeper.PartitionField{{SourceColumn: "ts", Transform: "day"}}
 	rowOf := func(id int64) windowRow { return windowRow{id, jan(int(id/10), int(id%10))} }
 	var source []windowRow

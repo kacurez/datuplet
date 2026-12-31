@@ -72,7 +72,7 @@ func startPartitionServer(t *testing.T, fx *fixture, runID, ns, tbl string, fiel
 		Inputs:             []iospec.Input{{Bucket: ns}},
 		Outputs:            []iospec.Output{{Bucket: ns, Write: &iospec.Write{Mode: "append"}}, {Table: ns + "." + tbl, Write: &iospec.Write{Mode: "append"}, PartitionBy: fields, Columns: cols}},
 		LakekeeperURL:      fx.catalogURL(),
-		PipelineAPIJWKSURL: iss.jwks.URL,
+		PipelineAPIJWKSURL: iss.jwksURL,
 		RunTokenPath:       tokenPath,
 		HTTPAddr:           httpAddr,
 	}, Factory)
@@ -157,7 +157,7 @@ func lkScan(t *testing.T, tb *table.Table, filter iceberg.BooleanExpression) (in
 // read returns every row.
 func TestIntegrationServerPartitionedWrite(t *testing.T) {
 	fx := sharedFixture(t)
-	const ns, tbl = "gw_part", "events"
+	const ns, tbl = "gw-part", "events"
 	fields := []iospec.PartitionField{
 		{Column: "name", Transform: "identity"},
 		{Column: "ts", Transform: "day"},
@@ -269,7 +269,7 @@ func serverReadIDs(t *testing.T, srv *datagateway.ServerV2, ns, tbl string) map[
 // committed.
 func TestIntegrationServerPartitionTypePairError(t *testing.T) {
 	fx := sharedFixture(t)
-	const ns, tbl = "gw_part", "typed"
+	const ns, tbl = "gw-part", "typed"
 	ctx := context.Background()
 	cat, err := resolver(t, fx).Catalog(ctx)
 	if err != nil {
@@ -321,7 +321,7 @@ func TestIntegrationServerPartitionTypePairError(t *testing.T) {
 // the same table and the gateway reads every row.
 func TestIntegrationServerTemporalColumns(t *testing.T) {
 	fx := sharedFixture(t)
-	const ns, tbl = "gw_part", "temporal"
+	const ns, tbl = "gw-part", "temporal"
 	ctx := context.Background()
 	var srv *datagateway.ServerV2
 	for i, csv := range []string{

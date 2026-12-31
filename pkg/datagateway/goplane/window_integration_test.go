@@ -126,7 +126,7 @@ func TestIntegrationReadWindowPartitioned(t *testing.T) {
 	r := resolver(t, fx)
 	p := New(Config{})
 	defer p.Close()
-	const ns, tbl = "gw_window", "by_day"
+	const ns, tbl = "gw-window", "by_day"
 	var rows []windowRow
 	for day := 5; day <= 10; day++ {
 		rows = append(rows, windowRow{int64(day * 10), jan(day, 0)}, windowRow{int64(day*10 + 1), jan(day, 23)})
@@ -172,7 +172,7 @@ func TestIntegrationReadWindowUnpartitioned(t *testing.T) {
 	r := resolver(t, fx)
 	p := New(Config{})
 	defer p.Close()
-	const ns, tbl = "gw_window", "flat"
+	const ns, tbl = "gw-window", "flat"
 	before := lkAppend(t, r, p, ns, tbl, nil, windowRow{1, jan(5, 0)}, windowRow{2, jan(7, 23)})[0].Path
 	inside := lkAppend(t, r, p, ns, tbl, nil, windowRow{3, jan(8, 0)}, windowRow{4, jan(9, 0)})[0].Path
 	lkAppend(t, r, p, ns, tbl, nil, windowRow{5, jan(7, 23)}, windowRow{6, jan(8, 0)}, windowRow{7, jan(8, 1)})

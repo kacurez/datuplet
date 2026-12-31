@@ -446,7 +446,7 @@ func (s *ServerV2) ensureTableWriter(ctx context.Context, ws *writerState, infer
 
 	tw, err := s.plane.OpenTableWriter(ctx, WriterSpec{
 		DataPrefix:      ws.basePath,
-		FilePrefix:      filePrefix(s.config.GetRunID(), ws.writerID),
+		FilePrefix:      filePrefix(s.config.GetRunID(), s.attempt, ws.writerID),
 		Schema:          dest.ArrowSchema(),
 		Creds:           ws.creds,
 		TargetFileBytes: s.config.TargetFileSize,

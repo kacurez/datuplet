@@ -256,6 +256,8 @@ var assignFirstRowIDs = func(builders []*iceberg.DataFileBuilder, files []iceber
 // into the new snapshot summary. Callers must NOT also place
 // "datuplet.commit-key" in snapshotProps.
 //
+// IsNotApplicable tells the errors that repeating the commit cannot mend.
+//
 // With a key, an attempt the catalog answers with a 5xx
 // (rest.ErrCommitStateUnknown) is retried like a conflict: the next attempt
 // finds the snapshot if the first one landed, and otherwise commits again on
@@ -307,6 +309,14 @@ func CommitTableFiles(
 		return nil, fmt.Errorf("CommitTableFiles: load table %v: %w", ident, err)
 	}
 	result := CommitResult{WriteMode: mode, SnapshotIDBefore: snapshotIDOrEmpty(tbl), DataFilesAdded: len(dataPaths)}
+	if idempotencyKey != "" {
+		// Before anything is read of the files: once they are committed, they
+		// can be compacted and deleted.
+		if sid := findSnapshotByCommitKey(tbl, idempotencyKey); sid != "" {
+			result.SnapshotIDAfter, result.IdempotencyHit = sid, true
+			return &result, nil
+		}
+	}
 
 	// The spec id of files that are added by path, which part then leaves out.
 	var flatSpecID *int
@@ -326,7 +336,7 @@ func CommitTableFiles(
 			return nil, specIDChanged(part.SpecID, tbl)
 		}
 		if dataFiles, builders, err = buildDataFiles(ctx, tbl, *spec, dataPaths, part.Tuples, part.SortOrderIDs); err != nil {
-			return nil, err
+			return nil, missingFile(ctx, tbl, dataPaths, err)
 		}
 	}
 	// What dataFiles were built for, with a layout.
@@ -430,7 +440,7 @@ func CommitTableFiles(
 			// All files of such a table have the same tuple, so the commit
 			// would replace the whole table.
 			if spec := fresh.Spec(); spec.IsUnpartitioned() {
-				return fmt.Errorf("CommitTableFiles: %s needs a partitioned table; %v is unpartitioned (spec id %d)", mode, ident, spec.ID())
+				return notApplicable("CommitTableFiles: %s needs a partitioned table; %v is unpartitioned (spec id %d)", mode, ident, spec.ID())
 			}
 			data, deletes, err := currentSnapshotFiles(ctx, fresh)
 			if err != nil {
@@ -501,8 +511,9 @@ func CommitTableFiles(
 			if !catalogwriter.IsCommitStateUnknown(runErr) {
 				runErr = fmt.Errorf("%w; then: %w", unknown, runErr)
 			}
+			return nil, runErr
 		}
-		return nil, runErr
+		return nil, missingFile(ctx, tbl, dataPaths, runErr)
 	}
 	return &result, nil
 }

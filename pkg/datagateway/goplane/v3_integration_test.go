@@ -55,7 +55,7 @@ func checkV3Lineage(t *testing.T, tb *table.Table, rows ...int64) {
 // the gateway reads every row back.
 func TestIntegrationServerWriteV3Unpartitioned(t *testing.T) {
 	fx := sharedFixture(t)
-	const ns, tbl = "gw_v3", "flat"
+	const ns, tbl = "gw-v3", "flat"
 	srv := startPartitionServer(t, fx, "0123456789abcdef-server-v3flat", ns, tbl, nil)
 	serverAppend(t, srv, ns, tbl, []partitionEvent{{0, "a", 0}, {1, "b", 0}, {2, "", 1}})
 	srv = startPartitionServer(t, fx, "1123456789abcdef-server-v3flat", ns, tbl, nil) // a server commits once
@@ -80,7 +80,7 @@ func TestIntegrationServerWriteV3Unpartitioned(t *testing.T) {
 // snapshot lineage and next-row-id match, and the gateway reads every row.
 func TestIntegrationServerPartitionedWriteV3(t *testing.T) {
 	fx := sharedFixture(t)
-	const ns, tbl = "gw_v3", "part"
+	const ns, tbl = "gw-v3", "part"
 	fields := []iospec.PartitionField{{Column: "name", Transform: "identity"}}
 	srv := startPartitionServer(t, fx, "0123456789abcdef-server-v3part", ns, tbl, fields)
 	if files := serverAppend(t, srv, ns, tbl, []partitionEvent{{0, "a", 0}, {1, "b", 0}, {2, "a", 1}, {3, "", 0}}); files != 3 {
@@ -137,7 +137,7 @@ func TestIntegrationV3DeletionVectorKeepsOtherFilesRaw(t *testing.T) {
 	r := resolver(t, fx)
 	p := New(Config{Tables: ResolverTables{Resolver: r}})
 	defer p.Close()
-	const ns, tbl = "gw_v3", "dv"
+	const ns, tbl = "gw-v3", "dv"
 	target := createTable(t, r, ns, tbl, testSchema)
 	if target.FormatVersion != 3 {
 		t.Fatalf("target format version %d, want 3", target.FormatVersion)

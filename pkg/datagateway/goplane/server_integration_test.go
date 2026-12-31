@@ -28,17 +28,19 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/apache/iceberg-go/catalog"
 
+	"github.com/datuplet/datuplet/pkg/commitproto"
+	"github.com/datuplet/datuplet/pkg/commitproto/memproto"
 	"github.com/datuplet/datuplet/pkg/datagateway"
 	pb "github.com/datuplet/datuplet/pkg/datagateway/proto/v2"
 	"github.com/datuplet/datuplet/pkg/pipeline/iospec"
 )
 
-// runTokenIssuer signs RS256 run tokens and serves its JWKS, standing in for
-// pipeline-api so a real ServerV2 can validate a run token at boot.
+// runTokenIssuer signs RS256 run tokens and serves its JWKS and the commit
+// protocol, standing in for pipeline-api so a real ServerV2 can boot.
 type runTokenIssuer struct {
-	key  *rsa.PrivateKey
-	kid  string
-	jwks *httptest.Server
+	key     *rsa.PrivateKey
+	kid     string
+	jwksURL string
 }
 
 func newRunTokenIssuer(t *testing.T) *runTokenIssuer {
@@ -54,11 +56,15 @@ func newRunTokenIssuer(t *testing.T) *runTokenIssuer {
 		"n":   base64.RawURLEncoding.EncodeToString(key.N.Bytes()),
 		"e":   base64.RawURLEncoding.EncodeToString(big.NewInt(int64(key.E)).Bytes()),
 	}}})
-	iss.jwks = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/auth/jwks.json", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.Write(doc)
-	}))
-	t.Cleanup(iss.jwks.Close)
+	})
+	mux.Handle(commitproto.RoutePrefix+"/", memproto.New())
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	iss.jwksURL = srv.URL + "/api/v1/auth/jwks.json"
 	return iss
 }
 
@@ -128,7 +134,7 @@ func serverIPCBytes(t *testing.T, rec arrow.RecordBatch) []byte {
 func TestIntegrationServerWriteEndToEnd(t *testing.T) {
 	fx := sharedFixture(t)
 	const runID = "0123456789abcdef-server-e2e"
-	const ns, tbl = "gw_server", "orders"
+	const ns, tbl = "gw-server", "orders"
 
 	iss := newRunTokenIssuer(t)
 	tokenPath := filepath.Join(t.TempDir(), "token")
@@ -143,7 +149,7 @@ func TestIntegrationServerWriteEndToEnd(t *testing.T) {
 		ComponentName:      "gw-it",
 		Outputs:            []iospec.Output{{Bucket: ns, Write: &iospec.Write{Mode: "append"}}},
 		LakekeeperURL:      fx.catalogURL(),
-		PipelineAPIJWKSURL: iss.jwks.URL,
+		PipelineAPIJWKSURL: iss.jwksURL,
 		RunTokenPath:       tokenPath,
 		HTTPAddr:           httpAddr,
 		TargetFileSize:     64 << 10, // rotation at 256 KiB fed → several files
@@ -228,7 +234,7 @@ func TestIntegrationServerWriteEndToEnd(t *testing.T) {
 	}
 	for _, task := range tasks {
 		if p := task.File.FilePath(); !strings.Contains(p, "/part-01234567-") || !strings.HasSuffix(p, ".parquet") {
-			t.Errorf("data file %q: want part-<run8>-<writer>-NNNNN.parquet", p)
+			t.Errorf("data file %q: want part-<run8>-<attempt>-<writer>-NNNNN.parquet", p)
 		}
 	}
 

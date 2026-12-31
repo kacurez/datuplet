@@ -6,7 +6,6 @@ import (
 	"testing"
 
 	"github.com/apache/iceberg-go/catalog"
-	icebergtable "github.com/apache/iceberg-go/table"
 
 	pb "github.com/datuplet/datuplet/pkg/datagateway/proto/v2"
 	"github.com/datuplet/datuplet/pkg/icebergjob"
@@ -27,10 +26,9 @@ func TestCommit_RunsInPool(t *testing.T) {
 	pool := NewCommitPool(CommitPoolConfig{
 		Workers:   2,
 		CatalogFn: func(context.Context) (catalog.Catalog, error) { return nil, nil },
-		CommitFn: func(_ context.Context, _ catalog.Catalog, _ icebergtable.Identifier,
-			paths []string, _ *icebergjob.PartitionedFiles, _ icebergjob.WriteMode, _ string) (*icebergjob.CommitResult, error) {
+		CommitFn: func(_ context.Context, _ catalog.Catalog, job CommitJob) (*icebergjob.CommitResult, error) {
 			commitCalled++
-			return &icebergjob.CommitResult{DataFilesAdded: len(paths)}, nil
+			return &icebergjob.CommitResult{DataFilesAdded: len(job.DataPaths), SnapshotIDAfter: "1"}, nil
 		},
 	})
 	server.setCommitPoolForTest(pool)
@@ -103,8 +101,7 @@ func TestCommit_PoolError(t *testing.T) {
 	pool := NewCommitPool(CommitPoolConfig{
 		Workers:   1,
 		CatalogFn: func(context.Context) (catalog.Catalog, error) { return nil, nil },
-		CommitFn: func(context.Context, catalog.Catalog, icebergtable.Identifier,
-			[]string, *icebergjob.PartitionedFiles, icebergjob.WriteMode, string) (*icebergjob.CommitResult, error) {
+		CommitFn: func(_ context.Context, _ catalog.Catalog, job CommitJob) (*icebergjob.CommitResult, error) {
 			return nil, errors.New("synthetic commit error")
 		},
 	})

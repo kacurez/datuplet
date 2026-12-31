@@ -34,7 +34,7 @@ import (
 func TestIntegrationHTTPJSONExtractorVariant(t *testing.T) {
 	fx := sharedFixture(t)
 	const runID = "0123456789abcdef-extractor-variant"
-	const ns, tbl = "gw_extractor_variant", "events"
+	const ns, tbl = "gw-extractor-variant", "events"
 
 	payloads := map[int64]map[string]any{
 		1: {"user": map[string]any{"name": "ann", "tags": []any{"a", "b"}}, "n": float64(1)},
@@ -85,7 +85,7 @@ func TestIntegrationHTTPJSONExtractorVariant(t *testing.T) {
 			},
 		}},
 		LakekeeperURL:      fx.catalogURL(),
-		PipelineAPIJWKSURL: iss.jwks.URL,
+		PipelineAPIJWKSURL: iss.jwksURL,
 		RunTokenPath:       tokenPath,
 		HTTPAddr:           httpAddr,
 	}, Factory)

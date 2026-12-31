@@ -326,7 +326,7 @@ func TestGet_ResampleFillsMissingSamples(t *testing.T) {
 	r.seed("pv-ab12cd34-raw", "data", &TableInfo{
 		Columns: []Column{{Name: "id", Type: "long"}, {Name: "v", Type: "variant"}}, TotalRecords: 5, VariantColumns: []string{"v"},
 	})
-	r.seed("pv-ab12cd34-raw", "ts", &TableInfo{Columns: []Column{{Name: "at", Type: "timestamptz"}}, TotalRecords: 5})
+	r.seed("pv-ab12cd34-raw", "ts", &TableInfo{Columns: []Column{{Name: "at", Type: "time"}}, TotalRecords: 5})
 	r.insert("Succeeded", succeededStages())
 	res := r.mustGet(false)
 	if len(res.Warnings) != 3 {

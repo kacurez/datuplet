@@ -434,7 +434,7 @@ func (r *raceResolver) LoadOrCreateForWrite(ctx context.Context, ns, tbl string,
 	}
 	return &dglakekeeper.WriterTarget{
 		BasePath: strings.TrimRight(t.Location(), "/") + "/data/", Spec: t.Spec(), Schema: t.Schema(),
-		FormatVersion: t.Metadata().Version(), Plan: plan,
+		FormatVersion: t.Metadata().Version(), Plan: plan, TableUUID: t.Metadata().TableUUID(),
 	}, nil
 }
 

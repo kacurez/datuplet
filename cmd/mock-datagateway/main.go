@@ -20,11 +20,16 @@
 // types, and order must match exactly, so a broken extractor emitting the
 // wrong schema fails the local run instead of silently passing.
 //
+// It follows the commit protocol of the real gateway, on an in-memory store in
+// place of pipeline-api: GetConfig, a component's first call, begins an attempt,
+// and Commit prepares and completes it.
+//
 // Dev/test tool only — NOT a deployment surface.
 package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -32,6 +37,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"net"
 	"net/http"
 	"os"
@@ -41,10 +47,13 @@ import (
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/ipc"
+	"github.com/google/uuid"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/datuplet/datuplet/pkg/commitproto"
+	"github.com/datuplet/datuplet/pkg/commitproto/memproto"
 	pb "github.com/datuplet/datuplet/pkg/datagateway/proto/v2"
 	"github.com/datuplet/datuplet/pkg/pipeline/iospec"
 )
@@ -69,11 +78,31 @@ type mockGateway struct {
 	httpBase     string
 	nextID       int
 	writers      map[string]*writerState
-	expectCols   []string                // from the config's fields[].name; empty = names not enforced
+	expectCols   []string // from the config's fields[].name; empty = names not enforced
+	protocol     *memproto.Session
+	epoch        int64                   // of the attempt
 	outputTables []*pb.TableOutputConfig // from the config's optional output_columns; empty = no declared mapping served (GetConfig omits OutputConfig.Tables)
 }
 
+// begin starts an attempt: a component that connects again is a retry.
+func (g *mockGateway) begin(ctx context.Context) error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	resp, err := g.protocol.Begin(ctx)
+	if err != nil {
+		return status.Errorf(codes.Unavailable, "gateway boot failed: %v", err)
+	}
+	if resp.AlreadyCommitted != nil {
+		return status.Error(codes.Unavailable, "gateway boot failed: this run already committed this component")
+	}
+	g.epoch, g.writers = resp.Epoch, map[string]*writerState{}
+	return nil
+}
+
 func (g *mockGateway) GetConfig(ctx context.Context, _ *pb.GetConfigRequest) (*pb.ComponentConfig, error) {
+	if err := g.begin(ctx); err != nil {
+		return nil, err
+	}
 	return &pb.ComponentConfig{
 		ExecutionId:   "local-mock",
 		ComponentName: "http-json-extractor",
@@ -140,26 +169,50 @@ func (g *mockGateway) Commit(ctx context.Context, _ *pb.CommitRequest) (*pb.Comm
 			return nil, status.Errorf(codes.FailedPrecondition, "nothing was committed: table %s.%s: writer %s was not closed", ws.bucket, ws.table, id)
 		}
 	}
-	byBucket := map[string]*pb.BucketCommitResult{}
-	for _, ws := range g.writers {
-		b, ok := byBucket[ws.bucket]
+	intent := &commitproto.Intent{}
+	tables := map[string]int{} // index in intent.Tables
+	for _, id := range slices.Sorted(maps.Keys(g.writers)) {
+		ws := g.writers[id]
+		name := ws.bucket + "." + ws.table
+		i, ok := tables[name]
 		if !ok {
-			b = &pb.BucketCommitResult{Bucket: ws.bucket, Status: pb.BucketCommitResult_STATUS_COMMITTED}
-			byBucket[ws.bucket] = b
+			i = len(intent.Tables)
+			tables[name] = i
+			intent.Tables = append(intent.Tables, commitproto.TableIntent{Namespace: ws.bucket, Table: ws.table,
+				TableUUID: uuid.NewSHA1(uuid.NameSpaceURL, []byte(name)), Mode: cmp.Or(g.writeMode, iospec.WriteModeReplace)})
+		}
+		if ws.batches > 0 {
+			t := &intent.Tables[i]
+			t.Files = append(t.Files, commitproto.File{Path: "mock://" + name + "/" + id, Content: commitproto.ContentData, Rows: ws.rows, Bytes: ws.bytes})
+		}
+		log.Printf("mock-dg: COMMIT %s rows=%d batches=%d bytes=%d schema=[%s]", name, ws.rows, ws.batches, ws.bytes, ws.schema)
+	}
+	prepared, err := g.protocol.Prepare(ctx, commitproto.PrepareRequest{Epoch: g.epoch, Intent: intent})
+	if err != nil {
+		return nil, status.Errorf(codes.Aborted, "nothing was committed: %v", err)
+	}
+	results := make([]commitproto.TableResult, len(intent.Tables))
+	buckets := map[string]*pb.BucketCommitResult{}
+	resp := &pb.CommitResponse{Success: true}
+	for i := range intent.Tables {
+		t := &intent.Tables[i]
+		results[i] = commitproto.TableResult{Table: t.Name(), SnapshotID: 1, Files: int64(len(t.Files))}
+		for _, f := range t.Files {
+			results[i].Rows += f.Rows
+		}
+		b := buckets[t.Namespace]
+		if b == nil {
+			b = &pb.BucketCommitResult{Bucket: t.Namespace, Status: pb.BucketCommitResult_STATUS_COMMITTED}
+			buckets[t.Namespace] = b
+			resp.Buckets = append(resp.Buckets, b)
 		}
 		b.Tables = append(b.Tables, &pb.TableCommitResult{
-			Table:      ws.table,
-			Bucket:     ws.bucket,
-			Status:     pb.TableCommitResult_STATUS_COMMITTED,
-			RowsAdded:  ws.rows,
-			FilesAdded: int32(ws.batches),
+			Table: t.Table, Bucket: t.Namespace, Status: pb.TableCommitResult_STATUS_COMMITTED,
+			RowsAdded: results[i].Rows, FilesAdded: int32(results[i].Files), SnapshotId: results[i].SnapshotID,
 		})
-		log.Printf("mock-dg: COMMIT %s.%s rows=%d batches=%d bytes=%d schema=[%s]",
-			ws.bucket, ws.table, ws.rows, ws.batches, ws.bytes, ws.schema)
 	}
-	resp := &pb.CommitResponse{Success: true}
-	for _, b := range byBucket {
-		resp.Buckets = append(resp.Buckets, b)
+	if err := g.protocol.Complete(ctx, commitproto.CompleteRequest{Epoch: g.epoch, IntentID: prepared.IntentID, Tables: results}); err != nil {
+		return nil, status.Errorf(codes.Unavailable, "the end of the commit was not recorded: %v", err)
 	}
 	return resp, nil
 }
@@ -493,6 +546,7 @@ func main() {
 		writeMode:    *writeMode,
 		httpBase:     "http://" + *httpAddr,
 		writers:      map[string]*writerState{},
+		protocol:     memproto.New().Session("local-mock", "http-json-extractor", false),
 		expectCols:   expectCols,
 		outputTables: outputTables,
 	}

@@ -13,6 +13,7 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/apache/iceberg-go"
+	"github.com/google/uuid"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
@@ -114,7 +115,7 @@ type fixedSchemaResolver struct {
 }
 
 func (r *fixedSchemaResolver) LoadOrCreateForWrite(_ context.Context, ns, tbl string, _ dglakekeeper.SchemaProvider, _ dglakekeeper.Layout) (*dglakekeeper.WriterTarget, error) {
-	return &dglakekeeper.WriterTarget{BasePath: "s3://warehouse/" + ns + "/" + tbl + "/data/", Schema: r.table}, nil
+	return &dglakekeeper.WriterTarget{BasePath: "s3://warehouse/" + ns + "/" + tbl + "/data/", TableUUID: uuid.New(), Schema: r.table}, nil
 }
 
 func temporalServer(t *testing.T, table *iceberg.Schema, cols ...iospec.Column) (*ServerV2, *fakeDataPlane) {

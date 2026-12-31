@@ -9,18 +9,17 @@ package datagateway
 import (
 	"cmp"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"log"
 	"os"
-	"slices"
 	"strings"
 	"time"
 
+	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/catalog"
 	icebergtable "github.com/apache/iceberg-go/table"
+	"github.com/google/uuid"
 
 	"github.com/datuplet/datuplet/pkg/catalogwriter"
 	"github.com/datuplet/datuplet/pkg/icebergjob"
@@ -59,16 +58,23 @@ func commitTimeoutFromEnv() time.Duration {
 // without the table showing it afterwards: the catalog may have made it.
 var errCommitUnknown = errors.New("the outcome of the commit is unknown")
 
-// CommitJob is the one commit of a physical table.
+// CommitJob is the one commit of a physical table. It is made from the table's
+// intent alone (see commitJobs).
 type CommitJob struct {
-	Namespace, Table, RunID, Component string
-	DataPaths                          []string
+	Namespace, Table string
+	TableUUID        uuid.UUID
+	Mode             icebergjob.WriteMode
+	DataPaths        []string
+	Rows             int64
 	// Partition carries the files' spec id, per-file tuples (parallel to
 	// DataPaths) for a partitioned table, the files' sort order ids and the
 	// layout an output declares; nil without files and a declared layout.
-	// It is not part of the idempotency key.
 	Partition *icebergjob.PartitionedFiles
-	Mode      icebergjob.WriteMode
+	// Key is the commit key: a snapshot of the table that carries it is this
+	// commit.
+	Key string
+	// Props are added to the snapshot summary.
+	Props iceberg.Properties
 }
 
 type CommitResult struct {
@@ -77,15 +83,12 @@ type CommitResult struct {
 	SnapshotIDBefore, SnapshotIDAfter string
 	DataFilesAdded                    int
 	LayoutChanged                     bool
-	IdempotencyKey                    string
 	IdempotencyHit                    bool
 	Duration                          time.Duration
 }
 
 // CommitFunc is the test seam (prod adapter calls icebergjob.CommitTableFiles).
-type CommitFunc func(ctx context.Context, cat catalog.Catalog,
-	ident icebergtable.Identifier, paths []string, part *icebergjob.PartitionedFiles,
-	mode icebergjob.WriteMode, idempotencyKey string) (*icebergjob.CommitResult, error)
+type CommitFunc func(ctx context.Context, cat catalog.Catalog, job CommitJob) (*icebergjob.CommitResult, error)
 
 type CommitPoolConfig struct {
 	Workers   int           // <=0 → 4
@@ -189,8 +192,7 @@ func (p *CommitPool) stopped(ctx context.Context) error {
 
 func (p *CommitPool) commit(ctx context.Context, j CommitJob) CommitResult {
 	start := time.Now()
-	key := ComputeIdempotencyKey(j.RunID, j.Component, j.Namespace, j.Table, j.DataPaths)
-	cr := CommitResult{Namespace: j.Namespace, Table: j.Table, IdempotencyKey: key}
+	cr := CommitResult{Namespace: j.Namespace, Table: j.Table}
 
 	// Not derived from ctx: a cancelled Commit waits for the commits in flight.
 	jobCtx, cancel := context.WithTimeout(p.ctx, p.cfg.Timeout)
@@ -204,7 +206,7 @@ func (p *CommitPool) commit(ctx context.Context, j CommitJob) CommitResult {
 	}
 	var res *icebergjob.CommitResult
 	if err == nil {
-		res, err = p.cfg.CommitFn(jobCtx, cat, icebergtable.Identifier{j.Namespace, j.Table}, j.DataPaths, j.Partition, j.Mode, key)
+		res, err = p.cfg.CommitFn(jobCtx, cat, j)
 		if err != nil {
 			// Its last request may have reached the catalog.
 			switch {
@@ -330,17 +332,4 @@ func (p *CommitPool) Drain() {
 			return
 		}
 	}
-}
-
-// ComputeIdempotencyKey: hex-sha256 of (runID, component, ns.table,
-// sorted-paths), NUL-separated so distinct path sets cannot collide via
-// separator ambiguity.
-func ComputeIdempotencyKey(runID, component, namespace, table string, paths []string) string {
-	sorted := slices.Sorted(slices.Values(paths))
-	h := sha256.New()
-	for _, part := range append([]string{runID, component, namespace, table}, sorted...) {
-		h.Write([]byte(part))
-		h.Write([]byte{0})
-	}
-	return hex.EncodeToString(h.Sum(nil))
 }

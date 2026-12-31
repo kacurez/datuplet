@@ -44,7 +44,7 @@ var variantRows = []string{`{"a":1,"b":[true,"x"]}`, `"hello"`, `-92233720368547
 func TestIntegrationWriteVariantCommitAndRead(t *testing.T) {
 	fx := sharedFixture(t)
 	const runID = "0123456789abcdef-server-variant"
-	const ns, tbl = "gw_variant", "events"
+	const ns, tbl = "gw-variant", "events"
 	iss := newRunTokenIssuer(t)
 	tokenPath := filepath.Join(t.TempDir(), "token")
 	if err := os.WriteFile(tokenPath, []byte(iss.mint(t, runID, fx.projectID, fx.warehouseName)), 0o600); err != nil {
@@ -58,7 +58,7 @@ func TestIntegrationWriteVariantCommitAndRead(t *testing.T) {
 		Outputs: []iospec.Output{{Bucket: ns, Write: &iospec.Write{Mode: "append"}}, {Table: ns + "." + tbl, Write: &iospec.Write{Mode: "append"},
 			Columns: []iospec.Column{{Name: "id", Type: "long"}, {Name: "v", Type: "variant"}}}},
 		LakekeeperURL:      fx.catalogURL(),
-		PipelineAPIJWKSURL: iss.jwks.URL,
+		PipelineAPIJWKSURL: iss.jwksURL,
 		RunTokenPath:       tokenPath,
 		HTTPAddr:           httpAddr,
 	}, Factory)

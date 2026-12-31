@@ -23,12 +23,11 @@ func okCatalogFn(context.Context) (catalog.Catalog, error) { return nil, nil }
 func testPool(t *testing.T, workers int, commit func(ctx context.Context, table string) error) *CommitPool {
 	t.Helper()
 	p := NewCommitPool(CommitPoolConfig{Workers: workers, CatalogFn: okCatalogFn,
-		CommitFn: func(ctx context.Context, _ catalog.Catalog, ident icebergtable.Identifier,
-			paths []string, _ *icebergjob.PartitionedFiles, _ icebergjob.WriteMode, _ string) (*icebergjob.CommitResult, error) {
-			if err := commit(ctx, ident[1]); err != nil {
+		CommitFn: func(ctx context.Context, _ catalog.Catalog, job CommitJob) (*icebergjob.CommitResult, error) {
+			if err := commit(ctx, job.Table); err != nil {
 				return nil, err
 			}
-			return &icebergjob.CommitResult{DataFilesAdded: len(paths), SnapshotIDAfter: "1"}, nil
+			return &icebergjob.CommitResult{DataFilesAdded: len(job.DataPaths), SnapshotIDAfter: "1"}, nil
 		}})
 	t.Cleanup(p.Cancel)
 	return p
@@ -37,7 +36,7 @@ func testPool(t *testing.T, workers int, commit func(ctx context.Context, table 
 func poolJobs(tables ...string) []CommitJob {
 	jobs := make([]CommitJob, len(tables))
 	for i, table := range tables {
-		jobs[i] = CommitJob{Namespace: "ns", Table: table, DataPaths: []string{"p"}, Mode: icebergjob.WriteModeAppend, RunID: "r"}
+		jobs[i] = CommitJob{Namespace: "ns", Table: table, DataPaths: []string{"p"}, Mode: icebergjob.WriteModeAppend}
 	}
 	return jobs
 }
@@ -135,27 +134,6 @@ func TestCommitPool_Cancel(t *testing.T) {
 			t.Fatalf("%d commits started, want 1", n.Load())
 		}
 		pool.Drain()
-	}
-}
-
-// The key does not depend on the order of the paths, and tells runs,
-// components and path sets apart. Empty commits have no paths to differ by.
-func TestComputeIdempotencyKey(t *testing.T) {
-	key := func(run, component string, paths ...string) string {
-		return ComputeIdempotencyKey(run, component, "ns", "t", paths)
-	}
-	if k := key("r", "c", "a", "b"); k != key("r", "c", "b", "a") || len(k) != 64 {
-		t.Errorf("key %q is not order-stable", k)
-	}
-	seen := map[string]bool{}
-	for _, k := range []string{
-		key("r", "c", "a", "b|c"), key("r", "c", "a|b", "c"), key("r2", "c", "a", "b|c"), key("r", "c2", "a", "b|c"),
-		key("r", "c"), key("r", "c2"),
-	} {
-		if seen[k] {
-			t.Error("key collision")
-		}
-		seen[k] = true
 	}
 }
 

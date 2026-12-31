@@ -20,7 +20,7 @@ import (
 // committed.
 func TestIntegrationCommitBarrier(t *testing.T) {
 	fx := sharedFixture(t)
-	const ns = "gw_barrier"
+	const ns = "gw-barrier"
 	ctx := context.Background()
 	srv := startPartitionServer(t, fx, "0123456789abcdef-server-barrier", ns, "kept", nil)
 	uploadThroughServer(t, srv, "kept", partitionBatch([]partitionEvent{{0, "a", 0}}))
@@ -69,7 +69,7 @@ func TestIntegrationReplacePartitionsTwoWriters(t *testing.T) {
 	r := resolver(t, fx)
 	p := New(Config{})
 	defer p.Close()
-	const ns, tbl = "gw_barrier", "two_writers"
+	const ns, tbl = "gw-barrier", "two_writers"
 	old := lkAppend(t, r, p, ns, tbl, []lakekeeper.PartitionField{{SourceColumn: "ts", Transform: "day"}},
 		windowRow{10, jan(1, 0)}, windowRow{20, jan(2, 0)}, windowRow{30, jan(3, 0)}, windowRow{40, jan(4, 0)})
 	before := len(loadLK(t, r, ns, tbl).Metadata().Snapshots())

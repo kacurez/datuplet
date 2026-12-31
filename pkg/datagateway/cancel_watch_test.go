@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/apache/iceberg-go/catalog"
-	icebergtable "github.com/apache/iceberg-go/table"
 
 	"github.com/datuplet/datuplet/pkg/icebergjob"
 	"github.com/datuplet/datuplet/pkg/pipeline/iospec"
@@ -178,8 +177,7 @@ func TestCancelAnnotation_CancelsCommitPool(t *testing.T) {
 	pool := NewCommitPool(CommitPoolConfig{
 		Workers:   2,
 		CatalogFn: func(context.Context) (catalog.Catalog, error) { return nil, nil },
-		CommitFn: func(ctx context.Context, _ catalog.Catalog, _ icebergtable.Identifier,
-			_ []string, _ *icebergjob.PartitionedFiles, _ icebergjob.WriteMode, _ string) (*icebergjob.CommitResult, error) {
+		CommitFn: func(ctx context.Context, _ catalog.Catalog, job CommitJob) (*icebergjob.CommitResult, error) {
 			// Signal that the commit goroutine is running, then block until
 			// the pool's context is cancelled.
 			commitStarted <- struct{}{}
@@ -195,7 +193,6 @@ func TestCancelAnnotation_CancelsCommitPool(t *testing.T) {
 		ran <- pool.Run(context.Background(), []CommitJob{{
 			Namespace: "ns",
 			Table:     "orders",
-			RunID:     "cancel-pool-test-run",
 			DataPaths: []string{"s3://b/f.parquet"},
 			Mode:      icebergjob.WriteModeAppend,
 		}})

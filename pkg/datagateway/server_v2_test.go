@@ -20,6 +20,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/datuplet/datuplet/pkg/commitproto"
 	"github.com/datuplet/datuplet/pkg/datagateway/format"
 	pb "github.com/datuplet/datuplet/pkg/datagateway/proto/v2"
 	"github.com/datuplet/datuplet/pkg/pipeline/iospec"
@@ -607,6 +608,21 @@ func rfc017MintToken(t *testing.T, priv *rsa.PrivateKey, kid, runID, warehouse, 
 		t.Fatalf("jwt.SignedString: %v", err)
 	}
 	return signed
+}
+
+// pipelineAPI serves jwks at the path of pipeline-api, whose URL it returns,
+// and the commit protocol of store.
+func pipelineAPI(t *testing.T, jwks []byte, store http.Handler) (jwksURL string) {
+	t.Helper()
+	mux := http.NewServeMux()
+	mux.HandleFunc(jwksPath, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Write(jwks) //nolint:errcheck
+	})
+	mux.Handle(commitproto.RoutePrefix+"/", store)
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	return srv.URL + jwksPath
 }
 
 // TestValidateRunTokenForBoot_HappyPath verifies that validateRunTokenForBoot

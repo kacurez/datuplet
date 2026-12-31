@@ -27,8 +27,11 @@ import (
 	icebergtable "github.com/apache/iceberg-go/table"
 	"github.com/datuplet/datuplet/pkg/icebergjob"
 	"github.com/datuplet/datuplet/pkg/lib/secrets"
+	"github.com/google/uuid"
 	"google.golang.org/grpc"
 
+	"github.com/datuplet/datuplet/pkg/commitproto"
+	"github.com/datuplet/datuplet/pkg/commitproto/memproto"
 	"github.com/datuplet/datuplet/pkg/datagateway/format"
 	"github.com/datuplet/datuplet/pkg/datagateway/jwks"
 	dglakekeeper "github.com/datuplet/datuplet/pkg/datagateway/lakekeeper"
@@ -118,6 +121,17 @@ type ServerV2 struct {
 	// written files as committed.
 	commitPool *CommitPool
 
+	// protocol coordinates the session Commit with pipeline-api; begun is what
+	// it answered at the start. attempt is in the names of the files this
+	// process writes.
+	protocol commitProtocol
+	begun    *commitproto.BeginResponse
+	attempt  string
+
+	// auditProps are the snapshot summary entries from the run token: actor,
+	// run-id, run-mode and pipeline-api. nil without one (tests).
+	auditProps iceberg.Properties
+
 	// compactFn runs one table compaction against the catalog (seam over
 	// icebergjob.CompactTable). nil without a lakekeeper resolver.
 	compactFn compactFunc
@@ -171,6 +185,7 @@ type writerState struct {
 	bucket     string         // Logical bucket (e.g., "raw") - used for logging/metadata only
 	table      string         // Logical table (e.g., "orders") - used for logging/metadata only
 	output     *iospec.Output // the entry that covers the table
+	tableUUID  uuid.UUID      // set with basePath
 	basePath   string         // Data prefix from lakekeeper (opaque, passed as-is to the plane); "" until the table exists
 	creds      CredsSource
 	// partSpec and tableSchema are the table's current partition spec and
@@ -254,7 +269,7 @@ func joinStoragePath(basePath, filename string) string {
 
 // NewServerV2 creates a new v2 gateway server: it resolves secret refs,
 // validates the run token, builds the lakekeeper resolver and commit pool,
-// then calls newPlane exactly once and only then starts the cancel watcher.
+// begins the component's attempt at pipeline-api, then calls newPlane exactly once and only then starts the cancel watcher.
 // Boot failures are returned (the binary exits with an application code).
 func NewServerV2(cfg *Config, newPlane DataPlaneFactory) (*ServerV2, error) {
 	if newPlane == nil {
@@ -311,6 +326,13 @@ func NewServerV2(cfg *Config, newPlane DataPlaneFactory) (*ServerV2, error) {
 		httpAddr:        httpAddr,
 		runToken:        runToken,
 		validatedClaims: validatedClaims,
+		attempt:         uuid.NewString()[:8],
+	}
+	if validatedClaims != nil {
+		s.protocol = newProtocolClient(cfg.PipelineAPIJWKSURL, runToken, cfg.GetRunID(), cfg.ComponentName)
+	} else {
+		// No pipeline-api, and no catalog either (tests).
+		s.protocol = memproto.New().Session(cfg.GetRunID(), cfg.ComponentName, cfg.Preview != nil)
 	}
 	s.writes, s.stopWrites = context.WithCancelCause(context.Background())
 	if cfg.Preview != nil && cfg.Preview.RowLimit > 0 {
@@ -332,20 +354,16 @@ func NewServerV2(cfg *Config, newPlane DataPlaneFactory) (*ServerV2, error) {
 		}
 		s.lakekeeperResolver = res
 
-		// Audit summary stamped on every inline-commit snapshot: actor /
-		// run-id / run-mode / pipeline-api, parsed from the run-token JWT
-		// claims (same shape the deleted TableCommit Job wrote via
-		// BuildSnapshotSummary). Computed once — the token is fixed for the
-		// gateway's lifetime. nil when there's no run-token (dev/test); then
-		// snapshots carry only the commit-key, as before. CommitTableFiles
-		// merges these with the idempotency key it adds.
+		// Computed once: the token is fixed for the gateway's lifetime.
 		auditProps := icebergjob.BuildSnapshotSummary(runToken, cfg.GetRunID())
+		s.auditProps = auditProps
 
 		s.commitPool = NewCommitPool(CommitPoolConfig{
 			Timeout:   commitTimeoutFromEnv(),
 			CatalogFn: res.Catalog,
-			CommitFn: func(ctx context.Context, cat catalog.Catalog, ident icebergtable.Identifier, paths []string, part *icebergjob.PartitionedFiles, mode icebergjob.WriteMode, key string) (*icebergjob.CommitResult, error) {
-				return icebergjob.CommitTableFiles(ctx, cat, ident, paths, part, mode, auditProps, key)
+			CommitFn: func(ctx context.Context, cat catalog.Catalog, j CommitJob) (*icebergjob.CommitResult, error) {
+				return icebergjob.CommitTableFiles(ctx, icebergjob.PinTable(cat, j.TableUUID), icebergtable.Identifier{j.Namespace, j.Table},
+					j.DataPaths, j.Partition, j.Mode, j.Props, j.Key)
 			},
 		})
 
@@ -392,6 +410,13 @@ func NewServerV2(cfg *Config, newPlane DataPlaneFactory) (*ServerV2, error) {
 		datupleticeio.SetTokenProvider(func(context.Context) (string, error) {
 			return runTokenCapture, nil
 		})
+	}
+
+	if err := s.beginSession(); err != nil {
+		if s.commitPool != nil {
+			s.commitPool.Cancel()
+		}
+		return nil, fmt.Errorf("data gateway: %w", err)
 	}
 
 	// The plane is built after token validation (a reader's catalog ATTACH

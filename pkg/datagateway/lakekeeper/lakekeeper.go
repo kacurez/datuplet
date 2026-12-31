@@ -40,6 +40,7 @@ import (
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/catalog"
 	icebergtable "github.com/apache/iceberg-go/table"
+	"github.com/google/uuid"
 
 	"github.com/datuplet/datuplet/pkg/catalogwriter"
 	dgschema "github.com/datuplet/datuplet/pkg/datagateway/schema"
@@ -101,6 +102,9 @@ type WriterTarget struct {
 	// The trailing slash is included so joinStoragePath builds a clean
 	// child URL.
 	BasePath string
+
+	// TableUUID tells the table from one recreated under its name.
+	TableUUID uuid.UUID
 
 	// VendedCreds sources the table's lakekeeper-vended storage
 	// credentials (STS for s3://, OAuth bearer for gs://) through one
@@ -177,6 +181,7 @@ func (r *Resolver) LoadOrCreateForWrite(ctx context.Context, ns, tbl string, sch
 	clusterBy, orderID := ClusterColumns(t)
 	return &WriterTarget{
 		BasePath:      dataPrefix,
+		TableUUID:     t.Metadata().TableUUID(),
 		VendedCreds:   vc,
 		Spec:          t.Spec(),
 		Schema:        t.Schema(),

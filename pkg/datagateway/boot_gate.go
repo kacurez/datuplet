@@ -23,7 +23,8 @@ import (
 // still booting. The component container starts with the sidecar process and
 // its SDK makes a single GetConfig call, so the gateway listens first and
 // holds every request until boot ends: on Ready requests reach the ServerV2,
-// on Fail they get the boot error (gRPC Unavailable, HTTP 503).
+// on Fail they get the boot error (gRPC Unavailable, or FailedPrecondition when
+// the user has to fix it; HTTP 503).
 type BootGate struct {
 	done chan struct{}
 	once sync.Once
@@ -83,7 +84,7 @@ func isHealthMethod(fullMethod string) bool {
 }
 
 // wait blocks until boot ends or ctx is done; it returns ctx.Err() on
-// cancellation, the Unavailable status of a failed boot, or nil once ready.
+// cancellation, the status of a failed boot, or nil once ready.
 func (g *BootGate) wait(ctx context.Context) error {
 	select {
 	case <-g.done:
@@ -95,7 +96,11 @@ func (g *BootGate) wait(ctx context.Context) error {
 		}
 	}
 	if g.err != nil {
-		return status.Error(codes.Unavailable, "gateway boot failed: "+g.err.Error())
+		code := codes.Unavailable
+		if errors.As(g.err, &bootUserError{}) {
+			code = codes.FailedPrecondition
+		}
+		return status.Error(code, "gateway boot failed: "+g.err.Error())
 	}
 	return nil
 }
@@ -216,6 +221,9 @@ func SanitizeBootError(err error, runTokenPath string) error {
 	redacted := redactToken(msg, token)
 	if redacted == msg {
 		return err
+	}
+	if errors.As(err, &bootUserError{}) {
+		return bootUserError{errors.New(redacted)}
 	}
 	return errors.New(redacted)
 }

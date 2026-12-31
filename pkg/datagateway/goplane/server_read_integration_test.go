@@ -65,7 +65,7 @@ func startReadServer(t *testing.T, fx *fixture, runID string, in iospec.Input, o
 		Inputs:             []iospec.Input{in},
 		Outputs:            []iospec.Output{out},
 		LakekeeperURL:      fx.catalogURL(),
-		PipelineAPIJWKSURL: iss.jwks.URL,
+		PipelineAPIJWKSURL: iss.jwksURL,
 		RunTokenPath:       tokenPath,
 		HTTPAddr:           httpAddr,
 		TargetFileSize:     64 << 10, // rotation at 256 KiB fed → several files
@@ -163,7 +163,7 @@ func checkIDs(t *testing.T, ids map[int64]int, want int64) {
 // rows are the written rows minus the deleted one.
 func TestIntegrationServerReadParquetEndToEnd(t *testing.T) {
 	fx := sharedFixture(t)
-	const ns, tbl = "gw_server_read", "parquet"
+	const ns, tbl = "gw-server-read", "parquet"
 	srv, _ := startReadServer(t, fx, "0123456789abcdef-server-read-pq", iospec.Input{Bucket: ns}, iospec.Output{Bucket: ns, Write: &iospec.Write{Mode: "append"}})
 	want := writeServerReadTable(t, fx, srv, ns, tbl)
 
@@ -278,7 +278,7 @@ func expectedSDKWire(t *testing.T, s *pb.Schema) *arrow.Schema {
 // the SDK wire schema of the advertised proto schema.
 func TestIntegrationServerReadArrowIPCWithSDKWire(t *testing.T) {
 	fx := sharedFixture(t)
-	const ns, tbl = "gw_server_read", "ipc"
+	const ns, tbl = "gw-server-read", "ipc"
 	srv, grpcAddr := startReadServer(t, fx, "0123456789abcdef-server-read-ipc", iospec.Input{Bucket: ns}, iospec.Output{Bucket: ns, Write: &iospec.Write{Mode: "append"}})
 	want := writeServerReadTable(t, fx, srv, ns, tbl)
 
@@ -363,7 +363,7 @@ func TestIntegrationServerReadArrowIPCWithSDKWire(t *testing.T) {
 // declared table, over real gRPC.
 func TestIntegrationServerRefusesUndeclaredTables(t *testing.T) {
 	fx := sharedFixture(t)
-	const ns, tbl, other = "gw_declared", "orders", "customers"
+	const ns, tbl, other = "gw-declared", "orders", "customers"
 	_, grpcAddr := startReadServer(t, fx, "0123456789abcdef-server-undeclared", iospec.Input{Table: ns + "." + tbl}, iospec.Output{Table: ns + "." + tbl})
 	r := resolver(t, fx)
 	createReadTableWith(t, r, ns, tbl, serverReadSchema)

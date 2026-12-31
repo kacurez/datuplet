@@ -222,11 +222,13 @@ These are conventions a new contributor wouldn't infer from the code:
   removed with the Go data plane. Nothing is committed before the session
   `Commit` RPC. `CloseWriter` only closes the goplane writer and records its
   files; `Commit` ends the session for writes, fails without committing anything
-  unless every writer was closed and lost no chunk, and then makes one commit
-  per physical table, with the files of all its writers. The commit pool
+  unless every writer was closed and lost no chunk, has pipeline-api store the
+  intent (`pkg/commitproto`: begin at boot, prepare, commits, complete), and then
+  makes one commit per physical table, with the files of all its writers, from the
+  intent alone. The commit pool
   (`pkg/datagateway/commit_pool.go`) runs them through
-  `icebergjob.CommitTableFiles`: 409-conflict retry, idempotency key in the
-  snapshot summary. `append` uses `txn.AddFiles`; `replace` (the default)
+  `icebergjob.CommitTableFiles`: 409-conflict retry, the intent's commit key in
+  the snapshot summary. `append` uses `txn.AddFiles`; `replace` (the default)
   `txn.ReplaceDataFiles`, or `txn.ReplaceFiles` when the table has delete
   files; `replace_partitions` `txn.ReplaceFiles` on the partitions of the new
   files. Partitioned tables (spec from `partitionBy` on create; `replace` changes
@@ -237,6 +239,7 @@ These are conventions a new contributor wouldn't infer from the code:
   across tables.
 - **Per-run JWT**: pipeline-api mints **one RS256 JWT per run** via
   `tokens.MintRunToken`. Audience is `datuplet-catalog` (lakekeeper). The
+  gateway also authenticates to pipeline-api's commit protocol with it. The
   K8s run-token Secret carries a single `token` key.
 - **Cancellation is OpenFGA tuple deletion** (not a denylist). Cancel revokes
   the run's recorded grants and sweeps every tuple it holds first

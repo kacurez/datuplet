@@ -27,7 +27,7 @@ func TestIntegrationReplaceChangesPartitioning(t *testing.T) {
 	p := New(Config{Tables: ResolverTables{Resolver: r}})
 	defer p.Close()
 	ctx := context.Background()
-	const ns, tbl = "gw_layout", "events"
+	const ns, tbl = "gw-layout", "events"
 	rows := []windowRow{{1, jan(1, 3)}, {2, jan(1, 9)}, {3, jan(2, 1)}}
 	lkAppend(t, r, p, ns, tbl, nil, rows...)
 	first := loadLK(t, r, ns, tbl)

@@ -13,6 +13,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/datuplet/datuplet/pkg/commitproto/memproto"
 	pb "github.com/datuplet/datuplet/pkg/datagateway/proto/v2"
 )
 
@@ -525,7 +526,12 @@ func TestOpenWriter_ResolvesDeclaredOutputs(t *testing.T) {
 // Like the gateway, the mock commits nothing while a writer is open.
 func TestCommit_RefusesUnclosedWriter(t *testing.T) {
 	g := newTestGateway()
+	g.protocol = memproto.New().Session("run", "c", false)
 	ctx := context.Background()
+	if err := g.begin(ctx); err != nil {
+		t.Fatal(err)
+	}
+	g.writers["w1"] = &writerState{bucket: "raw", table: "t"}
 	if resp, err := g.Commit(ctx, &pb.CommitRequest{}); status.Code(err) != codes.FailedPrecondition {
 		t.Errorf("Commit with an open writer = %+v, %v; want FailedPrecondition", resp, err)
 	}
