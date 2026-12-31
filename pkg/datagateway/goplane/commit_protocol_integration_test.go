@@ -93,7 +93,7 @@ func TestIntegrationCommitBlocked(t *testing.T) {
 // the stored intent. Every row lands once, in every write mode.
 func TestIntegrationRecovery(t *testing.T) {
 	h := newCommitHarness(t)
-	const ns = "gw-recovery"
+	ns := "gw-recovery-" + uuid.NewString()[:8] // -count repeats it
 	ctx := context.Background()
 	outputs := []iospec.Output{
 		{Table: ns + ".append", Write: &iospec.Write{Mode: "append"}},
@@ -207,7 +207,7 @@ func TestIntegrationRecovery(t *testing.T) {
 // recorded leaves nothing, and the retry of the run makes its own commit.
 func TestIntegrationStopBeforePrepare(t *testing.T) {
 	h := newCommitHarness(t)
-	const ns = "gw-unprepared"
+	ns := "gw-unprepared-" + uuid.NewString()[:8]
 	out := iospec.Output{Bucket: ns, Write: &iospec.Write{Mode: "append"}}
 	run := h.newRun()
 	if srv, err := h.gateway(run, stopBegin, out); err == nil {
@@ -239,7 +239,7 @@ func TestIntegrationStopBeforePrepare(t *testing.T) {
 // between two tables itself, and the next one finishes it.
 func TestIntegrationRecoveryStops(t *testing.T) {
 	h := newCommitHarness(t)
-	const ns = "gw-recovery-stops"
+	ns := "gw-recovery-stops-" + uuid.NewString()[:8]
 	out := iospec.Output{Bucket: ns, Write: &iospec.Write{Mode: "append"}}
 	names := []string{ns + ".a", ns + ".b", ns + ".c"}
 	run := h.newRun()

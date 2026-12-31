@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httputil"
@@ -179,6 +180,25 @@ type gatewayFront struct {
 
 	mu   sync.Mutex
 	dead bool
+	open map[string]int // commits per table whose answer, and so the stop, is not decided
+}
+
+// deciding counts a commit of the named table as undecided until the returned
+// function is called.
+func (f *gatewayFront) deciding(name string) (decided func()) {
+	add := func(n int) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		f.open[name] += n
+	}
+	add(1)
+	return func() { add(-1) }
+}
+
+func (f *gatewayFront) undecided(name string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.open[name] > 0
 }
 
 // dies kills the gateway if p is its stop point, and reports whether it is dead.
@@ -246,6 +266,7 @@ func (f *gatewayFront) lakekeeper() http.Handler {
 			}
 			if n > 0 {
 				before, after = stopBeforeTable(n), stopAfterTable(n)
+				defer f.deciding(m[1] + "." + m[2])()
 			}
 		}
 		f.serve(w, r, proxy, before, after, nil)
@@ -253,8 +274,9 @@ func (f *gatewayFront) lakekeeper() http.Handler {
 }
 
 // turn waits until the tables before the named one in the stored intent are
-// committed, or the gateway is dead. It returns the table's number, 0 if no
-// stored intent has it.
+// committed and it is decided whether the gateway died at that, or it is dead. A
+// table can have its snapshot a while before the front has the answer. It returns
+// the table's number, 0 if no stored intent has it.
 func (f *gatewayFront) turn(ctx context.Context, name string) (int, error) {
 	intents, err := store.ListUnresolvedIntents(ctx, f.h.db, f.h.pipeline)
 	if err != nil || len(intents) == 0 {
@@ -269,7 +291,9 @@ func (f *gatewayFront) turn(ctx context.Context, name string) (int, error) {
 			if err != nil {
 				return n, err
 			}
-			if snapshotsWith(tbl, "datuplet.commit-key", in.CommitKeys[t.Name()]) > 0 {
+			// In this order: a commit of this gateway is undecided from before its
+			// snapshot exists.
+			if snapshotsWith(tbl, "datuplet.commit-key", in.CommitKeys[t.Name()]) > 0 && !f.undecided(t.Name()) {
 				break
 			}
 			if time.Now().After(deadline) {
@@ -345,7 +369,7 @@ func (h *commitHarness) gateway(run uuid.UUID, stop stopPoint, outputs ...iospec
 	h.t.Helper()
 	cat, err := resolver(h.t, h.fx).Catalog(context.Background())
 	h.must(err)
-	h.front = &gatewayFront{h: h, stop: stop, hold: h.hold, cat: cat}
+	h.front = &gatewayFront{h: h, stop: stop, hold: h.hold, cat: cat, open: map[string]int{}}
 	front := httptest.NewServer(h.front.pipelineAPI())
 	h.t.Cleanup(front.Close)
 	lakekeeper := httptest.NewServer(h.front.lakekeeper())
@@ -372,6 +396,14 @@ func (h *commitHarness) gateway(run uuid.UUID, stop stopPoint, outputs ...iospec
 		srv.Close()
 		<-served
 	})
+	// waitHTTP sleeps a second between its tries, and there are many gateways.
+	for range 100 {
+		if conn, err := net.Dial("tcp", httpAddr); err == nil {
+			conn.Close()
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 	waitHTTP(context.Background(), h.t, "http://"+httpAddr+"/health")
 	return srv, nil
 }

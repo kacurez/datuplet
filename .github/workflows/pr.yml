@@ -51,7 +51,7 @@ jobs:
         # runners by default; no extra setup.
         # See RFC 019 §B.3-B.4 for what this covers.
         run: |
-          go test -tags=integration -count=1 -timeout 10m \
+          go test -tags=integration -count=1 -timeout 20m \
             ./pkg/datagateway/goplane/... \
             ./pkg/datupleticeio/... \
             ./pkg/pipelineapi/authz/... \
