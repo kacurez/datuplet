@@ -21,8 +21,8 @@
     },
     "table_name": {
       "type": "string",
-      "pattern": "^[a-z_][a-z0-9_]*$",
-      "description": "Output table name. Falls back to array_path, then \"data\", when omitted.",
+      "pattern": "^[a-z_][a-z0-9_]{0,127}$",
+      "description": "Output table name. Falls back to array_path, then \"data\", when omitted. Required when array_path is not a valid table name.",
       "x-datuplet-doc": "Resolution order applied by the component: table_name (if set) > array_path (if set) > the literal \"data\". Because that fallback is computed from two other fields, only the case where table_name is set directly can be resolved as a known upstream output by the pipeline builder's input picker (x-datuplet-produces points at this property); leaving it unset still works at runtime but the output table will show as an unresolvable dynamic name in the UI."
     },
     "headers": {

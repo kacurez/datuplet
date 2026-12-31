@@ -538,6 +538,10 @@ func (r *PipelineRunReconciler) generateGatewayConfig(pr *datupletv1.PipelineRun
 	configMap := make(map[string]any)
 	configMap["run_id"] = pr.Status.RunID
 	configMap["component"] = comp.Name
+	// Absent for a PipelineRun created by hand outside a project namespace.
+	if id, ok := datupletv1.ProjectIDFromNamespace(pr.Namespace); ok {
+		configMap["project_id"] = id.String()
+	}
 	if pr.Spec.PipelineRef.Name != "" { // a preview runs an inline spec
 		configMap["pipeline"] = pr.Spec.PipelineRef.Name
 	}

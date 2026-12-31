@@ -62,6 +62,9 @@ type Config struct {
 // columnNameRe validates author-controlled projected output-column names.
 var columnNameRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,127}$`)
 
+// tableNameRe is the table name pattern of the pipeline doc.
+var tableNameRe = regexp.MustCompile(`^[a-z_][a-z0-9_]{0,127}$`)
+
 // ParseAndValidate checks the config before any network or writer work.
 func ParseAndValidate(cfg *Config) error {
 	if cfg.URL == "" {
@@ -85,6 +88,12 @@ func ParseAndValidate(cfg *Config) error {
 			return fmt.Errorf("fields[%d].name %q is duplicated", i, f.Name)
 		}
 		seen[f.Name] = true
+	}
+	if table := resolveOutputTable(cfg.TableName, cfg.ArrayPath); !tableNameRe.MatchString(table) {
+		if cfg.TableName == "" {
+			return fmt.Errorf("array_path %q cannot serve as the output table name (must match %s); set table_name", table, tableNameRe)
+		}
+		return fmt.Errorf("table_name %q must match %s", table, tableNameRe)
 	}
 	return nil
 }

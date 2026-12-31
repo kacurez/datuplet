@@ -28,8 +28,9 @@ var (
 	// starting and ending with an alphanumeric.
 	bucketNameRegex = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$`)
 
-	// tableNameRegex applies to table names and aliases.
-	tableNameRegex = regexp.MustCompile(`^[a-z_][a-z0-9_]*$`)
+	// tableNameRegex applies to table names and aliases. Every name it admits
+	// is a valid identifier of the storage API (pkg/pipelineapi/storage).
+	tableNameRegex = regexp.MustCompile(`^[a-z_][a-z0-9_]{0,127}$`)
 )
 
 // mode is a designed mode. One that is not available is rejected until the

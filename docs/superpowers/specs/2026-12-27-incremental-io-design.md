@@ -111,7 +111,7 @@ Rules:
   state fails at `Commit` if an output's mode was left to the default. A
   defaulted `replace` would wipe what earlier increments wrote.
   `read.mode` defaults to `all`.
-- One table-name pattern, `^[a-z_][a-z0-9_]*$`, in the validator, the CRD and
+- One table-name pattern, `^[a-z_][a-z0-9_]{0,127}$`, in the validator, the CRD and
   the built-in component schemas. Bucket names keep their pattern.
 - Removed outright: `inputs.tables/buckets`, `outputs.defaultBucket`,
   `defaultWriteMode`, `outputs.tables/buckets`, `logicalName`, `as`,

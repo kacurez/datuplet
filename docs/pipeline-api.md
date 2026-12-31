@@ -751,7 +751,7 @@ Browse Iceberg tables produced by pipeline runs. When `DATUPLET_LAKEKEEPER_URL` 
 
 The read routes sit behind `auth.WithUser` (session-cookie auth, cluster mode) + `resolveProject()` (project membership check, see `docs/auth-flow.md`) before forwarding. The one **destructive** route (`DELETE .../tables/{ns}/{t}`) requires FGA **`data_admin`** instead — see [Delete table](#delete-table).
 
-Identifier rules: `{ns}` and `{t}` must match `^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`; `{pid}` must be a UUID. The resolved table path must not escape the warehouse root (symlink rejection, canonical containment check).
+Identifier rules: `{ns}` and `{t}` must match `^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$`; `{pid}` must be a UUID. The resolved table path must not escape the warehouse root (symlink rejection, canonical containment check).
 
 ### List tables
 

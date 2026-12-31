@@ -10,14 +10,20 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/santhosh-tekuri/jsonschema/v6"
+	"k8s.io/apiextensions-apiserver/pkg/apis/apiextensions"
+	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	structuralschema "k8s.io/apiextensions-apiserver/pkg/apiserver/schema"
 	"sigs.k8s.io/yaml"
 )
+
+const crdPath = "../../../charts/datuplet-app/crds/datuplet.io_pipelines.yaml"
 
 // crdEntry returns the schema of an entry of the given list ("inputs",
 // "outputs") in the Pipeline CRD.
 func crdEntry(t *testing.T, list string) map[string]any {
 	t.Helper()
-	raw, err := os.ReadFile("../../../charts/datuplet-app/crds/datuplet.io_pipelines.yaml")
+	raw, err := os.ReadFile(crdPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -153,7 +159,7 @@ func TestCRDEnumsMatchValidator(t *testing.T) {
 func TestCRDNamePatternsMatchValidator(t *testing.T) {
 	names := []string{
 		"", "raw", "ra", "Raw", "raw_x", "-raw", "raw-", "raw-1", "1raw", strings.Repeat("a", 63), strings.Repeat("a", 64),
-		"raw.a", "raw.A", "raw.a-b", "raw.a.b", "raw._a1", "raw.1a", "ra.a", "raw.", ".a", "_a", "a1", "a-b",
+		"raw.a", "raw." + strings.Repeat("a", 128), "raw." + strings.Repeat("a", 129), strings.Repeat("a", 128), strings.Repeat("a", 129), "raw.A", "raw.a-b", "raw.a.b", "raw._a1", "raw.1a", "ra.a", "raw.", ".a", "_a", "a1", "a-b",
 	}
 	for _, list := range []string{"inputs", "outputs"} {
 		e := crdEntry(t, list)
@@ -210,6 +216,95 @@ func TestCRDTransformPatternMatchesValidator(t *testing.T) {
 	for _, s := range names {
 		if _, ok := parseTransform(s); re.MatchString(s) != ok {
 			t.Errorf("%q: CRD pattern match %v, validator %v", s, re.MatchString(s), ok)
+		}
+	}
+}
+
+// The API server accepts the CRD's schema only if it is structural.
+func TestCRDSchemaIsStructural(t *testing.T) {
+	raw, err := os.ReadFile(crdPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var crd apiextensionsv1.CustomResourceDefinition
+	if err := yaml.UnmarshalStrict(raw, &crd); err != nil {
+		t.Fatal(err)
+	}
+	for _, v := range crd.Spec.Versions {
+		var schema apiextensions.JSONSchemaProps
+		if err := apiextensionsv1.Convert_v1_JSONSchemaProps_To_apiextensions_JSONSchemaProps(v.Schema.OpenAPIV3Schema, &schema, nil); err != nil {
+			t.Fatal(err)
+		}
+		s, err := structuralschema.NewStructural(&schema)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if errs := structuralschema.ValidateStructural(nil, s); len(errs) > 0 {
+			t.Errorf("%s: %v", v.Name, errs.ToAggregate())
+		}
+	}
+}
+
+// An entry the validator accepts is admitted by the CRD, and one it rejects
+// is not.
+func TestCRDEntryRulesMatchValidator(t *testing.T) {
+	for _, list := range []string{"inputs", "outputs"} {
+		c := jsonschema.NewCompiler()
+		if err := c.AddResource("entry.json", crdEntry(t, list)); err != nil {
+			t.Fatal(err)
+		}
+		schema, err := c.Compile("entry.json")
+		if err != nil {
+			t.Fatal(err)
+		}
+		entries := map[string]bool{
+			`{}`:                                    false,
+			`{table: raw.a}`:                        true,
+			`{table: raw.a, alias: b}`:              true,
+			`{bucket: raw}`:                         true,
+			`{table: raw.a, bucket: raw}`:           false,
+			`{table: raw.a, bucket: raw, alias: b}`: false,
+			`{bucket: raw, alias: b}`:               false,
+		}
+		if list == "inputs" {
+			entries[`{table: raw.a, read: {mode: all}}`] = true
+			entries[`{table: raw.a, read: {}}`] = true
+			entries[`{table: raw.a, bucket: raw, read: {mode: all}}`] = false
+			entries[`{bucket: raw, read: {mode: all}}`] = false
+			entries[`{bucket: raw, read: {}}`] = false
+		} else {
+			entries[`{table: raw.a, write: {mode: append}, partitionBy: [{column: c}], columns: [{name: c, type: long}]}`] = true
+			entries[`{bucket: raw, write: {mode: append}}`] = true
+			entries[`{table: raw.a, bucket: raw, columns: [{name: c, type: long}]}`] = false
+			entries[`{bucket: raw, partitionBy: [{column: c}]}`] = false
+			entries[`{bucket: raw, columns: [{name: c, type: long}]}`] = false
+			entries[`{bucket: raw, partitionBy: [], columns: []}`] = true
+		}
+		for doc, want := range entries {
+			var findings []Finding
+			if list == "inputs" {
+				in, err := ParseYAML[Input]([]byte("[" + doc + "]"))
+				if err != nil {
+					t.Fatalf("%s: %v", doc, err)
+				}
+				findings = ValidateInputs(list, in)
+			} else {
+				out, err := ParseYAML[Output]([]byte("[" + doc + "]"))
+				if err != nil {
+					t.Fatalf("%s: %v", doc, err)
+				}
+				findings = ValidateOutputs(list, out)
+			}
+			if got := len(findings) == 0; got != want {
+				t.Errorf("%s %s: validator accepts = %v, want %v (%v)", list, doc, got, want, findings)
+			}
+			var instance any
+			if err := yaml.Unmarshal([]byte(doc), &instance); err != nil {
+				t.Fatal(err)
+			}
+			if err := schema.Validate(instance); (err == nil) != want {
+				t.Errorf("%s %s: CRD admits = %v, want %v (%v)", list, doc, err == nil, want, err)
+			}
 		}
 	}
 }

@@ -54,7 +54,7 @@ const dataGeneratorStableConfigSchema = `{
         "additionalProperties": false,
         "required": ["name"],
         "properties": {
-          "name": {"type": "string", "pattern": "^[a-z_][a-z0-9_]*$"},
+          "name": {"type": "string", "pattern": "^[a-z_][a-z0-9_]{0,127}$"},
           "rowInsertSpeed": {"type": "integer"},
           "random": {
             "type": "object",

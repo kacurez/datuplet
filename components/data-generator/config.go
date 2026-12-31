@@ -10,7 +10,7 @@ import (
 )
 
 // validTableName is the table name pattern of the pipeline doc.
-var validTableName = regexp.MustCompile(`^[a-z_][a-z0-9_]*$`)
+var validTableName = regexp.MustCompile(`^[a-z_][a-z0-9_]{0,127}$`)
 
 // validColumnName matches column names. Letters, digits, underscores; must start with a letter or
 // underscore; max 128 chars.

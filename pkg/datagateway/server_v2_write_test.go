@@ -337,9 +337,11 @@ func TestSuppliedSchemaWithDropCreatesPostDropTable(t *testing.T) {
 }
 
 // The factory is called once, after run-token validation, with the
-// validated claims and the raw token.
+// validated claims and the raw token. The claims' project is Lakekeeper's;
+// the config's Datuplet project is another identifier and stays apart.
 func TestFactoryReceivesValidatedClaims(t *testing.T) {
-	const kid, runID, warehouse, projectID = "k1", "run-claims-1", "wh-claims", "proj-claims"
+	const kid, runID, warehouse, projectID = "k1", "run-claims-1", "wh-claims", "0a1b2c3d-1111-4222-8333-444455556666"
+	const datupletProjectID = "7d9f3a52-1111-4222-8333-444455556666"
 	priv := rfc017GenKey(t)
 	jwksBody := rfc017MakeJWKS(kid, &priv.PublicKey)
 	jwksSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -356,6 +358,7 @@ func TestFactoryReceivesValidatedClaims(t *testing.T) {
 
 	s, p := newWriteTestServer(t, &Config{
 		RunID:              runID,
+		ProjectID:          datupletProjectID,
 		LakekeeperURL:      "http://lakekeeper.invalid/catalog",
 		RunTokenPath:       tokenFile,
 		PipelineAPIJWKSURL: jwksSrv.URL,
@@ -372,6 +375,9 @@ func TestFactoryReceivesValidatedClaims(t *testing.T) {
 	want := BootInfo{RunID: runID, LakekeeperURL: "http://lakekeeper.invalid/catalog", ProjectID: projectID, Warehouse: warehouse, Token: token}
 	if got := p.lastBoot(); got != want {
 		t.Errorf("BootInfo = %v (token match %v), want %v", got, got.Token == token, want)
+	}
+	if s.config.ProjectID != datupletProjectID {
+		t.Errorf("config ProjectID = %q, want %q", s.config.ProjectID, datupletProjectID)
 	}
 }
 

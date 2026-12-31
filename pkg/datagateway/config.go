@@ -8,7 +8,11 @@ import (
 
 // Config contains the gateway server configuration.
 type Config struct {
-	RunID         string    `yaml:"run_id,omitempty"`   // Unique run identifier for this pipeline execution
+	RunID string `yaml:"run_id,omitempty"` // Unique run identifier for this pipeline execution
+	// ProjectID is the Datuplet project UUID; empty outside a project
+	// namespace. The run token's project_id claim is the Lakekeeper project,
+	// a different identifier.
+	ProjectID     string    `yaml:"project_id,omitempty"`
 	PipelineName  string    `yaml:"pipeline,omitempty"` // empty for a preview
 	ComponentName string    `yaml:"component,omitempty"`
 	RunTime       time.Time `yaml:"run_time,omitempty"` // when the run was triggered; zero if unknown

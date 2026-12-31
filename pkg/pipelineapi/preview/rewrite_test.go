@@ -61,7 +61,7 @@ func TestRewrite_ExplicitAndDynamic(t *testing.T) {
 		t.Fatalf("bucket output %+v", got)
 	}
 	tb := d.Stages[1].Components[0].Outputs[0]
-	if tb.Table != "pv-ab12cd34-curated.s" || tb.Bucket != "" || tb.Alias != "out" || tb.WriteMode() != "replace" {
+	if tb.Table != "pv-ab12cd34-curated.s" || tb.Bucket != "" || tb.Alias != "out" || !tb.ModeExplicit() || tb.WriteMode() != "replace" {
 		t.Fatalf("table %+v", tb)
 	}
 	want := []string{"pv-ab12cd34-curated", "pv-ab12cd34-raw"}
@@ -102,6 +102,23 @@ func TestRewrite_CrossStageInputs(t *testing.T) {
 		if ns == "ref" || strings.Contains(ns, "ref") {
 			t.Fatalf("ref leaked into namespaces: %v", res.Namespaces)
 		}
+	}
+}
+
+func TestRewrite_InternalAndExternalTablesOfOneBucket(t *testing.T) {
+	doc := &config.Pipeline{Name: "orig", Stages: []config.Stage{
+		{Name: "s0", Components: []config.Component{{Name: "a", Component: "x",
+			Outputs: []iospec.Output{{Table: "raw.made"}, {Bucket: "stage"}}}}},
+		{Name: "s1", Components: []config.Component{{Name: "b", Component: "x",
+			Inputs: []iospec.Input{{Table: "raw.made"}, {Table: "raw.existing"}, {Table: "stage.any"}, {Bucket: "raw"}, {Bucket: "ref"}}}}},
+	}}
+	res, err := Rewrite(doc, testID, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []iospec.Input{{Table: "pv-ab12cd34-raw.made"}, {Table: "raw.existing"}, {Table: "pv-ab12cd34-stage.any"}, {Bucket: "pv-ab12cd34-raw"}, {Bucket: "ref"}}
+	if got := res.Doc.Stages[1].Components[0].Inputs; !reflect.DeepEqual(got, want) {
+		t.Fatalf("inputs %+v, want %+v", got, want)
 	}
 }
 

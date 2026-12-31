@@ -44,6 +44,7 @@ outputs:
         type: string
 pipeline: shop
 pipeline_api_jwks_url: http://pipeline-api.datuplet.svc.cluster.local:8081/api/v1/auth/jwks.json
+project_id: 7d9f3a52-1111-4222-8333-444455556666
 run_id: 0b1c2d3e-aaaa-bbbb-cccc-1234567890ab
 run_time_ms: 1767323045000
 secrets_dir: /var/run/secrets/datuplet
@@ -79,6 +80,9 @@ func TestLoadConfigFile_OperatorShape(t *testing.T) {
 	}
 	if cfg.SecretsDir != "/var/run/secrets/datuplet" {
 		t.Errorf("SecretsDir = %q", cfg.SecretsDir)
+	}
+	if cfg.ProjectID != "7d9f3a52-1111-4222-8333-444455556666" {
+		t.Errorf("ProjectID = %q", cfg.ProjectID)
 	}
 	if cfg.PipelineName != "shop" || cfg.ComponentName != "load" {
 		t.Errorf("pipeline/component = %q/%q", cfg.PipelineName, cfg.ComponentName)

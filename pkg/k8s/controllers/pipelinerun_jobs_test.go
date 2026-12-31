@@ -443,6 +443,27 @@ func TestGenerateGatewayConfig_RunIdentity(t *testing.T) {
 	}
 }
 
+// The Datuplet project comes from the project namespace; any other namespace
+// has none.
+func TestGenerateGatewayConfig_ProjectID(t *testing.T) {
+	const project = "7d9f3a52-1111-4222-8333-444455556666"
+	comp := &datupletv1.ComponentSpec{Name: "load", Component: "data-generator"}
+	pr := minimalPipelineRun()
+	for ns, want := range map[string]string{
+		"datuplet-" + project:                  project,
+		"default":                              "",
+		"datuplet-e2e":                         "",
+		"other-" + project:                     "",
+		"datuplet-" + strings.ToUpper(project): "",
+	} {
+		pr.Namespace = ns
+		cfg, y := loadGatewayConfig(t, &PipelineRunReconciler{}, pr, comp)
+		if cfg.ProjectID != want {
+			t.Errorf("namespace %s: project id %q, want %q\n%s", ns, cfg.ProjectID, want, y)
+		}
+	}
+}
+
 // TestGenerateGatewayConfig_URLWiring: LakekeeperURL and PipelineAPIURL on the
 // reconciler are embedded into the gateway config YAML (the sidecar reaches the
 // catalog directly and validates the run token against the JWKS URL); an unset

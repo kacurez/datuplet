@@ -536,7 +536,7 @@ func TestIOFindingPaths(t *testing.T) {
 `), "p", nil, nil)
 	want := []Finding{
 		{"stages[1].components[0].inputs[3].table", `component c2: table "nodot" must be <bucket>.<table>`, "error"},
-		{"stages[1].components[0].outputs[1].table", `component c2: table name "T" is invalid: must match ^[a-z_][a-z0-9_]*$`, "error"},
+		{"stages[1].components[0].outputs[1].table", `component c2: table name "T" is invalid: must match ^[a-z_][a-z0-9_]{0,127}$`, "error"},
 		{"stages[1].components[0].inputs[2]", `component c2: input bucket "nope" not available from previous stages`, "error"},
 	}
 	if !reflect.DeepEqual(fs, want) {

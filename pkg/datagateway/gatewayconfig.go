@@ -14,6 +14,7 @@ import (
 // (generateGatewayConfig in pkg/k8s/controllers); an unknown field is an error.
 type GatewayConfig struct {
 	RunID     string `yaml:"run_id"`
+	ProjectID string `yaml:"project_id,omitempty"`  // see Config.ProjectID
 	Pipeline  string `yaml:"pipeline,omitempty"`    // empty for a preview, which runs an inline spec
 	Component string `yaml:"component,omitempty"`   // pipeline component instance name
 	RunTimeMs int64  `yaml:"run_time_ms,omitempty"` // the run's trigger time, the same for every stage and retry
@@ -111,6 +112,7 @@ func (cfg *GatewayConfig) ToConfig(runTokenPath, podAnnotationsPath string) *Con
 
 	out := &Config{
 		RunID:              cfg.RunID,
+		ProjectID:          cfg.ProjectID,
 		PipelineName:       cfg.Pipeline,
 		ComponentName:      cfg.Component,
 		TableMaintenance:   cfg.TableMaintenance,

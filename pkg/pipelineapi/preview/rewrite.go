@@ -31,9 +31,11 @@ func ScratchBucket(previewID uuid.UUID, bucket string) string {
 }
 
 // Rewrite deep-copies doc, drops stages after untilStage (when set) and maps
-// every output bucket, plus inputs that read a bucket produced by an earlier
-// component (of an earlier stage or, as the validator allows, of the same
-// stage), onto scratch namespaces. Table names are never touched.
+// every output bucket, plus inputs that read what an earlier component (of an
+// earlier stage or, as the validator allows, of the same stage) produced, onto
+// scratch namespaces. A table input is produced when an earlier output names
+// that table or its whole bucket; a bucket input, when an earlier output is in
+// the bucket. Table names are never touched.
 func Rewrite(doc *config.Pipeline, previewID uuid.UUID, untilStage string) (*RewriteResult, error) {
 	raw, err := json.Marshal(doc)
 	if err != nil {
@@ -80,13 +82,17 @@ func Rewrite(doc *config.Pipeline, previewID uuid.UUID, untilStage string) (*Rew
 		return nil
 	}
 
-	produced := map[string]bool{} // logical buckets produced by earlier components
+	// What earlier components produce, by logical name.
+	producedTables := map[string]bool{}  // <bucket>.<table> of the table outputs
+	producedBuckets := map[string]bool{} // whole-bucket outputs
+	tableBuckets := map[string]bool{}    // buckets of the table outputs
 	for i := range out.Stages {
 		for j := range out.Stages[i].Components {
 			c := &out.Stages[i].Components[j]
 			for k := range c.Inputs {
 				in := &c.Inputs[k]
-				if b, _ := in.BucketAndTable(); !produced[b] {
+				b, _ := in.BucketAndTable()
+				if !producedBuckets[b] && !producedTables[in.Table] && !(in.IsBucket() && tableBuckets[b]) {
 					continue
 				}
 				if err := toScratch(&in.Bucket, &in.Table); err != nil {
@@ -95,8 +101,13 @@ func Rewrite(doc *config.Pipeline, previewID uuid.UUID, untilStage string) (*Rew
 			}
 			for k := range c.Outputs {
 				o := &c.Outputs[k]
-				b, _ := o.BucketAndTable()
-				produced[b] = true
+				if o.IsBucket() {
+					producedBuckets[o.Bucket] = true
+				} else {
+					b, _ := o.BucketAndTable()
+					producedTables[o.Table] = true
+					tableBuckets[b] = true
+				}
 				if err := toScratch(&o.Bucket, &o.Table); err != nil {
 					return nil, err
 				}

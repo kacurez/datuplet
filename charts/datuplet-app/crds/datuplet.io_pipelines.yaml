@@ -102,14 +102,25 @@ spec:
                             items:
                               description: An entry names one table, or all tables of one bucket
                               oneOf:
-                              - required:
+                              - not:
+                                  required:
+                                  - bucket
+                                required:
                                 - table
-                              - required:
+                              - not:
+                                  anyOf:
+                                  - required:
+                                    - table
+                                  - required:
+                                    - alias
+                                  - required:
+                                    - read
+                                required:
                                 - bucket
                               properties:
                                 alias:
                                   description: Alias is the name the component uses for the table
-                                  pattern: ^[a-z_][a-z0-9_]*$
+                                  pattern: ^[a-z_][a-z0-9_]{0,127}$
                                   type: string
                                 bucket:
                                   description: Bucket covers all tables of the bucket
@@ -126,7 +137,7 @@ spec:
                                   type: object
                                 table:
                                   description: Table is <bucket>.<table>
-                                  pattern: ^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]\.[a-z_][a-z0-9_]*$
+                                  pattern: ^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]\.[a-z_][a-z0-9_]{0,127}$
                                   type: string
                               type: object
                             type: array
@@ -138,14 +149,28 @@ spec:
                             items:
                               description: An entry names one table, or all tables of one bucket
                               oneOf:
-                              - required:
+                              - not:
+                                  required:
+                                  - bucket
+                                required:
                                 - table
-                              - required:
+                              - not:
+                                  anyOf:
+                                  - required:
+                                    - table
+                                  - required:
+                                    - alias
+                                properties:
+                                  columns:
+                                    maxItems: 0
+                                  partitionBy:
+                                    maxItems: 0
+                                required:
                                 - bucket
                               properties:
                                 alias:
                                   description: Alias is the name the component uses for the table
-                                  pattern: ^[a-z_][a-z0-9_]*$
+                                  pattern: ^[a-z_][a-z0-9_]{0,127}$
                                   type: string
                                 bucket:
                                   description: Bucket covers all tables of the bucket
@@ -214,7 +239,7 @@ spec:
                                   type: object
                                 table:
                                   description: Table is <bucket>.<table>
-                                  pattern: ^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]\.[a-z_][a-z0-9_]*$
+                                  pattern: ^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]\.[a-z_][a-z0-9_]{0,127}$
                                   type: string
                               type: object
                             type: array
