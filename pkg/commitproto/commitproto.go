@@ -83,10 +83,17 @@ type Checkpoint struct {
 }
 
 // PrepareRequest stores Intent as the commit of this attempt. Repeating it with
-// the same epoch and intent returns the same PreparedIntent.
+// the same epoch and intent returns the same response.
 type PrepareRequest struct {
 	Epoch  int64  `json:"epoch"`
 	Intent Intent `json:"intent"`
+}
+
+// PrepareResponse answers a prepare.
+type PrepareResponse struct {
+	IntentID   uuid.UUID         `json:"intent_id"`
+	Epoch      int64             `json:"epoch"`
+	CommitKeys map[string]string `json:"commit_keys"` // as in PreparedIntent
 }
 
 // PreparedIntent is a stored intent.

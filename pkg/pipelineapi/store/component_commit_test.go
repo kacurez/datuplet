@@ -480,3 +480,42 @@ func TestComponentCommit_DeletedWithProject(t *testing.T) {
 		t.Errorf("%d rows left (%v)", left, err)
 	}
 }
+
+// A save that drops the component and a prepare of it never both succeed.
+func TestUpdatePipeline_ConcurrentWithPrepare(t *testing.T) {
+	f := newCommitFixture(t)
+	ctx := context.Background()
+	with := []byte(`{"name":"etl","stages":[{"name":"s","components":[{"name":"load"}]}]}`)
+	without := []byte(`{"name":"etl","stages":[]}`)
+	for range 20 {
+		run := f.run()
+		e := f.begin(run).Epoch
+		var id uuid.UUID
+		errs := race(2, func(i int) error {
+			if i == 0 {
+				return store.UpdatePipeline(ctx, f.pool, f.project, "etl", "", without)
+			}
+			p, err := store.PrepareCommit(ctx, f.pool, run, "load", e, intentTo(1))
+			if err == nil {
+				id = p.IntentID
+			}
+			return err
+		})
+		switch {
+		case errs[1] == nil:
+			f.wantErr(errs[0], store.ErrIntentUnresolved)
+			f.wantErr(store.DeletePipeline(ctx, f.pool, f.project, "etl"), store.ErrIntentUnresolved)
+			if err := f.complete(run, e, id); err != nil {
+				t.Fatal(err)
+			}
+		case errs[0] == nil:
+			f.wantErr(errs[1], store.ErrUnknownComponent)
+			if err := store.UpdatePipeline(ctx, f.pool, f.project, "etl", "", with); err != nil {
+				t.Fatal(err)
+			}
+		default:
+			t.Fatalf("errs = %v", errs)
+		}
+		f.setPhase(run, "Succeeded")
+	}
+}

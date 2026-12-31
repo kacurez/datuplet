@@ -190,6 +190,44 @@ func BeginComponent(ctx context.Context, pool *pgxpool.Pool, runID uuid.UUID, co
 	return resp, nil
 }
 
+// BeginPreviewComponent answers the begin of a preview: the checkpoints and the
+// state of the component in the saved pipeline the previewed document names, if
+// there is one. It changes nothing, and ignores the pipeline's runs and intents.
+func BeginPreviewComponent(ctx context.Context, pool *pgxpool.Pool, previewID uuid.UUID, component string) (*commitproto.BeginResponse, error) {
+	p, err := GetPreviewByID(ctx, pool, previewID)
+	if errors.Is(err, ErrPreviewNotFound) {
+		return nil, ErrRunNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	if p.Phase != "Pending" && p.Phase != "Running" {
+		return nil, ErrRunFinished
+	}
+	names, err := docComponents(p.Doc)
+	if err != nil {
+		return nil, err
+	}
+	if !names[component] {
+		return nil, fmt.Errorf("%w: %q", ErrUnknownComponent, component)
+	}
+	resp := &commitproto.BeginResponse{Preview: true}
+	err = pool.QueryRow(ctx,
+		`SELECT s.checkpoints, s.state
+		   FROM component_state s
+		   JOIN pipelines pl ON pl.id = s.pipeline_id
+		   JOIN previews pv ON pv.project_id = pl.project_id AND pv.doc->>'name' = pl.name
+		  WHERE pv.id = $1 AND s.component = $2`, previewID, component).Scan(&resp.Checkpoints, &resp.State)
+	if errors.Is(err, pgx.ErrNoRows) {
+		resp.Checkpoints, resp.State = map[string]commitproto.Checkpoint{}, json.RawMessage(`{}`)
+		return resp, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("select component state: %w", err)
+	}
+	return resp, nil
+}
+
 // checkHolder refuses when another run holds the component and is unfinished.
 func (l *lockedRun) checkHolder(ctx context.Context, tx pgx.Tx) error {
 	if l.holder == nil || *l.holder == l.runID {
@@ -441,6 +479,14 @@ func AbandonIntent(ctx context.Context, pool *pgxpool.Pool, pipelineID, intentID
 func ResetComponentState(ctx context.Context, pool *pgxpool.Pool, pipelineID uuid.UUID, component string) (int64, error) {
 	var n int64
 	err := pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+		var name string
+		err := tx.QueryRow(ctx, `SELECT name FROM pipelines WHERE id = $1 FOR KEY SHARE`, pipelineID).Scan(&name)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrPipelineNotFound
+		}
+		if err != nil {
+			return fmt.Errorf("lock pipeline: %w", err)
+		}
 		if _, err := tx.Exec(ctx,
 			`SELECT 1 FROM component_state WHERE pipeline_id = $1 AND ($2 = '' OR component = $2)
 			  ORDER BY component FOR UPDATE`, pipelineID, component); err != nil {
@@ -452,7 +498,7 @@ func ResetComponentState(ctx context.Context, pool *pgxpool.Pool, pipelineID uui
 		}
 		for _, c := range unresolved {
 			if component == "" || c == component {
-				return unresolvedError(c)
+				return unresolvedError(c, name)
 			}
 		}
 		tag, err := tx.Exec(ctx,
@@ -565,9 +611,9 @@ func unresolvedComponents(ctx context.Context, tx pgx.Tx, pipelineID uuid.UUID) 
 	return names, nil
 }
 
-func unresolvedError(component string) error {
-	return fmt.Errorf("%w: component %q prepared a commit that is not carried out yet; run the pipeline once, or abandon it with `datuplet pipeline state <name> --abandon`",
-		ErrIntentUnresolved, component)
+func unresolvedError(component, pipeline string) error {
+	return fmt.Errorf("%w: component %q prepared a commit that is not carried out yet; run the pipeline once, or abandon it with `datuplet pipeline state %s --abandon`",
+		ErrIntentUnresolved, component, pipeline)
 }
 
 func blockedError(i *UnresolvedIntent) error {

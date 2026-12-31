@@ -376,6 +376,7 @@ These are conventions a new contributor wouldn't infer from the code:
 | `pkg/datagateway/lakekeeper/` | Data Gateway's lakekeeper resolver. |
 | `pkg/datupleticeio/` | iceberg-go `gs://` IO factory override (vended OAuth tokens). |
 | `pkg/icebergjob/` | Shared iceberg-commit library (`CommitTableFiles` / `CommitTable`); used by the DG commit pool. |
+| `pkg/commitproto/` | Commit protocol between the Data Gateway and pipeline-api (begin / prepare / complete / block): JSON shapes, strict decoding, commit keys. |
 | `pkg/catalogwriter/` | Shared lakekeeper REST client + VendedCreds. |
 | `pkg/k8s/api/v1/` | CRD types (Pipeline, PipelineRun). |
 | `pkg/k8s/controllers/` | PipelineRun controller; builds per-stage component Jobs. |

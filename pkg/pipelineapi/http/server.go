@@ -558,6 +558,10 @@ func (s *Server) Handler() http.Handler {
 		mux.Handle("POST /internal/v1/projects/{pid}/query", s.requireAuthz(s.queryCore.AppHTTPHandler()))
 	}
 
+	if s.signer != nil && s.db != nil {
+		s.registerCommitRoutes(mux)
+	}
+
 	// Local query-JWT mint route (RFC 022 §5.3). Registered whenever the
 	// handler + resolver are wired — the handler itself returns a 403 refusal
 	// when the allowClientSideQuery policy is off (NOT a 404), so the

@@ -382,11 +382,12 @@ no value for the budget.
 
 | Endpoint | Behavior |
 |---|---|
-| `PUT /api/v1/projects/{pid}/pipelines/{name}` | Body is the doc, as `application/json` or YAML (any other Content-Type, or none, parsed as YAML). 1 MiB cap. `204` clean save / `200` + warning findings / `400` + error findings. |
+| `PUT /api/v1/projects/{pid}/pipelines/{name}` | Body is the doc, as `application/json` or YAML (any other Content-Type, or none, parsed as YAML). 1 MiB cap. `204` clean save / `200` + warning findings / `400` + error findings / `409` when it removes or renames a component whose commit is unresolved. |
 | `GET /api/v1/projects/{pid}/pipelines/{name}` | Returns `{"id", "name", "doc", "created_at", "updated_at"}` — `doc` is the canonical-JSON PipelineDoc. `?format=yaml` returns `text/yaml` instead, deterministically rendered (struct field order; sorted map keys). |
 | `GET /api/v1/projects/{pid}/pipelines` | List items are `{"name", "description", "created_at", "updated_at"}` (timestamps omitted when zero). |
 | `POST /api/v1/projects/{pid}/pipelines/validate` | **New.** Body = doc (JSON or YAML); `?name=` optional — when given, diffs against the stored doc for the resources/gateway gate (mirrors PUT's update semantics); when absent, validates with create semantics. Runs the full PUT-time validation (structure, registry resolution, configSchema, secret refs, IO capability, resource gate) without persisting. |
-| `DELETE`, admin endpoints | Unchanged. |
+| `DELETE /api/v1/projects/{pid}/pipelines/{name}` | `204`, or `409` for a system pipeline and while a commit of the pipeline is unresolved. |
+| Admin endpoints | Unchanged. |
 
 **System pipelines.** On-demand table compaction (see [Compact table](#compact-table)) runs through a hidden saved pipeline named `sys-compact-<hex16>` (`system = true`). The `sys-` prefix is reserved: system pipelines are omitted from `GET …/pipelines` but readable via `GET …/pipelines/{name}`; `PUT …/pipelines/sys-…` returns `400 reserved_name`; `DELETE` and `POST …/pipelines/{sys-name}/runs` return `409 system_pipeline`. Run JSON carries `pipeline_description`.
 
@@ -571,7 +572,8 @@ or `200 {"authz":"disabled"}`. It reports that the model has been resolved; it d
 OpenFGA afterwards.
 
 Until ready, every route that needs authorization (projects, pipelines, runs, previews,
-secrets, storage, component admin, apps, both query surfaces, `/internal/v1/*`,
+secrets, storage, component admin, apps, both query surfaces, `/internal/v1/*`
+except `/internal/v1/runs/*`,
 `/api/v1/auth/me` and `/api/v1/query/token`) answers 503:
 
 ```json

@@ -1,0 +1,341 @@
+package http_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	stdhttp "net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/golang-jwt/jwt/v5"
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/datuplet/datuplet/pkg/commitproto"
+	"github.com/datuplet/datuplet/pkg/pipelineapi/auth"
+	"github.com/datuplet/datuplet/pkg/pipelineapi/authz/authztest"
+	apihttp "github.com/datuplet/datuplet/pkg/pipelineapi/http"
+	"github.com/datuplet/datuplet/pkg/pipelineapi/store"
+	"github.com/datuplet/datuplet/pkg/pipelineapi/tokens"
+)
+
+type commitServer struct {
+	t       *testing.T
+	pool    *pgxpool.Pool
+	signer  *tokens.Signer
+	url     string
+	project uuid.UUID
+	cookie  *stdhttp.Cookie
+}
+
+// newCommitServer serves a project with the pipeline etl (component c1).
+func newCommitServer(t *testing.T) *commitServer {
+	t.Helper()
+	base, pool, cleanup := freshCLITokenServer(t, true)
+	base.Close()
+	t.Cleanup(cleanup)
+	signer, fga := mustNewSigner(t), authztest.New()
+	ts := httptest.NewServer(apihttp.NewServer(pool).
+		WithSigner(signer).
+		WithUserResolver(auth.NewPostgresResolver(pool, false)).
+		WithAuthorizer(fga).
+		WithProjectReader(apihttp.NewPgxProjectReader(pool, fga)).
+		WithPipelineStore(apihttp.NewPgxPipelineStore(pool)).
+		Handler())
+	t.Cleanup(ts.Close)
+	cookie, _, proj := seedProject(t, ts, pool, fga, "lk-commit", "data_admin")
+	if _, err := store.CreatePipeline(context.Background(), pool, proj.ID, "etl", "", []byte(validPipelineYAML)); err != nil {
+		t.Fatal(err)
+	}
+	return &commitServer{t: t, pool: pool, signer: signer, url: ts.URL, project: proj.ID, cookie: cookie}
+}
+
+func (s *commitServer) run() uuid.UUID {
+	s.t.Helper()
+	pl, err := store.GetPipelineByName(context.Background(), s.pool, s.project, "etl")
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	id := uuid.New()
+	if _, err := store.CreateRun(context.Background(), s.pool, store.CreateRunOpts{ID: id, ProjectID: s.project, PipelineID: pl.ID}); err != nil {
+		s.t.Fatal(err)
+	}
+	return id
+}
+
+func (s *commitServer) finish(run uuid.UUID, phase string) {
+	s.t.Helper()
+	if _, err := store.UpdateRunPhase(context.Background(), s.pool, run, store.UpdateRunPhaseOpts{Phase: phase}); err != nil {
+		s.t.Fatal(err)
+	}
+}
+
+func (s *commitServer) token(run uuid.UUID, lifetime time.Duration) string {
+	s.t.Helper()
+	ctx := auth.WithCtxUser(context.Background(), &store.User{ID: uuid.New()})
+	tok, err := tokens.MintRunToken(ctx, s.signer, tokens.RunSpec{RunID: run.String(), Lifetime: lifetime})
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	return tok
+}
+
+// post calls an operation of the run's component c1 with the bearer token.
+func (s *commitServer) post(token string, run uuid.UUID, component, op string, body any) (int, []byte) {
+	s.t.Helper()
+	raw, err := json.Marshal(body)
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	if text, ok := body.(string); ok {
+		raw = []byte(text)
+	}
+	return s.do("POST", commitproto.RoutePrefix+"/"+run.String()+"/components/"+component+"/"+op, raw, token)
+}
+
+func (s *commitServer) do(method, path string, body []byte, token string) (int, []byte) {
+	s.t.Helper()
+	req, err := stdhttp.NewRequest(method, s.url+path, bytes.NewReader(body))
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	} else {
+		req.AddCookie(s.cookie)
+	}
+	resp, err := stdhttp.DefaultClient.Do(req)
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	out, err := io.ReadAll(resp.Body)
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	return resp.StatusCode, out
+}
+
+// call posts as the run itself and decodes a 200 into dst.
+func (s *commitServer) call(run uuid.UUID, op string, body, dst any) {
+	s.t.Helper()
+	status, out := s.post(s.token(run, time.Hour), run, "c1", op, body)
+	if status != stdhttp.StatusOK {
+		s.t.Fatalf("%s: %d %s", op, status, out)
+	}
+	if err := commitproto.Decode(bytes.NewReader(out), dst); err != nil {
+		s.t.Fatalf("%s: decode %s: %v", op, out, err)
+	}
+}
+
+func (s *commitServer) refused(run uuid.UUID, op string, body any, wantStatus int, wantKind string) {
+	s.t.Helper()
+	status, out := s.post(s.token(run, time.Hour), run, "c1", op, body)
+	wantRefusal(s.t, op, status, out, wantStatus, wantKind)
+}
+
+func wantRefusal(t *testing.T, what string, status int, body []byte, wantStatus int, wantKind string) {
+	t.Helper()
+	var e commitproto.ErrorResponse
+	if err := json.Unmarshal(body, &e); err != nil || status != wantStatus || e.Kind != wantKind || e.Error == "" {
+		t.Errorf("%s: %d %s, want %d %s", what, status, body, wantStatus, wantKind)
+	}
+}
+
+func testIntent() commitproto.Intent {
+	return commitproto.Intent{
+		Inputs: []commitproto.InputRange{{Name: "orders", Table: "raw.orders", TableUUID: uuid.MustParse("aaaaaaaa-0000-0000-0000-000000000001"), ToSnapshotID: 7}},
+		Tables: []commitproto.TableIntent{{Namespace: "mart", Table: "orders", TableUUID: uuid.MustParse("aaaaaaaa-0000-0000-0000-000000000002"), Mode: "append",
+			Files: []commitproto.File{{Path: "s3://b/1.parquet", Content: commitproto.ContentData, Rows: 1, Bytes: 9}}}},
+	}
+}
+
+func completeRequest(epoch int64, id uuid.UUID) commitproto.CompleteRequest {
+	return commitproto.CompleteRequest{Epoch: epoch, IntentID: id, Tables: []commitproto.TableResult{{Table: "mart.orders", SnapshotID: 11, Files: 1, Rows: 1}}}
+}
+
+func TestCommitRoutes_Auth(t *testing.T) {
+	s := newCommitServer(t)
+	run, other := s.run(), s.run()
+	ctx := auth.WithCtxUser(context.Background(), &store.User{ID: run})
+	impersonation, err := tokens.MintImpersonation(ctx, s.signer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expired := jwt.NewWithClaims(jwt.SigningMethodRS256, jwt.MapClaims{
+		"iss": "datuplet-api", "aud": tokens.TableTokenAudience, "token_kind": tokens.TokenKindRun,
+		"sub": run.String(), "run_id": run.String(), "exp": time.Now().Add(-5 * time.Minute).Unix(),
+	})
+	expired.Header["kid"] = s.signer.KeyID
+	expiredToken, err := expired.SignedString(s.signer.Private())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, c := range map[string]struct {
+		token  string
+		status int
+	}{
+		"expired":             {expiredToken, 401},
+		"session cookie only": {"", 401},
+		"garbage":             {"x", 401},
+		"other run":           {s.token(other, time.Hour), 403},
+		"other kind":          {impersonation.Reveal(), 401},
+	} {
+		for _, op := range []string{"begin", "prepare", "complete", "block"} {
+			status, out := s.post(c.token, run, "c1", op, map[string]any{})
+			wantRefusal(t, name+" "+op, status, out, c.status, commitproto.KindUnauthorized)
+		}
+	}
+	var epochs int
+	if err := s.pool.QueryRow(context.Background(), `SELECT count(*) FROM component_state`).Scan(&epochs); err != nil || epochs != 0 {
+		t.Errorf("%d components begun by refused calls (%v)", epochs, err)
+	}
+
+	status, out := s.post(s.token(run, time.Hour), run, "nope", "begin", nil)
+	wantRefusal(t, "component of no pipeline", status, out, 404, commitproto.KindUnknownComponent)
+	s.refused(uuid.New(), "begin", nil, 404, commitproto.KindUnknownRun)
+	s.finish(run, "Cancelled")
+	s.refused(run, "begin", nil, 409, commitproto.KindRunFinished)
+}
+
+func TestCommitRoutes_HappyPathAndReplays(t *testing.T) {
+	s := newCommitServer(t)
+	run := s.run()
+	var b commitproto.BeginResponse
+	s.call(run, "begin", nil, &b)
+	if b.Epoch != 1 || b.Recover != nil || b.AlreadyCommitted != nil || b.Preview {
+		t.Fatalf("begin = %+v", b)
+	}
+	prepare := commitproto.PrepareRequest{Epoch: b.Epoch, Intent: testIntent()}
+	var p, p2 commitproto.PrepareResponse
+	s.call(run, "prepare", prepare, &p)
+	s.call(run, "prepare", prepare, &p2)
+	if p.IntentID != p2.IntentID || p.Epoch != b.Epoch || p.CommitKeys["mart.orders"] == "" {
+		t.Fatalf("prepare = %+v, repeated %+v", p, p2)
+	}
+
+	s.refused(run, "prepare", `{"epoch":1,"nope":1}`, 400, commitproto.KindInvalidRequest)
+	bad := prepare
+	bad.Intent.Tables = append(bad.Intent.Tables, bad.Intent.Tables[0])
+	s.refused(run, "prepare", bad, 400, commitproto.KindInvalidRequest)
+	s.refused(run, "complete", commitproto.CompleteRequest{Epoch: 1, IntentID: p.IntentID}, 400, commitproto.KindInvalidRequest)
+	s.refused(run, "complete", completeRequest(1, uuid.New()), 409, commitproto.KindUnknownIntent)
+
+	var ok commitproto.OKResponse
+	for range 2 {
+		s.call(run, "complete", completeRequest(b.Epoch, p.IntentID), &ok)
+	}
+	s.refused(run, "prepare", prepare, 409, commitproto.KindAlreadyCommitted)
+	var again commitproto.BeginResponse
+	s.call(run, "begin", nil, &again)
+	if again.AlreadyCommitted == nil || again.AlreadyCommitted.Tables[0].SnapshotID != 11 {
+		t.Errorf("begin of a pod retry = %+v", again)
+	}
+}
+
+func TestCommitRoutes_OverlapAndRecovery(t *testing.T) {
+	s := newCommitServer(t)
+	a, b := s.run(), s.run()
+	var ba, bb commitproto.BeginResponse
+	s.call(a, "begin", nil, &ba)
+	s.refused(b, "begin", nil, 409, commitproto.KindComponentHeld)
+	var p commitproto.PrepareResponse
+	s.call(a, "prepare", commitproto.PrepareRequest{Epoch: ba.Epoch, Intent: testIntent()}, &p)
+	s.finish(a, "Cancelled")
+
+	s.call(b, "begin", nil, &bb)
+	if bb.Recover == nil || bb.Recover.IntentID != p.IntentID || bb.Recover.CommitKeys["mart.orders"] != p.CommitKeys["mart.orders"] || len(bb.Recover.Intent.Tables) != 1 {
+		t.Fatalf("begin = %+v", bb)
+	}
+	s.refused(a, "complete", completeRequest(ba.Epoch, p.IntentID), 409, commitproto.KindStaleEpoch)
+	s.refused(b, "prepare", commitproto.PrepareRequest{Epoch: bb.Epoch, Intent: testIntent()}, 409, commitproto.KindIntentUnresolved)
+	s.refused(b, "block", commitproto.BlockRequest{Epoch: bb.Epoch, IntentID: p.IntentID}, 400, commitproto.KindInvalidRequest)
+	var ok commitproto.OKResponse
+	s.call(b, "block", commitproto.BlockRequest{Epoch: bb.Epoch, IntentID: p.IntentID, Reason: "mart.orders was dropped"}, &ok)
+	s.refused(b, "begin", nil, 409, commitproto.KindIntentBlocked)
+}
+
+func TestCommitRoutes_Preview(t *testing.T) {
+	s := newCommitServer(t)
+	ctx := context.Background()
+	run := s.run()
+	var b commitproto.BeginResponse
+	s.call(run, "begin", nil, &b)
+	var p commitproto.PrepareResponse
+	var ok commitproto.OKResponse
+	s.call(run, "prepare", commitproto.PrepareRequest{Epoch: b.Epoch, Intent: testIntent()}, &p)
+	s.call(run, "complete", completeRequest(b.Epoch, p.IntentID), &ok)
+	s.finish(run, "Succeeded")
+	// The pipeline has a holder and an unresolved intent again.
+	run = s.run()
+	s.call(run, "begin", nil, &b)
+	s.call(run, "prepare", commitproto.PrepareRequest{Epoch: b.Epoch, Intent: testIntent()}, &p)
+
+	preview := func(name string) uuid.UUID {
+		id := uuid.New()
+		doc := strings.Replace(validPipelineYAML, `"etl"`, `"`+name+`"`, 1)
+		if err := store.InsertPreview(ctx, s.pool, &store.Preview{ID: id, ProjectID: s.project, Workspace: "w", Doc: []byte(doc), K8sNamespace: "ns"}, store.PreviewCaps{}); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	saved := preview("etl")
+	var got commitproto.BeginResponse
+	s.call(saved, "begin", nil, &got)
+	if !got.Preview || got.Epoch != 0 || got.Recover != nil || got.Checkpoints["orders"].SnapshotID != 7 {
+		t.Errorf("begin of a preview = %+v", got)
+	}
+	got = commitproto.BeginResponse{}
+	s.call(preview("draft"), "begin", nil, &got)
+	if !got.Preview || len(got.Checkpoints) != 0 {
+		t.Errorf("begin of a preview of no saved pipeline = %+v", got)
+	}
+	s.refused(saved, "prepare", commitproto.PrepareRequest{Intent: testIntent()}, 409, commitproto.KindPreviewIsReadOnly)
+	s.refused(saved, "complete", completeRequest(b.Epoch, p.IntentID), 409, commitproto.KindPreviewIsReadOnly)
+	s.refused(saved, "block", commitproto.BlockRequest{Epoch: b.Epoch, IntentID: p.IntentID, Reason: "x"}, 409, commitproto.KindPreviewIsReadOnly)
+
+	s.call(run, "complete", completeRequest(b.Epoch, p.IntentID), &ok) // the previews moved no epoch
+	if _, err := store.UpdatePreviewPhase(ctx, s.pool, saved, store.UpdatePreviewPhaseOpts{Phase: "Cancelled"}); err != nil {
+		t.Fatal(err)
+	}
+	s.refused(saved, "begin", nil, 409, commitproto.KindRunFinished)
+}
+
+func TestPipelineChangesWhileIntentUnresolved(t *testing.T) {
+	s := newCommitServer(t)
+	run := s.run()
+	var b commitproto.BeginResponse
+	s.call(run, "begin", nil, &b)
+	var p commitproto.PrepareResponse
+	s.call(run, "prepare", commitproto.PrepareRequest{Epoch: b.Epoch, Intent: testIntent()}, &p)
+
+	path := "/api/v1/projects/" + s.project.String() + "/pipelines/etl"
+	renamed := []byte(strings.Replace(validPipelineYAML, `"c1"`, `"c2"`, 1))
+	for _, c := range []struct {
+		method string
+		body   []byte
+	}{{"PUT", renamed}, {"DELETE", nil}} {
+		status, out := s.do(c.method, path, c.body, "")
+		if status != 409 || !strings.Contains(string(out), "datuplet pipeline state etl --abandon") {
+			t.Errorf("%s: %d %s, want 409", c.method, status, out)
+		}
+	}
+	edited := []byte(strings.Replace(validPipelineYAML, `"append"`, `"replace"`, 1))
+	if status, out := s.do("PUT", path, edited, ""); status != 204 {
+		t.Errorf("PUT that keeps the component: %d %s", status, out)
+	}
+
+	var ok commitproto.OKResponse
+	s.call(run, "complete", completeRequest(b.Epoch, p.IntentID), &ok)
+	if status, out := s.do("PUT", path, renamed, ""); status != 204 {
+		t.Errorf("PUT after complete: %d %s", status, out)
+	}
+	s.refused(run, "begin", nil, 404, commitproto.KindUnknownComponent)
+	if status, out := s.do("DELETE", path, nil, ""); status != 204 {
+		t.Errorf("DELETE after complete: %d %s", status, out)
+	}
+}

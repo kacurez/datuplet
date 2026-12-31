@@ -118,6 +118,16 @@ Responsibilities:
   scratch namespaces, so nothing real is written. A per-preview run identity is
   minted as for a run; a sweeper in pipeline-api purges scratch tables and
   namespaces after the TTL. See [pipeline-api.md](pipeline-api.md#previews).
+- Commit protocol for the Data Gateway:
+  `POST /internal/v1/runs/{run_id}/components/{component}/{begin,prepare,complete,block}`,
+  authenticated with the run token of that run. `begin` returns the component's input
+  checkpoints, its state and a new epoch, and refuses while another unfinished run holds
+  the component. `prepare` stores the whole commit as an intent before any catalog commit;
+  a stored intent is carried out by this gateway or a later one, also after a cancel.
+  `complete` advances the checkpoints and records the commit in one transaction. `block`
+  marks an intent that cannot be carried out. A preview can only `begin`, which changes
+  nothing. The shapes are in `pkg/commitproto`, the tables in Postgres
+  (`component_state`, `commit_intents`, `component_commits`).
 
 ### pipeline-observer
 
@@ -320,7 +330,7 @@ Four token types in descending lifetime:
 | Token | Who holds it | Lifetime | Purpose |
 |---|---|---|---|
 | Session cookie | Browser / API client | 24 h sliding | Authenticate to pipeline-api |
-| Run-token JWT | DG sidecar | 24 h | Authenticate to Lakekeeper catalog |
+| Run-token JWT | DG sidecar | 24 h | Authenticate to Lakekeeper catalog and to pipeline-api's commit protocol |
 | Impersonation JWT | pipeline-api storage proxy | 60 s | Interactive storage browse |
 | STS credential | DG sidecar (in-memory) | ≤15 min | S3 / GCS object writes |
 
