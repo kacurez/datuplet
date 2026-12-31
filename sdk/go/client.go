@@ -1163,7 +1163,8 @@ type ExpireOptions struct {
 }
 
 // ExpireResult reports one snapshot expiry. Status is EXPIRED,
-// EXPIRED_PARTIAL, NOTHING_TO_DO or DRY_RUN. FilesLeft is -1 when unknown.
+// EXPIRED_PARTIAL, NOTHING_TO_DO, DRY_RUN or "SKIPPED: <reason>". FilesLeft is
+// -1 when unknown.
 type ExpireResult struct {
 	Status           string
 	SnapshotsExpired int

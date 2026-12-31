@@ -214,6 +214,22 @@ func (s *Session) Block(_ context.Context, req commitproto.BlockRequest) error {
 	return nil
 }
 
+// Unresolved answers for the components of this store, which is one pipeline.
+func (s *Session) Unresolved(_ context.Context, req commitproto.UnresolvedRequest) (*commitproto.UnresolvedResponse, error) {
+	s.store.mu.Lock()
+	defer s.store.mu.Unlock()
+	resp := &commitproto.UnresolvedResponse{Runs: []uuid.UUID{}}
+	for _, c := range s.store.components {
+		if c.intent == nil {
+			continue
+		}
+		if _, ok := c.intent.CommitKeys[req.Namespace+"."+req.Table]; ok {
+			resp.Runs = append(resp.Runs, c.intent.RunID)
+		}
+	}
+	return resp, nil
+}
+
 func sameJSON(a, b commitproto.Intent) bool {
 	x, errX := json.Marshal(a)
 	y, errY := json.Marshal(b)
@@ -257,6 +273,11 @@ func (s *Store) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		var req commitproto.BlockRequest
 		if err = decode(r.Body, &req); err == nil {
 			err = session.Block(ctx, req)
+		}
+	case "unresolved":
+		var req commitproto.UnresolvedRequest
+		if err = decode(r.Body, &req); err == nil {
+			resp, err = session.Unresolved(ctx, req)
 		}
 	default:
 		http.NotFound(w, r)

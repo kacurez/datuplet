@@ -352,3 +352,14 @@ func TestRun_OrphansRefusedExitsUser(t *testing.T) {
 		t.Fatalf("exit %d, msg %q", code, msg)
 	}
 }
+
+func TestRun_SkippedExpiryShowsReasonAndExitsZero(t *testing.T) {
+	off := false
+	const skip = "SKIPPED: unresolved commit intent (run r1)"
+	f := &fakeMaintainer{exRes: &sdk.ExpireResult{Status: skip}}
+	cfg := Config{Compact: CompactTask{Enabled: &off}, ExpireSnapshots: ExpireSnapshotsTask{Enabled: true}}
+	code, msg := run(context.Background(), f, cfg, "", []sdk.OutputTableRef{tbl("raw", "a")})
+	if want := "maintenance: raw.a: expire_snapshots " + skip; code != 0 || msg != want {
+		t.Fatalf("exit %d, message %q, want %q", code, msg, want)
+	}
+}

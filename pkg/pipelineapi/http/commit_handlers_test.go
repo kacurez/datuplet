@@ -9,6 +9,7 @@ import (
 	"math"
 	stdhttp "net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -187,7 +188,7 @@ func TestCommitRoutes_Auth(t *testing.T) {
 		"other run":           {s.token(other, time.Hour), 403},
 		"other kind":          {impersonation.Reveal(), 401},
 	} {
-		for _, op := range []string{"begin", "prepare", "complete", "block"} {
+		for _, op := range []string{"begin", "prepare", "complete", "block", "unresolved"} {
 			status, out := s.post(c.token, run, "c1", op, map[string]any{})
 			wantRefusal(t, name+" "+op, status, out, c.status, commitproto.KindUnauthorized)
 		}
@@ -492,4 +493,63 @@ func TestCommitRoutes_DeepStateRoundTrips(t *testing.T) {
 	if string(bb.State) != string(in.State) || bb.Checkpoints["orders"].SnapshotID != 7 {
 		t.Errorf("begin after the recovery = %+v", bb)
 	}
+}
+
+// Maintenance asks for a table's unresolved intents with its own run's token.
+func TestCommitRoutes_Unresolved(t *testing.T) {
+	s := newCommitServer(t)
+	writer, maintainer := s.run(), s.run()
+	ask := func(namespace, table string) []uuid.UUID {
+		t.Helper()
+		var resp commitproto.UnresolvedResponse
+		s.call(maintainer, "unresolved", commitproto.UnresolvedRequest{Namespace: namespace, Table: table}, &resp)
+		return resp.Runs
+	}
+	prepare := func() (int64, uuid.UUID) {
+		t.Helper()
+		var begun commitproto.BeginResponse
+		s.call(writer, "begin", nil, &begun)
+		var prepared commitproto.PrepareResponse
+		s.call(writer, "prepare", commitproto.PrepareRequest{Epoch: begun.Epoch, Intent: testIntent()}, &prepared)
+		return begun.Epoch, prepared.IntentID
+	}
+	want := func(state string, runs ...uuid.UUID) {
+		t.Helper()
+		if got := ask("mart", "orders"); !slices.Equal(got, runs) {
+			t.Errorf("%s: mart.orders = %v, want %v", state, got, runs)
+		}
+		// Only the tables the intent writes are held back.
+		for _, other := range [][2]string{{"raw", "orders"}, {"mart", "other"}} {
+			if got := ask(other[0], other[1]); len(got) != 0 {
+				t.Errorf("%s: %v = %v, want none", state, other, got)
+			}
+		}
+	}
+
+	want("nothing prepared")
+	epoch, intent := prepare()
+	want("prepared", writer)
+	s.call(writer, "block", commitproto.BlockRequest{Epoch: epoch, IntentID: intent, Reason: "table dropped"}, &commitproto.OKResponse{})
+	want("blocked", writer)
+
+	pl, err := store.GetPipelineByName(context.Background(), s.pool, s.project, "etl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.finish(writer, "Failed") // an intent of an unfinished run cannot be abandoned
+	if _, err := store.AbandonIntent(context.Background(), s.pool, pl.ID, intent); err != nil {
+		t.Fatal(err)
+	}
+	want("abandoned")
+
+	writer = s.run()
+
+	epoch, intent = prepare()
+	want("prepared again", writer)
+	s.call(writer, "complete", completeRequest(epoch, intent), &commitproto.OKResponse{})
+	want("completed")
+
+	s.refused(maintainer, "unresolved", commitproto.UnresolvedRequest{Table: "orders"}, 400, commitproto.KindInvalidRequest)
+	status, out := s.post(s.token(maintainer, time.Hour), writer, "c1", "unresolved", commitproto.UnresolvedRequest{Namespace: "mart", Table: "orders"})
+	wantRefusal(t, "other run", status, out, 403, commitproto.KindUnauthorized)
 }

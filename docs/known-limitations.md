@@ -275,10 +275,13 @@ recreated or got another layout before the commit was finished, or a data file i
 gone, the component's runs fail with `FailedUser` until an operator drops the
 commit. Tables that were already committed keep their new data.
 
-**A snapshot must live until its commit is finished.** The gateway knows that a
-table already has a commit from the key in the snapshot's summary. If the
-snapshot is expired while the commit is still unfinished, the next run makes the
-commit again.
+**An unfinished commit pauses cleanup of its tables.** The gateway knows that a
+table already has a commit from the key in the snapshot's summary, and the files
+not committed yet are referenced by no snapshot. So `expire_snapshots` and
+`delete_orphan_files` skip every table of an unfinished or blocked commit until
+it is finished or abandoned. Only Datuplet's maintenance does this: expiry or
+orphan cleanup by another engine or by the catalog can make the next run commit
+the same data again, or fail for a missing file.
 
 **A component that ends without `Commit` leaves orphan files.** Nothing is
 committed before `Commit`, so a failed or cancelled component changes no table's

@@ -558,6 +558,30 @@ func UnresolvedIntentsForTable(ctx context.Context, pool *pgxpool.Pool, projectI
 		projectID, namespace+"."+table)
 }
 
+// UnresolvedRunsForTable returns the runs whose unresolved intents write a
+// table of the project of id, which is a run or a preview.
+func UnresolvedRunsForTable(ctx context.Context, pool *pgxpool.Pool, id uuid.UUID, namespace, table string) ([]uuid.UUID, error) {
+	var projectID uuid.UUID
+	err := pool.QueryRow(ctx,
+		`SELECT project_id FROM runs WHERE id = $1 UNION ALL SELECT project_id FROM previews WHERE id = $1`, id,
+	).Scan(&projectID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrRunNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("select run project: %w", err)
+	}
+	intents, err := UnresolvedIntentsForTable(ctx, pool, projectID, namespace, table)
+	if err != nil {
+		return nil, err
+	}
+	runs := make([]uuid.UUID, len(intents))
+	for i, in := range intents {
+		runs[i] = in.RunID
+	}
+	return runs, nil
+}
+
 type querier interface {
 	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
 }

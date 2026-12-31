@@ -17,7 +17,12 @@ outputs: required}`; list each table in `outputs` as
 `- table: <bucket>.<table>` (`bucket` entries alone are rejected). The three destructive RPCs are served only
 to this component.
 
-Exit codes: `0` success (including `NOTHING_TO_DO`, `DRY_RUN`, `SUPERSEDED`),
+`expire_snapshots` and `delete_orphan_files` leave a table alone
+(`SKIPPED: <reason>`) while a commit of it is unfinished, or when that cannot be
+checked.
+
+Exit codes: `0` success (including `NOTHING_TO_DO`, `DRY_RUN`, `SUPERSEDED`,
+`SKIPPED`),
 `1` bad config, no task enabled, unknown or undeclared table, refused or
 invalid request, `>=20` infrastructure errors. Config table, statuses and
 examples: `docs/components.md`; safety assumptions: `docs/known-limitations.md`.

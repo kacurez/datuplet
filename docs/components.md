@@ -446,6 +446,11 @@ default of 10 applies only when the field is omitted.
   `maintenance: `) summarises every table and task. `files_left unknown` in the
   expire summary means the expiry committed but the deletion set could not be
   computed; the files are left for `delete_orphan_files`.
+- `expire_snapshots` and `delete_orphan_files` (dry runs too) leave a table alone
+  while a commit that writes it is unfinished or blocked: the summary says
+  `SKIPPED: unresolved commit intent (run <id>)`. Run that pipeline again, or
+  abandon the commit. If the gateway cannot ask pipeline-api, it skips as well
+  and says so. Both exit 0; the other tasks and tables run as usual.
 - gRPC `NotFound`, `PermissionDenied`, `InvalidArgument`, `FailedPrecondition`
   exit 1 (FailedUser); anything else (conflict exhaustion, storage/catalog
   errors, cancellation) exits 20. With several tables the worst outcome wins.

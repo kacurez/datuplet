@@ -38,6 +38,7 @@ func (s *Server) registerCommitRoutes(mux *http.ServeMux) {
 	route("prepare", s.handleCommitPrepare)
 	route("complete", s.handleCommitComplete)
 	route("block", s.handleCommitBlock)
+	route("unresolved", s.handleCommitUnresolved)
 }
 
 func (s *Server) authenticateRun(w http.ResponseWriter, r *http.Request) (uuid.UUID, bool) {
@@ -118,6 +119,25 @@ func (s *Server) handleCommitBlock(w http.ResponseWriter, r *http.Request, runID
 	}
 	err := store.BlockIntent(r.Context(), s.db, runID, component, req.Epoch, req.IntentID, reason)
 	s.writeCommitOutcome(w, r, runID, err)
+}
+
+// handleCommitUnresolved tells the gateway whether maintenance may delete from
+// a table. It reads only, so any phase of the run may ask.
+func (s *Server) handleCommitUnresolved(w http.ResponseWriter, r *http.Request, runID uuid.UUID, _ string) {
+	var req commitproto.UnresolvedRequest
+	if !decodeCommitRequest(w, r, commitproto.MaxCompleteBytes, &req) {
+		return
+	}
+	if req.Namespace == "" || req.Table == "" {
+		writeCommitError(w, http.StatusBadRequest, commitproto.KindInvalidRequest, "namespace and table are required")
+		return
+	}
+	runs, err := store.UnresolvedRunsForTable(r.Context(), s.db, runID, req.Namespace, req.Table)
+	if err != nil {
+		s.writeCommitFailure(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, commitproto.UnresolvedResponse{Runs: runs})
 }
 
 func (s *Server) writeCommitOutcome(w http.ResponseWriter, r *http.Request, runID uuid.UUID, err error) {

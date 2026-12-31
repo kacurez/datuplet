@@ -28,6 +28,7 @@ type commitProtocol interface {
 	Prepare(ctx context.Context, req commitproto.PrepareRequest) (*commitproto.PrepareResponse, error)
 	Complete(ctx context.Context, req commitproto.CompleteRequest) error
 	Block(ctx context.Context, req commitproto.BlockRequest) error
+	Unresolved(ctx context.Context, req commitproto.UnresolvedRequest) (*commitproto.UnresolvedResponse, error)
 }
 
 // errNoAnswer wraps the last failure of a request that pipeline-api did not
@@ -84,6 +85,11 @@ func (c *protocolClient) Complete(ctx context.Context, req commitproto.CompleteR
 
 func (c *protocolClient) Block(ctx context.Context, req commitproto.BlockRequest) error {
 	return c.call(ctx, "block", req, &commitproto.OKResponse{})
+}
+
+func (c *protocolClient) Unresolved(ctx context.Context, req commitproto.UnresolvedRequest) (*commitproto.UnresolvedResponse, error) {
+	resp := &commitproto.UnresolvedResponse{}
+	return resp, c.call(ctx, "unresolved", req, resp)
 }
 
 // call posts body and decodes a 200 into dst. It repeats the request, all of

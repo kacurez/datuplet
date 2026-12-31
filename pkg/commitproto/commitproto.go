@@ -1,7 +1,8 @@
 // Package commitproto defines what the Data Gateway and pipeline-api exchange
 // around a component's commit: begin at gateway start, prepare before the
 // catalog commits, complete after them, and block when a stored intent cannot
-// be carried out.
+// be carried out. Before maintenance that deletes, the gateway also asks which
+// unresolved intents name a table (op "unresolved").
 //
 // The routes are POST <RoutePrefix>/{run_id}/components/{component}/<op>,
 // authenticated with the run token. A refusal is an ErrorResponse.
@@ -218,6 +219,18 @@ type BlockRequest struct {
 	Epoch    int64     `json:"epoch"`
 	IntentID uuid.UUID `json:"intent_id"`
 	Reason   string    `json:"reason"`
+}
+
+// UnresolvedRequest asks which unresolved intents, blocked ones included,
+// write a table of the run's project.
+type UnresolvedRequest struct {
+	Namespace string `json:"namespace"`
+	Table     string `json:"table"`
+}
+
+// UnresolvedResponse names the runs that prepared them; none when it is empty.
+type UnresolvedResponse struct {
+	Runs []uuid.UUID `json:"runs"`
 }
 
 // OKResponse answers complete and block.
