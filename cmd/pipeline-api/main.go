@@ -414,12 +414,11 @@ func runServeCluster(ctx context.Context, cfg pipelineapi.Config) error {
 	pol := &validate.Policy{
 		Gateway: validate.GatewayBounds{
 			MaxChunkSize:      envInt64Or("PIPELINE_POLICY_GATEWAY_MAX_CHUNK_SIZE", 0),
-			MaxBufferSize:     envInt64Or("PIPELINE_POLICY_GATEWAY_MAX_BUFFER_SIZE", 0),
 			MaxTargetFileSize: envInt64Or("PIPELINE_POLICY_GATEWAY_MAX_TARGET_FILE_SIZE", 0),
 		},
 	}
-	fmt.Printf("  Pipeline policy: gateway bounds chunkSize=%d bufferSize=%d targetFileSize=%d (0 = no bound)\n",
-		pol.Gateway.MaxChunkSize, pol.Gateway.MaxBufferSize, pol.Gateway.MaxTargetFileSize)
+	fmt.Printf("  Pipeline policy: gateway bounds chunkSize=%d targetFileSize=%d (0 = no bound)\n",
+		pol.Gateway.MaxChunkSize, pol.Gateway.MaxTargetFileSize)
 
 	// Pipeline previews: wired only alongside the run backend (K8s + DB +
 	// signer) and the lakekeeper-backed storage service, whose impersonation

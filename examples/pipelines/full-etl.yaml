@@ -11,8 +11,6 @@
 name: full-pipeline
 gateway:
   chunkSize: 33554432       # 32MB
-  bufferSize: 67108864      # 64MB
-  rowGroupSize: 67108864    # 64MB
   targetFileSize: 134217728 # 128MB
 
 stages:

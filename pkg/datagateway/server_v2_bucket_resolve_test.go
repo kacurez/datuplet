@@ -5,7 +5,11 @@ import (
 	"strings"
 	"testing"
 
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
 	pb "github.com/datuplet/datuplet/pkg/datagateway/proto/v2"
+	"github.com/datuplet/datuplet/pkg/icebergjob"
 	"github.com/datuplet/datuplet/pkg/pipeline/iospec"
 )
 
@@ -15,9 +19,7 @@ import (
 // component config and its outputs. The error must name the undeclared
 // table AND the declared ones so the diff is obvious.
 //
-// With no outputs at all there is nothing to diff against, so the message
-// should say plainly that no bucket could be determined from any source rather
-// than printing an empty declared-tables list.
+// With no outputs at all the message says that none are declared.
 func TestOpenWriter_UnresolvableBucket_ErrorMessage(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -46,9 +48,7 @@ func TestOpenWriter_UnresolvableBucket_ErrorMessage(t *testing.T) {
 		{
 			name:  "no outputs",
 			table: "orders",
-			want:  []string{"orders", "outputs list no table"},
-			// Must not claim a table is "not declared" when nothing at all was declared.
-			notWant: []string{"is not declared"},
+			want:  []string{"orders", "is not declared", "declared: none"},
 		},
 	}
 	for _, tc := range tests {
@@ -75,5 +75,102 @@ func TestOpenWriter_UnresolvableBucket_ErrorMessage(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// The gateway serves only declared tables: a refused open reaches neither the
+// data plane nor the catalog.
+func TestOpenRejectsUndeclaredTables(t *testing.T) {
+	ctx := context.Background()
+	s, p := newWriteTestServer(t, &Config{
+		Inputs:  []iospec.Input{{Table: "raw.orders"}, {Bucket: "ref"}},
+		Outputs: []iospec.Output{{Table: "mart.daily"}, {Bucket: "tmp"}},
+	})
+	sch, _ := fakeTestBatch(t)
+	for _, tbl := range []string{"orders", "users"} {
+		p.setTable("raw", tbl, sch)
+	}
+	p.setTable("ref", "any", sch)
+	fr := &fakeResolver{}
+	s.lakekeeperResolver = fr
+
+	for _, tc := range []struct {
+		bucket, table string
+		reads, writes bool
+	}{
+		{"raw", "orders", true, false},
+		{"raw", "users", false, false},
+		{"ref", "any", true, false},
+		{"mart", "daily", false, true},
+		{"mart", "weekly", false, false},
+		{"tmp", "any", false, true},
+		{"other", "orders", false, false},
+	} {
+		check := func(op string, allowed bool, err error) {
+			t.Helper()
+			name := tc.bucket + "." + tc.table
+			if allowed && err != nil {
+				t.Errorf("%s %s: %v", op, name, err)
+			}
+			if !allowed && (status.Code(err) != codes.PermissionDenied || !strings.Contains(err.Error(), name) || !strings.Contains(err.Error(), "is not declared in "+op+"s")) {
+				t.Errorf("%s %s: err = %v, want PermissionDenied naming the table", op, name, err)
+			}
+		}
+		_, err := s.OpenReader(ctx, &pb.OpenReaderRequest{Bucket: tc.bucket, Table: tc.table, OutputFormat: pb.DataFormat_FORMAT_PARQUET})
+		check("input", tc.reads, err)
+		calls := fr.calls
+		_, err = s.OpenWriter(ctx, &pb.OpenWriterRequest{Bucket: tc.bucket, Table: tc.table, InputFormat: pb.DataFormat_FORMAT_ARROW_IPC})
+		check("output", tc.writes, err)
+		if !tc.writes && fr.calls != calls {
+			t.Errorf("refused write of %s.%s reached the catalog", tc.bucket, tc.table)
+		}
+	}
+	if n := len(p.readers()); n != 2 {
+		t.Errorf("data plane opened %d readers, want 2", n)
+	}
+}
+
+// The component gets the aliases in GetConfig and opens tables by them; the
+// reply names the physical table. A name that fits several tables is refused.
+func TestOpenByAlias(t *testing.T) {
+	ctx := context.Background()
+	s, p := newWriteTestServer(t, &Config{
+		Inputs:  []iospec.Input{{Table: "eu.orders", Alias: "eu_orders"}, {Table: "us.orders", Alias: "us_orders"}},
+		Outputs: []iospec.Output{{Table: "mart.orders", Alias: "all_orders", Write: &iospec.Write{Mode: "append"}}, {Bucket: "tmp"}},
+	})
+	sch, _ := fakeTestBatch(t)
+	p.setTable("eu", "orders", sch)
+	p.setTable("us", "orders", sch)
+	cfg, err := s.GetConfig(ctx, &pb.GetConfigRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range []string{"eu", "us"} {
+		in := cfg.InputTables[i]
+		if in.Alias != want+"_orders" {
+			t.Fatalf("input %d alias = %q", i, in.Alias)
+		}
+		open, err := s.OpenReader(ctx, &pb.OpenReaderRequest{Table: in.Alias, OutputFormat: pb.DataFormat_FORMAT_PARQUET})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if open.Bucket != want || open.Table != "orders" {
+			t.Errorf("%s opened %s.%s, want %s.orders", in.Alias, open.Bucket, open.Table, want)
+		}
+	}
+	if _, err := s.OpenReader(ctx, &pb.OpenReaderRequest{Table: "orders", OutputFormat: pb.DataFormat_FORMAT_PARQUET}); status.Code(err) != codes.InvalidArgument {
+		t.Errorf("ambiguous read: err = %v, want InvalidArgument", err)
+	}
+
+	alias := cfg.OutputConfig.Tables[0].Alias
+	open, err := s.OpenWriter(ctx, &pb.OpenWriterRequest{Table: alias, InputFormat: pb.DataFormat_FORMAT_ARROW_IPC})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if alias != "all_orders" || open.Bucket != "mart" || open.Table != "orders" {
+		t.Errorf("%s opened %s.%s, want mart.orders", alias, open.Bucket, open.Table)
+	}
+	if got := commitMode(s.writers[open.WriterId].output); got != icebergjob.WriteModeAppend {
+		t.Errorf("commit mode = %s, want the entry's append", got)
 	}
 }

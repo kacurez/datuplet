@@ -172,7 +172,7 @@ Save this as `events-etl.yaml` — the spec §3 example, verbatim:
 ```yaml
 name: events-etl          # optional in body; must equal the URL/CLI name when present
 description: Generate demo events and aggregate revenue per country.  # optional
-gateway:                  # optional, GatewayConfig unchanged (chunkSize, bufferSize, …)
+gateway:                  # optional: chunkSize, targetFileSize (bytes)
   chunkSize: 33554432
 stages:                   # sequential; components within a stage run in parallel
   - name: generate
@@ -367,8 +367,9 @@ Behaviour that differs from a real run:
   tables, uncapped.
 - **`APPEND` vs `FULL_LOAD` is not observable.** Each preview starts from
   empty scratch tables, so both write modes produce the same result.
-- **Undeclared buckets fail.** A component that writes a bucket not in its
-  `outputs` is rejected by the gateway (this is true for real runs too).
+- **Undeclared tables fail.** The gateway rejects a component that reads a
+  table its `inputs` do not cover or writes one its `outputs` do not cover
+  (this is true for real runs too).
 - **Previews expire.** A preview times out after 5 min by default (`--timeout`)
   and is kept for 1 h after that (`--ttl`); the server sweeps expired previews
   and their scratch tables. Delete your workspace when the task is done. The server also

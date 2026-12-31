@@ -17,11 +17,9 @@ type Policy struct {
 
 // GatewayBounds are the per-pipeline gateway-knob ceilings. A zero value for
 // any field means "no bound on that knob". The knobs map to the int64 fields
-// on datupletv1.GatewaySpec: MaxChunkSize->ChunkSize, MaxBufferSize->BufferSize,
-// MaxTargetFileSize->TargetFileSize.
+// on datupletv1.GatewaySpec: MaxChunkSize->ChunkSize, MaxTargetFileSize->TargetFileSize.
 type GatewayBounds struct {
 	MaxChunkSize      int64
-	MaxBufferSize     int64
 	MaxTargetFileSize int64
 }
 
@@ -79,7 +77,6 @@ func checkGatewayBounds(p *datupletv1.Pipeline, pol *Policy) []Finding {
 		}
 	}
 	check(p.Spec.Gateway.ChunkSize, pol.Gateway.MaxChunkSize, "chunkSize")
-	check(p.Spec.Gateway.BufferSize, pol.Gateway.MaxBufferSize, "bufferSize")
 	check(p.Spec.Gateway.TargetFileSize, pol.Gateway.MaxTargetFileSize, "targetFileSize")
 	return out
 }

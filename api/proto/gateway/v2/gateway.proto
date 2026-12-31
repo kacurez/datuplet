@@ -165,8 +165,8 @@ message ProcessorConfig {
 // 1. DefaultBucket mode: specify only table (bucket from config)
 // 2. Explicit mode: specify bucket + table
 message OpenWriterRequest {
-  string table = 1;                       // Table name (required)
-  string bucket = 2;                      // Bucket name (optional - uses defaultBucket if not set)
+  string table = 1;                       // Alias, table name, or <bucket>.<table> (required)
+  string bucket = 2;                      // Bucket name (optional)
   DataFormat input_format = 3;            // Format of chunks component will send
   Schema schema = 4;                      // Optional - inferred from first chunk if not provided
   TransformSpec transforms = 5;           // Optional write-time transforms
@@ -224,8 +224,8 @@ message ExternalDataFile {
 // OpenReaderRequest opens a reader for a table.
 // Always requires bucket + table (no defaultBucket for reads).
 message OpenReaderRequest {
-  string bucket = 1;                      // Bucket name (required)
-  string table = 2;                       // Table name (required)
+  string bucket = 1;                      // Bucket name (optional)
+  string table = 2;                       // Alias, table name, or <bucket>.<table> (required)
   DataFormat output_format = 3;           // Format component wants to receive
   int64 chunk_size_bytes = 4;             // Target chunk size (0 = default)
   TransformSpec transforms = 5;           // Optional read-time transforms

@@ -22,8 +22,6 @@ defaults; set only what you need.
 ```yaml
 gateway:
   chunkSize: 33554432        # component<->gateway streaming chunk (default 32MB)
-  bufferSize: 67108864       # in-memory buffer before a Parquet row group (default 64MB)
-  rowGroupSize: 67108864     # target Parquet row-group size (default = bufferSize)
   targetFileSize: 134217728  # Parquet file rotation size (default 128MB)
 ```
 

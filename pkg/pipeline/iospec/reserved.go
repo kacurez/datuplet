@@ -19,6 +19,10 @@ const windowHint = `was removed; reading a time window (read.mode "window") is n
 // fieldHints explains the fields that a type (outer key, the Go type name)
 // does not have but that are reserved for it or belonged to the old shape.
 var fieldHints = map[string]map[string]string{
+	"GatewayConfig": {
+		"bufferSize":   notAvailable,
+		"rowGroupSize": notAvailable,
+	},
 	"Input": {
 		"as":              "was replaced by alias",
 		"logicalName":     "was replaced by alias",

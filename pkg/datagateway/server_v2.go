@@ -37,6 +37,7 @@ import (
 	runtokenpkg "github.com/datuplet/datuplet/pkg/datagateway/runtoken"
 	"github.com/datuplet/datuplet/pkg/datagateway/schema"
 	"github.com/datuplet/datuplet/pkg/datupleticeio"
+	"github.com/datuplet/datuplet/pkg/pipeline/iospec"
 )
 
 // ServerV2 implements the DataGateway v2 gRPC service.
@@ -132,9 +133,10 @@ type tableResolver interface {
 type writerState struct {
 	writerID   string // Writer ID (e.g., "w1") - used in run-scoped file prefixes
 	outputName string
-	bucket     string // Logical bucket (e.g., "raw") - used for logging/metadata only
-	table      string // Logical table (e.g., "orders") - used for logging/metadata only
-	basePath   string // Data prefix from lakekeeper (opaque, passed as-is to the plane); "" until the table exists
+	bucket     string         // Logical bucket (e.g., "raw") - used for logging/metadata only
+	table      string         // Logical table (e.g., "orders") - used for logging/metadata only
+	output     *iospec.Output // the entry that covers the table
+	basePath   string         // Data prefix from lakekeeper (opaque, passed as-is to the plane); "" until the table exists
 	creds      CredsSource
 	// partSpec and tableSchema are the table's current partition spec and
 	// schema once it exists (nil without a catalog: unpartitioned).

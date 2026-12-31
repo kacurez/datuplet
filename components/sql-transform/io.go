@@ -53,7 +53,13 @@ func registerInput(ctx context.Context, conn *sql.Conn, client *sdk.Client, work
 		return nil, err
 	}
 
-	sdkReader, err := client.OpenReader(ctx, in.Bucket, in.Table,
+	// A table can be listed under several aliases; only the alias names the
+	// entry then.
+	bucket, name := in.Bucket, in.Table
+	if in.Alias != "" {
+		bucket, name = "", in.Alias
+	}
+	sdkReader, err := client.OpenReader(ctx, bucket, name,
 		sdk.WithOutputFormat(pb.DataFormat_FORMAT_PARQUET),
 	)
 	if err != nil {

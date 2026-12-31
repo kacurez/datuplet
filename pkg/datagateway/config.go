@@ -32,8 +32,6 @@ type Config struct {
 
 	ComponentCfg   []byte `yaml:"config,omitempty"` // Component-specific JSON config
 	ChunkSize      int64  `yaml:"chunk_size,omitempty"`
-	BufferSize     int64  `yaml:"buffer_size,omitempty"`
-	RowGroupSize   int64  `yaml:"row_group_size,omitempty"`
 	TargetFileSize int64  `yaml:"target_file_size,omitempty"`
 	HTTPAddr       string `yaml:"http_addr,omitempty"`
 
@@ -98,21 +96,9 @@ func (c *Config) HTTPListenAddr() string {
 }
 
 // outputTable returns the output entry of the table (bucket, table), or nil.
-// It matches both parts, so an entry never applies to a table of the same
-// name in another bucket.
 func (c *Config) outputTable(bucket, table string) *iospec.Output {
 	for i := range c.Outputs {
 		if b, t := c.Outputs[i].BucketAndTable(); t != "" && b == bucket && t == table {
-			return &c.Outputs[i]
-		}
-	}
-	return nil
-}
-
-// outputBucket returns the output entry that names the whole bucket, or nil.
-func (c *Config) outputBucket(bucket string) *iospec.Output {
-	for i := range c.Outputs {
-		if c.Outputs[i].Bucket != "" && c.Outputs[i].Bucket == bucket {
 			return &c.Outputs[i]
 		}
 	}

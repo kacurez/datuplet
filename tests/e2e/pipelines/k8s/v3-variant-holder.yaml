@@ -17,6 +17,10 @@ stages:
                 limit:
                   rowsCount: 100000000
                   timeoutInSeconds: 45
+        # Not read by the component: the test reads it through the sidecar,
+        # which serves declared tables only.
+        inputs:
+          - table: "{{.RunPrefix}}-v3raw.events"
         outputs:
           - bucket: "{{.RunPrefix}}-v3hold"
             write: {mode: append}

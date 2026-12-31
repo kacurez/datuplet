@@ -23,7 +23,9 @@ import (
 	"github.com/apache/arrow-go/v18/parquet/pqarrow"
 	"github.com/apache/iceberg-go"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 
 	"github.com/datuplet/datuplet/pkg/datagateway"
 	pb "github.com/datuplet/datuplet/pkg/datagateway/proto/v2"
@@ -59,6 +61,7 @@ func startReadServer(t *testing.T, fx *fixture, runID, ns string) (*datagateway.
 	srv, err := datagateway.NewServerV2(&datagateway.Config{
 		RunID:              runID,
 		ComponentName:      "gw-it",
+		Inputs:             []iospec.Input{{Bucket: ns}},
 		Outputs:            []iospec.Output{{Bucket: ns, Write: &iospec.Write{Mode: "append"}}},
 		LakekeeperURL:      fx.catalogURL(),
 		PipelineAPIJWKSURL: iss.jwks.URL,
@@ -352,4 +355,41 @@ func TestIntegrationServerReadArrowIPCWithSDKWire(t *testing.T) {
 		t.Errorf("rows read = %d, want %d (written − deleted)", rows, want)
 	}
 	checkIDs(t, ids, want)
+}
+
+// The run token may read and write the whole warehouse; the gateway still
+// refuses a table the component did not declare, over real gRPC.
+func TestIntegrationServerRefusesUndeclaredTables(t *testing.T) {
+	fx := sharedFixture(t)
+	const ns, other, tbl = "gw_declared", "gw_undeclared", "orders"
+	_, grpcAddr := startReadServer(t, fx, "0123456789abcdef-server-undeclared", ns)
+	r := resolver(t, fx)
+	createReadTableWith(t, r, ns, tbl, serverReadSchema)
+	createReadTableWith(t, r, other, tbl, serverReadSchema)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	conn, err := grpc.NewClient(grpcAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	client := pb.NewDataGatewayClient(conn)
+
+	for bucket, want := range map[string]codes.Code{ns: codes.OK, other: codes.PermissionDenied} {
+		read, err := client.OpenReader(ctx, &pb.OpenReaderRequest{Bucket: bucket, Table: tbl, OutputFormat: pb.DataFormat_FORMAT_PARQUET})
+		if status.Code(err) != want {
+			t.Errorf("OpenReader(%s.%s) = %v, want %s", bucket, tbl, err, want)
+		}
+		if err == nil {
+			client.CloseReader(ctx, &pb.CloseReaderRequest{ReaderId: read.ReaderId}) //nolint:errcheck
+		}
+		write, err := client.OpenWriter(ctx, &pb.OpenWriterRequest{Bucket: bucket, Table: tbl, InputFormat: pb.DataFormat_FORMAT_ARROW_IPC})
+		if status.Code(err) != want {
+			t.Errorf("OpenWriter(%s.%s) = %v, want %s", bucket, tbl, err, want)
+		}
+		if err == nil {
+			client.CloseWriter(ctx, &pb.CloseWriterRequest{WriterId: write.WriterId}) //nolint:errcheck
+		}
+	}
 }

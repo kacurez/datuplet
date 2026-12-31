@@ -284,7 +284,7 @@ func (s *ServerV2) ensureTableWriter(ctx context.Context, ws *writerState, infer
 		}
 		createSchema := dest
 		sp := func(context.Context) (*schema.Schema, error) { return createSchema, nil }
-		target, lkErr := s.lakekeeperResolver.LoadOrCreateForWrite(ctx, ws.bucket, ws.table, sp, s.partitionFieldsFor(ws.bucket, ws.table))
+		target, lkErr := s.lakekeeperResolver.LoadOrCreateForWrite(ctx, ws.bucket, ws.table, sp, partitionFields(ws.output))
 		if lkErr != nil {
 			return nil, nil, nil, fmt.Errorf("lakekeeper deferred create %s.%s: %w", ws.bucket, ws.table, lkErr)
 		}

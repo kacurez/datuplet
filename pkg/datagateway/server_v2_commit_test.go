@@ -152,10 +152,11 @@ func TestCloseWriter_PoolError(t *testing.T) {
 
 // TestWriteModeForTable verifies write-mode resolution: the table's entry
 // (matched on bucket and table, so replace must not bleed into a same-named
-// table of another bucket), else its bucket's entry, else append. A bucket
+// table of another bucket), else its bucket's entry, else refused. A bucket
 // output with replace must replace data (ReplaceDataFiles) on a second run,
 // not accumulate duplicates (AddFiles).
 func TestWriteModeForTable(t *testing.T) {
+	const refused = "" // no entry covers the table
 	type probe struct {
 		bucket, table string
 		want          icebergjob.WriteMode
@@ -177,8 +178,8 @@ func TestWriteModeForTable(t *testing.T) {
 			probes: []probe{
 				{"raw", "events", icebergjob.WriteModeAppend},
 				{"staging", "events", icebergjob.WriteModeFullLoad},
-				{"unknown", "events", icebergjob.WriteModeAppend}, // unknown bucket
-				{"raw", "nope", icebergjob.WriteModeAppend},       // unknown table
+				{"unknown", "events", refused}, // unknown bucket
+				{"raw", "nope", refused},       // unknown table
 			},
 		},
 		{
@@ -189,7 +190,7 @@ func TestWriteModeForTable(t *testing.T) {
 					{Table: "raw.orders", Write: &iospec.Write{Mode: "replace"}},
 				},
 			},
-			probes: []probe{{"staging", "orders", icebergjob.WriteModeAppend}},
+			probes: []probe{{"staging", "orders", refused}},
 		},
 		{
 			name: "bucket output, default mode",
@@ -200,7 +201,7 @@ func TestWriteModeForTable(t *testing.T) {
 			probes: []probe{
 				{"out", "orders", icebergjob.WriteModeFullLoad},
 				{"out", "users", icebergjob.WriteModeFullLoad},
-				{"other", "orders", icebergjob.WriteModeAppend}, // different bucket
+				{"other", "orders", refused}, // different bucket
 			},
 		},
 		{
@@ -236,14 +237,17 @@ func TestWriteModeForTable(t *testing.T) {
 					{Table: "raw.events", Write: &iospec.Write{Mode: "append"}},
 				},
 			},
-			probes: []probe{{"unknown", "events", icebergjob.WriteModeAppend}},
+			probes: []probe{{"unknown", "events", refused}},
 		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			s := &ServerV2{config: tc.config}
 			for _, p := range tc.probes {
-				if got := s.writeModeForTable(p.bucket, p.table); got != p.want {
+				got := icebergjob.WriteMode(refused)
+				if out, _, _, err := iospec.ResolveOutput(tc.config.Outputs, p.bucket, p.table); err == nil {
+					got = commitMode(out)
+				}
+				if got != p.want {
 					t.Errorf("%s.%s = %q, want %q", p.bucket, p.table, got, p.want)
 				}
 			}
@@ -329,7 +333,7 @@ func TestCommit_NoPool_WriterWithNoFiles(t *testing.T) {
 // ── helpers ──────────────────────────────────────────────────────────────────
 
 // createTestServerV2WithOutputTable returns a server with a configured
-// output table ("raw.orders") so writeModeForTable and the pool path can match it.
+// output table ("raw.orders") so its write mode and the pool path can match it.
 func createTestServerV2WithOutputTable(t *testing.T) (*ServerV2, string) {
 	t.Helper()
 	cfg := &Config{

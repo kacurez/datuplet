@@ -67,6 +67,7 @@ func startPartitionServer(t *testing.T, fx *fixture, runID, ns, tbl string, fiel
 	srv, err := datagateway.NewServerV2(&datagateway.Config{
 		RunID:              runID,
 		ComponentName:      "gw-it",
+		Inputs:             []iospec.Input{{Bucket: ns}},
 		Outputs:            []iospec.Output{{Bucket: ns, Write: &iospec.Write{Mode: "append"}}, {Table: ns + "." + tbl, Write: &iospec.Write{Mode: "append"}, PartitionBy: fields}},
 		LakekeeperURL:      fx.catalogURL(),
 		PipelineAPIJWKSURL: iss.jwks.URL,

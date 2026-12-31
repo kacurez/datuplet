@@ -52,21 +52,10 @@ spec:
               gateway:
                 description: Gateway configures the data gateway settings
                 properties:
-                  bufferSize:
-                    default: 67108864
-                    description: BufferSize is the memory buffer size before flushing
-                      to disk
-                    format: int64
-                    type: integer
                   chunkSize:
                     default: 33554432
                     description: ChunkSize is the chunk size for component read/write
                       operations
-                    format: int64
-                    type: integer
-                  rowGroupSize:
-                    default: 67108864
-                    description: RowGroupSize is the target size for Parquet row groups
                     format: int64
                     type: integer
                   targetFileSize:

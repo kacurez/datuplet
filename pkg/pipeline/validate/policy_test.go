@@ -109,19 +109,19 @@ func TestPolicy_GatewayBounds(t *testing.T) {
 		{
 			name:      "nil policy ignores gateway knobs",
 			pol:       nil,
-			gw:        datupletv1.GatewaySpec{ChunkSize: 999 * gib, BufferSize: 999 * gib},
+			gw:        datupletv1.GatewaySpec{ChunkSize: 999 * gib, TargetFileSize: 999 * gib},
 			wantCount: 0,
 		},
 		{
-			name:      "bufferSize over bound",
-			pol:       &Policy{Gateway: GatewayBounds{MaxBufferSize: 512 * mib}},
-			gw:        datupletv1.GatewaySpec{BufferSize: 1 * gib},
+			name:      "chunkSize over bound",
+			pol:       &Policy{Gateway: GatewayBounds{MaxChunkSize: 512 * mib}},
+			gw:        datupletv1.GatewaySpec{ChunkSize: 1 * gib},
 			wantCount: 1,
 		},
 		{
-			name:      "bufferSize under bound",
-			pol:       &Policy{Gateway: GatewayBounds{MaxBufferSize: 512 * mib}},
-			gw:        datupletv1.GatewaySpec{BufferSize: 256 * mib},
+			name:      "chunkSize under bound",
+			pol:       &Policy{Gateway: GatewayBounds{MaxChunkSize: 512 * mib}},
+			gw:        datupletv1.GatewaySpec{ChunkSize: 256 * mib},
 			wantCount: 0,
 		},
 		{

@@ -158,9 +158,9 @@ type GatewayRead struct {
 // ReadThroughRunGateway runs holderPipeline (a rendered PipelineDoc whose only
 // component is named holderComponent and runs long enough to be attached to),
 // port-forwards to that run's Data Gateway sidecar, and reads (bucket, table)
-// in format over gRPC, the way a component's SDK would. The run's identity holds
-// create+write on the warehouse, so the sidecar can read any table in it. It
-// waits for the holder run to finish and fails if it did not succeed.
+// in format over gRPC, the way a component's SDK would. holderComponent must
+// declare the table as an input. It waits for the holder run to finish and
+// fails if it did not succeed.
 func ReadThroughRunGateway(ctx context.Context, kb *K8sBackend, holderPipeline, holderComponent, bucket, table string, format pb.DataFormat) (*GatewayRead, error) {
 	type outcome struct {
 		res *RunResult

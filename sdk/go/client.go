@@ -363,15 +363,15 @@ func (w *Writer) Stats() WriterStats {
 	}
 }
 
-// OpenWriter opens a writer for a table.
-// If bucket is empty, uses the defaultBucket from config.
-// table is required.
+// OpenWriter opens a writer for a declared output. table is the alias of an
+// outputs entry, <bucket>.<table>, or a table name that names one output: the
+// only table entry of that name, else a table of the only bucket entry.
 func (c *Client) OpenWriter(ctx context.Context, table string, opts ...WriterOption) (*Writer, error) {
 	return c.OpenWriterToBucket(ctx, "", table, opts...)
 }
 
-// OpenWriterToBucket opens a writer for a specific bucket and table.
-// Both bucket and table are required (bucket can be empty if defaultBucket is configured).
+// OpenWriterToBucket opens a writer for a table of a specific bucket. With an
+// empty bucket it is OpenWriter.
 func (c *Client) OpenWriterToBucket(ctx context.Context, bucket, table string, opts ...WriterOption) (*Writer, error) {
 	// Apply options
 	options := &writerOptions{
@@ -802,8 +802,9 @@ type Reader struct {
 	isLast       bool          // Track if last chunk received via HTTP
 }
 
-// OpenReader opens a reader for a table.
-// Both bucket and table are required for reads.
+// OpenReader opens a reader for a declared input table. With an empty bucket,
+// table is resolved against the inputs the way OpenWriter resolves its table
+// against the outputs, so it can be an alias.
 func (c *Client) OpenReader(ctx context.Context, bucket, table string, opts ...ReaderOption) (*Reader, error) {
 	// Apply options
 	options := &readerOptions{

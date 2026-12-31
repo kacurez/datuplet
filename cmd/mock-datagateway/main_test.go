@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"strings"
 	"testing"
 
@@ -9,6 +10,8 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/ipc"
 	"github.com/apache/arrow-go/v18/arrow/memory"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	pb "github.com/datuplet/datuplet/pkg/datagateway/proto/v2"
 )
@@ -494,5 +497,27 @@ func TestIngest_SchemaDriftAcrossWrites(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "drift") {
 		t.Fatalf("second ingest: error = %q, want substring %q", err.Error(), "drift")
+	}
+}
+
+// The mock resolves table names as the gateway does: an undeclared bucket is
+// refused, a bare or qualified name reaches the declared table.
+func TestOpenWriter_ResolvesDeclaredOutputs(t *testing.T) {
+	g := &mockGateway{
+		bucket:       "raw",
+		writers:      map[string]*writerState{},
+		outputTables: []*pb.TableOutputConfig{{Name: "posts", Bucket: "raw"}},
+	}
+	for _, name := range []string{"posts", "raw.posts", "other"} {
+		resp, err := g.OpenWriter(context.Background(), &pb.OpenWriterRequest{Table: name})
+		if err != nil {
+			t.Fatalf("OpenWriter(%s): %v", name, err)
+		}
+		if want := strings.TrimPrefix(name, "raw."); resp.Bucket != "raw" || resp.Table != want {
+			t.Errorf("OpenWriter(%s) = %s.%s, want raw.%s", name, resp.Bucket, resp.Table, want)
+		}
+	}
+	if _, err := g.OpenWriter(context.Background(), &pb.OpenWriterRequest{Bucket: "mart", Table: "posts"}); status.Code(err) != codes.PermissionDenied {
+		t.Errorf("OpenWriter(mart.posts) = %v, want PermissionDenied", err)
 	}
 }

@@ -19,14 +19,6 @@ type GatewayConfig struct {
 	// Default: 32MB
 	ChunkSize int64 `yaml:"chunkSize,omitempty" json:"chunkSize,omitempty"`
 
-	// BufferSize is the memory buffer size before flushing to a Parquet row group.
-	// Default: 64MB
-	BufferSize int64 `yaml:"bufferSize,omitempty" json:"bufferSize,omitempty"`
-
-	// RowGroupSize is the target size for Parquet row groups.
-	// Default: same as BufferSize
-	RowGroupSize int64 `yaml:"rowGroupSize,omitempty" json:"rowGroupSize,omitempty"`
-
 	// TargetFileSize is the target Parquet file size before rotation.
 	// Default: 128MB
 	TargetFileSize int64 `yaml:"targetFileSize,omitempty" json:"targetFileSize,omitempty"`
@@ -66,6 +58,5 @@ type ResourceSpec struct {
 // Defaults
 const (
 	DefaultChunkSize      = 32 * 1024 * 1024  // 32MB - component chunk size
-	DefaultBufferSize     = 64 * 1024 * 1024  // 64MB - gateway buffer before flush
 	DefaultTargetFileSize = 128 * 1024 * 1024 // 128MB - Parquet file rotation
 )

@@ -159,7 +159,10 @@ time is follow-up work.
 `pkg/datupleticeio`'s `gs://` factory with vended OAuth tokens. There is no GCS
 environment in CI; prove it on GKE before relying on it.
 
-**Gateway rejects writes to undeclared buckets.** A component that opens a writer for a bucket not in its `outputs` now gets PermissionDenied and the run fails, instead of the gateway creating that table.
+**Gateway rejects undeclared tables.** A component that reads a table its
+`inputs` do not cover, or writes one its `outputs` do not cover, gets
+PermissionDenied and the run fails. An entry covers its `table`, or every table
+of its `bucket`.
 
 **Partitioned tables: no spec evolution.** A table the gateway creates gets an
 Iceberg partition spec from the output's `partition_fields`; an existing table

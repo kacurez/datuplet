@@ -818,11 +818,11 @@ func pipelineYAMLWithCPU(cpu string) []byte {
 }`)
 }
 
-// pipelineYAMLBigBuffer sets gateway.bufferSize (no resources block) so the
+// pipelineYAMLBigChunk sets gateway.chunkSize (no resources block) so the
 // gateway-bound gate is what trips, not the resources modification gate.
-const pipelineYAMLBigBuffer = `{
+const pipelineYAMLBigChunk = `{
   "name": "etl",
-  "gateway": {"bufferSize": 200},
+  "gateway": {"chunkSize": 200},
   "stages": [
     {
       "name": "extract",
@@ -953,7 +953,7 @@ func TestPutPipeline_Superadmin_ResourcesOverMax_BadRequest(t *testing.T) {
 // Case 7: a non-superadmin exceeding a gateway bound is 403 (the handler maps a
 // gateway-bound finding to 403, not the 400 the finding would otherwise be).
 func TestPutPipeline_NonSuperadmin_OverGatewayBound_Forbidden(t *testing.T) {
-	pol := &validate.Policy{Gateway: validate.GatewayBounds{MaxBufferSize: 100}}
+	pol := &validate.Policy{Gateway: validate.GatewayBounds{MaxChunkSize: 100}}
 	ts, pool, fakeAuthz, cleanup := freshServerT6(t, t6Registry("4"), pol, stubServerAdminT6{result: false})
 	defer cleanup()
 	cookie, _, proj := seedProject(t, ts, pool, fakeAuthz, "lk-gw-bound", "data_admin")
@@ -962,7 +962,7 @@ func TestPutPipeline_NonSuperadmin_OverGatewayBound_Forbidden(t *testing.T) {
 		t.Fatalf("seed stored pipeline: %v", err)
 	}
 
-	resp := putYAML(t, ts.URL+"/api/v1/projects/"+pid.String()+"/pipelines/etl", []byte(pipelineYAMLBigBuffer), cookie)
+	resp := putYAML(t, ts.URL+"/api/v1/projects/"+pid.String()+"/pipelines/etl", []byte(pipelineYAMLBigChunk), cookie)
 	defer resp.Body.Close()
 	body, _ := readAll(resp)
 	if resp.StatusCode != 403 {

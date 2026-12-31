@@ -76,6 +76,17 @@ stages:
 	}
 }
 
+// gateway settings that are designed but not implemented are refused, not
+// silently ignored.
+func TestParseRejectsUnavailableGatewaySettings(t *testing.T) {
+	for _, key := range []string{"bufferSize", "rowGroupSize"} {
+		_, err := Parse([]byte("name: x\ngateway: {" + key + ": 67108864}\nstages: []\n"))
+		if want := `"` + key + `" is not available yet`; err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("error = %v, want %q", err, want)
+		}
+	}
+}
+
 func TestParseRejectsLegacyEnvelope(t *testing.T) {
 	body := []byte("apiVersion: datuplet.io/v1\nkind: Pipeline\nmetadata:\n  name: x\nspec:\n  stages: []\n")
 	_, err := Parse(body)

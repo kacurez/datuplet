@@ -33,7 +33,8 @@ import (
 )
 
 // newWriteTestServer builds a ServerV2 on a fresh fake data plane. Without a
-// LakekeeperURL, writers get local data prefixes under LocalDataDir.
+// LakekeeperURL, writers get local data prefixes under LocalDataDir. A config
+// that declares no inputs or outputs may read and append to bucket raw.
 func newWriteTestServer(t *testing.T, cfg *Config) (*ServerV2, *fakeDataPlane) {
 	t.Helper()
 	if cfg.RunID == "" {
@@ -41,6 +42,12 @@ func newWriteTestServer(t *testing.T, cfg *Config) (*ServerV2, *fakeDataPlane) {
 	}
 	if cfg.LakekeeperURL == "" && cfg.LocalDataDir == "" {
 		cfg.LocalDataDir = t.TempDir()
+	}
+	if cfg.Inputs == nil {
+		cfg.Inputs = []iospec.Input{{Bucket: "raw"}}
+	}
+	if cfg.Outputs == nil {
+		cfg.Outputs = []iospec.Output{{Bucket: "raw", Write: &iospec.Write{Mode: "append"}}}
 	}
 	p := newFakeDataPlane()
 	s, err := NewServerV2(cfg, fakeFactory(p))
@@ -713,8 +720,8 @@ func TestOpenWriter_UndeclaredBucket_Denied(t *testing.T) {
 	if status.Code(err) != codes.PermissionDenied {
 		t.Fatalf("code = %v (err %v), want PermissionDenied", status.Code(err), err)
 	}
-	if msg := err.Error(); !strings.Contains(msg, `"raw"`) || !strings.Contains(msg, "pv-ab12cd34-raw") {
-		t.Fatalf("message %q should name the bucket and the declared set", msg)
+	if msg := err.Error(); !strings.Contains(msg, `"raw.t"`) || !strings.Contains(msg, "pv-ab12cd34-raw") {
+		t.Fatalf("message %q should name the table and the declared set", msg)
 	}
 }
 
@@ -753,16 +760,16 @@ func TestOpenWriter_DeclaredBuckets_Allowed(t *testing.T) {
 	}
 }
 
-func TestOpenWriter_NoDeclaredOutputs_FenceInactive(t *testing.T) {
-	s, _ := newWriteTestServer(t, &Config{})
+func TestOpenWriter_NoDeclaredOutputs_Denied(t *testing.T) {
+	s, _ := newWriteTestServer(t, &Config{Outputs: []iospec.Output{}})
 	_, err := s.OpenWriter(context.Background(), &pb.OpenWriterRequest{Bucket: "x", Table: "t"})
-	if status.Code(err) == codes.PermissionDenied {
-		t.Fatalf("fence must be inactive with no declared outputs: %v", err)
+	if status.Code(err) != codes.PermissionDenied {
+		t.Fatalf("code = %v (err %v), want PermissionDenied", status.Code(err), err)
 	}
 }
 
 func TestOpenWriter_Preview_NoDeclaredOutputs_Denied(t *testing.T) {
-	s, _ := newWriteTestServer(t, &Config{Preview: &PreviewConfig{ID: "p", RowLimit: 10}})
+	s, _ := newWriteTestServer(t, &Config{Outputs: []iospec.Output{}, Preview: &PreviewConfig{ID: "p", RowLimit: 10}})
 	fr := &fakeResolver{}
 	s.lakekeeperResolver = fr
 	_, err := s.OpenWriter(context.Background(), &pb.OpenWriterRequest{Bucket: "raw", Table: "data"})

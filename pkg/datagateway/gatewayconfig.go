@@ -47,8 +47,6 @@ type GatewayConfig struct {
 // GatewaySettings are the size knobs of the data plane, in bytes.
 type GatewaySettings struct {
 	ChunkSize      int64 `yaml:"chunk_size"`       // Component chunk size (default: 32MB)
-	BufferSize     int64 `yaml:"buffer_size"`      // Memory buffer before flush (default: 64MB)
-	RowGroupSize   int64 `yaml:"row_group_size"`   // Parquet row group size (default: BufferSize)
 	TargetFileSize int64 `yaml:"target_file_size"` // Parquet file rotation size (default: 128MB)
 }
 
@@ -79,12 +77,6 @@ func LoadGatewayConfigFile(path string) (*GatewayConfig, error) {
 	// Apply gateway defaults
 	if cfg.Gateway.ChunkSize <= 0 {
 		cfg.Gateway.ChunkSize = 32 * 1024 * 1024 // 32MB
-	}
-	if cfg.Gateway.BufferSize <= 0 {
-		cfg.Gateway.BufferSize = 64 * 1024 * 1024 // 64MB
-	}
-	if cfg.Gateway.RowGroupSize <= 0 {
-		cfg.Gateway.RowGroupSize = cfg.Gateway.BufferSize // Default to BufferSize
 	}
 	if cfg.Gateway.TargetFileSize <= 0 {
 		cfg.Gateway.TargetFileSize = 128 * 1024 * 1024 // 128MB
@@ -120,8 +112,6 @@ func (cfg *GatewayConfig) ToConfig(runTokenPath, podAnnotationsPath string) *Con
 		Outputs:            cfg.Outputs,
 		ComponentCfg:       componentCfgJSON,
 		ChunkSize:          cfg.Gateway.ChunkSize,
-		BufferSize:         cfg.Gateway.BufferSize,
-		RowGroupSize:       cfg.Gateway.RowGroupSize,
 		TargetFileSize:     cfg.Gateway.TargetFileSize,
 		LakekeeperURL:      cfg.LakekeeperURL,
 		PipelineAPIJWKSURL: cfg.PipelineAPIJWKSURL,

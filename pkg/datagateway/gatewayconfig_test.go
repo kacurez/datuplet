@@ -20,9 +20,7 @@ config:
   token: $[api_token]
   url: https://example.test/api
 gateway:
-  buffer_size: 33554432
   chunk_size: 16777216
-  row_group_size: 8388608
   target_file_size: 67108864
 inputs:
   - table: staging.users
@@ -104,9 +102,9 @@ func TestLoadConfigFile_OperatorShape(t *testing.T) {
 		t.Errorf("Outputs = %+v, want %+v", cfg.Outputs, wantOut)
 	}
 
-	if cfg.ChunkSize != 16<<20 || cfg.BufferSize != 32<<20 || cfg.RowGroupSize != 8<<20 || cfg.TargetFileSize != 64<<20 {
-		t.Errorf("sizes = chunk %d buffer %d rowgroup %d target %d",
-			cfg.ChunkSize, cfg.BufferSize, cfg.RowGroupSize, cfg.TargetFileSize)
+	if cfg.ChunkSize != 16<<20 || cfg.TargetFileSize != 64<<20 {
+		t.Errorf("sizes = chunk %d target %d",
+			cfg.ChunkSize, cfg.TargetFileSize)
 	}
 	if string(cfg.ComponentCfg) != `{"token":"$[api_token]","url":"https://example.test/api"}` {
 		t.Errorf("ComponentCfg = %s", cfg.ComponentCfg)
@@ -121,12 +119,6 @@ func TestLoadConfigFile_Defaults(t *testing.T) {
 	}
 	if cfg.ChunkSize != 32<<20 {
 		t.Errorf("ChunkSize = %d, want 32 MiB", cfg.ChunkSize)
-	}
-	if cfg.BufferSize != 64<<20 {
-		t.Errorf("BufferSize = %d, want 64 MiB", cfg.BufferSize)
-	}
-	if cfg.RowGroupSize != 64<<20 {
-		t.Errorf("RowGroupSize = %d, want BufferSize (64 MiB)", cfg.RowGroupSize)
 	}
 	if cfg.TargetFileSize != 128<<20 {
 		t.Errorf("TargetFileSize = %d, want 128 MiB", cfg.TargetFileSize)

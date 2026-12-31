@@ -12,8 +12,6 @@ name: simple-pipeline
 # Gateway settings (optional - these are defaults)
 gateway:
   chunkSize: 33554432       # 32MB - component streaming chunks
-  bufferSize: 67108864      # 64MB - gateway memory buffer
-  rowGroupSize: 67108864    # 64MB - Parquet row groups
   targetFileSize: 134217728 # 128MB - Parquet file rotation
 
 stages:

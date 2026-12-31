@@ -109,21 +109,23 @@ func TestPartitionTypePairErrorAtRPC(t *testing.T) {
 
 // partitionBy of a same-named table in another bucket do not apply.
 func TestPartitionFieldsMatchBucketAndTable(t *testing.T) {
-	s, _ := newWriteTestServer(t, &Config{
-		Outputs: []iospec.Output{
-			{Bucket: "raw"},
-			{Table: "staging.orders", PartitionBy: []iospec.PartitionField{{Column: "a", Transform: "identity"}}},
-			{Table: "curated.orders", PartitionBy: []iospec.PartitionField{{Column: "b", Transform: "day"}}},
-		},
-	})
-	if got := s.partitionFieldsFor("raw", "orders"); len(got) != 0 {
+	outputs := []iospec.Output{
+		{Bucket: "raw"},
+		{Table: "staging.orders", PartitionBy: []iospec.PartitionField{{Column: "a", Transform: "identity"}}},
+		{Table: "curated.orders", PartitionBy: []iospec.PartitionField{{Column: "b", Transform: "day"}}},
+	}
+	fieldsFor := func(bucket string) []dglakekeeper.PartitionField {
+		out, _, _, err := iospec.ResolveOutput(outputs, bucket, "orders")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return partitionFields(out)
+	}
+	if got := fieldsFor("raw"); len(got) != 0 {
 		t.Fatalf("raw.orders fields = %v, want none", got)
 	}
-	if got := s.partitionFieldsFor("curated", "orders"); len(got) != 1 || got[0].SourceColumn != "b" {
+	if got := fieldsFor("curated"); len(got) != 1 || got[0].SourceColumn != "b" {
 		t.Fatalf("curated.orders fields = %v, want [day(b)]", got)
-	}
-	if got := s.partitionFieldsFor("other", "orders"); len(got) != 0 {
-		t.Fatalf("other.orders fields = %v, want none", got)
 	}
 }
 

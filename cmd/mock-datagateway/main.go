@@ -42,8 +42,11 @@ import (
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/ipc"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	pb "github.com/datuplet/datuplet/pkg/datagateway/proto/v2"
+	"github.com/datuplet/datuplet/pkg/pipeline/iospec"
 )
 
 type writerState struct {
@@ -84,21 +87,26 @@ func (g *mockGateway) GetConfig(ctx context.Context, _ *pb.GetConfigRequest) (*p
 }
 
 func (g *mockGateway) OpenWriter(ctx context.Context, req *pb.OpenWriterRequest) (*pb.OpenWriterResponse, error) {
+	outputs := []iospec.Output{{Bucket: g.bucket}}
+	for _, t := range g.outputTables {
+		outputs = append(outputs, iospec.Output{Table: t.Bucket + "." + t.Name})
+	}
+	_, bucket, table, err := iospec.ResolveOutput(outputs, req.Bucket, req.Table)
+	if err != nil {
+		return nil, status.Error(codes.PermissionDenied, err.Error())
+	}
+
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.nextID++
 	id := fmt.Sprintf("w%d", g.nextID)
-	bucket := req.Bucket
-	if bucket == "" {
-		bucket = g.bucket
-	}
-	g.writers[id] = &writerState{bucket: bucket, table: req.Table}
-	log.Printf("mock-dg: OpenWriter id=%s table=%s.%s format=%s", id, bucket, req.Table, req.InputFormat)
+	g.writers[id] = &writerState{bucket: bucket, table: table}
+	log.Printf("mock-dg: OpenWriter id=%s table=%s.%s format=%s", id, bucket, table, req.InputFormat)
 	return &pb.OpenWriterResponse{
 		WriterId:     id,
 		HttpEndpoint: g.httpBase + "/data/write/" + id,
 		Bucket:       bucket,
-		Table:        req.Table,
+		Table:        table,
 	}, nil
 }
 

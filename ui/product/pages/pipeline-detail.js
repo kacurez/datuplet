@@ -62,8 +62,6 @@ let editorToken = 0;
 
 const GATEWAY_FIELDS = [
   ['chunkSize', 'Chunk size', 'default: 33554432 (32 MiB)'],
-  ['bufferSize', 'Buffer size', 'default: 67108864 (64 MiB)'],
-  ['rowGroupSize', 'Row group size', 'default: same as bufferSize (64 MiB)'],
   ['targetFileSize', 'Target file size', 'default: 134217728 (128 MiB)'],
 ];
 const GATEWAY_KEYS = GATEWAY_FIELDS.map(([k]) => k);

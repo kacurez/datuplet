@@ -100,18 +100,24 @@ func TestFinishQuietly(t *testing.T) {
 }
 
 // TestColumnMappingFor covers the lookup newExtractorSink's mode-selection
-// relies on: match by (already alias-preferred) Name, nil when the
+// relies on: match by alias or physical table name, nil when the
 // matched entry declares no columns, nil when nothing matches.
 func TestColumnMappingFor(t *testing.T) {
 	tables := []sdk.OutputTableRef{
 		{Name: "a", Columns: []sdk.ColumnRef{{Name: "x", Type: "int"}}},
 		{Name: "b"}, // matched but no columns declared
+		{Name: "alias", Table: "c", Columns: []sdk.ColumnRef{{Name: "y", Type: "int"}}},
 	}
 	if got := columnMappingFor(tables, "a"); len(got) != 1 || got[0].Name != "x" {
 		t.Fatalf("columnMappingFor(a) = %v, want [{x int}]", got)
 	}
 	if got := columnMappingFor(tables, "b"); got != nil {
 		t.Fatalf("columnMappingFor(b) = %v, want nil (matched entry declares no columns)", got)
+	}
+	for _, name := range []string{"alias", "c"} {
+		if got := columnMappingFor(tables, name); len(got) != 1 || got[0].Name != "y" {
+			t.Fatalf("columnMappingFor(%s) = %v, want [{y int}]", name, got)
+		}
 	}
 	if got := columnMappingFor(tables, "missing"); got != nil {
 		t.Fatalf("columnMappingFor(missing) = %v, want nil", got)

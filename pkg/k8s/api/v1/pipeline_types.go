@@ -42,16 +42,6 @@ type GatewaySpec struct {
 	// +optional
 	ChunkSize int64 `json:"chunkSize,omitempty"`
 
-	// BufferSize is the memory buffer size before flushing to disk
-	// +kubebuilder:default=67108864
-	// +optional
-	BufferSize int64 `json:"bufferSize,omitempty"`
-
-	// RowGroupSize is the target size for Parquet row groups
-	// +kubebuilder:default=67108864
-	// +optional
-	RowGroupSize int64 `json:"rowGroupSize,omitempty"`
-
 	// TargetFileSize is the target Parquet file size before rotation
 	// +kubebuilder:default=134217728
 	// +optional

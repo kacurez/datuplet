@@ -1,0 +1,157 @@
+//go:build duckdb_arrow
+
+package main
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+
+	"google.golang.org/grpc"
+
+	pb "github.com/datuplet/datuplet/pkg/datagateway/proto/v2"
+	"github.com/datuplet/datuplet/pkg/pipeline/iospec"
+)
+
+// aliasGateway serves one Parquet file per input table and keeps what is
+// written, resolving names with the gateway's own rules.
+type aliasGateway struct {
+	pb.UnimplementedDataGatewayServer
+	config  *pb.ComponentConfig
+	inputs  []iospec.Input
+	outputs []iospec.Output
+	files   map[string][]byte // <bucket>.<table> -> Parquet
+	httpURL string
+
+	mu      sync.Mutex
+	written map[string][]byte // <bucket>.<table> -> Parquet
+}
+
+func (g *aliasGateway) GetConfig(context.Context, *pb.GetConfigRequest) (*pb.ComponentConfig, error) {
+	return g.config, nil
+}
+
+func (g *aliasGateway) OpenReader(_ context.Context, req *pb.OpenReaderRequest) (*pb.OpenReaderResponse, error) {
+	_, bucket, table, err := iospec.ResolveInput(g.inputs, req.Bucket, req.Table)
+	if err != nil {
+		return nil, err
+	}
+	id := bucket + "." + table
+	return &pb.OpenReaderResponse{ReaderId: id, HttpEndpoint: g.httpURL + "/read/" + id, Bucket: bucket, Table: table}, nil
+}
+
+func (g *aliasGateway) CloseReader(context.Context, *pb.CloseReaderRequest) (*pb.CloseReaderResponse, error) {
+	return &pb.CloseReaderResponse{}, nil
+}
+
+func (g *aliasGateway) OpenWriter(_ context.Context, req *pb.OpenWriterRequest) (*pb.OpenWriterResponse, error) {
+	_, bucket, table, err := iospec.ResolveOutput(g.outputs, req.Bucket, req.Table)
+	if err != nil {
+		return nil, err
+	}
+	id := bucket + "." + table
+	return &pb.OpenWriterResponse{WriterId: id, HttpEndpoint: g.httpURL + "/write/" + id, Bucket: bucket, Table: table}, nil
+}
+
+func (g *aliasGateway) CloseWriter(context.Context, *pb.CloseWriterRequest) (*pb.CloseWriterResponse, error) {
+	return &pb.CloseWriterResponse{}, nil
+}
+
+func (g *aliasGateway) Commit(context.Context, *pb.CommitRequest) (*pb.CommitResponse, error) {
+	return &pb.CommitResponse{Success: true}, nil
+}
+
+func (g *aliasGateway) Log(context.Context, *pb.LogRequest) (*pb.LogResponse, error) {
+	return &pb.LogResponse{}, nil
+}
+
+func (g *aliasGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if id, ok := strings.CutPrefix(r.URL.Path, "/read/"); ok {
+		w.Header().Set("X-Datuplet-Is-Last", "true")
+		w.Write(g.files[id]) //nolint:errcheck
+		return
+	}
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	g.mu.Lock()
+	g.written[strings.TrimPrefix(r.URL.Path, "/write/")] = body
+	g.mu.Unlock()
+	fmt.Fprint(w, `{"rows_accepted": 1}`)
+}
+
+// Two inputs share a table name: the SQL sees each under its alias, and the
+// output alias names the table to write.
+func TestRunNamesTablesByAlias(t *testing.T) {
+	ctx := context.Background()
+	conn := openTestConn(t)
+	dir := t.TempDir()
+	parquetOf := func(value string) []byte {
+		path := filepath.Join(dir, value+".parquet")
+		if _, err := conn.ExecContext(ctx, fmt.Sprintf("COPY (SELECT '%s' AS region) TO '%s' (FORMAT PARQUET)", value, path)); err != nil {
+			t.Fatal(err)
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return data
+	}
+
+	g := &aliasGateway{
+		config: &pb.ComponentConfig{
+			Config: []byte(`{"sql": "CREATE TABLE both_regions AS SELECT e.region AS e, u.region AS u FROM eu_orders e, us_orders u"}`),
+			InputTables: []*pb.InputTableConfig{
+				{Bucket: "eu", Table: "orders", Alias: "eu_orders"},
+				{Bucket: "us", Table: "orders", Alias: "us_orders"},
+			},
+			OutputConfig: &pb.OutputConfig{Tables: []*pb.TableOutputConfig{{Bucket: "mart", Name: "orders", Alias: "both_regions"}}},
+		},
+		inputs:  []iospec.Input{{Table: "eu.orders", Alias: "eu_orders"}, {Table: "us.orders", Alias: "us_orders"}},
+		outputs: []iospec.Output{{Table: "mart.orders", Alias: "both_regions"}},
+		files:   map[string][]byte{"eu.orders": parquetOf("eu"), "us.orders": parquetOf("us")},
+		written: map[string][]byte{},
+	}
+	hs := httptest.NewServer(g)
+	defer hs.Close()
+	g.httpURL = hs.URL
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gs := grpc.NewServer()
+	pb.RegisterDataGatewayServer(gs, g)
+	go gs.Serve(lis) //nolint:errcheck
+	defer gs.Stop()
+	t.Setenv("DATUPLET_GATEWAY_ADDR", lis.Addr().String())
+
+	if err := run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	out := g.written["mart.orders"]
+	if len(g.written) != 1 || out == nil {
+		t.Fatalf("written tables = %d, want only mart.orders", len(g.written))
+	}
+	path := filepath.Join(dir, "out.parquet")
+	if err := os.WriteFile(path, out, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var e, u sql.NullString
+	if err := conn.QueryRowContext(ctx, fmt.Sprintf("SELECT e, u FROM read_parquet('%s')", path)).Scan(&e, &u); err != nil {
+		t.Fatal(err)
+	}
+	if e.String != "eu" || u.String != "us" {
+		t.Errorf("row = (%s, %s), want (eu, us)", e.String, u.String)
+	}
+}

@@ -22,7 +22,7 @@ hoisted to the top level. The validated example from the RFC 027 design spec, §
 ```yaml
 name: events-etl          # optional in body; must equal the URL/CLI name when present
 description: Generate demo events and aggregate revenue per country.  # optional
-gateway:                  # optional, GatewayConfig unchanged (chunkSize, bufferSize, …)
+gateway:                  # optional: chunkSize, targetFileSize (bytes)
   chunkSize: 33554432
 stages:                   # sequential; components within a stage run in parallel
   - name: generate
@@ -292,8 +292,8 @@ buckets no earlier stage produces read the real tables, and those reads are not
 capped. Table names are never rewritten. The synthesized pipeline name is
 `preview-<id8>`. Because every preview starts from empty scratch tables,
 `APPEND` and `FULL_LOAD` write modes are indistinguishable in a preview.
-Separately from previews, the gateway now fails a component that writes a
-bucket not declared in its `outputs`.
+Separately from previews, the gateway fails a component that reads a table
+its `inputs` do not cover, or writes one its `outputs` do not cover.
 
 ## Run locally
 

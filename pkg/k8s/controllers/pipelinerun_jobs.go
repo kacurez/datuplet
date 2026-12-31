@@ -521,14 +521,6 @@ func (r *PipelineRunReconciler) generateGatewayConfig(pr *datupletv1.PipelineRun
 	if chunkSize == 0 {
 		chunkSize = 32 * 1024 * 1024
 	}
-	bufferSize := gw.BufferSize
-	if bufferSize == 0 {
-		bufferSize = 64 * 1024 * 1024
-	}
-	rowGroupSize := gw.RowGroupSize
-	if rowGroupSize == 0 {
-		rowGroupSize = bufferSize
-	}
 	targetFileSize := gw.TargetFileSize
 	if targetFileSize == 0 {
 		targetFileSize = 128 * 1024 * 1024
@@ -565,8 +557,6 @@ func (r *PipelineRunReconciler) generateGatewayConfig(pr *datupletv1.PipelineRun
 	// Add gateway settings
 	configMap["gateway"] = map[string]int64{
 		"chunk_size":       chunkSize,
-		"buffer_size":      bufferSize,
-		"row_group_size":   rowGroupSize,
 		"target_file_size": targetFileSize,
 	}
 

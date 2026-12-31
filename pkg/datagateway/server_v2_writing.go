@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"sort"
 	"strings"
 
 	"github.com/apache/arrow-go/v18/arrow"
@@ -82,12 +81,8 @@ func partitionStatus(err error) error {
 	return err
 }
 
-// partitionFieldsFor returns the configured partitionBy of (bucket, table).
-func (s *ServerV2) partitionFieldsFor(bucket, table string) []dglakekeeper.PartitionField {
-	out := s.config.outputTable(bucket, table)
-	if out == nil {
-		return nil
-	}
+// partitionFields returns the configured partitionBy of an output entry.
+func partitionFields(out *iospec.Output) []dglakekeeper.PartitionField {
 	fields := make([]dglakekeeper.PartitionField, len(out.PartitionBy))
 	for i, f := range out.PartitionBy {
 		fields[i] = dglakekeeper.PartitionField{SourceColumn: f.Column, Transform: f.EffectiveTransform()}
@@ -109,32 +104,12 @@ func adoptTarget(ws *writerState, target *dglakekeeper.WriterTarget) {
 	}
 }
 
-// declaredOutputBuckets returns the sorted, de-duplicated set of buckets the
-// component declared as outputs (bucket entries and the buckets of tables).
-func (s *ServerV2) declaredOutputBuckets() []string {
-	set := map[string]struct{}{}
-	for i := range s.config.Outputs {
-		bucket, _ := s.config.Outputs[i].BucketAndTable()
-		set[bucket] = struct{}{}
+// resolveStatus maps a name resolution failure to its gRPC status.
+func resolveStatus(err error) error {
+	if errors.Is(err, iospec.ErrNotDeclared) {
+		return status.Error(codes.PermissionDenied, err.Error())
 	}
-	out := make([]string, 0, len(set))
-	for b := range set {
-		out = append(out, b)
-	}
-	sort.Strings(out)
-	return out
-}
-
-// declaredOutputBucket reports whether the component may write to bucket.
-// With no outputs declared at all (hand-built test servers, dev mode) the
-// fence is inactive, except in a preview, where it denies every write.
-func (s *ServerV2) declaredOutputBucket(bucket string) bool {
-	declared := s.declaredOutputBuckets()
-	if len(declared) == 0 {
-		return s.config.Preview == nil
-	}
-	i := sort.SearchStrings(declared, bucket)
-	return i < len(declared) && declared[i] == bucket
+	return status.Error(codes.InvalidArgument, err.Error())
 }
 
 func (s *ServerV2) OpenWriter(ctx context.Context, req *pb.OpenWriterRequest) (*pb.OpenWriterResponse, error) {
@@ -143,48 +118,12 @@ func (s *ServerV2) OpenWriter(ctx context.Context, req *pb.OpenWriterRequest) (*
 }
 
 func (s *ServerV2) openWriter(ctx context.Context, req *pb.OpenWriterRequest) (*pb.OpenWriterResponse, error) {
-	// Determine bucket and table from request
-	bucket := req.Bucket
-	table := req.Table
-	if table == "" {
+	if req.Table == "" {
 		return nil, fmt.Errorf("table is required")
 	}
-
-	// Without a bucket in the request, the table is the declared one of that
-	// name, else it belongs to the only declared bucket.
-	if bucket == "" {
-		for i := range s.config.Outputs {
-			if b, t := s.config.Outputs[i].BucketAndTable(); t == table {
-				bucket = b
-				break
-			}
-		}
-		if bucket == "" {
-			bucket = s.config.defaultBucket()
-		}
-	}
-	if bucket == "" {
-		// The common way to land here is a component writing a table name that
-		// its outputs do not list, typically because the component's config and
-		// its outputs drifted apart. Naming the declared tables turns a
-		// confusing "bucket is required" into an obvious diff.
-		var declared []string
-		for i := range s.config.Outputs {
-			if out := &s.config.Outputs[i]; !out.IsBucket() {
-				declared = append(declared, out.Table)
-			}
-		}
-		if len(declared) > 0 {
-			return nil, fmt.Errorf("table '%s' is not declared in outputs (declared: %s) and outputs do not name exactly one bucket; "+
-				"either add `- table: <bucket>.%s` to outputs, or make the component write one of the declared tables",
-				table, strings.Join(declared, ", "), table)
-		}
-		return nil, fmt.Errorf("cannot determine a bucket for table '%s': no bucket in the request, and outputs list no table and not exactly one bucket", table)
-	}
-
-	if !s.declaredOutputBucket(bucket) {
-		return nil, status.Errorf(codes.PermissionDenied, "bucket %q is not a declared output of this component (declared: %s)",
-			bucket, strings.Join(s.declaredOutputBuckets(), ", "))
+	out, bucket, table, err := iospec.ResolveOutput(s.config.Outputs, req.Bucket, req.Table)
+	if err != nil {
+		return nil, resolveStatus(err)
 	}
 
 	// Get format adapter
@@ -221,7 +160,7 @@ func (s *ServerV2) openWriter(ctx context.Context, req *pb.OpenWriterRequest) (*
 	//
 	// Declared variant columns (spec C3a, C3c) are in the created table's
 	// schema; an existing table's types win (C3b).
-	variantCols := s.configuredVariantColumns(bucket, table)
+	variantCols := configuredVariantColumns(out)
 	var outSchema *schema.Schema
 	if sch != nil {
 		if outSchema, err = outputSchemaFor(sch, pipeline); err != nil {
@@ -241,7 +180,7 @@ func (s *ServerV2) openWriter(ctx context.Context, req *pb.OpenWriterRequest) (*
 			sp = func(context.Context) (*schema.Schema, error) { return createSchema, nil }
 		}
 		var lkErr error
-		target, lkErr = s.lakekeeperResolver.LoadOrCreateForWrite(ctx, bucket, table, sp, s.partitionFieldsFor(bucket, table))
+		target, lkErr = s.lakekeeperResolver.LoadOrCreateForWrite(ctx, bucket, table, sp, partitionFields(out))
 		if lkErr != nil {
 			if sp != nil || !isSchemaDeferred(lkErr) {
 				return nil, fmt.Errorf("lakekeeper open writer: %w", lkErr)
@@ -285,6 +224,7 @@ func (s *ServerV2) openWriter(ctx context.Context, req *pb.OpenWriterRequest) (*
 		outputName:     table, // Use table name as output name
 		bucket:         bucket,
 		table:          table,
+		output:         out,
 		basePath:       localBase,
 		inputFormat:    inputFormat,
 		adapter:        adapter,
@@ -416,7 +356,7 @@ func (s *ServerV2) finalizeAndDispatch(ctx context.Context, ws *writerState, run
 			part.Tuples[i] = f.Partition
 		}
 	}
-	mode := s.writeModeForTable(ws.bucket, ws.table)
+	mode := commitMode(ws.output)
 	if err := s.commitPool.Dispatch(ctx, CommitJob{
 		WriterID: ws.writerID, Namespace: ws.bucket, Table: ws.table,
 		DataPaths: paths, Partition: part, Mode: mode, RunID: runID,
@@ -503,16 +443,10 @@ func writableArrowType(dt arrow.DataType) bool {
 	return false
 }
 
-// writeModeForTable returns the commit mode of (bucket, table): the write mode
-// of its table entry, else of its bucket's entry. A table that no entry covers
-// is appended to.
-func (s *ServerV2) writeModeForTable(bucket, table string) icebergjob.WriteMode {
-	out := s.config.outputTable(bucket, table)
-	if out == nil {
-		out = s.config.outputBucket(bucket)
+// commitMode returns the commit mode of an output entry.
+func commitMode(out *iospec.Output) icebergjob.WriteMode {
+	if out.WriteMode() == iospec.WriteModeAppend {
+		return icebergjob.WriteModeAppend
 	}
-	if out != nil && out.WriteMode() == iospec.WriteModeReplace {
-		return icebergjob.WriteModeFullLoad
-	}
-	return icebergjob.WriteModeAppend
+	return icebergjob.WriteModeFullLoad
 }

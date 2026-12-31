@@ -795,8 +795,8 @@ func (x *ProcessorConfig) GetColumns() []string {
 // 2. Explicit mode: specify bucket + table
 type OpenWriterRequest struct {
 	state       protoimpl.MessageState `protogen:"open.v1"`
-	Table       string                 `protobuf:"bytes,1,opt,name=table,proto3" json:"table,omitempty"`                                                                     // Table name (required)
-	Bucket      string                 `protobuf:"bytes,2,opt,name=bucket,proto3" json:"bucket,omitempty"`                                                                   // Bucket name (optional - uses defaultBucket if not set)
+	Table       string                 `protobuf:"bytes,1,opt,name=table,proto3" json:"table,omitempty"`                                                                     // Alias, table name, or <bucket>.<table> (required)
+	Bucket      string                 `protobuf:"bytes,2,opt,name=bucket,proto3" json:"bucket,omitempty"`                                                                   // Bucket name (optional)
 	InputFormat DataFormat             `protobuf:"varint,3,opt,name=input_format,json=inputFormat,proto3,enum=datuplet.gateway.v2.DataFormat" json:"input_format,omitempty"` // Format of chunks component will send
 	Schema      *Schema                `protobuf:"bytes,4,opt,name=schema,proto3" json:"schema,omitempty"`                                                                   // Optional - inferred from first chunk if not provided
 	Transforms  *TransformSpec         `protobuf:"bytes,5,opt,name=transforms,proto3" json:"transforms,omitempty"`                                                           // Optional write-time transforms
@@ -1254,8 +1254,8 @@ func (x *ExternalDataFile) GetSizeBytes() int64 {
 // Always requires bucket + table (no defaultBucket for reads).
 type OpenReaderRequest struct {
 	state          protoimpl.MessageState `protogen:"open.v1"`
-	Bucket         string                 `protobuf:"bytes,1,opt,name=bucket,proto3" json:"bucket,omitempty"`                                                                      // Bucket name (required)
-	Table          string                 `protobuf:"bytes,2,opt,name=table,proto3" json:"table,omitempty"`                                                                        // Table name (required)
+	Bucket         string                 `protobuf:"bytes,1,opt,name=bucket,proto3" json:"bucket,omitempty"`                                                                      // Bucket name (optional)
+	Table          string                 `protobuf:"bytes,2,opt,name=table,proto3" json:"table,omitempty"`                                                                        // Alias, table name, or <bucket>.<table> (required)
 	OutputFormat   DataFormat             `protobuf:"varint,3,opt,name=output_format,json=outputFormat,proto3,enum=datuplet.gateway.v2.DataFormat" json:"output_format,omitempty"` // Format component wants to receive
 	ChunkSizeBytes int64                  `protobuf:"varint,4,opt,name=chunk_size_bytes,json=chunkSizeBytes,proto3" json:"chunk_size_bytes,omitempty"`                             // Target chunk size (0 = default)
 	Transforms     *TransformSpec         `protobuf:"bytes,5,opt,name=transforms,proto3" json:"transforms,omitempty"`                                                              // Optional read-time transforms

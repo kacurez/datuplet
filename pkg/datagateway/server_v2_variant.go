@@ -14,6 +14,7 @@ import (
 
 	"github.com/datuplet/datuplet/pkg/datagateway/format"
 	"github.com/datuplet/datuplet/pkg/datagateway/schema"
+	"github.com/datuplet/datuplet/pkg/pipeline/iospec"
 )
 
 // ErrInvalidVariant marks a variant column the gateway cannot write: a
@@ -26,15 +27,13 @@ func invalidVariant(format string, args ...any) error {
 	return fmt.Errorf("%w: "+format, append([]any{ErrInvalidVariant}, args...)...)
 }
 
-// configuredVariantColumns returns the output columns of (bucket, table)
-// declared with type variant (spec C3c).
-func (s *ServerV2) configuredVariantColumns(bucket, table string) map[string]bool {
+// configuredVariantColumns returns the columns of an output entry declared
+// with type variant (spec C3c).
+func configuredVariantColumns(out *iospec.Output) map[string]bool {
 	cols := map[string]bool{}
-	if out := s.config.outputTable(bucket, table); out != nil {
-		for _, c := range out.Columns {
-			if c.Type == "variant" {
-				cols[c.Name] = true
-			}
+	for _, c := range out.Columns {
+		if c.Type == "variant" {
+			cols[c.Name] = true
 		}
 	}
 	return cols

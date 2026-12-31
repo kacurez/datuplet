@@ -16,6 +16,7 @@ import (
 	"github.com/datuplet/datuplet/pkg/datagateway/format"
 	pb "github.com/datuplet/datuplet/pkg/datagateway/proto/v2"
 	"github.com/datuplet/datuplet/pkg/datagateway/schema"
+	"github.com/datuplet/datuplet/pkg/pipeline/iospec"
 )
 
 // defaultReadChunkBytes is the chunk boundary (uncompressed Arrow bytes) when
@@ -80,13 +81,12 @@ type readChunk struct {
 }
 
 func (s *ServerV2) OpenReader(ctx context.Context, req *pb.OpenReaderRequest) (*pb.OpenReaderResponse, error) {
-	bucket := req.Bucket
-	table := req.Table
-	if bucket == "" {
-		return nil, fmt.Errorf("bucket is required for reads")
-	}
-	if table == "" {
+	if req.Table == "" {
 		return nil, fmt.Errorf("table is required for reads")
+	}
+	_, bucket, table, err := iospec.ResolveInput(s.config.Inputs, req.Bucket, req.Table)
+	if err != nil {
+		return nil, resolveStatus(err)
 	}
 
 	if req.Incremental != nil {
@@ -101,7 +101,6 @@ func (s *ServerV2) OpenReader(ctx context.Context, req *pb.OpenReaderRequest) (*
 	switch outputFormat {
 	case format.FormatArrowIPC, format.FormatParquet:
 	default:
-		var err error
 		if adapter, err = s.registry.Get(outputFormat); err != nil {
 			return nil, fmt.Errorf("unsupported output format: %s", outputFormat)
 		}
