@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -19,6 +20,7 @@ import (
 
 	"github.com/datuplet/datuplet/pkg/datagateway/format"
 	pb "github.com/datuplet/datuplet/pkg/datagateway/proto/v2"
+	"github.com/datuplet/datuplet/pkg/pipeline/iospec"
 )
 
 func TestResolveSecretRefsInConfig(t *testing.T) {
@@ -106,12 +108,9 @@ func createTestServerV2(t *testing.T) (*ServerV2, string) {
 	cfg := &Config{
 		RunID:         "test-exec",
 		ComponentName: "test-component",
-		DefaultBucket: "raw", // Default bucket for writes
-		Inputs:        map[string]string{"input": filepath.Join(tmpDir, "input")},
-		Outputs: map[string]OutputConfig{
-			"output": {Path: filepath.Join(tmpDir, "output")},
-		},
-		LocalDataDir: tmpDir, // local data prefixes on the fake plane
+		Outputs:       []iospec.Output{{Bucket: "raw"}},
+		Inputs:        []iospec.Input{{Bucket: "raw"}, {Table: "raw.a", Alias: "x"}, {Table: "staging.b"}},
+		LocalDataDir:  tmpDir, // local data prefixes on the fake plane
 	}
 
 	return mustNewServerV2(t, cfg), tmpDir
@@ -143,13 +142,51 @@ func TestServerV2_GetConfig(t *testing.T) {
 	if resp.ComponentName != "test-component" {
 		t.Errorf("ComponentName = %q, want %q", resp.ComponentName, "test-component")
 	}
-	if len(resp.Inputs) != 1 || len(resp.Outputs) != 1 {
-		t.Errorf("inputs/outputs count incorrect")
+	if !slices.Equal(resp.InputBuckets, []string{"raw", "staging"}) || !slices.Equal(resp.OutputBuckets, []string{"raw"}) {
+		t.Errorf("buckets = %v / %v, want [raw staging] / [raw]", resp.InputBuckets, resp.OutputBuckets)
+	}
+	if in := resp.InputTables; len(in) != 2 ||
+		in[0].Bucket != "raw" || in[0].Table != "a" || in[0].Alias != "x" ||
+		in[1].Bucket != "staging" || in[1].Table != "b" || in[1].Alias != "" {
+		t.Errorf("input tables = %v, want raw.a as x, staging.b", in)
+	}
+}
+
+func TestServerV2_GetConfig_Outputs(t *testing.T) {
+	server := mustNewServerV2(t, &Config{Outputs: []iospec.Output{
+		{Bucket: "raw", Write: &iospec.Write{Mode: "append"}},
+		{Table: "curated.a", Alias: "x"},
+		{Table: "raw.b", Write: &iospec.Write{Mode: "append"}},
+	}})
+	get := func() *pb.ComponentConfig {
+		resp, err := server.GetConfig(context.Background(), &pb.GetConfigRequest{})
+		if err != nil {
+			t.Fatalf("GetConfig error: %v", err)
+		}
+		return resp
+	}
+	resp := get()
+	oc := resp.OutputConfig
+	if !slices.Equal(resp.OutputBuckets, []string{"raw", "curated"}) || oc.DefaultBucket != "raw" {
+		t.Errorf("buckets = %v, default %q, want [raw curated], raw", resp.OutputBuckets, oc.DefaultBucket)
+	}
+	if len(oc.Buckets) != 1 || oc.Buckets[0].Name != "raw" || oc.Buckets[0].WriteMode != "append" {
+		t.Errorf("bucket outputs = %v, want raw append", oc.Buckets)
+	}
+	if tb := oc.Tables; len(tb) != 2 ||
+		tb[0].Bucket != "curated" || tb[0].Name != "a" || tb[0].Alias != "x" || tb[0].WriteMode != "replace" ||
+		tb[1].Bucket != "raw" || tb[1].Name != "b" || tb[1].Alias != "" || tb[1].WriteMode != "append" {
+		t.Errorf("table outputs = %v, want curated.a as x replace, raw.b append", tb)
+	}
+
+	server.config.Outputs = append(server.config.Outputs, iospec.Output{Bucket: "other"})
+	if got := get().OutputConfig.DefaultBucket; got != "" {
+		t.Errorf("default bucket with two bucket outputs = %q, want none", got)
 	}
 }
 
 // TestServerV2_GetConfig_OutputTableColumns proves an output table's
-// explicit column mapping (config-side OutputTableConfig.Columns) survives
+// explicit column mapping (iospec.Output.Columns) survives
 // the trip into the proto ComponentConfig response.
 func TestServerV2_GetConfig_OutputTableColumns(t *testing.T) {
 	tmpDir, err := os.MkdirTemp("", "gateway-v2-test-*")
@@ -161,20 +198,18 @@ func TestServerV2_GetConfig_OutputTableColumns(t *testing.T) {
 	cfg := &Config{
 		RunID:         "test-exec",
 		ComponentName: "test-component",
-		OutputTables: []OutputTableConfig{
+		Outputs: []iospec.Output{
 			{
-				Name:      "summary",
-				Bucket:    "curated",
-				WriteMode: "APPEND",
-				Columns: []ColumnConfig{
+				Table: "curated.summary",
+				Write: &iospec.Write{Mode: "append"},
+				Columns: []iospec.Column{
 					{Name: "id", Type: "int"},
 					{Name: "note", Type: "string"},
 				},
 			},
 			{
-				Name:      "no_mapping",
-				Bucket:    "curated",
-				WriteMode: "APPEND",
+				Table: "curated.no_mapping",
+				Write: &iospec.Write{Mode: "append"},
 			},
 		},
 	}
@@ -207,9 +242,8 @@ func TestServerV2_GetConfig_OutputTableColumns(t *testing.T) {
 	}
 }
 
-// OpenWriter resolves the bucket from defaultBucket, or from outputs.tables
-// when the table is declared there (defaultBucket cleared so resolution can
-// only come from the OutputTables lookup).
+// OpenWriter resolves the bucket of a bare table name from the only bucket
+// output, or from the table output of that name.
 func TestServerV2_OpenWriter(t *testing.T) {
 	tests := []struct {
 		name       string
@@ -218,15 +252,14 @@ func TestServerV2_OpenWriter(t *testing.T) {
 		wantBucket string
 	}{
 		{
-			name:       "uses defaultBucket from config",
+			name:       "uses the only bucket output",
 			table:      "output",
 			wantBucket: "raw",
 		},
 		{
-			name: "declared table resolves bucket from outputs.tables",
+			name: "declared table resolves its bucket",
 			setup: func(s *ServerV2) {
-				s.config.DefaultBucket = ""
-				s.config.OutputTables = []OutputTableConfig{{Bucket: "declared", Name: "orders"}}
+				s.config.Outputs = []iospec.Output{{Table: "declared.orders"}}
 			},
 			table:      "orders",
 			wantBucket: "declared",
@@ -308,7 +341,7 @@ func TestServerV2_OpenWriter_RequiresBackend(t *testing.T) {
 	server := mustNewServerV2(t, &Config{
 		RunID:         "test-exec",
 		ComponentName: "test-component",
-		DefaultBucket: "raw",
+		Outputs:       []iospec.Output{{Bucket: "raw"}},
 		// No LakekeeperURL, no LocalDataDir.
 	})
 
@@ -746,9 +779,9 @@ func TestGetConfigAdvertisesVariantAsString(t *testing.T) {
 	s := mustNewServerV2(t, &Config{
 		RunID:         "test-exec",
 		ComponentName: "test-component",
-		OutputTables: []OutputTableConfig{{
-			Name: "events", Bucket: "raw", WriteMode: "APPEND",
-			Columns: []ColumnConfig{{Name: "id", Type: "long"}, {Name: "payload", Type: "variant"}},
+		Outputs: []iospec.Output{{
+			Table: "raw.events", Write: &iospec.Write{Mode: "append"},
+			Columns: []iospec.Column{{Name: "id", Type: "long"}, {Name: "payload", Type: "variant"}},
 		}},
 	})
 	resp, err := s.GetConfig(context.Background(), &pb.GetConfigRequest{})
@@ -759,7 +792,7 @@ func TestGetConfigAdvertisesVariantAsString(t *testing.T) {
 	if len(cols) != 2 || cols[0].Type != "long" || cols[1].Name != "payload" || cols[1].Type != "string" {
 		t.Fatalf("GetConfig columns = %v, want long + payload advertised as string", cols)
 	}
-	if got := s.config.OutputTables[0].Columns[1].Type; got != "variant" {
+	if got := s.config.Outputs[0].Columns[1].Type; got != "variant" {
 		t.Fatalf("internal declaration mutated to %q, want variant", got)
 	}
 }

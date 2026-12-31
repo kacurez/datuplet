@@ -30,7 +30,7 @@ spec:
               token: "$[a]"
               other: "$[b]"
           outputs:
-            defaultBucket: raw
+            - bucket: raw
     - name: load
       components:
         - name: loader
@@ -38,7 +38,7 @@ spec:
           config:
             again: "$[a]"
           inputs:
-            buckets: [raw]
+            - bucket: raw
 `,
 			want: []string{"a", "b"},
 		},
@@ -57,7 +57,7 @@ spec:
           config:
             url: "https://example.com"
           outputs:
-            defaultBucket: raw
+            - bucket: raw
 `,
 			want: nil,
 		},
@@ -76,7 +76,7 @@ spec:
           config:
             url: "$$[x]"
           outputs:
-            defaultBucket: raw
+            - bucket: raw
 `,
 			want: nil,
 		},
@@ -96,7 +96,7 @@ spec:
             nested:
               url: "x-$[a]-y"
           outputs:
-            defaultBucket: raw
+            - bucket: raw
 `,
 			want: nil,
 		},

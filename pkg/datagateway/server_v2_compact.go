@@ -105,12 +105,7 @@ func (s *ServerV2) CompactTable(ctx context.Context, req *pb.CompactTableRequest
 }
 
 func (s *ServerV2) isDeclaredOutputTable(bucket, table string) bool {
-	for _, t := range s.config.OutputTables {
-		if t.Bucket == bucket && t.Name == table {
-			return true
-		}
-	}
-	return false
+	return s.config.outputTable(bucket, table) != nil
 }
 
 func compactStatusError(bucket, table string, err error) error {

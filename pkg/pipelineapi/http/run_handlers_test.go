@@ -322,8 +322,8 @@ const tlYAML = `{
         {
           "name": "api",
           "component": "x",
-          "inputs": {"buckets": ["api"]},
-          "outputs": {"tables": [{"name": "orders", "bucket": "raw", "writeMode": "FULL_LOAD"}]}
+          "inputs": [{"bucket": "api"}],
+          "outputs": [{"table": "raw.orders", "write": {"mode": "replace"}}]
         }
       ]
     }

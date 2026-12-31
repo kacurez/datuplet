@@ -27,16 +27,13 @@ func invalidVariant(format string, args ...any) error {
 }
 
 // configuredVariantColumns returns the output columns of (bucket, table)
-// declared with type variant (spec C3c), matching both as
-// partitionFieldsFor does.
+// declared with type variant (spec C3c).
 func (s *ServerV2) configuredVariantColumns(bucket, table string) map[string]bool {
 	cols := map[string]bool{}
-	for _, t := range s.config.OutputTables {
-		if t.Name == table && t.Bucket == bucket {
-			for _, c := range t.Columns {
-				if strings.EqualFold(c.Type, "variant") {
-					cols[c.Name] = true
-				}
+	if out := s.config.outputTable(bucket, table); out != nil {
+		for _, c := range out.Columns {
+			if c.Type == "variant" {
+				cols[c.Name] = true
 			}
 		}
 	}

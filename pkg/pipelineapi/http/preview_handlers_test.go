@@ -127,7 +127,7 @@ func newPreviewServer(t *testing.T, fake previewService, relation string, supera
 func previewDoc(generatorTable, extraComponent string) string {
 	return `{"name":"etl","stages":[{"name":"extract","components":[{"name":"gen","component":"data-generator",` +
 		extraComponent + `"config":{"tables":[` + generatorTable + `]},` +
-		`"outputs":{"defaultBucket":"raw","defaultWriteMode":"APPEND"}}]}]}`
+		`"outputs": [{"bucket": "raw", "write": {"mode": "append"}}]}]}]}`
 }
 
 const validGeneratorTable = `{"name":"t","random":{"schema":{"id":"int"},"limit":{"rowsCount":10}}}`

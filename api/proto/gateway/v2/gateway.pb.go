@@ -476,7 +476,7 @@ type InputTableConfig struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Bucket        string                 `protobuf:"bytes,1,opt,name=bucket,proto3" json:"bucket,omitempty"`
 	Table         string                 `protobuf:"bytes,2,opt,name=table,proto3" json:"table,omitempty"`
-	LogicalName   string                 `protobuf:"bytes,3,opt,name=logical_name,json=logicalName,proto3" json:"logical_name,omitempty"` // SDK-facing identifier (defaults to table name when empty)
+	Alias         string                 `protobuf:"bytes,3,opt,name=alias,proto3" json:"alias,omitempty"` // Name the component uses for the table (defaults to table name when empty)
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -525,9 +525,9 @@ func (x *InputTableConfig) GetTable() string {
 	return ""
 }
 
-func (x *InputTableConfig) GetLogicalName() string {
+func (x *InputTableConfig) GetAlias() string {
 	if x != nil {
-		return x.LogicalName
+		return x.Alias
 	}
 	return ""
 }
@@ -535,9 +535,9 @@ func (x *InputTableConfig) GetLogicalName() string {
 // OutputConfig defines the output configuration for the component.
 type OutputConfig struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// DefaultBucket mode (exclusive): all writes go to this bucket
-	DefaultBucket    string `protobuf:"bytes,1,opt,name=default_bucket,json=defaultBucket,proto3" json:"default_bucket,omitempty"`
-	DefaultWriteMode string `protobuf:"bytes,2,opt,name=default_write_mode,json=defaultWriteMode,proto3" json:"default_write_mode,omitempty"` // APPEND or FULL_LOAD
+	// The only bucket in buckets, empty if there is none or several. A table
+	// written without a bucket goes there.
+	DefaultBucket string `protobuf:"bytes,1,opt,name=default_bucket,json=defaultBucket,proto3" json:"default_bucket,omitempty"`
 	// Explicit bucket outputs (for dynamic table creation)
 	Buckets []*BucketOutputConfig `protobuf:"bytes,3,rep,name=buckets,proto3" json:"buckets,omitempty"`
 	// Explicit table outputs (for fixed table names)
@@ -585,13 +585,6 @@ func (x *OutputConfig) GetDefaultBucket() string {
 	return ""
 }
 
-func (x *OutputConfig) GetDefaultWriteMode() string {
-	if x != nil {
-		return x.DefaultWriteMode
-	}
-	return ""
-}
-
 func (x *OutputConfig) GetBuckets() []*BucketOutputConfig {
 	if x != nil {
 		return x.Buckets
@@ -617,7 +610,7 @@ func (x *OutputConfig) GetProcessors() []*ProcessorConfig {
 type BucketOutputConfig struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Name          string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`                            // Bucket name
-	WriteMode     string                 `protobuf:"bytes,2,opt,name=write_mode,json=writeMode,proto3" json:"write_mode,omitempty"` // APPEND or FULL_LOAD
+	WriteMode     string                 `protobuf:"bytes,2,opt,name=write_mode,json=writeMode,proto3" json:"write_mode,omitempty"` // append or replace
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -669,11 +662,11 @@ func (x *BucketOutputConfig) GetWriteMode() string {
 // TableOutputConfig defines a fixed table output.
 type TableOutputConfig struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	Name          string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`                                  // Iceberg target table name
-	Bucket        string                 `protobuf:"bytes,2,opt,name=bucket,proto3" json:"bucket,omitempty"`                              // Bucket name
-	WriteMode     string                 `protobuf:"bytes,3,opt,name=write_mode,json=writeMode,proto3" json:"write_mode,omitempty"`       // APPEND or FULL_LOAD
-	LogicalName   string                 `protobuf:"bytes,4,opt,name=logical_name,json=logicalName,proto3" json:"logical_name,omitempty"` // SDK-facing identifier (defaults to name when empty)
-	Columns       []*ColumnConfig        `protobuf:"bytes,5,rep,name=columns,proto3" json:"columns,omitempty"`                            // Optional explicit column mapping; empty = producer infers
+	Name          string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`                            // Iceberg target table name
+	Bucket        string                 `protobuf:"bytes,2,opt,name=bucket,proto3" json:"bucket,omitempty"`                        // Bucket name
+	WriteMode     string                 `protobuf:"bytes,3,opt,name=write_mode,json=writeMode,proto3" json:"write_mode,omitempty"` // append or replace
+	Alias         string                 `protobuf:"bytes,4,opt,name=alias,proto3" json:"alias,omitempty"`                          // Name the component uses for the table (defaults to name when empty)
+	Columns       []*ColumnConfig        `protobuf:"bytes,5,rep,name=columns,proto3" json:"columns,omitempty"`                      // Optional explicit column mapping; empty = producer infers
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -729,9 +722,9 @@ func (x *TableOutputConfig) GetWriteMode() string {
 	return ""
 }
 
-func (x *TableOutputConfig) GetLogicalName() string {
+func (x *TableOutputConfig) GetAlias() string {
 	if x != nil {
-		return x.LogicalName
+		return x.Alias
 	}
 	return ""
 }
@@ -3811,11 +3804,11 @@ func (x *StorageBootstrap) GetBucketCredentials() map[string]*S3Credentials {
 // ResolvedInput provides the physical location and file list for an input table.
 type ResolvedInput struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	Bucket        string                 `protobuf:"bytes,1,opt,name=bucket,proto3" json:"bucket,omitempty"`                              // Logical bucket name
-	Table         string                 `protobuf:"bytes,2,opt,name=table,proto3" json:"table,omitempty"`                                // Logical table name
-	FilePaths     []string               `protobuf:"bytes,3,rep,name=file_paths,json=filePaths,proto3" json:"file_paths,omitempty"`       // Explicit Parquet file paths (snapshot-consistent)
-	Format        string                 `protobuf:"bytes,4,opt,name=format,proto3" json:"format,omitempty"`                              // Data format (typically "parquet")
-	LogicalName   string                 `protobuf:"bytes,5,opt,name=logical_name,json=logicalName,proto3" json:"logical_name,omitempty"` // SQL identifier for this input (defaults to table name if not specified)
+	Bucket        string                 `protobuf:"bytes,1,opt,name=bucket,proto3" json:"bucket,omitempty"`                        // Logical bucket name
+	Table         string                 `protobuf:"bytes,2,opt,name=table,proto3" json:"table,omitempty"`                          // Logical table name
+	FilePaths     []string               `protobuf:"bytes,3,rep,name=file_paths,json=filePaths,proto3" json:"file_paths,omitempty"` // Explicit Parquet file paths (snapshot-consistent)
+	Format        string                 `protobuf:"bytes,4,opt,name=format,proto3" json:"format,omitempty"`                        // Data format (typically "parquet")
+	Alias         string                 `protobuf:"bytes,5,opt,name=alias,proto3" json:"alias,omitempty"`                          // SQL identifier for this input (defaults to table name if not specified)
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -3878,9 +3871,9 @@ func (x *ResolvedInput) GetFormat() string {
 	return ""
 }
 
-func (x *ResolvedInput) GetLogicalName() string {
+func (x *ResolvedInput) GetAlias() string {
 	if x != nil {
-		return x.LogicalName
+		return x.Alias
 	}
 	return ""
 }
@@ -4152,29 +4145,28 @@ const file_api_proto_gateway_v2_gateway_proto_rawDesc = "" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\x1a:\n" +
 	"\fOutputsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"c\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"V\n" +
 	"\x10InputTableConfig\x12\x16\n" +
 	"\x06bucket\x18\x01 \x01(\tR\x06bucket\x12\x14\n" +
-	"\x05table\x18\x02 \x01(\tR\x05table\x12!\n" +
-	"\flogical_name\x18\x03 \x01(\tR\vlogicalName\"\xac\x02\n" +
+	"\x05table\x18\x02 \x01(\tR\x05table\x12\x14\n" +
+	"\x05alias\x18\x03 \x01(\tR\x05alias\"\x84\x02\n" +
 	"\fOutputConfig\x12%\n" +
-	"\x0edefault_bucket\x18\x01 \x01(\tR\rdefaultBucket\x12,\n" +
-	"\x12default_write_mode\x18\x02 \x01(\tR\x10defaultWriteMode\x12A\n" +
+	"\x0edefault_bucket\x18\x01 \x01(\tR\rdefaultBucket\x12A\n" +
 	"\abuckets\x18\x03 \x03(\v2'.datuplet.gateway.v2.BucketOutputConfigR\abuckets\x12>\n" +
 	"\x06tables\x18\x04 \x03(\v2&.datuplet.gateway.v2.TableOutputConfigR\x06tables\x12D\n" +
 	"\n" +
 	"processors\x18\x05 \x03(\v2$.datuplet.gateway.v2.ProcessorConfigR\n" +
-	"processors\"G\n" +
+	"processorsJ\x04\b\x02\x10\x03\"G\n" +
 	"\x12BucketOutputConfig\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x1d\n" +
 	"\n" +
-	"write_mode\x18\x02 \x01(\tR\twriteMode\"\xbe\x01\n" +
+	"write_mode\x18\x02 \x01(\tR\twriteMode\"\xb1\x01\n" +
 	"\x11TableOutputConfig\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x16\n" +
 	"\x06bucket\x18\x02 \x01(\tR\x06bucket\x12\x1d\n" +
 	"\n" +
-	"write_mode\x18\x03 \x01(\tR\twriteMode\x12!\n" +
-	"\flogical_name\x18\x04 \x01(\tR\vlogicalName\x12;\n" +
+	"write_mode\x18\x03 \x01(\tR\twriteMode\x12\x14\n" +
+	"\x05alias\x18\x04 \x01(\tR\x05alias\x12;\n" +
 	"\acolumns\x18\x05 \x03(\v2!.datuplet.gateway.v2.ColumnConfigR\acolumns\"?\n" +
 	"\x0fProcessorConfig\x12\x12\n" +
 	"\x04type\x18\x01 \x01(\tR\x04type\x12\x18\n" +
@@ -4440,14 +4432,14 @@ const file_api_proto_gateway_v2_gateway_proto_rawDesc = "" +
 	"\x12bucket_credentials\x18\x03 \x03(\v2<.datuplet.gateway.v2.StorageBootstrap.BucketCredentialsEntryR\x11bucketCredentials\x1ah\n" +
 	"\x16BucketCredentialsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x128\n" +
-	"\x05value\x18\x02 \x01(\v2\".datuplet.gateway.v2.S3CredentialsR\x05value:\x028\x01\"\x97\x01\n" +
+	"\x05value\x18\x02 \x01(\v2\".datuplet.gateway.v2.S3CredentialsR\x05value:\x028\x01\"\x8a\x01\n" +
 	"\rResolvedInput\x12\x16\n" +
 	"\x06bucket\x18\x01 \x01(\tR\x06bucket\x12\x14\n" +
 	"\x05table\x18\x02 \x01(\tR\x05table\x12\x1d\n" +
 	"\n" +
 	"file_paths\x18\x03 \x03(\tR\tfilePaths\x12\x16\n" +
-	"\x06format\x18\x04 \x01(\tR\x06format\x12!\n" +
-	"\flogical_name\x18\x05 \x01(\tR\vlogicalName\"Z\n" +
+	"\x06format\x18\x04 \x01(\tR\x06format\x12\x14\n" +
+	"\x05alias\x18\x05 \x01(\tR\x05alias\"Z\n" +
 	"\x0eResolvedOutput\x12\x16\n" +
 	"\x06bucket\x18\x01 \x01(\tR\x06bucket\x12\x14\n" +
 	"\x05table\x18\x02 \x01(\tR\x05table\x12\x1a\n" +

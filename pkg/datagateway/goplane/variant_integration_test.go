@@ -28,6 +28,7 @@ import (
 
 	"github.com/datuplet/datuplet/pkg/datagateway"
 	pb "github.com/datuplet/datuplet/pkg/datagateway/proto/v2"
+	"github.com/datuplet/datuplet/pkg/pipeline/iospec"
 )
 
 // variantRows are the JSON texts a frozen-SDK component sends for a
@@ -52,12 +53,10 @@ func TestIntegrationWriteVariantCommitAndRead(t *testing.T) {
 	t.Setenv("RUN_ID", runID)
 	httpAddr := fmt.Sprintf("127.0.0.1:%d", freePort(t))
 	srv, err := datagateway.NewServerV2(&datagateway.Config{
-		RunID:            runID,
-		ComponentName:    "gw-it",
-		DefaultBucket:    ns,
-		DefaultWriteMode: "APPEND",
-		OutputTables: []datagateway.OutputTableConfig{{Name: tbl, Bucket: ns, WriteMode: "APPEND",
-			Columns: []datagateway.ColumnConfig{{Name: "id", Type: "long"}, {Name: "v", Type: "variant"}}}},
+		RunID:         runID,
+		ComponentName: "gw-it",
+		Outputs: []iospec.Output{{Bucket: ns, Write: &iospec.Write{Mode: "append"}}, {Table: ns + "." + tbl, Write: &iospec.Write{Mode: "append"},
+			Columns: []iospec.Column{{Name: "id", Type: "long"}, {Name: "v", Type: "variant"}}}},
 		LakekeeperURL:      fx.catalogURL(),
 		PipelineAPIJWKSURL: iss.jwks.URL,
 		RunTokenPath:       tokenPath,

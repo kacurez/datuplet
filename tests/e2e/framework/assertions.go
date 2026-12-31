@@ -84,7 +84,7 @@ func duckdbQuery(target QueryTarget, bucket, table, sql string) ([]map[string]an
 	} else if target.WarehouseDir != "" {
 		// LocalFile mode: iceberg-go SQL+SQLite catalog allocates tables
 		// as <warehouseRoot>/<namespace>.db/<table>/... where namespace
-		// == bucket (the pipeline's defaultBucket / explicit bucket name).
+		// == bucket (as the pipeline's outputs name it).
 		tablePath := filepath.Join(target.WarehouseDir, bucket+".db", table)
 		icebergScan = fmt.Sprintf("iceberg_scan('%s', allow_moved_paths = true)", tablePath)
 		preamble = "INSTALL iceberg; LOAD iceberg; SET unsafe_enable_version_guessing = true;"

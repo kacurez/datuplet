@@ -175,9 +175,9 @@ func exitCodeFor(err error) int {
 // exit code (>=20 beats 1 beats 0) plus the single status message.
 func run(ctx context.Context, m maintainer, cfg Config, defaultBucket string, tables []sdk.OutputTableRef) (int, string) {
 	if len(tables) == 0 {
-		hint := "declare outputs.tables explicitly"
+		hint := "list each table in outputs as `- table: <bucket>.<table>`"
 		if defaultBucket != "" {
-			hint = "defaultBucket outputs are not supported; " + hint
+			hint = "a bucket entry does not name one; " + hint
 		}
 		return exitUser, "iceberg-maintenance needs explicit output tables: " + hint
 	}

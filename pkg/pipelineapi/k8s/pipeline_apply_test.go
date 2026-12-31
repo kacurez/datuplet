@@ -21,7 +21,7 @@ const testPipelineDoc = `{
     {
       "name": "extract",
       "components": [
-        {"name": "c1", "component": "datuplet/test:latest", "outputs": {"defaultBucket": "raw"}}
+        {"name": "c1", "component": "datuplet/test:latest", "outputs": [{"bucket": "raw"}]}
       ]
     }
   ]

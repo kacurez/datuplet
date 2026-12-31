@@ -4,11 +4,12 @@ import (
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+
+	"github.com/datuplet/datuplet/pkg/pipeline/iospec"
 )
 
 // TestDocCRDocRoundTripLossless proves DocToCR/CRToDoc round-trip without
-// data loss: CRToDoc(DocToCR(doc)) must equal doc exactly, including the
-// as<->logicalName and source_column<->sourceColumn renames (spec §3).
+// data loss: CRToDoc(DocToCR(doc)) must equal doc exactly.
 func TestDocCRDocRoundTripLossless(t *testing.T) {
 	doc := &Pipeline{
 		Name: "rt", Description: "d",
@@ -16,10 +17,16 @@ func TestDocCRDocRoundTripLossless(t *testing.T) {
 		Stages: []Stage{{Name: "s", Components: []Component{{
 			Name: "c", Component: "sql-transform", Version: "1.2.3",
 			Config: map[string]any{"sql": "SELECT 1"},
-			Inputs: &InputSpec{Tables: []InputTableSpec{{Bucket: "raw", Table: "t", As: "alias", Since: "3d", TimestampColumn: "ts"}}},
-			Outputs: &OutputSpec{Tables: []OutputTableSpec{{Name: "o", Bucket: "cur", WriteMode: "APPEND",
-				PartitionSpec: []PartitionFieldSpec{{SourceColumn: "day", Transform: "day"}},
-				Columns:       []ColumnSpec{{Name: "id", Type: "int"}, {Name: "note", Type: "string"}}}}},
+			Inputs: []iospec.Input{
+				{Table: "raw.t", Alias: "alias", Read: &iospec.Read{Mode: "all"}},
+				{Bucket: "ref"},
+			},
+			Outputs: []iospec.Output{
+				{Table: "cur.o", Alias: "out", Write: &iospec.Write{Mode: "append"},
+					PartitionBy: []iospec.PartitionField{{Column: "day", Transform: "day"}},
+					Columns:     []iospec.Column{{Name: "id", Type: "int"}, {Name: "note", Type: "string"}}},
+				{Bucket: "dyn", Write: &iospec.Write{Mode: "replace"}},
+			},
 			Resources: &ResourceSpec{Memory: "1Gi", CPU: "500m"},
 		}}}},
 	}

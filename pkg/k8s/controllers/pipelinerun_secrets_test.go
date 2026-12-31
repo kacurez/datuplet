@@ -15,6 +15,7 @@ import (
 	"testing"
 
 	datupletv1 "github.com/datuplet/datuplet/pkg/k8s/api/v1"
+	"github.com/datuplet/datuplet/pkg/pipeline/iospec"
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -40,7 +41,7 @@ func pipelineRefSecret(name, secretRef string) *datupletv1.Pipeline {
 					Name:      "c1",
 					Component: "comp-a",
 					Config:    apiextensionsv1.JSON{Raw: []byte(cfg)},
-					Outputs:   &datupletv1.OutputSpec{DefaultBucket: "output-bucket"},
+					Outputs:   []iospec.Output{{Bucket: "output-bucket"}},
 				}},
 			}},
 		},
@@ -57,7 +58,7 @@ func pipelineNoSecret(name string) *datupletv1.Pipeline {
 				Components: []datupletv1.ComponentSpec{{
 					Name:      "c1",
 					Component: "comp-a",
-					Outputs:   &datupletv1.OutputSpec{DefaultBucket: "output-bucket"},
+					Outputs:   []iospec.Output{{Bucket: "output-bucket"}},
 				}},
 			}},
 		},

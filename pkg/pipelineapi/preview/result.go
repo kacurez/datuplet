@@ -329,17 +329,13 @@ func producer(doc *config.Pipeline, ns, table string) (stage, component *string)
 		st := &doc.Stages[i]
 		for j := range st.Components {
 			c := &st.Components[j]
-			if c.Outputs == nil {
-				continue
-			}
-			for _, t := range c.Outputs.Tables {
-				if t.Bucket == ns && t.Name == table {
+			writes := false
+			for k := range c.Outputs {
+				b, t := c.Outputs[k].BucketAndTable()
+				if b == ns && t == table {
 					return &st.Name, &c.Name
 				}
-			}
-			writes := c.Outputs.DefaultBucket == ns
-			for _, b := range c.Outputs.Buckets {
-				writes = writes || b.Name == ns
+				writes = writes || c.Outputs[k].Bucket == ns
 			}
 			if writes {
 				writers++

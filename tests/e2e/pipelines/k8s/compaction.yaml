@@ -12,7 +12,5 @@ stages:
           compact:
             min_input_files: 2
         outputs:
-          tables:
-            - name: events
-              bucket: "{{.RunPrefix}}-compact"
-              writeMode: APPEND
+          - table: "{{.RunPrefix}}-compact.events"
+            write: {mode: append}

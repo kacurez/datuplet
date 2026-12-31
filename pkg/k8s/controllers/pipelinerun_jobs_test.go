@@ -4,14 +4,18 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/datuplet/datuplet/pkg/datagateway"
 	datupletv1 "github.com/datuplet/datuplet/pkg/k8s/api/v1"
+	"github.com/datuplet/datuplet/pkg/pipeline/iospec"
 	"gopkg.in/yaml.v3"
 	corev1 "k8s.io/api/core/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/validation"
 )
 
@@ -331,7 +335,7 @@ func TestGenerateGatewayConfig_NestedConfig(t *testing.T) {
 	}
 
 	// Decode the generated YAML and walk the structure to prove "tables"
-	// is a real nested sequence under component.config — not merely a
+	// is a real nested sequence under config — not merely a
 	// substring that happens to appear somewhere in the document (e.g.
 	// flat, or under an unrelated key).
 	var doc map[string]any
@@ -339,138 +343,103 @@ func TestGenerateGatewayConfig_NestedConfig(t *testing.T) {
 		t.Fatalf("generated YAML did not parse: %v\ngot:\n%s", err, y)
 	}
 
-	component, ok := doc["component"].(map[string]any)
+	configSection, ok := doc["config"].(map[string]any)
 	if !ok {
-		t.Fatalf("doc[\"component\"] is not a map[string]any; got %T (%v)\ndoc:\n%s", doc["component"], doc["component"], y)
-	}
-	configSection, ok := component["config"].(map[string]any)
-	if !ok {
-		t.Fatalf("component[\"config\"] is not a map[string]any; got %T (%v)\ndoc:\n%s", component["config"], component["config"], y)
+		t.Fatalf("doc[\"config\"] is not a map[string]any; got %T (%v)\ndoc:\n%s", doc["config"], doc["config"], y)
 	}
 	tables, ok := configSection["tables"].([]any)
 	if !ok {
-		t.Fatalf("component.config[\"tables\"] is not a []any (not a nested sequence); got %T (%v)\ndoc:\n%s", configSection["tables"], configSection["tables"], y)
+		t.Fatalf("config[\"tables\"] is not a []any (not a nested sequence); got %T (%v)\ndoc:\n%s", configSection["tables"], configSection["tables"], y)
 	}
 	if len(tables) != 1 {
-		t.Fatalf("expected 1 entry under component.config.tables, got %d\ndoc:\n%s", len(tables), y)
+		t.Fatalf("expected 1 entry under config.tables, got %d\ndoc:\n%s", len(tables), y)
 	}
 	firstTable, ok := tables[0].(map[string]any)
 	if !ok {
-		t.Fatalf("component.config.tables[0] is not a map[string]any; got %T (%v)\ndoc:\n%s", tables[0], tables[0], y)
+		t.Fatalf("config.tables[0] is not a map[string]any; got %T (%v)\ndoc:\n%s", tables[0], tables[0], y)
 	}
 	if name, _ := firstTable["name"].(string); name != "facts" {
-		t.Errorf("expected component.config.tables[0].name == \"facts\", got %v\ndoc:\n%s", firstTable["name"], y)
+		t.Errorf("expected config.tables[0].name == \"facts\", got %v\ndoc:\n%s", firstTable["name"], y)
 	}
 }
 
-// TestGenerateGatewayConfig_OutputTableColumns proves the operator carries
-// each output table's explicit column mapping (name+type) into the gateway
-// sidecar's output_tables[].columns entries, and — just as importantly —
-// omits the "columns" key entirely for a table that declares no mapping
-// (the absence is the producer's signal to infer, so a present-but-empty
-// key would be a different, wrong thing to emit). The sibling
-// partition_fields hop is exercised by the same fixture/assertions since
-// it is a trivial addition to the same table-driven shape.
-func TestGenerateGatewayConfig_OutputTableColumns(t *testing.T) {
-	r := &PipelineRunReconciler{}
-	pipeline := minimalPipeline()
-	pr := minimalPipelineRun()
-
-	comp := &datupletv1.ComponentSpec{
-		Name:      "c1",
-		Component: "comp-a",
-		Outputs: &datupletv1.OutputSpec{
-			Tables: []datupletv1.OutputTableSpec{
-				{
-					Name: "with_columns", Bucket: "curated", WriteMode: "APPEND",
-					Columns: []datupletv1.ColumnSpec{
-						{Name: "id", Type: "int"},
-						{Name: "note", Type: "string"},
-					},
-				},
-				{
-					Name: "no_columns", Bucket: "curated", WriteMode: "APPEND",
-				},
-				{
-					Name: "with_partition", Bucket: "curated", WriteMode: "APPEND",
-					PartitionFields: []datupletv1.PartitionFieldSpec{
-						{SourceColumn: "created", Transform: "day"},
-						{SourceColumn: "id", Transform: "bucket[16]"},
-						{SourceColumn: "id", Transform: "truncate[4]"},
-						{SourceColumn: "note", Transform: "void"},
-					},
-				},
-			},
-		},
-	}
-
-	y, err := r.generateGatewayConfig(pr, pipeline, comp)
+// loadGatewayConfig generates comp's gateway config and loads it as the
+// sidecar does, which rejects any field the gateway does not know.
+func loadGatewayConfig(t *testing.T, r *PipelineRunReconciler, pr *datupletv1.PipelineRun, comp *datupletv1.ComponentSpec) (*datagateway.Config, string) {
+	t.Helper()
+	y, err := r.generateGatewayConfig(pr, minimalPipeline(), comp)
 	if err != nil {
 		t.Fatalf("generateGatewayConfig: %v", err)
 	}
+	p := filepath.Join(t.TempDir(), "gateway.yaml")
+	if err := os.WriteFile(p, []byte(y), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := datagateway.LoadConfigFile(p, "", "")
+	if err != nil {
+		t.Fatalf("LoadConfigFile: %v\n%s", err, y)
+	}
+	return cfg, y
+}
 
-	var doc map[string]any
-	if err := yaml.Unmarshal([]byte(y), &doc); err != nil {
-		t.Fatalf("generated YAML did not parse: %v\ngot:\n%s", err, y)
+// TestGenerateGatewayConfig_InputsOutputs: the gateway loads exactly the
+// entries of the pipeline, each bucket's write mode and an unset mode included.
+func TestGenerateGatewayConfig_InputsOutputs(t *testing.T) {
+	comp := &datupletv1.ComponentSpec{
+		Name:      "c1",
+		Component: "comp-a",
+		Inputs: []iospec.Input{
+			{Table: "raw.orders", Alias: "o", Read: &iospec.Read{Mode: "all"}},
+			{Bucket: "ref"},
+		},
+		Outputs: []iospec.Output{
+			{Bucket: "events", Write: &iospec.Write{Mode: "append"}},
+			{Bucket: "facts", Write: &iospec.Write{Mode: "replace"}},
+			{Table: "curated.plain"},
+			{
+				Table: "curated.full", Alias: "f", Write: &iospec.Write{Mode: "append"},
+				PartitionBy: []iospec.PartitionField{
+					{Column: "created", Transform: "day"},
+					{Column: "id", Transform: "bucket[16]"},
+					{Column: "id", Transform: "truncate[4]"},
+					{Column: "note", Transform: "void"},
+					{Column: "category"},
+				},
+				Columns: []iospec.Column{{Name: "id", Type: "int"}, {Name: "note", Type: "string"}},
+			},
+		},
 	}
-	rawTables, ok := doc["output_tables"].([]any)
-	if !ok || len(rawTables) != 3 {
-		t.Fatalf("output_tables missing or wrong length; got %T (%v)\ndoc:\n%s", doc["output_tables"], doc["output_tables"], y)
+	cfg, y := loadGatewayConfig(t, &PipelineRunReconciler{}, minimalPipelineRun(), comp)
+	if !reflect.DeepEqual(cfg.Inputs, comp.Inputs) {
+		t.Errorf("inputs = %+v, want %+v\ndoc:\n%s", cfg.Inputs, comp.Inputs, y)
 	}
-	byName := make(map[string]map[string]any, len(rawTables))
-	for _, rt := range rawTables {
-		tbl, ok := rt.(map[string]any)
-		if !ok {
-			t.Fatalf("output_tables entry is not a map[string]any; got %T\ndoc:\n%s", rt, y)
-		}
-		name, _ := tbl["name"].(string)
-		byName[name] = tbl
+	if !reflect.DeepEqual(cfg.Outputs, comp.Outputs) {
+		t.Errorf("outputs = %+v, want %+v\ndoc:\n%s", cfg.Outputs, comp.Outputs, y)
+	}
+}
+
+// TestGenerateGatewayConfig_RunIdentity: the config names the run, pipeline
+// and component; the run time is the PipelineRun's creation, so generating
+// the config again (a later stage, a retry) gives the same one.
+func TestGenerateGatewayConfig_RunIdentity(t *testing.T) {
+	created := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	pr := minimalPipelineRun()
+	pr.Status.RunID = "run-1"
+	pr.Spec.PipelineRef.Name = "shop"
+	pr.CreationTimestamp = metav1.NewTime(created)
+	comp := &datupletv1.ComponentSpec{Name: "load", Component: "comp-a"}
+
+	cfg, first := loadGatewayConfig(t, &PipelineRunReconciler{}, pr, comp)
+	if cfg.RunID != "run-1" || cfg.PipelineName != "shop" || cfg.ComponentName != "load" || !cfg.RunTime.Equal(created) {
+		t.Errorf("run %q, pipeline %q, component %q, time %v", cfg.RunID, cfg.PipelineName, cfg.ComponentName, cfg.RunTime)
+	}
+	if _, second := loadGatewayConfig(t, &PipelineRunReconciler{}, pr, comp); second != first {
+		t.Errorf("config changed between two calls:\n%s\n%s", first, second)
 	}
 
-	// WITH columns: name+type carried through, in declared order.
-	withCols, ok := byName["with_columns"]
-	if !ok {
-		t.Fatalf("output_tables missing entry %q\ndoc:\n%s", "with_columns", y)
-	}
-	cols, ok := withCols["columns"].([]any)
-	if !ok || len(cols) != 2 {
-		t.Fatalf("with_columns.columns missing or wrong length; got %T (%v)\ndoc:\n%s", withCols["columns"], withCols["columns"], y)
-	}
-	if first, _ := cols[0].(map[string]any); first["name"] != "id" || first["type"] != "int" {
-		t.Errorf("columns[0] = %v, want {name: id, type: int}\ndoc:\n%s", first, y)
-	}
-	if second, _ := cols[1].(map[string]any); second["name"] != "note" || second["type"] != "string" {
-		t.Errorf("columns[1] = %v, want {name: note, type: string}\ndoc:\n%s", second, y)
-	}
-
-	// WITHOUT columns: the "columns" key must be absent entirely (not
-	// present-but-empty) so the gateway/SDK sees "no explicit mapping".
-	noCols, ok := byName["no_columns"]
-	if !ok {
-		t.Fatalf("output_tables missing entry %q\ndoc:\n%s", "no_columns", y)
-	}
-	if v, present := noCols["columns"]; present {
-		t.Errorf("no_columns table should omit the \"columns\" key entirely; got %v\ndoc:\n%s", v, y)
-	}
-
-	// Sibling hop, included because it's trivially covered by the same
-	// fixture/assertion shape: partition_fields carried through the same way.
-	withPart, ok := byName["with_partition"]
-	if !ok {
-		t.Fatalf("output_tables missing entry %q\ndoc:\n%s", "with_partition", y)
-	}
-	pfs, ok := withPart["partition_fields"].([]any)
-	if !ok || len(pfs) != 4 {
-		t.Fatalf("with_partition.partition_fields missing or wrong length; got %T (%v)\ndoc:\n%s", withPart["partition_fields"], withPart["partition_fields"], y)
-	}
-	if pf, _ := pfs[0].(map[string]any); pf["source_column"] != "created" || pf["transform"] != "day" {
-		t.Errorf("partition_fields[0] = %v, want {source_column: created, transform: day}\ndoc:\n%s", pf, y)
-	}
-	// bucket/truncate/void reach the gateway verbatim, in order.
-	for i, want := range [][2]string{{"id", "bucket[16]"}, {"id", "truncate[4]"}, {"note", "void"}} {
-		if pf, _ := pfs[i+1].(map[string]any); pf["source_column"] != want[0] || pf["transform"] != want[1] {
-			t.Errorf("partition_fields[%d] = %v, want {source_column: %s, transform: %s}", i+1, pf, want[0], want[1])
-		}
+	pr.Spec.PipelineRef.Name = "" // a preview's inline spec
+	if _, y := loadGatewayConfig(t, &PipelineRunReconciler{}, pr, comp); strings.Contains(y, "pipeline:") {
+		t.Errorf("config of an inline spec names a pipeline:\n%s", y)
 	}
 }
 
@@ -693,31 +662,14 @@ func envVarValue(envs []corev1.EnvVar, name string) string {
 }
 
 func TestOperatorPassesVariantColumn(t *testing.T) {
-	r := &PipelineRunReconciler{}
+	want := []iospec.Column{{Name: "id", Type: "long"}, {Name: "payload", Type: "variant"}}
 	comp := &datupletv1.ComponentSpec{
 		Name:      "c1",
 		Component: "comp-a",
-		Outputs: &datupletv1.OutputSpec{Tables: []datupletv1.OutputTableSpec{{
-			Name: "t", Bucket: "curated", WriteMode: "APPEND",
-			Columns: []datupletv1.ColumnSpec{{Name: "id", Type: "long"}, {Name: "payload", Type: "variant"}},
-		}}},
+		Outputs:   []iospec.Output{{Table: "curated.t", Columns: want}},
 	}
-	y, err := r.generateGatewayConfig(minimalPipelineRun(), minimalPipeline(), comp)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var doc struct {
-		OutputTables []struct {
-			Columns []struct {
-				Name string `yaml:"name"`
-				Type string `yaml:"type"`
-			} `yaml:"columns"`
-		} `yaml:"output_tables"`
-	}
-	if err := yaml.Unmarshal([]byte(y), &doc); err != nil {
-		t.Fatal(err)
-	}
-	if len(doc.OutputTables) != 1 || len(doc.OutputTables[0].Columns) != 2 || doc.OutputTables[0].Columns[1].Name != "payload" || doc.OutputTables[0].Columns[1].Type != "variant" {
+	cfg, y := loadGatewayConfig(t, &PipelineRunReconciler{}, minimalPipelineRun(), comp)
+	if len(cfg.Outputs) != 1 || !reflect.DeepEqual(cfg.Outputs[0].Columns, want) {
 		t.Fatalf("variant column not passed through unchanged:\n%s", y)
 	}
 }
@@ -788,25 +740,7 @@ func TestGatewayConfig_CarriesComponentInstanceName(t *testing.T) {
 	r := &PipelineRunReconciler{}
 	for _, name := range []string{"compact-a", "compact-b"} {
 		comp := &datupletv1.ComponentSpec{Name: name, Component: "iceberg-maintenance"}
-		y, err := r.generateGatewayConfig(minimalPipelineRun(), minimalPipeline(), comp)
-		if err != nil {
-			t.Fatalf("generateGatewayConfig: %v", err)
-		}
-		var doc map[string]any
-		if err := yaml.Unmarshal([]byte(y), &doc); err != nil {
-			t.Fatalf("generated YAML did not parse: %v", err)
-		}
-		if doc["component_name"] != name {
-			t.Errorf("component_name = %v, want %q\ndoc:\n%s", doc["component_name"], name, y)
-		}
-		p := filepath.Join(t.TempDir(), "gateway.yaml")
-		if err := os.WriteFile(p, []byte(y), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		cfg, err := datagateway.LoadConfigFile(p, "", "")
-		if err != nil {
-			t.Fatalf("LoadConfigFile: %v", err)
-		}
+		cfg, _ := loadGatewayConfig(t, r, minimalPipelineRun(), comp)
 		if cfg.ComponentName != name {
 			t.Errorf("loaded ComponentName = %q, want %q", cfg.ComponentName, name)
 		}

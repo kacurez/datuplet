@@ -87,8 +87,8 @@ spec:
           config:
             apiKey: "plaintext-not-a-ref"
           outputs:
-            defaultBucket: raw
-            defaultWriteMode: APPEND
+            - bucket: raw
+              write: {mode: append}
 `)
 	_, findings, err := validate.ValidatePipeline(pipelineYAML, v, nil)
 	if err != nil {

@@ -15,8 +15,8 @@ const timelineDoc = `{
         {
           "name": "api",
           "component": "x",
-          "inputs": {"buckets": ["api"]},
-          "outputs": {"tables": [{"name": "orders", "bucket": "raw", "writeMode": "FULL_LOAD"}]}
+          "inputs": [{"bucket": "api"}],
+          "outputs": [{"table": "raw.orders", "write": {"mode": "replace"}}]
         }
       ]
     },
@@ -26,8 +26,8 @@ const timelineDoc = `{
         {
           "name": "sql",
           "component": "y",
-          "inputs": {"tables": [{"bucket": "raw", "table": "orders"}]},
-          "outputs": {"tables": [{"name": "orders_enriched", "bucket": "processed", "writeMode": "FULL_LOAD"}]}
+          "inputs": [{"table": "raw.orders"}],
+          "outputs": [{"table": "processed.orders_enriched", "write": {"mode": "replace"}}]
         }
       ]
     }

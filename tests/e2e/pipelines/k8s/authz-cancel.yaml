@@ -14,8 +14,8 @@ stages:
                 schema: {id: int}
                 limit: {rowsCount: 10}
         outputs:
-          defaultBucket: "{{.RunPrefix}}-cancel"
-          defaultWriteMode: APPEND
+          - bucket: "{{.RunPrefix}}-cancel"
+            write: {mode: append}
   - name: hold
     components:
       - name: holder
@@ -31,5 +31,5 @@ stages:
                   rowsCount: 100000000
                   timeoutInSeconds: 180
         outputs:
-          defaultBucket: "{{.RunPrefix}}-cancel"
-          defaultWriteMode: APPEND
+          - bucket: "{{.RunPrefix}}-cancel"
+            write: {mode: append}

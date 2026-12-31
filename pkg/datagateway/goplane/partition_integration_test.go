@@ -27,6 +27,7 @@ import (
 
 	"github.com/datuplet/datuplet/pkg/datagateway"
 	pb "github.com/datuplet/datuplet/pkg/datagateway/proto/v2"
+	"github.com/datuplet/datuplet/pkg/pipeline/iospec"
 )
 
 // partitionEvent is one row of eventSchema for the server: name "" is null.
@@ -54,7 +55,7 @@ func partitionBatch(rows []partitionEvent) arrow.RecordBatch {
 
 // startPartitionServer boots a real ServerV2 on the Go plane whose output
 // table ns.tbl is configured with partition fields.
-func startPartitionServer(t *testing.T, fx *fixture, runID, ns, tbl string, fields []datagateway.PartitionFieldConfig) *datagateway.ServerV2 {
+func startPartitionServer(t *testing.T, fx *fixture, runID, ns, tbl string, fields []iospec.PartitionField) *datagateway.ServerV2 {
 	t.Helper()
 	iss := newRunTokenIssuer(t)
 	tokenPath := filepath.Join(t.TempDir(), "token")
@@ -66,9 +67,7 @@ func startPartitionServer(t *testing.T, fx *fixture, runID, ns, tbl string, fiel
 	srv, err := datagateway.NewServerV2(&datagateway.Config{
 		RunID:              runID,
 		ComponentName:      "gw-it",
-		DefaultBucket:      ns,
-		DefaultWriteMode:   "APPEND",
-		OutputTables:       []datagateway.OutputTableConfig{{Name: tbl, Bucket: ns, WriteMode: "APPEND", PartitionFields: fields}},
+		Outputs:            []iospec.Output{{Bucket: ns, Write: &iospec.Write{Mode: "append"}}, {Table: ns + "." + tbl, Write: &iospec.Write{Mode: "append"}, PartitionBy: fields}},
 		LakekeeperURL:      fx.catalogURL(),
 		PipelineAPIJWKSURL: iss.jwks.URL,
 		RunTokenPath:       tokenPath,
@@ -156,9 +155,9 @@ func lkScan(t *testing.T, tb *table.Table, filter iceberg.BooleanExpression) (in
 func TestIntegrationServerPartitionedWrite(t *testing.T) {
 	fx := sharedFixture(t)
 	const ns, tbl = "gw_part", "events"
-	srv := startPartitionServer(t, fx, "0123456789abcdef-server-part", ns, tbl, []datagateway.PartitionFieldConfig{
-		{SourceColumn: "name", Transform: "identity"},
-		{SourceColumn: "ts", Transform: "day"},
+	srv := startPartitionServer(t, fx, "0123456789abcdef-server-part", ns, tbl, []iospec.PartitionField{
+		{Column: "name", Transform: "identity"},
+		{Column: "ts", Transform: "day"},
 	})
 
 	first := [][]partitionEvent{

@@ -88,7 +88,7 @@ func TestRun_ExitCodes(t *testing.T) {
 		{name: "superseded", tables: events, res: &sdk.CompactResult{Status: "SUPERSEDED"}, want: 0},
 		{name: "already committed", tables: events, res: &sdk.CompactResult{Status: "ALREADY_COMMITTED"}, want: 0},
 		{name: "dry run", tables: events, res: &sdk.CompactResult{Status: "DRY_RUN"}, want: 0},
-		{name: "default bucket only", defaultBucket: "raw", want: 1},
+		{name: "bucket output only", defaultBucket: "raw", want: 1},
 		{name: "no outputs", want: 1},
 		{name: "NotFound", tables: events, err: status.Error(codes.NotFound, "x"), want: 1},
 		{name: "PermissionDenied", tables: events, err: status.Error(codes.PermissionDenied, "x"), want: 1},

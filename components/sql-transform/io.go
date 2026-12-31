@@ -44,7 +44,7 @@ import (
 // over an empty file list so the user SQL sees an empty relation
 // without erroring.
 func registerInput(ctx context.Context, conn *sql.Conn, client *sdk.Client, workdir string, in sdk.TableRef) (release func(), err error) {
-	viewIdent := in.LogicalName
+	viewIdent := in.Alias
 	if viewIdent == "" {
 		viewIdent = in.Table
 	}

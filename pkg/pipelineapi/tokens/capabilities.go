@@ -30,18 +30,8 @@ func PipelineIntentFromPipeline(p *config.Pipeline) PipelineIntent {
 	out := PipelineIntent{}
 	for _, stage := range p.Stages {
 		for _, comp := range stage.Components {
-			if in := comp.Inputs; in != nil {
-				if len(in.Buckets) > 0 || len(in.Tables) > 0 {
-					out.HasReads = true
-				}
-			}
-			if outSpec := comp.Outputs; outSpec != nil {
-				if outSpec.DefaultBucket != "" ||
-					len(outSpec.Buckets) > 0 ||
-					len(outSpec.Tables) > 0 {
-					out.HasWrites = true
-				}
-			}
+			out.HasReads = out.HasReads || len(comp.Inputs) > 0
+			out.HasWrites = out.HasWrites || len(comp.Outputs) > 0
 		}
 	}
 	return out

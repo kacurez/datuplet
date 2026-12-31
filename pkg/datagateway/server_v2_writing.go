@@ -19,6 +19,7 @@ import (
 	pb "github.com/datuplet/datuplet/pkg/datagateway/proto/v2"
 	"github.com/datuplet/datuplet/pkg/datagateway/schema"
 	"github.com/datuplet/datuplet/pkg/icebergjob"
+	"github.com/datuplet/datuplet/pkg/pipeline/iospec"
 )
 
 // isSchemaDeferred reports whether a lakekeeper resolve failure is the
@@ -81,19 +82,17 @@ func partitionStatus(err error) error {
 	return err
 }
 
-// partitionFieldsFor returns the configured partition_fields of (bucket,
-// table), matching both exactly as writeModeForTable does.
+// partitionFieldsFor returns the configured partitionBy of (bucket, table).
 func (s *ServerV2) partitionFieldsFor(bucket, table string) []dglakekeeper.PartitionField {
-	for _, t := range s.config.OutputTables {
-		if t.Name == table && t.Bucket == bucket {
-			out := make([]dglakekeeper.PartitionField, len(t.PartitionFields))
-			for i, f := range t.PartitionFields {
-				out[i] = dglakekeeper.PartitionField{SourceColumn: f.SourceColumn, Transform: f.Transform}
-			}
-			return out
-		}
+	out := s.config.outputTable(bucket, table)
+	if out == nil {
+		return nil
 	}
-	return nil
+	fields := make([]dglakekeeper.PartitionField, len(out.PartitionBy))
+	for i, f := range out.PartitionBy {
+		fields[i] = dglakekeeper.PartitionField{SourceColumn: f.Column, Transform: f.EffectiveTransform()}
+	}
+	return fields
 }
 
 // adoptTarget records a resolved write target on ws and logs, once per
@@ -111,19 +110,12 @@ func adoptTarget(ws *writerState, target *dglakekeeper.WriterTarget) {
 }
 
 // declaredOutputBuckets returns the sorted, de-duplicated set of buckets the
-// component declared as outputs (default bucket, buckets, table buckets).
+// component declared as outputs (bucket entries and the buckets of tables).
 func (s *ServerV2) declaredOutputBuckets() []string {
 	set := map[string]struct{}{}
-	if s.config.DefaultBucket != "" {
-		set[s.config.DefaultBucket] = struct{}{}
-	}
-	for _, b := range s.config.OutputBuckets {
-		set[b] = struct{}{}
-	}
-	for _, t := range s.config.OutputTables {
-		if t.Bucket != "" {
-			set[t.Bucket] = struct{}{}
-		}
+	for i := range s.config.Outputs {
+		bucket, _ := s.config.Outputs[i].BucketAndTable()
+		set[bucket] = struct{}{}
 	}
 	out := make([]string, 0, len(set))
 	for b := range set {
@@ -158,37 +150,36 @@ func (s *ServerV2) openWriter(ctx context.Context, req *pb.OpenWriterRequest) (*
 		return nil, fmt.Errorf("table is required")
 	}
 
-	// If bucket is not specified in request, try to find it from output_tables config
+	// Without a bucket in the request, the table is the declared one of that
+	// name, else it belongs to the only declared bucket.
 	if bucket == "" {
-		// Look up table in output_tables configuration
-		for _, t := range s.config.OutputTables {
-			if t.Name == table {
-				bucket = t.Bucket
+		for i := range s.config.Outputs {
+			if b, t := s.config.Outputs[i].BucketAndTable(); t == table {
+				bucket = b
 				break
 			}
 		}
-		// If still no bucket, use defaultBucket from config
 		if bucket == "" {
-			bucket = s.config.DefaultBucket
+			bucket = s.config.defaultBucket()
 		}
 	}
 	if bucket == "" {
-		// Distinguish the two ways to land here. The common one by far is a
-		// component writing a table name that isn't declared in
-		// outputs.tables — typically because the pipeline's component
-		// config and its outputs.tables list drifted apart. Naming the
-		// declared tables turns a confusing "bucket is required" into an
-		// obvious diff.
-		if len(s.config.OutputTables) > 0 {
-			declared := make([]string, 0, len(s.config.OutputTables))
-			for _, t := range s.config.OutputTables {
-				declared = append(declared, t.Name)
+		// The common way to land here is a component writing a table name that
+		// its outputs do not list, typically because the component's config and
+		// its outputs drifted apart. Naming the declared tables turns a
+		// confusing "bucket is required" into an obvious diff.
+		var declared []string
+		for i := range s.config.Outputs {
+			if out := &s.config.Outputs[i]; !out.IsBucket() {
+				declared = append(declared, out.Table)
 			}
-			return nil, fmt.Errorf("table '%s' is not declared in outputs.tables (declared: %s) and no defaultBucket is configured; "+
-				"either add '%s' to outputs.tables, set outputs.defaultBucket, or make the component write one of the declared tables",
+		}
+		if len(declared) > 0 {
+			return nil, fmt.Errorf("table '%s' is not declared in outputs (declared: %s) and outputs do not name exactly one bucket; "+
+				"either add `- table: <bucket>.%s` to outputs, or make the component write one of the declared tables",
 				table, strings.Join(declared, ", "), table)
 		}
-		return nil, fmt.Errorf("cannot determine a bucket for table '%s': no bucket in the request, no outputs.tables entries, and no outputs.defaultBucket configured", table)
+		return nil, fmt.Errorf("cannot determine a bucket for table '%s': no bucket in the request, and outputs list no table and not exactly one bucket", table)
 	}
 
 	if !s.declaredOutputBucket(bucket) {
@@ -425,10 +416,7 @@ func (s *ServerV2) finalizeAndDispatch(ctx context.Context, ws *writerState, run
 			part.Tuples[i] = f.Partition
 		}
 	}
-	mode := icebergjob.WriteModeAppend
-	if m := s.writeModeForTable(ws.bucket, ws.table); m != "" {
-		mode = m
-	}
+	mode := s.writeModeForTable(ws.bucket, ws.table)
 	if err := s.commitPool.Dispatch(ctx, CommitJob{
 		WriterID: ws.writerID, Namespace: ws.bucket, Table: ws.table,
 		DataPaths: paths, Partition: part, Mode: mode, RunID: runID,
@@ -515,41 +503,16 @@ func writableArrowType(dt arrow.DataType) bool {
 	return false
 }
 
-// writeModeForTable returns the configured WriteMode for the given (bucket,
-// table) pair, or "" if no explicit mode is set (caller defaults to APPEND).
-// Matches on BOTH bucket AND table — never on table name alone — to prevent
-// accidentally applying FULL_LOAD to a same-named table in a different bucket.
-//
-// Resolution order:
-//  1. Explicit OutputTables entry matching (bucket, table) — highest priority.
-//  2. DefaultBucket + DefaultWriteMode: applies to every table written to the
-//     default bucket (the common "defaultBucket: FULL_LOAD" pipeline form).
-//  3. No match → "" (caller defaults to APPEND).
-//
-// OutputBuckets entries are plain strings with no per-bucket write mode, so
-// they are intentionally not consulted here.
+// writeModeForTable returns the commit mode of (bucket, table): the write mode
+// of its table entry, else of its bucket's entry. A table that no entry covers
+// is appended to.
 func (s *ServerV2) writeModeForTable(bucket, table string) icebergjob.WriteMode {
-	// 1. Explicit per-table config wins.
-	for _, t := range s.config.OutputTables {
-		if t.Bucket == bucket && t.Name == table {
-			switch strings.ToUpper(t.WriteMode) {
-			case "FULL_LOAD":
-				return icebergjob.WriteModeFullLoad
-			default:
-				return icebergjob.WriteModeAppend
-			}
-		}
+	out := s.config.outputTable(bucket, table)
+	if out == nil {
+		out = s.config.outputBucket(bucket)
 	}
-	// 2. DefaultBucket + DefaultWriteMode fallback: covers the common pipeline
-	// form where all outputs go to a single default bucket and the operator
-	// sets default_write_mode (defaults to "FULL_LOAD" when not specified).
-	if s.config.DefaultBucket != "" && s.config.DefaultBucket == bucket {
-		if strings.ToUpper(s.config.DefaultWriteMode) == "FULL_LOAD" {
-			return icebergjob.WriteModeFullLoad
-		}
-		// DefaultBucket set but mode is APPEND (or empty → operator defaults
-		// FULL_LOAD, so empty here means something unusual — default to APPEND).
-		return icebergjob.WriteModeAppend
+	if out != nil && out.WriteMode() == iospec.WriteModeReplace {
+		return icebergjob.WriteModeFullLoad
 	}
-	return ""
+	return icebergjob.WriteModeAppend
 }

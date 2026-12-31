@@ -21,6 +21,7 @@
     },
     "table_name": {
       "type": "string",
+      "pattern": "^[a-z_][a-z0-9_]*$",
       "description": "Output table name. Falls back to array_path, then \"data\", when omitted.",
       "x-datuplet-doc": "Resolution order applied by the component: table_name (if set) > array_path (if set) > the literal \"data\". Because that fallback is computed from two other fields, only the case where table_name is set directly can be resolved as a known upstream output by the pipeline builder's input picker (x-datuplet-produces points at this property); leaving it unset still works at runtime but the output table will show as an unresolvable dynamic name in the UI."
     },
@@ -37,7 +38,7 @@
       "type": "array",
       "description": "Optional projection: select and rename fields (including nested ones via dot-path). When omitted, columns are inferred from the first 8192 records; a field first appearing later is not written. Set fields explicitly to guarantee a column is captured.",
       "x-datuplet-advanced": true,
-      "x-datuplet-doc": "Selects and renames only — it does not by itself decide column TYPES. A projected column's Arrow type still follows schema_inference (typed inference from the projected values, or every column as a string), unless this output table also has an outputs.tables[].columns mapping, which overrides both fields' selection and schema_inference's typing for the mapped columns.",
+      "x-datuplet-doc": "Selects and renames only — it does not by itself decide column TYPES. A projected column's Arrow type still follows schema_inference (typed inference from the projected values, or every column as a string), unless this output table also has a columns mapping in its outputs entry, which overrides both fields' selection and schema_inference's typing for the mapped columns.",
       "items": {
         "type": "object",
         "additionalProperties": false,
@@ -62,9 +63,9 @@
       "type": "string",
       "enum": ["typed", "strings"],
       "default": "typed",
-      "description": "Output column typing when this table has no outputs.tables[].columns mapping: \"typed\" infers one Arrow type per column from the first batch; \"strings\" makes every column a string.",
+      "description": "Output column typing when this table has no columns mapping in its outputs entry: \"typed\" infers one Arrow type per column from the first batch; \"strings\" makes every column a string.",
       "x-datuplet-advanced": true,
-      "x-datuplet-doc": "Only takes effect when this output table has no explicit outputs.tables[].columns mapping declared in the pipeline doc — a declared mapping always wins regardless of this setting, writing exactly its mapped columns with its mapped types. Default \"typed\": one Arrow type (int64, float64, boolean, or string) is inferred per column by joining the JSON value kinds sampled across the first 8192 records; a later value that no longer fits its column's now-fixed type fails the run (exit code 1) instead of being coerced or silently dropped — see docs/known-limitations.md. Set \"strings\" to restore the pre-typed-inference behavior (every column emitted as a string, sidestepping type-fit failures entirely) — the escape hatch for feeds whose shape is too irregular for typed inference."
+      "x-datuplet-doc": "Only takes effect when this output table has no columns mapping in its outputs entry of the pipeline doc — a declared mapping always wins regardless of this setting, writing exactly its mapped columns with its mapped types. Default \"typed\": one Arrow type (int64, float64, boolean, or string) is inferred per column by joining the JSON value kinds sampled across the first 8192 records; a later value that no longer fits its column's now-fixed type fails the run (exit code 1) instead of being coerced or silently dropped — see docs/known-limitations.md. Set \"strings\" to restore the pre-typed-inference behavior (every column emitted as a string, sidestepping type-fit failures entirely) — the escape hatch for feeds whose shape is too irregular for typed inference."
     },
     "pagination": {
       "type": "object",

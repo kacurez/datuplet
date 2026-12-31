@@ -96,50 +96,69 @@ func TestParseRejectsUnknownFields(t *testing.T) {
 		_, jsonErr = ParseJSON[Output]([]byte(doc))
 		return
 	}
+	const window = ` was removed; reading a time window (read.mode "window") is not available yet`
 	for _, tc := range []struct {
-		field string
 		parse func(string) (error, error)
 		doc   string // JSON, which is also YAML
+		want  string
 	}{
-		{"as", parseIn, `[{"table": "raw.a", "as": "x"}]`},
-		{"Alias", parseIn, `[{"table": "raw.a", "Alias": "x"}]`},
-		{"Mode", parseOut, `[{"table": "raw.a", "write": {"Mode": "append"}}]`},
-		{"logicalName", parseIn, `[{"table": "raw.a", "logicalName": "x"}]`},
-		{"sinceDays", parseIn, `[{"table": "raw.a", "sinceDays": 7}]`},
-		{"timestampColumn", parseIn, `[{"table": "raw.a", "timestampColumn": "ts"}]`},
-		{"write", parseIn, `[{"table": "raw.a", "write": {"mode": "append"}}]`},
-		{"column", parseIn, `[{"table": "raw.a", "read": {"mode": "window", "column": "ts"}}]`},
-		{"last", parseIn, `[{"table": "raw.a", "read": {"mode": "window", "last": "7d"}}]`},
-		{"onRewrite", parseIn, `[{"table": "raw.a", "read": {"mode": "new", "onRewrite": "fail"}}]`},
-		{"as", parseOut, `[{"table": "raw.a", "as": "x"}]`},
-		{"logicalName", parseOut, `[{"table": "raw.a", "logicalName": "x"}]`},
-		{"writeMode", parseOut, `[{"table": "raw.a", "writeMode": "APPEND"}]`},
-		{"partitionSpec", parseOut, `[{"table": "raw.a", "partitionSpec": []}]`},
-		{"source_column", parseOut, `[{"table": "raw.a", "partitionBy": [{"source_column": "c", "transform": "day"}]}]`},
-		{"sourceColumn", parseOut, `[{"table": "raw.a", "partitionBy": [{"sourceColumn": "c", "transform": "day"}]}]`},
-		{"clusterBy", parseOut, `[{"table": "raw.a", "clusterBy": ["c"]}]`},
-		{"key", parseOut, `[{"table": "raw.a", "write": {"mode": "upsert", "key": ["id"]}}]`},
-		{"strategy", parseOut, `[{"table": "raw.a", "write": {"mode": "upsert", "strategy": "copy_on_write"}}]`},
+		{parseIn, `[{"table": "raw.a", "Alias": "x"}]`, `unknown field "Alias"`},
+		{parseOut, `[{"table": "raw.a", "write": {"Mode": "append"}}]`, `unknown field "Mode"`},
+		{parseIn, `[{"table": "raw.a", "write": {"mode": "append"}}]`, `unknown field "write"`},
+
+		{parseIn, `[{"table": "raw.a", "as": "x"}]`, `"as" was replaced by alias`},
+		{parseIn, `[{"table": "raw.a", "logicalName": "x"}]`, `"logicalName" was replaced by alias`},
+		{parseIn, `[{"table": "raw.a", "since": "7d"}]`, `"since"` + window},
+		{parseIn, `[{"table": "raw.a", "sinceDays": 7}]`, `"sinceDays"` + window},
+		{parseIn, `[{"table": "raw.a", "timestampColumn": "ts"}]`, `"timestampColumn"` + window},
+		{parseOut, `[{"table": "raw.a", "as": "x"}]`, `"as" was replaced by alias`},
+		{parseOut, `[{"table": "raw.a", "logicalName": "x"}]`, `"logicalName" was replaced by alias`},
+		{parseOut, `[{"name": "a", "bucket": "raw"}]`, `"name" was replaced by table: <bucket>.<table>, or bucket: <name>`},
+		{parseOut, `[{"table": "raw.a", "writeMode": "APPEND"}]`, `"writeMode" was replaced by write.mode (append or replace)`},
+		{parseOut, `[{"table": "raw.a", "partitionSpec": []}]`, `"partitionSpec" was replaced by partitionBy`},
+		{parseOut, `[{"table": "raw.a", "partitionFields": []}]`, `"partitionFields" was replaced by partitionBy`},
+		{parseOut, `[{"table": "raw.a", "partitionBy": [{"source_column": "c"}]}]`, `"source_column" was replaced by column`},
+		{parseOut, `[{"table": "raw.a", "partitionBy": [{"sourceColumn": "c"}]}]`, `"sourceColumn" was replaced by column`},
+
+		// Reserved names are "not available yet" only where they will belong.
+		{parseIn, `[{"table": "raw.a", "read": {"column": "ts"}}]`, `"column" is not available yet`},
+		{parseIn, `[{"table": "raw.a", "read": {"last": "7d"}}]`, `"last" is not available yet`},
+		{parseIn, `[{"table": "raw.a", "read": {"onRewrite": "fail"}}]`, `"onRewrite" is not available yet`},
+		{parseOut, `[{"table": "raw.a", "clusterBy": ["c"]}]`, `"clusterBy" is not available yet`},
+		{parseOut, `[{"table": "raw.a", "write": {"key": ["id"]}}]`, `"key" is not available yet`},
+		{parseOut, `[{"table": "raw.a", "write": {"strategy": "copy_on_write"}}]`, `"strategy" is not available yet`},
+		{parseIn, `[{"table": "raw.a", "column": "ts"}]`, `unknown field "column"`},
+		{parseIn, `[{"table": "raw.a", "clusterBy": ["c"]}]`, `unknown field "clusterBy"`},
+		{parseIn, `[{"table": "raw.a", "read": {"key": ["id"]}}]`, `unknown field "key"`},
+		{parseOut, `[{"table": "raw.a", "strategy": "copy_on_write"}]`, `unknown field "strategy"`},
+		{parseOut, `[{"table": "raw.a", "write": {"last": "7d"}}]`, `unknown field "last"`},
 	} {
 		yamlErr, jsonErr := tc.parse(tc.doc)
-		wantYAML, wantJSON := "field "+tc.field+" not found", `unknown field "`+tc.field+`"`
-		if reservedFields[tc.field] {
-			wantYAML = `"` + tc.field + `" is not available yet`
-			wantJSON = wantYAML
+		if yamlErr == nil || yamlErr.Error() != "parse entries: line 1: "+tc.want {
+			t.Errorf("ParseYAML(%s) error = %v, want %q", tc.doc, yamlErr, tc.want)
 		}
-		if yamlErr == nil || !strings.Contains(yamlErr.Error(), wantYAML) {
-			t.Errorf("ParseYAML(%s) error = %v, want %q", tc.doc, yamlErr, wantYAML)
-		}
-		if jsonErr == nil || !strings.Contains(jsonErr.Error(), wantJSON) {
-			t.Errorf("ParseJSON(%s) error = %v, want %q", tc.doc, jsonErr, wantJSON)
+		if jsonErr == nil || jsonErr.Error() != "parse entries: "+tc.want {
+			t.Errorf("ParseJSON(%s) error = %v, want %q", tc.doc, jsonErr, tc.want)
 		}
 	}
 }
 
-func TestParseRejectsMalformed(t *testing.T) {
-	if _, err := ParseYAML[Input]([]byte("tables:\n- raw.a\n")); err == nil {
-		t.Error("ParseYAML accepted a mapping")
+func TestParseRejectsOldMappingShape(t *testing.T) {
+	_, err := ParseYAML[Input]([]byte("tables:\n- raw.a\n"))
+	want := "parse entries: line 1: inputs is a list of entries: `- table: <bucket>.<table>` or `- bucket: <name>`; " +
+		"inputs.tables and inputs.buckets were replaced by it"
+	if err == nil || err.Error() != want {
+		t.Errorf("inputs: error = %v, want %q", err, want)
 	}
+	_, err = ParseYAML[Output]([]byte("defaultBucket: raw\n"))
+	want = "parse entries: line 1: outputs is a list of entries: `- table: <bucket>.<table>` or `- bucket: <name>`; " +
+		"outputs.tables, outputs.buckets and outputs.defaultBucket were replaced by it, outputs.processors was removed"
+	if err == nil || err.Error() != want {
+		t.Errorf("outputs: error = %v, want %q", err, want)
+	}
+}
+
+func TestParseRejectsMalformed(t *testing.T) {
 	if _, err := ParseYAML[Input]([]byte("- table: raw.a\n  table: raw.b\n")); err == nil {
 		t.Error("ParseYAML accepted a repeated key")
 	}

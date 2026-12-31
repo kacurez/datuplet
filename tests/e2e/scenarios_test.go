@@ -49,13 +49,13 @@ var scenarios = []framework.Scenario{
 	// Write modes
 	// ============================================
 	{
-		// One pipeline, two extractors in one stage: FULL_LOAD replaces (still
-		// 100 rows after two runs) while APPEND accumulates (200 rows).
+		// One pipeline, two extractors in one stage: replace swaps (still
+		// 100 rows after two runs) while append accumulates (200 rows).
 		// Fallback: if run 2 exits 20 after a stale `datuplet.io/cancel="true"`
-		// projection (the cancel-watch race that kept the old APPEND scenario
-		// skipped), re-skip the APPEND half; that race is still open.
+		// projection (the cancel-watch race that kept the old append scenario
+		// skipped), re-skip the append half; that race is still open.
 		Name:        "write-modes",
-		Description: "FULL_LOAD replaces and APPEND accumulates across two runs (K8s)",
+		Description: "replace swaps and append accumulates across two runs (K8s)",
 		K8sPipeline: "k8s/write-modes.yaml",
 		RunTwice:    true,
 		Assertions: []framework.Assertion{

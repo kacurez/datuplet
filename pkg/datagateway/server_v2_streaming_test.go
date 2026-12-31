@@ -357,7 +357,7 @@ func TestReadPlaneErrorSurfaces(t *testing.T) {
 }
 
 func TestGetSchemaUnimplemented(t *testing.T) {
-	s, _ := newWriteTestServer(t, &Config{Inputs: map[string]string{"input": "raw/orders"}})
+	s, _ := newWriteTestServer(t, &Config{})
 	_, err := s.GetSchema(context.Background(), &pb.GetSchemaRequest{InputName: "input"})
 	if status.Code(err) != codes.Unimplemented {
 		t.Errorf("GetSchema = %v, want codes.Unimplemented", err)
@@ -500,5 +500,14 @@ func TestCancelInterruptsReaders(t *testing.T) {
 	}
 	if got := len(p.readers()); got != 2 {
 		t.Errorf("plane streams after a post-cancel OpenReader = %d, want 2 (none opened)", got)
+	}
+}
+
+// An incremental read is refused, never silently served as a full one.
+func TestOpenReaderRejectsIncremental(t *testing.T) {
+	s, _ := newWriteTestServer(t, &Config{})
+	_, err := s.OpenReader(context.Background(), &pb.OpenReaderRequest{Bucket: "raw", Table: "orders", Incremental: &pb.IncrementalReadSpec{}})
+	if status.Code(err) != codes.InvalidArgument || !strings.Contains(err.Error(), "incremental reads are not available yet") {
+		t.Errorf("OpenReader = %v, want InvalidArgument", err)
 	}
 }

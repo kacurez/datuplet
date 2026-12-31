@@ -2,33 +2,25 @@ package datagateway
 
 import (
 	"time"
+
+	"github.com/datuplet/datuplet/pkg/pipeline/iospec"
 )
 
 // Config contains the gateway server configuration.
 type Config struct {
-	RunID         string `yaml:"run_id,omitempty"` // Unique run identifier for this pipeline execution
-	ComponentName string `yaml:"component_name,omitempty"`
+	RunID         string    `yaml:"run_id,omitempty"`   // Unique run identifier for this pipeline execution
+	PipelineName  string    `yaml:"pipeline,omitempty"` // empty for a preview
+	ComponentName string    `yaml:"component,omitempty"`
+	RunTime       time.Time `yaml:"run_time,omitempty"` // when the run was triggered; zero if unknown
 	// TableMaintenance: see GatewayConfig.TableMaintenance.
 	TableMaintenance bool `yaml:"table_maintenance,omitempty"`
 
-	// Bucket-based access control
-	InputBuckets  []string `yaml:"input_buckets,omitempty"`  // Buckets component can read from
-	OutputBuckets []string `yaml:"output_buckets,omitempty"` // Buckets component can write to
-
-	// Table-level access (for explicit table references)
-	InputTables  []InputTableConfig  `yaml:"input_tables,omitempty"`  // Specific tables for read access
-	OutputTables []OutputTableConfig `yaml:"output_tables,omitempty"` // Specific tables for write access
-
-	// Default bucket for writes (if component uses defaultBucket mode)
-	DefaultBucket    string `yaml:"default_bucket,omitempty"`
-	DefaultWriteMode string `yaml:"default_write_mode,omitempty"` // APPEND or FULL_LOAD
+	// Inputs and Outputs are the tables and buckets the component declared.
+	Inputs  []iospec.Input  `yaml:"inputs,omitempty"`
+	Outputs []iospec.Output `yaml:"outputs,omitempty"`
 
 	// Processors apply to all outputs
 	Processors []ProcessorConfig `yaml:"processors,omitempty"`
-
-	// Legacy fields for backward compatibility (deprecated)
-	Inputs  map[string]string       `yaml:"inputs,omitempty"`  // logical name -> table path
-	Outputs map[string]OutputConfig `yaml:"outputs,omitempty"` // logical name -> output config
 
 	// Preview is set only for a preview run; RowLimit caps rows kept per
 	// output table.
@@ -87,46 +79,6 @@ type Config struct {
 	SecretsDir string `yaml:"secrets_dir,omitempty"`
 }
 
-// InputTableConfig defines a specific table input.
-type InputTableConfig struct {
-	Bucket           string `yaml:"bucket"`                       // Bucket name (e.g., "raw")
-	Table            string `yaml:"table"`                        // Table name (e.g., "orders")
-	As               string `yaml:"as,omitempty"`                 // Optional logical SQL name (defaults to table name)
-	SinceTimestampMs int64  `yaml:"since_timestamp_ms,omitempty"` // >0 = read delta since this epoch ms
-	SinceSnapshot    int64  `yaml:"since_snapshot,omitempty"`     // >0 = read delta since this snapshot ID
-	// TimestampColumn is the iceberg column DG uses to apply SinceTimestampMs.
-	// Defaults to "created" when SinceTimestampMs is set and this is empty.
-	// Used by the sinceDays/since filter pushdown in sql-transform.
-	TimestampColumn string `yaml:"timestamp_column,omitempty"`
-}
-
-// OutputTableConfig defines a specific table output.
-type OutputTableConfig struct {
-	Name            string                 `yaml:"name"`                       // Output name (iceberg target table)
-	Bucket          string                 `yaml:"bucket"`                     // Bucket name
-	WriteMode       string                 `yaml:"write_mode"`                 // APPEND or FULL_LOAD
-	LogicalName     string                 `yaml:"logical_name,omitempty"`     // SDK-facing identifier (defaults to Name when empty)
-	PartitionFields []PartitionFieldConfig `yaml:"partition_fields,omitempty"` // Iceberg partition spec of a table the gateway creates
-
-	// Columns is an optional explicit column mapping (name+type). When set,
-	// the producer writes exactly these columns and infers nothing; empty =
-	// producer infers columns from the data.
-	Columns []ColumnConfig `yaml:"columns,omitempty"`
-}
-
-// PartitionFieldConfig defines a single partition field.
-type PartitionFieldConfig struct {
-	SourceColumn string `yaml:"source_column"`
-	Transform    string `yaml:"transform"`
-}
-
-// ColumnConfig defines a single column's name and type in an explicit output
-// column mapping.
-type ColumnConfig struct {
-	Name string `yaml:"name"`
-	Type string `yaml:"type"`
-}
-
 // GetRunID returns the run ID.
 func (c *Config) GetRunID() string {
 	return c.RunID
@@ -141,11 +93,42 @@ func (c *Config) HTTPListenAddr() string {
 	return c.HTTPAddr
 }
 
-// OutputConfig contains output path and optional processors.
-// Deprecated: Use bucket-based outputs instead.
-type OutputConfig struct {
-	Path       string            // Table path for output
-	Processors []ProcessorConfig // Optional processors to apply
+// outputTable returns the output entry of the table (bucket, table), or nil.
+// It matches both parts, so an entry never applies to a table of the same
+// name in another bucket.
+func (c *Config) outputTable(bucket, table string) *iospec.Output {
+	for i := range c.Outputs {
+		if b, t := c.Outputs[i].BucketAndTable(); t != "" && b == bucket && t == table {
+			return &c.Outputs[i]
+		}
+	}
+	return nil
+}
+
+// outputBucket returns the output entry that names the whole bucket, or nil.
+func (c *Config) outputBucket(bucket string) *iospec.Output {
+	for i := range c.Outputs {
+		if c.Outputs[i].Bucket != "" && c.Outputs[i].Bucket == bucket {
+			return &c.Outputs[i]
+		}
+	}
+	return nil
+}
+
+// defaultBucket returns the only bucket entry of the outputs, which receives
+// tables written without a bucket. It is empty if there is none or several.
+func (c *Config) defaultBucket() string {
+	bucket := ""
+	for i := range c.Outputs {
+		if !c.Outputs[i].IsBucket() {
+			continue
+		}
+		if bucket != "" {
+			return ""
+		}
+		bucket = c.Outputs[i].Bucket
+	}
+	return bucket
 }
 
 // ProcessorConfig defines a processor operation.

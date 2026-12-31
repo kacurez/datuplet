@@ -315,7 +315,7 @@ func TestCompactTable_Handler(t *testing.T) {
 		doc, _ := config.Parse(p.Doc)
 		c := doc.Stages[0].Components[0]
 		if doc.Stages[0].Name != "compact" || c.Name != "compact" || c.Component != "iceberg-maintenance" ||
-			c.Outputs == nil || len(c.Outputs.Tables) != 1 || c.Outputs.Tables[0].Bucket != "raw" || c.Outputs.Tables[0].Name != "events" {
+			len(c.Outputs) != 1 || c.Outputs[0].Table != "raw.events" {
 			t.Errorf("doc = %+v", doc)
 		}
 		if got, _ := json.Marshal(c.Config); string(got) != `{"compact":{"enabled":true,"target_file_size_mb":64}}` {

@@ -13,8 +13,8 @@
 // "output_columns": [{"name":..., "type":...}] array — a mock-only
 // convenience for exercising the extractor's DECLARED output-column-mapping
 // mode locally. When present, GetConfig serves it back as a single
-// OutputConfig.Tables entry (mirroring outputs.tables[].columns from a real
-// pipeline doc) for the table the mock resolves the same way the component
+// OutputConfig.Tables entry (mirroring the `columns` of an outputs entry of a
+// real pipeline doc) for the table the mock resolves the same way the component
 // does: table_name > array_path > "data" — AND every payload written to
 // that table is validated against it (validateAgainstMapping): names,
 // types, and order must match exactly, so a broken extractor emitting the
@@ -76,9 +76,9 @@ func (g *mockGateway) GetConfig(ctx context.Context, _ *pb.GetConfigRequest) (*p
 		Config:        g.cfgBytes,
 		ChunkSize:     32 * 1024 * 1024,
 		OutputConfig: &pb.OutputConfig{
-			DefaultBucket:    g.bucket,
-			DefaultWriteMode: g.writeMode,
-			Tables:           g.outputTables,
+			DefaultBucket: g.bucket,
+			Buckets:       []*pb.BucketOutputConfig{{Name: g.bucket, WriteMode: g.writeMode}},
+			Tables:        g.outputTables,
 		},
 	}, nil
 }
@@ -244,7 +244,7 @@ func validateAgainstMapping(sch *arrow.Schema, mapping []*pb.ColumnConfig) error
 //     wins outright when present: the emitted schema must match it EXACTLY
 //     (validateAgainstMapping) — names, types, AND order — regardless of
 //     whether the config also has a `fields` projection. This mirrors the
-//     real component: once a declared outputs.tables[].columns mapping
+//     real component: once a declared `columns` mapping
 //     applies to a table, `fields` (when also set) only reshapes the
 //     record BEFORE the declared (WithTypedColumns) sink types it — the
 //     wire schema is always exactly the mapping's names/types/order, never
@@ -406,7 +406,7 @@ func main() {
 	httpAddr := flag.String("http-addr", "localhost:50052", "HTTP data-plane listen address")
 	configPath := flag.String("config", "", "path to the component config JSON (required)")
 	bucket := flag.String("bucket", "raw", "default output bucket name")
-	writeMode := flag.String("write-mode", "FULL_LOAD", "default write mode")
+	writeMode := flag.String("write-mode", "replace", "write mode of the outputs (append or replace)")
 	flag.Parse()
 
 	if *configPath == "" {

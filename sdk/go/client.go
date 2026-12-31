@@ -58,28 +58,27 @@ type Config struct {
 	Outputs []string
 }
 
-// TableRef identifies a table by bucket and name. LogicalName is the
-// SDK-facing identifier (set via the `as` field in the input table CRD
-// entry); empty when the user did not override it. Components that need
-// a single name to register the input under should fall back to Table.
+// TableRef identifies a table by bucket and name. Alias is the name the
+// pipeline doc gives the input (`alias`); empty when the user did not set it.
+// Components that need a single name to register the input under should fall
+// back to Table.
 type TableRef struct {
-	Bucket      string
-	Table       string
-	LogicalName string
+	Bucket string
+	Table  string
+	Alias  string
 }
 
-// OutputTableRef identifies an output table declared in the component's
-// `outputs.tables[]` block. `Name` is the SDK-facing identifier (the CRD
-// `logicalName` when set, otherwise the physical table name); `Bucket` /
-// `Table` is the iceberg target.
+// OutputTableRef identifies a table entry of the component's `outputs`.
+// `Name` is the name the component uses (the `alias` when set, otherwise the
+// table name); `Bucket` / `Table` is the iceberg target.
 type OutputTableRef struct {
 	Name      string
 	Bucket    string
 	Table     string
-	WriteMode string
+	WriteMode string // append or replace
 
 	// Columns is the table's explicit column mapping, when declared via
-	// `outputs.tables[].columns` in the pipeline doc. Empty means no explicit
+	// the entry's `columns` in the pipeline doc. Empty means no explicit
 	// mapping was declared — the producer infers columns from the data.
 	Columns []ColumnRef
 }
@@ -149,9 +148,9 @@ func (c *Client) Config() Config {
 	inputTables := make([]TableRef, 0, len(c.config.InputTables))
 	for _, t := range c.config.InputTables {
 		inputTables = append(inputTables, TableRef{
-			Bucket:      t.Bucket,
-			Table:       t.Table,
-			LogicalName: t.LogicalName,
+			Bucket: t.Bucket,
+			Table:  t.Table,
+			Alias:  t.Alias,
 		})
 	}
 
@@ -162,7 +161,7 @@ func (c *Client) Config() Config {
 		defaultBucket = c.config.OutputConfig.DefaultBucket
 		outputTables = make([]OutputTableRef, 0, len(c.config.OutputConfig.Tables))
 		for _, t := range c.config.OutputConfig.Tables {
-			sdkName := t.LogicalName
+			sdkName := t.Alias
 			if sdkName == "" {
 				sdkName = t.Name
 			}
@@ -171,7 +170,7 @@ func (c *Client) Config() Config {
 				columns = append(columns, ColumnRef{Name: col.Name, Type: col.Type})
 			}
 			outputTables = append(outputTables, OutputTableRef{
-				Name:      sdkName, // SDK identifier — LogicalName when set, otherwise physical Name
+				Name:      sdkName, // alias when set, otherwise the table name
 				Bucket:    t.Bucket,
 				Table:     t.Name, // Iceberg target table
 				WriteMode: t.WriteMode,

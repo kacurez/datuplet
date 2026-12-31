@@ -100,7 +100,7 @@ func TestFinishQuietly(t *testing.T) {
 }
 
 // TestColumnMappingFor covers the lookup newExtractorSink's mode-selection
-// relies on: match by (already logicalName-preferred) Name, nil when the
+// relies on: match by (already alias-preferred) Name, nil when the
 // matched entry declares no columns, nil when nothing matches.
 func TestColumnMappingFor(t *testing.T) {
 	tables := []sdk.OutputTableRef{
@@ -228,7 +228,7 @@ func TestNewExtractorSink_ModeSelection(t *testing.T) {
 // can return: an unrecognized type string in a declared mapping is a
 // construction-time config problem (the caller must map it to
 // sdk.ExitUserError — see main.go), and the error must name the output
-// table so the operator can find the offending outputs.tables entry.
+// table so the operator can find the offending outputs entry.
 func TestNewExtractorSink_BadDeclaredType(t *testing.T) {
 	sdkCfg := &sdk.Config{OutputTables: []sdk.OutputTableRef{
 		{Name: "out", Columns: []sdk.ColumnRef{{Name: "x", Type: "not_a_real_type"}}},

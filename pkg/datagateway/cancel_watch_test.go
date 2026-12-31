@@ -11,6 +11,7 @@ import (
 	icebergtable "github.com/apache/iceberg-go/table"
 
 	"github.com/datuplet/datuplet/pkg/icebergjob"
+	"github.com/datuplet/datuplet/pkg/pipeline/iospec"
 )
 
 // TestWatchCancelAnnotation_FiresOnTrue exercises the happy path:
@@ -164,7 +165,7 @@ func TestCancelAnnotation_CancelsCommitPool(t *testing.T) {
 	cfg := &Config{
 		RunID:              "cancel-pool-test-run",
 		ComponentName:      "test",
-		DefaultBucket:      "raw",
+		Outputs:            []iospec.Output{{Bucket: "raw"}},
 		PodAnnotationsPath: annotationsPath,
 		CancelPollInterval: 50 * time.Millisecond,
 	}

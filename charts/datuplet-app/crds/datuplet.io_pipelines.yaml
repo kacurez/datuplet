@@ -98,232 +98,126 @@ spec:
                               against the component registry at run admission.
                             type: string
                           inputs:
-                            description: Inputs defines input configuration
-                            properties:
-                              buckets:
-                                description: Buckets grants read access to all tables
-                                  in these buckets.
-                                items:
+                            description: Inputs lists the tables and buckets the component reads
+                            items:
+                              description: An entry names one table, or all tables of one bucket
+                              oneOf:
+                              - required:
+                                - table
+                              - required:
+                                - bucket
+                              properties:
+                                alias:
+                                  description: Alias is the name the component uses for the table
+                                  pattern: ^[a-z_][a-z0-9_]*$
                                   type: string
-                                type: array
-                              tables:
-                                description: Tables grants read access to specific
-                                  tables.
-                                items:
-                                  description: InputTableSpec defines a specific table
-                                    input.
+                                bucket:
+                                  description: Bucket covers all tables of the bucket
+                                  pattern: ^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$
+                                  type: string
+                                read:
+                                  description: Read says how the table is read
                                   properties:
-                                    bucket:
-                                      description: Bucket is the bucket name (e.g.,
-                                        "raw")
-                                      minLength: 1
-                                      pattern: ^[a-z][a-z0-9_-]*$
+                                    mode:
+                                      description: Mode is all (the default), every row
+                                      enum:
+                                      - all
                                       type: string
-                                    table:
-                                      description: Table is the table name (e.g.,
-                                        "orders")
-                                      minLength: 1
-                                      pattern: ^[a-z][a-z0-9_-]*$
-                                      type: string
-                                    logicalName:
-                                      description: |-
-                                        LogicalName is an optional override for the SQL identifier used to
-                                        reference this input table in SQL transform components. Defaults
-                                        to Table when not specified.
-                                      pattern: ^[a-zA-Z_][a-zA-Z0-9_]*$
-                                      type: string
-                                    since:
-                                      description: Relative duration for incremental
-                                        reads (e.g., "30m", "12h", "3d", "1w"). Mutually
-                                        exclusive with sinceSnapshot.
-                                      type: string
-                                    sinceSnapshot:
-                                      description: Explicit Iceberg snapshot ID for
-                                        incremental reads. Mutually exclusive with since.
-                                      format: int64
-                                      type: integer
-                                    sinceDays:
-                                      description: |-
-                                        SinceDays is sugar over Since: when set, DG applies an incremental
-                                        read for rows where TimestampColumn >= NOW - SinceDays days.
-                                        Mutually exclusive with Since and SinceSnapshot.
-                                      minimum: 1
-                                      type: integer
-                                    timestampColumn:
-                                      description: |-
-                                        TimestampColumn is the iceberg column DG uses to apply SinceDays /
-                                        Since filters. Defaults to "created" when SinceDays/Since is set
-                                        and this field is empty.
-                                      pattern: ^[a-zA-Z_][a-zA-Z0-9_]*$
-                                      type: string
-                                  required:
-                                  - bucket
-                                  - table
                                   type: object
-                                type: array
-                            type: object
+                                table:
+                                  description: Table is <bucket>.<table>
+                                  pattern: ^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]\.[a-z_][a-z0-9_]*$
+                                  type: string
+                              type: object
+                            type: array
                           name:
                             description: Name is the component name
                             type: string
                           outputs:
-                            description: Outputs defines output configuration
-                            properties:
-                              buckets:
-                                description: |-
-                                  Explicit mode: declare specific buckets and/or tables
-                                  Buckets enables writes to any table within these buckets
-                                items:
-                                  description: OutputBucketSpec defines a bucket output
-                                    with dynamic table creation.
-                                  properties:
-                                    name:
-                                      description: Name is the bucket name (e.g.,
-                                        "raw")
-                                      minLength: 1
-                                      pattern: ^[a-z][a-z0-9_-]*$
-                                      type: string
-                                    writeMode:
-                                      default: APPEND
-                                      description: WriteMode is the write mode for
-                                        tables in this bucket
-                                      enum:
-                                      - APPEND
-                                      - FULL_LOAD
-                                      type: string
-                                  required:
-                                  - name
-                                  type: object
-                                type: array
-                              defaultBucket:
-                                description: |-
-                                  DefaultBucket mode (exclusive - cannot be combined with Buckets/Tables)
-                                  Enables dynamic table creation: SDK calls WriteChunk(table, data)
-                                type: string
-                              defaultWriteMode:
-                                default: FULL_LOAD
-                                description: DefaultWriteMode is the write mode for
-                                  tables created under DefaultBucket
-                                enum:
-                                - APPEND
-                                - FULL_LOAD
-                                type: string
-                              processors:
-                                description: |-
-                                  Processors apply transformations to output data (e.g., drop columns)
-                                  Applied to all outputs from this component
-                                items:
-                                  description: ProcessorSpec defines a data processor
-                                    operation
-                                  properties:
-                                    columns:
-                                      description: Columns is the list of columns
-                                        for the operation
-                                      items:
+                            description: Outputs lists the tables and buckets the component writes
+                            items:
+                              description: An entry names one table, or all tables of one bucket
+                              oneOf:
+                              - required:
+                                - table
+                              - required:
+                                - bucket
+                              properties:
+                                alias:
+                                  description: Alias is the name the component uses for the table
+                                  pattern: ^[a-z_][a-z0-9_]*$
+                                  type: string
+                                bucket:
+                                  description: Bucket covers all tables of the bucket
+                                  pattern: ^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$
+                                  type: string
+                                columns:
+                                  description: |-
+                                    Columns is the explicit column mapping of the table. When set, the
+                                    producing component writes exactly these columns with these types;
+                                    otherwise it infers columns from the data. Enforced by the
+                                    component/SDK, not by the gateway.
+                                  items:
+                                    description: Column is a column's name and data type
+                                    properties:
+                                      name:
+                                        description: Name is the column name
+                                        minLength: 1
                                         type: string
-                                      type: array
-                                    type:
-                                      description: Type is the processor type (drop)
-                                      enum:
-                                      - drop
-                                      type: string
-                                  required:
-                                  - type
-                                  type: object
-                                type: array
-                              tables:
-                                description: Tables enables writes to specific pre-declared
-                                  tables
-                                items:
-                                  description: OutputTableSpec defines a fixed table
-                                    output.
+                                      type:
+                                        description: Type is the column's data type
+                                        enum:
+                                        - int
+                                        - long
+                                        - float
+                                        - double
+                                        - boolean
+                                        - string
+                                        - variant
+                                        type: string
+                                    required:
+                                    - name
+                                    - type
+                                    type: object
+                                  type: array
+                                partitionBy:
+                                  description: PartitionBy is the partition spec of the table, used
+                                    when the table is created
+                                  items:
+                                    description: PartitionField is a source column and the transform
+                                      applied to it
+                                    properties:
+                                      column:
+                                        description: Column is the source column
+                                        minLength: 1
+                                        type: string
+                                      transform:
+                                        description: 'Transform is identity (the default), year, month,
+                                          day, hour, void, bucket[N] or truncate[W] (N, W integers
+                                          1-2147483647)'
+                                        pattern: '^(identity|year|month|day|hour|void|bucket\[([1-9][0-9]{0,8}|1[0-9]{9}|20[0-9]{8}|21[0-3][0-9]{7}|214[0-6][0-9]{6}|2147[0-3][0-9]{5}|21474[0-7][0-9]{4}|214748[0-2][0-9]{3}|2147483[0-5][0-9]{2}|21474836[0-3][0-9]|214748364[0-7])\]|truncate\[([1-9][0-9]{0,8}|1[0-9]{9}|20[0-9]{8}|21[0-3][0-9]{7}|214[0-6][0-9]{6}|2147[0-3][0-9]{5}|21474[0-7][0-9]{4}|214748[0-2][0-9]{3}|2147483[0-5][0-9]{2}|21474836[0-3][0-9]|214748364[0-7])\])$'
+                                        type: string
+                                    required:
+                                    - column
+                                    type: object
+                                  type: array
+                                write:
+                                  description: Write says how the tables are written
                                   properties:
-                                    bucket:
-                                      description: Bucket is the bucket name (e.g.,
-                                        "curated")
-                                      minLength: 1
-                                      pattern: ^[a-z][a-z0-9_-]*$
-                                      type: string
-                                    columns:
-                                      description: |-
-                                        Columns is an optional explicit column mapping for this output
-                                        table. When set, the producing component writes exactly these
-                                        columns with these types and infers nothing; when absent, it
-                                        infers columns from the data. Enforced by the component/SDK, not
-                                        by the gateway.
-                                      items:
-                                        description: ColumnSpec defines a single column's name and type
-                                          in an explicit output column mapping (see OutputTableSpec.Columns).
-                                        properties:
-                                          name:
-                                            description: Name is the column name.
-                                            minLength: 1
-                                            type: string
-                                          type:
-                                            description: Type is the column's data
-                                              type.
-                                            enum:
-                                            - int
-                                            - long
-                                            - float
-                                            - double
-                                            - boolean
-                                            - string
-                                            - variant
-                                            type: string
-                                        required:
-                                        - name
-                                        - type
-                                        type: object
-                                      type: array
-                                    logicalName:
-                                      description: |-
-                                        LogicalName is an optional override for the SQL identifier used to
-                                        reference this output table in SQL transform components. Defaults
-                                        to Name when not specified.
-                                      pattern: ^[a-zA-Z_][a-zA-Z0-9_]*$
-                                      type: string
-                                    name:
-                                      description: Name is the table name (e.g., "products")
-                                      minLength: 1
-                                      pattern: ^[a-z][a-z0-9_-]*$
-                                      type: string
-                                    partitionFields:
-                                      description: PartitionFields defines the partition
-                                        specification for this table.
-                                      items:
-                                        description: PartitionFieldSpec defines a single
-                                          partition field.
-                                        properties:
-                                          sourceColumn:
-                                            description: SourceColumn is the column name
-                                              in source data to partition by.
-                                            minLength: 1
-                                            type: string
-                                          transform:
-                                            description: 'Transform is the partition transform
-                                              to apply: identity, year, month, day, hour, void,
-                                              bucket[N] or truncate[W] (N, W integers 1-2147483647).'
-                                            pattern: '^(identity|year|month|day|hour|void|bucket\[([1-9][0-9]{0,8}|1[0-9]{9}|20[0-9]{8}|21[0-3][0-9]{7}|214[0-6][0-9]{6}|2147[0-3][0-9]{5}|21474[0-7][0-9]{4}|214748[0-2][0-9]{3}|2147483[0-5][0-9]{2}|21474836[0-3][0-9]|214748364[0-7])\]|truncate\[([1-9][0-9]{0,8}|1[0-9]{9}|20[0-9]{8}|21[0-3][0-9]{7}|214[0-6][0-9]{6}|2147[0-3][0-9]{5}|21474[0-7][0-9]{4}|214748[0-2][0-9]{3}|2147483[0-5][0-9]{2}|21474836[0-3][0-9]|214748364[0-7])\])$'
-                                            type: string
-                                        required:
-                                        - sourceColumn
-                                        - transform
-                                        type: object
-                                      type: array
-                                    writeMode:
-                                      default: APPEND
-                                      description: WriteMode is the write mode for
-                                        this table
+                                    mode:
+                                      description: 'Mode is replace (the default), new contents for
+                                        the table, or append'
                                       enum:
-                                      - APPEND
-                                      - FULL_LOAD
+                                      - append
+                                      - replace
                                       type: string
-                                  required:
-                                  - bucket
-                                  - name
                                   type: object
-                                type: array
-                            type: object
+                                table:
+                                  description: Table is <bucket>.<table>
+                                  pattern: ^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]\.[a-z_][a-z0-9_]*$
+                                  type: string
+                              type: object
+                            type: array
                           resources:
                             description: Resources defines resource requirements
                             properties:

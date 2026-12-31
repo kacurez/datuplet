@@ -14,6 +14,7 @@ import (
 
 	pb "github.com/datuplet/datuplet/pkg/datagateway/proto/v2"
 	"github.com/datuplet/datuplet/pkg/icebergjob"
+	"github.com/datuplet/datuplet/pkg/pipeline/iospec"
 )
 
 func maintenanceServer(maintenance bool, cfg Config) *ServerV2 {
@@ -45,9 +46,8 @@ func TestMaintenanceRPCs_RequireTableMaintenance(t *testing.T) {
 
 func TestMaintenanceRPCs_RequireDeclaredTable(t *testing.T) {
 	for name, cfg := range map[string]Config{
-		"otherTable":    declaredRawEvents(),
-		"bucketOnly":    {OutputBuckets: []string{"raw"}},
-		"defaultBucket": {DefaultBucket: "raw", OutputBuckets: []string{"raw"}},
+		"otherTable": declaredRawEvents(),
+		"bucketOnly": {Outputs: []iospec.Output{{Bucket: "raw"}}},
 	} {
 		s := maintenanceServer(true, cfg)
 		table := "events"

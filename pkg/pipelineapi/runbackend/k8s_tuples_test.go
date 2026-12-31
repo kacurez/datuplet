@@ -13,6 +13,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	"github.com/datuplet/datuplet/pkg/pipeline/config"
+	"github.com/datuplet/datuplet/pkg/pipeline/iospec"
 	"github.com/datuplet/datuplet/pkg/pipelineapi/authz"
 	"github.com/datuplet/datuplet/pkg/pipelineapi/authz/authztest"
 	pipelineapidb "github.com/datuplet/datuplet/pkg/pipelineapi/db"
@@ -100,9 +101,9 @@ func TestK8sBackendTriggerRun_WriteTuplesTimeoutKeepsRunTuples(t *testing.T) {
 }
 
 func TestRunTuples(t *testing.T) {
-	in := &config.InputSpec{Buckets: []string{"raw"}}
-	out := &config.OutputSpec{DefaultBucket: "raw"}
-	doc := func(in *config.InputSpec, out *config.OutputSpec) *config.Pipeline {
+	in := []iospec.Input{{Bucket: "raw"}}
+	out := []iospec.Output{{Bucket: "raw"}}
+	doc := func(in []iospec.Input, out []iospec.Output) *config.Pipeline {
 		return &config.Pipeline{Stages: []config.Stage{{Components: []config.Component{{Inputs: in, Outputs: out}}}}}
 	}
 	wh := lakekeeper.Warehouse{Name: "wh", ID: "wh-id"}

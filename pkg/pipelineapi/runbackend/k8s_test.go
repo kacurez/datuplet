@@ -255,7 +255,7 @@ func minimalPipelineDoc() []byte {
         {
           "name": "c1",
           "component": "datuplet/test:latest",
-          "outputs": {"tables": [{"bucket": "events", "name": "users", "writeMode": "APPEND"}]}
+          "outputs": [{"table": "events.users", "write": {"mode": "append"}}]
         }
       ]
     }

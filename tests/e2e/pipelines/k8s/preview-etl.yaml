@@ -9,10 +9,8 @@ stages:
           url: "http://e2e-http-fixture.datuplet-e2e.svc.cluster.local/posts"
           table_name: data
         outputs:
-          tables:
-            - name: data
-              bucket: "{{.RunPrefix}}-raw"
-              writeMode: FULL_LOAD
+          - table: "{{.RunPrefix}}-raw.data"
+            write: {mode: replace}
 
   - name: transform
     components:
@@ -20,14 +18,10 @@ stages:
         component: sql-transform
         version: dev
         inputs:
-          tables:
-            - bucket: "{{.RunPrefix}}-raw"
-              table: data
+          - table: "{{.RunPrefix}}-raw.data"
         outputs:
-          tables:
-            - name: user_summary
-              bucket: "{{.RunPrefix}}-etl"
-              writeMode: FULL_LOAD
+          - table: "{{.RunPrefix}}-etl.user_summary"
+            write: {mode: replace}
         config:
           sql: |
             CREATE TABLE user_summary AS

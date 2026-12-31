@@ -1,8 +1,8 @@
-# Processors: Drop — data-generator seeds a table, a drop processor removes
-# columns before they're committed; inspect raw.products in the storage browser
-# or `datuplet storage`
+# Drop columns — data-generator seeds a table, a SQL transform writes a copy
+# without two of its columns; inspect curated.products_slim in the storage
+# browser or `datuplet storage`
 #
-# Components: data-generator
+# Components: data-generator, sql-transform
 # Prerequisites: running Datuplet install (lakekeeper + pipeline-api), see docs/install.md
 #
 # Run it:
@@ -18,7 +18,7 @@ gateway:
   targetFileSize: 134217728 # 128MB
 
 stages:
-  # Stage 1: Generate rows, drop columns before they reach the raw bucket
+  # Stage 1: Generate rows
   - name: extract
     components:
       - name: data-generator
@@ -35,13 +35,22 @@ stages:
                   quantity: int
                 limit:
                   rowsCount: 10
-        # Drop processor removes price and quantity before commit — only
-        # id, name, category reach the raw bucket.
         outputs:
-          defaultBucket: raw
-          defaultWriteMode: FULL_LOAD
-          processors:
-            - type: drop
-              columns:
-                - price
-                - quantity
+          - bucket: raw
+            write: {mode: replace}
+
+  # Stage 2: Keep every column except price and quantity
+  - name: transform
+    components:
+      - name: drop-columns
+        component: sql-transform
+        inputs:
+          - table: raw.products
+        outputs:
+          - table: curated.products_slim
+            write: {mode: replace}
+        config:
+          sql: |
+            CREATE TABLE products_slim AS
+            SELECT * EXCLUDE (price, quantity)
+            FROM products;

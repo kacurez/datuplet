@@ -538,7 +538,7 @@ export function renderEditor() {
   });
 
   renderInputsSection(el, comp, meta, sel.s, token);
-  renderOutputsSection(el, comp, meta, sel.s, token);
+  renderOutputsSection(el, comp, meta);
 }
 
 // ---- Inputs (RFC 027 U4) ---------------------------------------------------
@@ -572,25 +572,29 @@ function renderInputsSection(el, comp, meta, si, token) {
   });
 }
 
-// renderInputsChips (re)draws the current comp.inputs.tables as chips with a
-// remove control. Removing the last table drops the now-empty `tables` key
-// (and `inputs` itself only if it's now fully empty) — hidden-subtree rule:
-// other inputs-level fields (e.g. `buckets`) and other per-table fields (e.g.
-// `since`, `as`) on entries we don't touch ride along untouched.
+// entryLabel names one inputs/outputs entry: `<bucket>.<table>`, or `<bucket>.*`
+// for an entry that covers a whole bucket.
+function entryLabel(e) {
+  return e && e.table ? e.table : `${(e && e.bucket) || ''}.*`;
+}
+
+// renderInputsChips (re)draws the comp.inputs entries as chips with a remove
+// control. Removing the last entry drops the now-empty `inputs` key. Other
+// fields of an entry (e.g. `alias`, `read`) have no control here and ride
+// along untouched — hidden-subtree rule.
 function renderInputsChips(comp) {
   const host = document.getElementById('inputs-chips');
   if (!host) return;
-  const tables = (comp.inputs && Array.isArray(comp.inputs.tables)) ? comp.inputs.tables : [];
-  host.innerHTML = tables.map((t, i) => `
+  const entries = Array.isArray(comp.inputs) ? comp.inputs : [];
+  host.innerHTML = entries.map((e, i) => `
     <span class="chip chip--table">
-      <code class="mono">${esc(t.bucket)}.${esc(t.table)}</code>
+      <code class="mono">${esc(entryLabel(e))}</code>
       <button type="button" class="icon-btn" data-rminput="${i}" title="Remove input">✕</button>
     </span>`).join('');
   host.querySelectorAll('[data-rminput]').forEach((n) => n.addEventListener('click', () => {
     const i = Number(n.dataset.rminput);
-    comp.inputs.tables.splice(i, 1);
-    if (comp.inputs.tables.length === 0) delete comp.inputs.tables;
-    if (comp.inputs && Object.keys(comp.inputs).length === 0) delete comp.inputs;
+    comp.inputs.splice(i, 1);
+    if (comp.inputs.length === 0) delete comp.inputs;
     renderInputsChips(comp);
   }));
 }
@@ -616,36 +620,28 @@ async function resolveComponentProducesPath(componentName, version) {
 
 // upstreamTables enumerates candidate input tables produced by stages BEFORE
 // stage index `si` (spec §6):
-//   (a) explicit outputs.tables entries — used verbatim (bucket + name);
-//   (b) a dynamic output (outputs.defaultBucket, no explicit outputs.tables)
-//       whose component schema declares x-datuplet-produces — resolved via
-//       resolveProduces() over that component's config, paired with
-//       defaultBucket;
-//   (c) a dynamic output with no resolvable produces path (unknown component,
-//       no annotation, or the path resolves to nothing) — surfaced as a
-//       single disabled `<bucket> (dynamic)` row, not selectable.
+//   (a) a `table` output entry — used verbatim;
+//   (b) a `bucket` output entry whose component schema declares
+//       x-datuplet-produces — resolved via resolveProduces() over that
+//       component's config, paired with the bucket;
+//   (c) a `bucket` output entry with no resolvable produces path (unknown
+//       component, no annotation, or the path resolves to nothing) — surfaced
+//       as a single disabled `<bucket> (dynamic)` row, not selectable.
 async function upstreamTables(si) {
   const out = [];
   for (let i = 0; i < si; i++) {
     for (const comp of doc.stages[i].components) {
-      const o = comp.outputs || {};
-      if (Array.isArray(o.tables) && o.tables.length) {
-        for (const t of o.tables) {
-          if (t && t.bucket && t.name) {
-            out.push({ bucket: t.bucket, table: t.name, from: doc.stages[i].name, disabled: false });
-          }
-        }
-      } else if (o.defaultBucket) {
-        const producesPath = await resolveComponentProducesPath(comp.component, comp.version);
-        const names = producesPath ? resolveProduces(producesPath, comp.config || {}) : [];
-        if (names.length) {
+      for (const o of Array.isArray(comp.outputs) ? comp.outputs : []) {
+        if (o && o.table) {
+          const [bucket, table] = o.table.split('.');
+          out.push({ bucket, table, from: doc.stages[i].name, disabled: false });
+        } else if (o && o.bucket) {
+          const producesPath = await resolveComponentProducesPath(comp.component, comp.version);
+          const names = (producesPath ? resolveProduces(producesPath, comp.config || {}) : []).filter(Boolean);
           for (const name of names) {
-            if (typeof name === 'string' && name) {
-              out.push({ bucket: o.defaultBucket, table: name, from: doc.stages[i].name, disabled: false });
-            }
+            out.push({ bucket: o.bucket, table: name, from: doc.stages[i].name, disabled: false });
           }
-        } else {
-          out.push({ bucket: o.defaultBucket, from: doc.stages[i].name, disabled: true });
+          if (!names.length) out.push({ bucket: o.bucket, from: doc.stages[i].name, disabled: true });
         }
       }
     }
@@ -671,17 +667,17 @@ async function storageTableRows() {
 // off to openInputPicker to render the modal. `token` guards against a stale
 // async continuation after the editor rebuilt for a different component.
 async function openInputTablePicker(comp, si, token) {
-  const have = (comp.inputs && Array.isArray(comp.inputs.tables))
-    ? comp.inputs.tables.map((t) => ({ bucket: t.bucket, table: t.table }))
-    : [];
+  const have = (Array.isArray(comp.inputs) ? comp.inputs : []).filter((e) => e && e.table).map((e) => {
+    const [bucket, table] = e.table.split('.');
+    return { bucket, table };
+  });
   const host = document.getElementById('catalog-host');
   if (host) host.innerHTML = `<div class="catalog-back" id="pickback"><div class="catalog"><p aria-busy="true">Loading tables…</p></div></div>`;
   const [upstreamRows, storageRows] = await Promise.all([upstreamTables(si), storageTableRows()]);
   if (token !== editorToken || isStale()) return;
   openInputPicker(upstreamRows, storageRows, have, (list) => {
-    comp.inputs = comp.inputs || {};
-    comp.inputs.tables = comp.inputs.tables || [];
-    for (const x of list) comp.inputs.tables.push({ bucket: x.bucket, table: x.table });
+    if (!Array.isArray(comp.inputs)) comp.inputs = [];
+    for (const x of list) comp.inputs.push({ table: `${x.bucket}.${x.table}` });
     renderInputsChips(comp);
   });
 }
@@ -755,155 +751,23 @@ function openInputPicker(upstreamRows, storageRows, have, onAdd) {
   });
 }
 
-// ---- Outputs (RFC 027 U5) --------------------------------------------------
+// ---- Outputs ---------------------------------------------------------------
 //
 // Rendered only when the component can produce tables at all (io.outputs !==
-// 'none' — such a component gets no Outputs section, spec §6). Dual-mode, mirroring the RFC 027 UX mockup's renderOutputs(box, comp):
-// "Dynamic — bucket only" (outputs.defaultBucket [+ defaultWriteMode]) vs
-// "Explicit tables" (outputs.tables[] rows of {name, bucket, writeMode?}).
-// Switching modes carries the first table's bucket (+ writeMode) over, and
-// vice versa — same as the mockup.
-//
-// A stored doc can carry outputs.buckets[] — a legacy/advanced multi-bucket
-// shape this editor has no mode for. That subtree is preserved verbatim
-// (hidden-subtree rule, same convention as unrenderedKeys/renderInputsChips):
-// the section renders a read-only note instead of the toggle, and nothing in
-// renderOutputs ever reads or writes comp.outputs while buckets[] is present.
-function renderOutputsSection(el, comp, meta, si, token) {
+// 'none' — such a component gets no Outputs section, spec §6). Read-only: it
+// lists the comp.outputs entries and never writes them, so every entry rides
+// along untouched on save. Outputs are edited in YAML mode.
+function renderOutputsSection(el, comp, meta) {
   const io = (meta && meta.io) || {};
   if (io.outputs === 'none') return;
 
+  const entries = Array.isArray(comp.outputs) ? comp.outputs : [];
   const wrap = document.createElement('div');
+  wrap.innerHTML = `<div class="section-h">Outputs<span class="sform-desc"> — tables this component writes</span></div>
+    <div>${entries.map((e) => `
+      <span class="chip chip--table"><code class="mono">${esc(entryLabel(e))}</code> ${esc((e && e.write && e.write.mode) || 'replace')}</span>`).join('')}</div>
+    <p class="hint">Edit outputs in YAML mode.</p>`;
   el.appendChild(wrap);
-  renderOutputs(wrap, comp, si, token);
-}
-
-// setOutMode stashes the dynamic/explicit toggle choice as a NON-enumerable
-// own property. It has to live somewhere that survives re-renders of the same
-// comp object, but comp is part of `doc` and rides straight into
-// JSON.stringify(doc) on Save/Validate (§6) — a plain enumerable
-// `comp.__outMode = …` (as the mockup does) would leak into the saved
-// PipelineDoc. Non-enumerable keeps it invisible to JSON.stringify, object
-// spreads, and Object.keys, while remaining readable via comp.__outMode.
-function setOutMode(comp, mode) {
-  Object.defineProperty(comp, '__outMode', { value: mode, enumerable: false, configurable: true, writable: true });
-}
-
-function renderOutputs(box, comp, si, token) {
-  const o = comp.outputs || {};
-  // outputs.processors has no control here, but it's a valid OutputSpec sibling
-  // of buckets/tables (§6 hidden-subtree preservation). Every comp.outputs
-  // rebuild below (mode switches, dynamic sync, explicit init) must carry it
-  // along untouched, or it silently vanishes on any Outputs interaction.
-  const existingProcessors = (comp.outputs && comp.outputs.processors) ? comp.outputs.processors : undefined;
-
-  // outputs.buckets[] preservation (see header comment) — read-only note,
-  // no toggle, comp.outputs untouched.
-  if (Array.isArray(o.buckets)) {
-    box.innerHTML = `<div class="section-h">Outputs<span class="sform-desc"> — tables this component writes</span></div>
-      <p class="hint">multi-bucket outputs — edit in YAML mode</p>`;
-    return;
-  }
-
-  if (!comp.__outMode) setOutMode(comp, (Array.isArray(o.tables) && o.tables.length) ? 'explicit' : 'dynamic');
-  const mode = comp.__outMode;
-  box.innerHTML = `<div class="section-h">Outputs<span class="sform-desc"> — tables this component writes</span></div>
-    <div class="seg">
-      <button type="button" id="om-dyn" class="${mode === 'dynamic' ? 'on' : ''}">Dynamic — bucket only</button>
-      <button type="button" id="om-exp" class="${mode === 'explicit' ? 'on' : ''}">Explicit tables</button>
-    </div>
-    <div id="out-body"></div>`;
-  box.querySelector('#om-dyn').addEventListener('click', () => {
-    if (comp.__outMode === 'dynamic') return;
-    setOutMode(comp, 'dynamic');
-    const first = ((comp.outputs || {}).tables || [])[0];
-    if (first && first.bucket) comp.outputs = { defaultBucket: first.bucket, ...(first.writeMode ? { defaultWriteMode: first.writeMode } : {}), ...(existingProcessors ? { processors: existingProcessors } : {}) };
-    else if (existingProcessors) comp.outputs = { processors: existingProcessors };
-    else delete comp.outputs;
-    renderOutputs(box, comp, si, token);
-  });
-  box.querySelector('#om-exp').addEventListener('click', () => {
-    if (comp.__outMode === 'explicit') return;
-    setOutMode(comp, 'explicit');
-    const b = (comp.outputs || {}).defaultBucket, m = (comp.outputs || {}).defaultWriteMode;
-    comp.outputs = { tables: b ? [{ name: '', bucket: b, ...(m ? { writeMode: m } : {}) }] : [], ...(existingProcessors ? { processors: existingProcessors } : {}) };
-    renderOutputs(box, comp, si, token);
-  });
-
-  const body = box.querySelector('#out-body');
-  if (mode === 'dynamic') {
-    body.innerHTML = `<p class="hint">The component decides table names at runtime (e.g. from its config); they all land in this bucket.</p>
-      <div class="grid2">
-        <label class="field"><b>bucket</b><input class="input input--mono" id="ob" value="${esc(o.defaultBucket || '')}" placeholder="raw" spellcheck="false"></label>
-        <label class="field"><b>writeMode</b><select class="input" id="omw">
-          <option value=""${!o.defaultWriteMode ? ' selected' : ''}>— default (FULL_LOAD) —</option>
-          <option${o.defaultWriteMode === 'APPEND' ? ' selected' : ''}>APPEND</option>
-          <option${o.defaultWriteMode === 'FULL_LOAD' ? ' selected' : ''}>FULL_LOAD</option></select></label>
-      </div><p class="field" id="ochips"></p>`;
-    const sync = () => {
-      const b = body.querySelector('#ob').value.trim(), m = body.querySelector('#omw').value;
-      if (!b && !m) { if (existingProcessors) comp.outputs = { processors: existingProcessors }; else delete comp.outputs; }
-      else comp.outputs = { ...(b ? { defaultBucket: b } : {}), ...(m ? { defaultWriteMode: m } : {}), ...(existingProcessors ? { processors: existingProcessors } : {}) };
-      body.querySelector('#ochips').innerHTML = b ? `<span class="chip">${esc(b)} (dynamic)</span>` : '';
-    };
-    body.querySelector('#ob').addEventListener('input', sync);
-    body.querySelector('#omw').addEventListener('change', sync);
-    sync();
-  } else {
-    const tables = (comp.outputs && Array.isArray(comp.outputs.tables)) ? comp.outputs.tables : [];
-    comp.outputs = { tables, ...(existingProcessors ? { processors: existingProcessors } : {}) };
-    body.innerHTML = `<p class="hint">One mapping per table — bucket + table name. Name a new table, or select an existing one to write into.</p>
-      <div id="orows"></div>
-      <div class="out-actions">
-        <button type="button" class="btn" id="o-new">+ New table</button>
-        <button type="button" class="btn" id="o-exist">Select existing…</button>
-      </div>`;
-    const orows = body.querySelector('#orows');
-    tables.forEach((t, i) => {
-      const r = document.createElement('div'); r.className = 'maprow';
-      const bi = document.createElement('input'); bi.className = 'input input--mono'; bi.placeholder = 'bucket'; bi.value = t.bucket || ''; bi.spellcheck = false;
-      const ti = document.createElement('input'); ti.className = 'input input--mono'; ti.placeholder = 'table name'; ti.value = t.name || ''; ti.spellcheck = false;
-      const ws = document.createElement('select'); ws.className = 'input';
-      ws.innerHTML = `<option value=""${!t.writeMode ? ' selected' : ''}>— default (FULL_LOAD) —</option>
-        <option${t.writeMode === 'APPEND' ? ' selected' : ''}>APPEND</option>
-        <option${t.writeMode === 'FULL_LOAD' ? ' selected' : ''}>FULL_LOAD</option>`;
-      const rm = document.createElement('button'); rm.type = 'button'; rm.className = 'icon-btn'; rm.title = 'Remove mapping'; rm.textContent = '✕';
-      bi.addEventListener('input', () => { t.bucket = bi.value.trim(); });
-      ti.addEventListener('input', () => { t.name = ti.value.trim(); });
-      ws.addEventListener('change', () => { if (ws.value) t.writeMode = ws.value; else delete t.writeMode; });
-      rm.addEventListener('click', () => { tables.splice(i, 1); renderOutputs(box, comp, si, token); });
-      r.append(bi, ti, ws, rm); orows.appendChild(r);
-    });
-    body.querySelector('#o-new').addEventListener('click', () => { tables.push({ name: '', bucket: '' }); renderOutputs(box, comp, si, token); });
-    body.querySelector('#o-exist').addEventListener('click', () => {
-      openOutputTablePicker(tables, si, token, () => renderOutputs(box, comp, si, token)).catch((e) => {
-        if (token !== editorToken || isStale()) return;
-        const host = document.getElementById('catalog-host');
-        if (host) host.innerHTML = `<div class="catalog-back" id="pickback"><div class="catalog"><div class="callout callout--warn">${esc(String(e && e.message || e))}</div><button type="button" class="btn" id="pick-cancel">Close</button></div></div>`;
-        const cancel = document.getElementById('pick-cancel');
-        if (cancel) cancel.addEventListener('click', () => { host.innerHTML = ''; });
-      });
-    });
-  }
-}
-
-// openOutputTablePicker gathers the two groups (upstream + storage) then
-// hands off to openInputPicker — the same shared modal U4 built for the
-// Inputs section's "+ Add input table…" (the RFC 027 UX mockup uses a single
-// openTablePicker for both Inputs and Outputs) — so picking an existing table
-// appends a {name, bucket} mapping to this component's explicit
-// outputs.tables list. `token` guards against a stale async continuation
-// after the editor rebuilt for a different component.
-async function openOutputTablePicker(tables, si, token, onAdded) {
-  const have = tables.map((t) => ({ bucket: t.bucket, table: t.name }));
-  const host = document.getElementById('catalog-host');
-  if (host) host.innerHTML = `<div class="catalog-back" id="pickback"><div class="catalog"><p aria-busy="true">Loading tables…</p></div></div>`;
-  const [upstreamRows, storageRows] = await Promise.all([upstreamTables(si), storageTableRows()]);
-  if (token !== editorToken || isStale()) return;
-  openInputPicker(upstreamRows, storageRows, have, (list) => {
-    for (const x of list) tables.push({ name: x.table, bucket: x.bucket });
-    onAdded();
-  });
 }
 
 async function buildConfigForm(comp, token) {

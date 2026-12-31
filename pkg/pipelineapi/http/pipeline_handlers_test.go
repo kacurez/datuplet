@@ -54,7 +54,7 @@ const validPipelineYAML = `{
         {
           "name": "c1",
           "component": "datuplet/test:latest",
-          "outputs": {"defaultBucket": "raw", "defaultWriteMode": "APPEND"}
+          "outputs": [{"bucket": "raw", "write": {"mode": "append"}}]
         }
       ]
     }
@@ -74,7 +74,7 @@ const pipelineYAMLWithSecretRef = `{
           "name": "c1",
           "component": "datuplet/test:latest",
           "config": {"token": "$[api_token]"},
-          "outputs": {"defaultBucket": "raw", "defaultWriteMode": "APPEND"}
+          "outputs": [{"bucket": "raw", "write": {"mode": "append"}}]
         }
       ]
     }
@@ -166,7 +166,7 @@ const pipelineDocWithDescription = `{
         {
           "name": "c1",
           "component": "datuplet/test:latest",
-          "outputs": {"defaultBucket": "raw", "defaultWriteMode": "APPEND"}
+          "outputs": [{"bucket": "raw", "write": {"mode": "append"}}]
         }
       ]
     }
@@ -320,7 +320,7 @@ func TestGetPipeline_FormatYAML(t *testing.T) {
 // gate exists for: a JSON-content-typed PUT of these bytes must be rejected,
 // not silently accepted because config.Parse's YAML decoder also understands
 // them.
-const yamlFlowNotJSON = `{name: etl, stages: [{name: extract, components: [{name: c1, component: datuplet/test:latest, outputs: {defaultBucket: raw, defaultWriteMode: APPEND}}]}]}`
+const yamlFlowNotJSON = `{name: etl, stages: [{name: extract, components: [{name: c1, component: datuplet/test:latest, outputs: [{bucket: raw, write: {mode: append}}]}]}]}`
 
 func TestPutPipeline_ValidYAML(t *testing.T) {
 	ts, pool, fakeAuthz, cleanup := freshServer(t)
@@ -355,12 +355,12 @@ func TestPutPipeline_ValidationOutcomes(t *testing.T) {
     {
       "name": "extract",
       "components": [
-        {"name": "c1", "component": "datuplet/test:latest", "outputs": {"defaultBucket": "raw", "defaultWriteMode": "APPEND"}}
+        {"name": "c1", "component": "datuplet/test:latest", "outputs": [{"bucket": "raw", "write": {"mode": "append"}}]}
       ]
     }
   ]
 }`
-	// "writeMod" is a typo of "writeMode" — an unknown field under strict
+	// "writeMod" is an unknown field under strict
 	// decode, which comes back as a single Finding with an empty Path.
 	const unknownFieldDoc = `{
   "name": "etl",
@@ -371,7 +371,7 @@ func TestPutPipeline_ValidationOutcomes(t *testing.T) {
         {
           "name": "c1",
           "component": "datuplet/test:latest",
-          "outputs": {"buckets": [{"name": "raw", "writeMod": "APPEND"}]}
+          "outputs": [{"bucket": "raw", "writeMod": "append"}]
         }
       ]
     }
@@ -384,7 +384,7 @@ func TestPutPipeline_ValidationOutcomes(t *testing.T) {
     {
       "name": "extract",
       "components": [
-        {"name": "c1", "component": "datuplet/test:latest", "outputs": {"defaultBucket": "RAW!", "defaultWriteMode": "APPEND"}}
+        {"name": "c1", "component": "datuplet/test:latest", "outputs": [{"bucket": "RAW!", "write": {"mode": "append"}}]}
       ]
     }
   ]
@@ -810,7 +810,7 @@ func pipelineYAMLWithCPU(cpu string) []byte {
           "name": "c1",
           "component": "datuplet/test:latest",
           "resources": {"cpu": "` + cpu + `"},
-          "outputs": {"defaultBucket": "raw", "defaultWriteMode": "APPEND"}
+          "outputs": [{"bucket": "raw", "write": {"mode": "append"}}]
         }
       ]
     }
@@ -827,7 +827,7 @@ const pipelineYAMLBigBuffer = `{
     {
       "name": "extract",
       "components": [
-        {"name": "c1", "component": "datuplet/test:latest", "outputs": {"defaultBucket": "raw", "defaultWriteMode": "APPEND"}}
+        {"name": "c1", "component": "datuplet/test:latest", "outputs": [{"bucket": "raw", "write": {"mode": "append"}}]}
       ]
     }
   ]
@@ -1168,7 +1168,7 @@ func TestValidatePipeline_NonSuperadmin_NameMismatchFindingSurvives(t *testing.T
     {
       "name": "extract",
       "components": [
-        {"name": "c1", "component": "datuplet/test:latest", "outputs": {"defaultBucket": "raw", "defaultWriteMode": "APPEND"}}
+        {"name": "c1", "component": "datuplet/test:latest", "outputs": [{"bucket": "raw", "write": {"mode": "append"}}]}
       ]
     }
   ]

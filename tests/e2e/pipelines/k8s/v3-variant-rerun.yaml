@@ -10,14 +10,10 @@ stages:
         component: sql-transform
         version: dev
         inputs:
-          tables:
-            - bucket: "{{.RunPrefix}}-v3raw"
-              table: events
+          - table: "{{.RunPrefix}}-v3raw.events"
         outputs:
-          tables:
-            - name: events_out
-              bucket: "{{.RunPrefix}}-v3out"
-              writeMode: FULL_LOAD
+          - table: "{{.RunPrefix}}-v3out.events_out"
+            write: {mode: replace}
         config:
           sql: |
             CREATE TABLE events_out AS

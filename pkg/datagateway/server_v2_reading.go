@@ -89,13 +89,8 @@ func (s *ServerV2) OpenReader(ctx context.Context, req *pb.OpenReaderRequest) (*
 		return nil, fmt.Errorf("table is required for reads")
 	}
 
-	// Incremental reads are not supported: a CRD `sinceDays` setting
-	// degrades to a full-snapshot read with a warning instead of failing.
-	if req.Incremental == nil {
-		req.Incremental = s.getIncrementalSpecForTable(bucket, table)
-	}
 	if req.Incremental != nil {
-		log.Printf("warning: incremental reads not supported (table %s.%s); falling back to full snapshot", bucket, table)
+		return nil, status.Errorf(codes.InvalidArgument, "read %s.%s: incremental reads are not available yet", bucket, table)
 	}
 
 	outputFormat := protoToDataFormat(req.OutputFormat)
@@ -195,30 +190,6 @@ func arrowSchemaToProto(sch *arrow.Schema) *pb.Schema {
 		out.Columns[i] = &pb.ColumnDef{Name: f.Name, Type: dt.String(), Nullable: f.Nullable}
 	}
 	return out
-}
-
-// getIncrementalSpecForTable checks the gateway config for incremental read settings
-// on the given bucket.table and returns an IncrementalReadSpec if found, or nil.
-func (s *ServerV2) getIncrementalSpecForTable(bucket, table string) *pb.IncrementalReadSpec {
-	for _, t := range s.config.InputTables {
-		if t.Bucket == bucket && t.Table == table {
-			if t.SinceTimestampMs > 0 {
-				return &pb.IncrementalReadSpec{
-					BaseSelector: &pb.IncrementalReadSpec_FromTimestampMs{
-						FromTimestampMs: t.SinceTimestampMs,
-					},
-				}
-			}
-			if t.SinceSnapshot > 0 {
-				return &pb.IncrementalReadSpec{
-					BaseSelector: &pb.IncrementalReadSpec_FromSnapshotId{
-						FromSnapshotId: t.SinceSnapshot,
-					},
-				}
-			}
-		}
-	}
-	return nil
 }
 
 // readChunkSize is the chunk boundary in uncompressed Arrow bytes.

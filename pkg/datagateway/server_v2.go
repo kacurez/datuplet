@@ -16,6 +16,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -550,32 +551,35 @@ func (s *ServerV2) handleHealth(w http.ResponseWriter, r *http.Request) {
 // ============================================================================
 
 func (s *ServerV2) GetConfig(ctx context.Context, req *pb.GetConfigRequest) (*pb.ComponentConfig, error) {
-	// Convert outputs to simple path map for proto (legacy)
-	outputPaths := make(map[string]string)
-	for name, out := range s.config.Outputs {
-		outputPaths[name] = out.Path
+	var inputBuckets, outputBuckets []string
+	addBucket := func(list []string, bucket string) []string {
+		if slices.Contains(list, bucket) {
+			return list
+		}
+		return append(list, bucket)
 	}
 
-	// Convert input tables to proto
-	inputTables := make([]*pb.InputTableConfig, 0, len(s.config.InputTables))
-	for _, t := range s.config.InputTables {
-		inputTables = append(inputTables, &pb.InputTableConfig{
-			Bucket:      t.Bucket,
-			Table:       t.Table,
-			LogicalName: t.As,
-		})
+	inputTables := make([]*pb.InputTableConfig, 0, len(s.config.Inputs))
+	for i := range s.config.Inputs {
+		in := &s.config.Inputs[i]
+		bucket, table := in.BucketAndTable()
+		inputBuckets = addBucket(inputBuckets, bucket)
+		if !in.IsBucket() {
+			inputTables = append(inputTables, &pb.InputTableConfig{Bucket: bucket, Table: table, Alias: in.Alias})
+		}
 	}
 
-	// Build OutputConfig from server config
-	outputConfig := &pb.OutputConfig{
-		DefaultBucket:    s.config.DefaultBucket,
-		DefaultWriteMode: s.config.DefaultWriteMode,
-	}
-
-	// Add explicit output tables
-	for _, t := range s.config.OutputTables {
+	outputConfig := &pb.OutputConfig{DefaultBucket: s.config.defaultBucket()}
+	for i := range s.config.Outputs {
+		out := &s.config.Outputs[i]
+		bucket, table := out.BucketAndTable()
+		outputBuckets = addBucket(outputBuckets, bucket)
+		if out.IsBucket() {
+			outputConfig.Buckets = append(outputConfig.Buckets, &pb.BucketOutputConfig{Name: bucket, WriteMode: out.WriteMode()})
+			continue
+		}
 		var columns []*pb.ColumnConfig
-		for _, c := range t.Columns {
+		for _, c := range out.Columns {
 			typ := c.Type
 			if typ == schema.TypeVariant.String() {
 				typ = schema.TypeString.String()
@@ -586,11 +590,11 @@ func (s *ServerV2) GetConfig(ctx context.Context, req *pb.GetConfigRequest) (*pb
 			})
 		}
 		outputConfig.Tables = append(outputConfig.Tables, &pb.TableOutputConfig{
-			Name:        t.Name,
-			Bucket:      t.Bucket,
-			WriteMode:   t.WriteMode,
-			LogicalName: t.LogicalName,
-			Columns:     columns,
+			Name:      table,
+			Bucket:    bucket,
+			WriteMode: out.WriteMode(),
+			Alias:     out.Alias,
+			Columns:   columns,
 		})
 	}
 
@@ -612,15 +616,12 @@ func (s *ServerV2) GetConfig(ctx context.Context, req *pb.GetConfigRequest) (*pb
 		PreviewRowLimit: previewRowLimit,
 		ExecutionId:     s.config.RunID,
 		ComponentName:   s.config.ComponentName,
-		InputBuckets:    s.config.InputBuckets,
-		OutputBuckets:   s.config.OutputBuckets,
+		InputBuckets:    inputBuckets,
+		OutputBuckets:   outputBuckets,
 		InputTables:     inputTables,
 		OutputConfig:    outputConfig,
 		Config:          s.config.ComponentCfg,
 		ChunkSize:       s.config.ChunkSize,
-		// Legacy fields
-		Inputs:  s.config.Inputs,
-		Outputs: outputPaths,
 	}, nil
 }
 

@@ -281,11 +281,11 @@ func TestGatewayBootErrorOmitsRunToken(t *testing.T) {
 	}
 }
 
-// Boot keeps the component_name from the gateway YAML and falls back to
+// Boot keeps the component name from the gateway YAML and falls back to
 // <mode>-component only when it is empty.
 func TestBootGateway_ComponentInstanceName(t *testing.T) {
 	for _, tc := range []struct{ yaml, want string }{
-		{yaml: "run_id: r\ncomponent_name: compact-a\n", want: "compact-a"},
+		{yaml: "run_id: r\ncomponent: compact-a\n", want: "compact-a"},
 		{yaml: "run_id: r\n", want: "gateway-component"},
 	} {
 		p := filepath.Join(t.TempDir(), "gateway.yaml")

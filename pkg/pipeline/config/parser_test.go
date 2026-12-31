@@ -1,9 +1,9 @@
 package config
 
 import (
+	"reflect"
 	"strings"
 	"testing"
-	"time"
 )
 
 // TestParseNestedConfig proves nested component config survives the strict
@@ -21,7 +21,7 @@ stages:
             - name: t1
               columns: [a, b]
         outputs:
-          defaultBucket: raw
+          - bucket: raw
 `
 	cfg, err := Parse([]byte(yaml))
 	if err != nil {
@@ -53,7 +53,7 @@ stages:
         component: foo:latest
         configJSON: "{}"
         outputs:
-          defaultBucket: raw
+          - bucket: raw
 `,
 			wantKey: "configJSON",
 		},
@@ -84,48 +84,73 @@ func TestParseRejectsLegacyEnvelope(t *testing.T) {
 	}
 }
 
-func TestParseSinceDuration(t *testing.T) {
-	tests := []struct {
-		input   string
-		want    time.Duration
-		wantErr bool
-	}{
-		// Day suffix
-		{"1d", 24 * time.Hour, false},
-		{"3d", 3 * 24 * time.Hour, false},
-		{"30d", 30 * 24 * time.Hour, false},
-
-		// Week suffix
-		{"1w", 7 * 24 * time.Hour, false},
-		{"2w", 14 * 24 * time.Hour, false},
-
-		// Standard Go durations
-		{"30m", 30 * time.Minute, false},
-		{"12h", 12 * time.Hour, false},
-		{"1h30m", 90 * time.Minute, false},
-
-		// Errors
-		{"", 0, true},     // empty
-		{"0d", 0, true},   // zero days
-		{"-1d", 0, true},  // negative days
-		{"0w", 0, true},   // zero weeks
-		{"-1w", 0, true},  // negative weeks
-		{"abcd", 0, true}, // invalid
-		{"-30m", 0, true}, // negative standard duration
-		{"0s", 0, true},   // zero standard duration
-		{"1.5d", 0, true}, // fractional days not supported
+// TestParseOldIOShapeRejected: the pre-iospec shape is an error that names
+// what replaced it.
+func TestParseOldIOShapeRejected(t *testing.T) {
+	doc := func(io string) []byte {
+		return []byte("name: x\nstages:\n- name: s\n  components:\n  - name: c\n    component: k\n" + io)
 	}
+	for _, tc := range []struct{ io, want string }{
+		{"    inputs: {buckets: [raw]}\n", "inputs.tables and inputs.buckets were replaced"},
+		{"    outputs: {defaultBucket: raw}\n", "`- table: <bucket>.<table>` or `- bucket: <name>`"},
+		{"    outputs: {tables: [{name: t, bucket: raw}]}\n", "outputs.tables, outputs.buckets and outputs.defaultBucket were replaced"},
+		{"    outputs: [{name: t, bucket: raw}]\n", `"name" was replaced by table`},
+		{"    outputs: [{table: raw.t, writeMode: APPEND}]\n", `"writeMode" was replaced by write.mode`},
+		{"    inputs: [{table: raw.t, as: x}]\n", `"as" was replaced by alias`},
+	} {
+		if _, err := Parse(doc(tc.io)); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("Parse(%q) error = %v, want %q", tc.io, err, tc.want)
+		}
+	}
+}
 
-	for _, tt := range tests {
-		t.Run(tt.input, func(t *testing.T) {
-			got, err := ParseSinceDuration(tt.input)
-			if (err != nil) != tt.wantErr {
-				t.Errorf("ParseSinceDuration(%q) error = %v, wantErr %v", tt.input, err, tt.wantErr)
-				return
-			}
-			if !tt.wantErr && got != tt.want {
-				t.Errorf("ParseSinceDuration(%q) = %v, want %v", tt.input, got, tt.want)
-			}
-		})
+// TestParseKeepsScalarText: names keep their spelling, and config values that
+// JSON has no form for keep their source text.
+func TestParseKeepsScalarText(t *testing.T) {
+	p, err := Parse([]byte(`
+name: yes
+stages:
+  - name: off
+    components:
+      - name: on
+        component: x
+        version: 1.10
+        config:
+          flag: true
+          word: no
+          day: 2026-01-02
+          at: 2026-01-02T03:04:05Z
+          n: 7
+          1: one
+          nested: [{2026-01-02: x, true: y}]
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := p.Stages[0].Components[0]
+	if p.Name != "yes" || p.Stages[0].Name != "off" || c.Name != "on" || c.Version != "1.10" {
+		t.Errorf("name = %q, stage = %q, component = %q, version = %q", p.Name, p.Stages[0].Name, c.Name, c.Version)
+	}
+	want := map[string]any{
+		"flag": true, "word": "no", "day": "2026-01-02", "at": "2026-01-02T03:04:05Z", "n": float64(7), "1": "one",
+		"nested": []any{map[string]any{"2026-01-02": "x", "true": "y"}},
+	}
+	if !reflect.DeepEqual(c.Config, want) {
+		t.Errorf("config = %#v, want %#v", c.Config, want)
+	}
+}
+
+func TestParseRejectsSecondDocument(t *testing.T) {
+	for _, doc := range []string{"name: a\n---\nname: b\n", "name: a\n---\n: [\n"} {
+		if _, err := Parse([]byte(doc)); err == nil || !strings.Contains(err.Error(), "unexpected data after the first YAML document") {
+			t.Errorf("Parse(%q) error = %v", doc, err)
+		}
+	}
+}
+
+func TestParseRejectsConfigWithoutJSONForm(t *testing.T) {
+	_, err := Parse([]byte("name: a\nstages: [{name: s, components: [{name: c, component: x, config: {n: .nan}}]}]\n"))
+	if err == nil || !strings.Contains(err.Error(), "stages[0].components[0].config") {
+		t.Errorf("error = %v", err)
 	}
 }

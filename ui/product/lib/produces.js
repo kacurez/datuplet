@@ -2,10 +2,10 @@
 // its stored config, via the schema root's `x-datuplet-produces` annotation
 // (RFC 027 §6, spec table under "New JSON Schema extension keywords").
 //
-// A component with a dynamic output (`outputs.defaultBucket`, no explicit
-// `outputs.tables`) names its tables at runtime from its own config — the
-// schema can point at where those names live with a small path expression,
-// e.g. data-generator sets `x-datuplet-produces: "tables[*].name"`.
+// A component with a `bucket` output entry names its tables at runtime from
+// its own config — the schema can point at where those names live with a small
+// path expression, e.g. data-generator sets
+// `x-datuplet-produces: "tables[*].name"`.
 //
 // Supported path grammar (exactly two segment kinds, joined by `.`):
 //   - `key`      — plain object property access

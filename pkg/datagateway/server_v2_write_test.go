@@ -29,6 +29,7 @@ import (
 	pb "github.com/datuplet/datuplet/pkg/datagateway/proto/v2"
 	"github.com/datuplet/datuplet/pkg/datagateway/schema"
 	"github.com/datuplet/datuplet/pkg/icebergjob"
+	"github.com/datuplet/datuplet/pkg/pipeline/iospec"
 )
 
 // newWriteTestServer builds a ServerV2 on a fresh fake data plane. Without a
@@ -173,8 +174,8 @@ func openIPCWriter(t *testing.T, s *ServerV2, table string) string {
 // the plane sees the record.
 func TestNonCanonicalTypeInDroppedColumnAccepted(t *testing.T) {
 	s, p := newWriteTestServer(t, &Config{
-		DefaultBucket: "raw",
-		Processors:    []ProcessorConfig{{Type: "drop", Columns: []string{"discard"}}},
+		Outputs:    []iospec.Output{{Bucket: "raw"}},
+		Processors: []ProcessorConfig{{Type: "drop", Columns: []string{"discard"}}},
 	})
 	rec := twoColumnBatch(t, arrow.PrimitiveTypes.Int8, `[1, 2, 3]`)
 	defer rec.Release()
@@ -200,8 +201,8 @@ func TestNonCanonicalTypeInDroppedColumnAccepted(t *testing.T) {
 	// Retained int8 next to a drop: the post-drop schema is canonical (int32),
 	// so the record is rejected as today and the plane gets nothing.
 	s2, p2 := newWriteTestServer(t, &Config{
-		DefaultBucket: "raw",
-		Processors:    []ProcessorConfig{{Type: "drop", Columns: []string{"id"}}},
+		Outputs:    []iospec.Output{{Bucket: "raw"}},
+		Processors: []ProcessorConfig{{Type: "drop", Columns: []string{"id"}}},
 	})
 	id2 := openIPCWriter(t, s2, "t")
 	resp := httpWrite(s2, id2, ipcPayload(t, rec))
@@ -221,9 +222,9 @@ func TestNonCanonicalTypeInDroppedColumnAccepted(t *testing.T) {
 // The deferred table create (no component schema) uses the post-drop schema.
 func TestWritePathUsesPostDropSchemaForCreate(t *testing.T) {
 	s, p := newWriteTestServer(t, &Config{
-		DefaultBucket: "raw",
-		Processors:    []ProcessorConfig{{Type: "drop", Columns: []string{"secret"}}},
-		LocalDataDir:  "unused-with-resolver",
+		Outputs:      []iospec.Output{{Bucket: "raw"}},
+		Processors:   []ProcessorConfig{{Type: "drop", Columns: []string{"secret"}}},
+		LocalDataDir: "unused-with-resolver",
 	})
 	fr := &fakeResolver{}
 	s.lakekeeperResolver = fr
@@ -257,7 +258,7 @@ func TestWritePathUsesPostDropSchemaForCreate(t *testing.T) {
 
 // A component-supplied schema no longer suppresses the data.
 func TestSuppliedSchemaStillWritesData(t *testing.T) {
-	s, p := newWriteTestServer(t, &Config{DefaultBucket: "raw"})
+	s, p := newWriteTestServer(t, &Config{Outputs: []iospec.Output{{Bucket: "raw"}}})
 	ctx := context.Background()
 	open, err := s.OpenWriter(ctx, &pb.OpenWriterRequest{
 		Bucket: "raw", Table: "orders", InputFormat: pb.DataFormat_FORMAT_CSV,
@@ -299,8 +300,8 @@ func TestSuppliedSchemaStillWritesData(t *testing.T) {
 // schema, and the batches the plane receives lack the dropped column too.
 func TestSuppliedSchemaWithDropCreatesPostDropTable(t *testing.T) {
 	s, p := newWriteTestServer(t, &Config{
-		DefaultBucket: "raw",
-		Processors:    []ProcessorConfig{{Type: "drop", Columns: []string{"secret"}}},
+		Outputs:    []iospec.Output{{Bucket: "raw"}},
+		Processors: []ProcessorConfig{{Type: "drop", Columns: []string{"secret"}}},
 	})
 	fr := &fakeResolver{}
 	s.lakekeeperResolver = fr
@@ -454,7 +455,7 @@ func TestFactoryFailureStartsNoWatcher(t *testing.T) {
 }
 
 func TestExternalFilesRejected(t *testing.T) {
-	s, _ := newWriteTestServer(t, &Config{DefaultBucket: "raw"})
+	s, _ := newWriteTestServer(t, &Config{Outputs: []iospec.Output{{Bucket: "raw"}}})
 	ctx := context.Background()
 	open, err := s.OpenWriter(ctx, &pb.OpenWriterRequest{Table: "orders", InputFormat: pb.DataFormat_FORMAT_CSV})
 	if err != nil {
@@ -476,7 +477,7 @@ func TestCancelInterruptsPlaneAndAbortsWriters(t *testing.T) {
 		t.Fatal(err)
 	}
 	s, p := newWriteTestServer(t, &Config{
-		DefaultBucket: "raw", PodAnnotationsPath: annotations, CancelPollInterval: 10 * time.Millisecond,
+		Outputs: []iospec.Output{{Bucket: "raw"}}, PodAnnotationsPath: annotations, CancelPollInterval: 10 * time.Millisecond,
 	})
 	ctx := context.Background()
 	open, err := s.OpenWriter(ctx, &pb.OpenWriterRequest{Table: "orders", InputFormat: pb.DataFormat_FORMAT_CSV})
@@ -512,7 +513,7 @@ func TestCancelInterruptsPlaneAndAbortsWriters(t *testing.T) {
 func TestCloseWriterDispatchesWrittenFiles(t *testing.T) {
 	dir := t.TempDir()
 	s, p := newWriteTestServer(t, &Config{
-		RunID: "0123456789abcdef", DefaultBucket: "raw", LocalDataDir: dir,
+		RunID: "0123456789abcdef", Outputs: []iospec.Output{{Bucket: "raw"}}, LocalDataDir: dir,
 	})
 	var mu sync.Mutex
 	var dispatched [][]string
@@ -584,7 +585,7 @@ func TestCloseWriterDispatchesWrittenFiles(t *testing.T) {
 }
 
 func TestWriteErrorFromPlaneIs500(t *testing.T) {
-	s, p := newWriteTestServer(t, &Config{DefaultBucket: "raw"})
+	s, p := newWriteTestServer(t, &Config{Outputs: []iospec.Output{{Bucket: "raw"}}})
 	p.failWrites(errors.New("copy failed"))
 	open, err := s.OpenWriter(context.Background(), &pb.OpenWriterRequest{Table: "orders", InputFormat: pb.DataFormat_FORMAT_CSV})
 	if err != nil {
@@ -608,7 +609,7 @@ func TestWriteErrorFromPlaneIs500(t *testing.T) {
 func TestFirstChunkTypeRejectedBeforeWriterOpen(t *testing.T) {
 	for _, dt := range []arrow.DataType{arrow.BinaryTypes.LargeString, arrow.BinaryTypes.LargeBinary} {
 		t.Run(dt.String(), func(t *testing.T) {
-			s, p := newWriteTestServer(t, &Config{DefaultBucket: "raw"})
+			s, p := newWriteTestServer(t, &Config{Outputs: []iospec.Output{{Bucket: "raw"}}})
 			p.rejectLargeTypes = true
 			fr := &fakeResolver{}
 			s.lakekeeperResolver = fr
@@ -654,7 +655,7 @@ func TestCancelDuringDeferredCreateOpensNoLiveWriter(t *testing.T) {
 		t.Fatal(err)
 	}
 	s, p := newWriteTestServer(t, &Config{
-		DefaultBucket: "raw", PodAnnotationsPath: annotations, CancelPollInterval: 5 * time.Millisecond,
+		Outputs: []iospec.Output{{Bucket: "raw"}}, PodAnnotationsPath: annotations, CancelPollInterval: 5 * time.Millisecond,
 	})
 	p.openAfterInterrupt = true
 	fr := &fakeResolver{entered: make(chan struct{}), release: make(chan struct{})}
@@ -701,7 +702,7 @@ func TestCancelDuringDeferredCreateOpensNoLiveWriter(t *testing.T) {
 }
 
 func TestOpenWriter_UndeclaredBucket_Denied(t *testing.T) {
-	s, _ := newWriteTestServer(t, &Config{DefaultBucket: "pv-ab12cd34-raw"})
+	s, _ := newWriteTestServer(t, &Config{Outputs: []iospec.Output{{Bucket: "pv-ab12cd34-raw"}}})
 	_, err := s.OpenWriter(context.Background(), &pb.OpenWriterRequest{Bucket: "raw", Table: "t"})
 	if status.Code(err) != codes.PermissionDenied {
 		t.Fatalf("code = %v (err %v), want PermissionDenied", status.Code(err), err)
@@ -712,7 +713,7 @@ func TestOpenWriter_UndeclaredBucket_Denied(t *testing.T) {
 }
 
 func TestOpenWriter_UndeclaredBucket_NoCatalogCall(t *testing.T) {
-	s, _ := newWriteTestServer(t, &Config{DefaultBucket: "pv-ab12cd34-raw"})
+	s, _ := newWriteTestServer(t, &Config{Outputs: []iospec.Output{{Bucket: "pv-ab12cd34-raw"}}})
 	fr := &fakeResolver{}
 	s.lakekeeperResolver = fr
 	_, err := s.OpenWriter(context.Background(), &pb.OpenWriterRequest{Bucket: "raw", Table: "t"})
@@ -730,10 +731,10 @@ func TestOpenWriter_DeclaredBuckets_Allowed(t *testing.T) {
 		cfg    Config
 		bucket string
 	}{
-		{"default bucket", Config{DefaultBucket: "b0"}, "b0"},
-		{"output bucket", Config{OutputBuckets: []string{"b1"}}, "b1"},
-		{"table bucket, empty request", Config{OutputTables: []OutputTableConfig{{Name: "t", Bucket: "b2"}}}, ""},
-		{"table bucket, explicit", Config{OutputTables: []OutputTableConfig{{Name: "t", Bucket: "b2"}}}, "b2"},
+		{"default bucket", Config{Outputs: []iospec.Output{{Bucket: "b0"}}}, "b0"},
+		{"output bucket", Config{Outputs: []iospec.Output{{Bucket: "b1"}}}, "b1"},
+		{"table bucket, empty request", Config{Outputs: []iospec.Output{{Table: "b2.t"}}}, ""},
+		{"table bucket, explicit", Config{Outputs: []iospec.Output{{Table: "b2.t"}}}, "b2"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -781,7 +782,7 @@ func rowCapBatch(t *testing.T, n int) arrow.RecordBatch {
 }
 
 func previewCfg(limit int64) *Config {
-	return &Config{DefaultBucket: "raw", Preview: &PreviewConfig{ID: "p", RowLimit: limit}}
+	return &Config{Outputs: []iospec.Output{{Bucket: "raw"}}, Preview: &PreviewConfig{ID: "p", RowLimit: limit}}
 }
 
 func TestRowCap_SlicesCrossingChunk(t *testing.T) {
@@ -850,7 +851,7 @@ func TestRowCap_HTTPLimitReachedField(t *testing.T) {
 }
 
 func TestRowCap_NoPreviewNoCap(t *testing.T) {
-	s, _ := newWriteTestServer(t, &Config{DefaultBucket: "raw"})
+	s, _ := newWriteTestServer(t, &Config{Outputs: []iospec.Output{{Bucket: "raw"}}})
 	w := openIPCWriter(t, s, "t")
 	r, err := s.WriteChunk(context.Background(), &pb.WriteChunkRequest{WriterId: w, Data: ipcPayload(t, rowCapBatch(t, 1000))})
 	if err != nil || r.RowsAccepted != 1000 || r.LimitReached {
@@ -864,7 +865,7 @@ func TestGetConfig_PreviewRowLimit(t *testing.T) {
 	if err != nil || cc.PreviewRowLimit != 7 {
 		t.Fatalf("GetConfig = %+v, %v", cc, err)
 	}
-	s2, _ := newWriteTestServer(t, &Config{DefaultBucket: "raw"})
+	s2, _ := newWriteTestServer(t, &Config{Outputs: []iospec.Output{{Bucket: "raw"}}})
 	cc, _ = s2.GetConfig(context.Background(), &pb.GetConfigRequest{})
 	if cc.PreviewRowLimit != 0 {
 		t.Fatalf("PreviewRowLimit = %d, want 0", cc.PreviewRowLimit)

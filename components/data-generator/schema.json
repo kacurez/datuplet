@@ -24,9 +24,9 @@
         "properties": {
           "name": {
             "type": "string",
-            "pattern": "^[A-Za-z][A-Za-z0-9_.-]{0,127}$",
+            "pattern": "^[a-z_][a-z0-9_]*$",
             "description": "Output table name (the destination logical table).",
-            "x-datuplet-doc": "Must be a valid identifier: ASCII letters, digits, underscores, hyphens and dots, starting with a letter, up to 128 characters (^[A-Za-z][A-Za-z0-9_.-]{0,127}$). The component rejects invalid names at start."
+            "x-datuplet-doc": "Lowercase letters, digits and underscores, not starting with a digit (^[a-z_][a-z0-9_]*$). The component rejects invalid names at start."
           },
           "rowInsertSpeed": {
             "type": "integer",

@@ -20,5 +20,5 @@ stages:
                 schema: {id: int}
                 limit: {rowsCount: 10}
         outputs:
-          defaultBucket: "{{.RunPrefix}}-unpinned"
-          defaultWriteMode: APPEND
+          - bucket: "{{.RunPrefix}}-unpinned"
+            write: {mode: append}

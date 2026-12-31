@@ -14,6 +14,7 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/memory"
 
 	pb "github.com/datuplet/datuplet/pkg/datagateway/proto/v2"
+	"github.com/datuplet/datuplet/pkg/pipeline/iospec"
 )
 
 // The golden file records main's end-to-end write behaviour per Arrow input
@@ -155,7 +156,7 @@ func TestGoldenAcceptanceReplayedThroughServer(t *testing.T) {
 			if !want.Accepted && want.RejectedAt != "" {
 				t.Fatalf("golden rejects at %q; the replay only covers chunk-time rejections", want.RejectedAt)
 			}
-			s, p := newWriteTestServer(t, &Config{DefaultBucket: "raw"})
+			s, p := newWriteTestServer(t, &Config{Outputs: []iospec.Output{{Bucket: "raw"}}})
 			p.rejectLargeTypes = true // like the DuckDB plane: the type check must run first
 			id := openIPCWriter(t, s, "t")
 			sch := arrow.NewSchema([]arrow.Field{{Name: "v", Type: in.dt, Nullable: true}}, nil)

@@ -115,14 +115,15 @@ message ComponentConfig {
 message InputTableConfig {
   string bucket = 1;
   string table = 2;
-  string logical_name = 3;  // SDK-facing identifier (defaults to table name when empty)
+  string alias = 3;  // Name the component uses for the table (defaults to table name when empty)
 }
 
 // OutputConfig defines the output configuration for the component.
 message OutputConfig {
-  // DefaultBucket mode (exclusive): all writes go to this bucket
+  // The only bucket in buckets, empty if there is none or several. A table
+  // written without a bucket goes there.
   string default_bucket = 1;
-  string default_write_mode = 2;          // APPEND or FULL_LOAD
+  reserved 2;
 
   // Explicit bucket outputs (for dynamic table creation)
   repeated BucketOutputConfig buckets = 3;
@@ -137,15 +138,15 @@ message OutputConfig {
 // BucketOutputConfig defines a bucket output with dynamic table creation.
 message BucketOutputConfig {
   string name = 1;                        // Bucket name
-  string write_mode = 2;                  // APPEND or FULL_LOAD
+  string write_mode = 2;                  // append or replace
 }
 
 // TableOutputConfig defines a fixed table output.
 message TableOutputConfig {
   string name = 1;                        // Iceberg target table name
   string bucket = 2;                      // Bucket name
-  string write_mode = 3;                  // APPEND or FULL_LOAD
-  string logical_name = 4;                // SDK-facing identifier (defaults to name when empty)
+  string write_mode = 3;                  // append or replace
+  string alias = 4;                       // Name the component uses for the table (defaults to name when empty)
   repeated ColumnConfig columns = 5;       // Optional explicit column mapping; empty = producer infers
 }
 
@@ -559,7 +560,7 @@ message ResolvedInput {
   string table = 2;                       // Logical table name
   repeated string file_paths = 3;         // Explicit Parquet file paths (snapshot-consistent)
   string format = 4;                      // Data format (typically "parquet")
-  string logical_name = 5;                // SQL identifier for this input (defaults to table name if not specified)
+  string alias = 5;                       // SQL identifier for this input (defaults to table name if not specified)
 }
 
 // ResolvedOutput provides the pre-allocated location for an output table.

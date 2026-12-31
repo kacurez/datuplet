@@ -17,6 +17,7 @@ import (
 
 	pb "github.com/datuplet/datuplet/pkg/datagateway/proto/v2"
 	"github.com/datuplet/datuplet/pkg/icebergjob"
+	"github.com/datuplet/datuplet/pkg/pipeline/iospec"
 )
 
 type compactCall struct {
@@ -41,7 +42,7 @@ func compactServer(component string, cfg Config) (*ServerV2, *[]compactCall) {
 }
 
 func declaredRawEvents() Config {
-	return Config{OutputTables: []OutputTableConfig{{Name: "events", Bucket: "raw", WriteMode: "APPEND"}}}
+	return Config{Outputs: []iospec.Output{{Table: "raw.events", Write: &iospec.Write{Mode: "append"}}}}
 }
 
 func TestCompactTable_RejectsOtherTableInDeclaredBucket(t *testing.T) {
@@ -57,8 +58,8 @@ func TestCompactTable_RejectsOtherTableInDeclaredBucket(t *testing.T) {
 
 func TestCompactTable_RejectsBucketOnlyDeclaration(t *testing.T) {
 	for name, cfg := range map[string]Config{
-		"defaultBucket": {DefaultBucket: "raw", OutputBuckets: []string{"raw"}},
-		"buckets":       {OutputBuckets: []string{"raw"}},
+		"bucket":  {Outputs: []iospec.Output{{Bucket: "raw"}}},
+		"buckets": {Outputs: []iospec.Output{{Bucket: "raw"}, {Bucket: "other"}}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			s, calls := compactServer("compact-a", cfg)

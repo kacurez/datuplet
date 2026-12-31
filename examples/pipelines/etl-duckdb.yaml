@@ -18,8 +18,8 @@ stages:
         config:
           url: "https://jsonplaceholder.typicode.com/posts"
         outputs:
-          defaultBucket: "raw"
-          defaultWriteMode: FULL_LOAD
+          - bucket: raw
+            write: {mode: replace}
 
   # Stage 2: SQL transform — aggregate posts by userId
   - name: transform
@@ -27,14 +27,10 @@ stages:
       - name: sql-transform
         component: sql-transform
         inputs:
-          tables:
-            - bucket: "raw"
-              table: data
+          - table: raw.data
         outputs:
-          tables:
-            - name: user_summary
-              bucket: "etl"
-              writeMode: FULL_LOAD
+          - table: etl.user_summary
+            write: {mode: replace}
         config:
           sql: |
             CREATE TABLE user_summary AS

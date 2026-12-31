@@ -27,6 +27,7 @@ import (
 
 	"github.com/datuplet/datuplet/pkg/datagateway"
 	pb "github.com/datuplet/datuplet/pkg/datagateway/proto/v2"
+	"github.com/datuplet/datuplet/pkg/pipeline/iospec"
 )
 
 const (
@@ -58,8 +59,7 @@ func startReadServer(t *testing.T, fx *fixture, runID, ns string) (*datagateway.
 	srv, err := datagateway.NewServerV2(&datagateway.Config{
 		RunID:              runID,
 		ComponentName:      "gw-it",
-		DefaultBucket:      ns,
-		DefaultWriteMode:   "APPEND",
+		Outputs:            []iospec.Output{{Bucket: ns, Write: &iospec.Write{Mode: "append"}}},
 		LakekeeperURL:      fx.catalogURL(),
 		PipelineAPIJWKSURL: iss.jwks.URL,
 		RunTokenPath:       tokenPath,

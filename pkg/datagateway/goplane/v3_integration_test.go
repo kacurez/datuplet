@@ -18,6 +18,7 @@ import (
 
 	"github.com/datuplet/datuplet/pkg/datagateway"
 	"github.com/datuplet/datuplet/pkg/icebergjob"
+	"github.com/datuplet/datuplet/pkg/pipeline/iospec"
 )
 
 // checkV3Lineage checks that tb is a gateway-created v3 table and that its
@@ -79,8 +80,8 @@ func TestIntegrationServerWriteV3Unpartitioned(t *testing.T) {
 func TestIntegrationServerPartitionedWriteV3(t *testing.T) {
 	fx := sharedFixture(t)
 	const ns, tbl = "gw_v3", "part"
-	srv := startPartitionServer(t, fx, "0123456789abcdef-server-v3part", ns, tbl, []datagateway.PartitionFieldConfig{
-		{SourceColumn: "name", Transform: "identity"},
+	srv := startPartitionServer(t, fx, "0123456789abcdef-server-v3part", ns, tbl, []iospec.PartitionField{
+		{Column: "name", Transform: "identity"},
 	})
 	if files := serverAppend(t, srv, ns, tbl, []partitionEvent{{0, "a", 0}, {1, "b", 0}, {2, "a", 1}, {3, "", 0}}); files != 3 {
 		t.Fatalf("first run wrote %d files, want 3", files)

@@ -20,5 +20,5 @@ stages:
                 schema: {id: int}
                 limit: {rowsCount: 10}
         outputs:
-          defaultBucket: "{{.RunPrefix}}-schema-invalid"
-          defaultWriteMode: APPEND
+          - bucket: "{{.RunPrefix}}-schema-invalid"
+            write: {mode: append}

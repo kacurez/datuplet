@@ -10,6 +10,7 @@ import (
 
 	pb "github.com/datuplet/datuplet/pkg/datagateway/proto/v2"
 	"github.com/datuplet/datuplet/pkg/icebergjob"
+	"github.com/datuplet/datuplet/pkg/pipeline/iospec"
 )
 
 // setCommitPoolForTest injects a CommitPool for testing purposes.
@@ -149,12 +150,11 @@ func TestCloseWriter_PoolError(t *testing.T) {
 	}
 }
 
-// TestWriteModeForTable verifies write-mode resolution. Two tables with the
-// same name in different buckets resolve to their own configured modes —
-// FULL_LOAD must not bleed across buckets — and no match yields "" (the caller
-// defaults to APPEND). The defaultBucket form (defaultBucket +
-// defaultWriteMode=FULL_LOAD, no explicit OutputTables) must replace data
-// (ReplaceDataFiles) on a second run, not accumulate duplicates (AddFiles).
+// TestWriteModeForTable verifies write-mode resolution: the table's entry
+// (matched on bucket and table, so replace must not bleed into a same-named
+// table of another bucket), else its bucket's entry, else append. A bucket
+// output with replace must replace data (ReplaceDataFiles) on a second run,
+// not accumulate duplicates (AddFiles).
 func TestWriteModeForTable(t *testing.T) {
 	type probe struct {
 		bucket, table string
@@ -169,49 +169,58 @@ func TestWriteModeForTable(t *testing.T) {
 			name: "bucket scoped",
 			config: &Config{
 				RunID: "r",
-				OutputTables: []OutputTableConfig{
-					{Bucket: "raw", Name: "events", WriteMode: "APPEND"},
-					{Bucket: "staging", Name: "events", WriteMode: "FULL_LOAD"},
+				Outputs: []iospec.Output{
+					{Table: "raw.events", Write: &iospec.Write{Mode: "append"}},
+					{Table: "staging.events", Write: &iospec.Write{Mode: "replace"}},
 				},
 			},
 			probes: []probe{
 				{"raw", "events", icebergjob.WriteModeAppend},
 				{"staging", "events", icebergjob.WriteModeFullLoad},
-				{"unknown", "events", ""}, // unknown bucket
-				{"raw", "nope", ""},       // unknown table
+				{"unknown", "events", icebergjob.WriteModeAppend}, // unknown bucket
+				{"raw", "nope", icebergjob.WriteModeAppend},       // unknown table
 			},
 		},
 		{
 			name: "table name matches but bucket differs",
 			config: &Config{
 				RunID: "r",
-				OutputTables: []OutputTableConfig{
-					{Bucket: "raw", Name: "orders", WriteMode: "FULL_LOAD"},
+				Outputs: []iospec.Output{
+					{Table: "raw.orders", Write: &iospec.Write{Mode: "replace"}},
 				},
 			},
-			probes: []probe{{"staging", "orders", ""}},
+			probes: []probe{{"staging", "orders", icebergjob.WriteModeAppend}},
 		},
 		{
-			name: "defaultBucket FULL_LOAD without OutputTables",
+			name: "bucket output, default mode",
 			config: &Config{
-				RunID:            "r",
-				DefaultBucket:    "out",
-				DefaultWriteMode: "FULL_LOAD",
+				RunID:   "r",
+				Outputs: []iospec.Output{{Bucket: "out"}},
 			},
 			probes: []probe{
 				{"out", "orders", icebergjob.WriteModeFullLoad},
 				{"out", "users", icebergjob.WriteModeFullLoad},
-				{"other", "orders", ""}, // different bucket: no default-bucket match
+				{"other", "orders", icebergjob.WriteModeAppend}, // different bucket
 			},
 		},
 		{
-			name: "explicit OutputTables entry overrides the default write mode",
+			name: "each bucket entry has its own mode",
+			config: &Config{Outputs: []iospec.Output{
+				{Bucket: "raw", Write: &iospec.Write{Mode: "append"}},
+				{Bucket: "curated", Write: &iospec.Write{Mode: "replace"}},
+			}},
+			probes: []probe{
+				{"raw", "t", icebergjob.WriteModeAppend},
+				{"curated", "t", icebergjob.WriteModeFullLoad},
+			},
+		},
+		{
+			name: "table entry overrides its bucket entry",
 			config: &Config{
-				RunID:            "r",
-				DefaultBucket:    "out",
-				DefaultWriteMode: "FULL_LOAD",
-				OutputTables: []OutputTableConfig{
-					{Bucket: "out", Name: "archive", WriteMode: "APPEND"},
+				RunID: "r",
+				Outputs: []iospec.Output{
+					{Bucket: "out", Write: &iospec.Write{Mode: "replace"}},
+					{Table: "out.archive", Write: &iospec.Write{Mode: "append"}},
 				},
 			},
 			probes: []probe{
@@ -220,14 +229,14 @@ func TestWriteModeForTable(t *testing.T) {
 			},
 		},
 		{
-			name: "no default bucket and no match",
+			name: "no bucket entry and no match",
 			config: &Config{
 				RunID: "r",
-				OutputTables: []OutputTableConfig{
-					{Bucket: "raw", Name: "events", WriteMode: "APPEND"},
+				Outputs: []iospec.Output{
+					{Table: "raw.events", Write: &iospec.Write{Mode: "append"}},
 				},
 			},
-			probes: []probe{{"unknown", "events", ""}},
+			probes: []probe{{"unknown", "events", icebergjob.WriteModeAppend}},
 		},
 	}
 	for _, tc := range tests {
@@ -246,7 +255,7 @@ func TestWriteModeForTable(t *testing.T) {
 // a writer that produced files reports STATUS_COMMITTED.
 func TestCommit_NoPool_WriterWithFiles(t *testing.T) {
 	ctx := context.Background()
-	cfg := &Config{RunID: "r", DefaultBucket: "raw"}
+	cfg := &Config{RunID: "r", Outputs: []iospec.Output{{Bucket: "raw"}}}
 	server := &ServerV2{
 		config:  cfg,
 		writers: make(map[string]*writerState),
@@ -286,7 +295,7 @@ func TestCommit_NoPool_WriterWithFiles(t *testing.T) {
 // a writer that produced no files reports STATUS_SKIPPED.
 func TestCommit_NoPool_WriterWithNoFiles(t *testing.T) {
 	ctx := context.Background()
-	cfg := &Config{RunID: "r", DefaultBucket: "raw"}
+	cfg := &Config{RunID: "r", Outputs: []iospec.Output{{Bucket: "raw"}}}
 	server := &ServerV2{
 		config:  cfg,
 		writers: make(map[string]*writerState),
@@ -326,10 +335,10 @@ func createTestServerV2WithOutputTable(t *testing.T) (*ServerV2, string) {
 	cfg := &Config{
 		RunID:         "test-pool-exec",
 		ComponentName: "test-component",
-		DefaultBucket: "raw",
 		LocalDataDir:  t.TempDir(),
-		OutputTables: []OutputTableConfig{
-			{Name: "orders", Bucket: "raw", WriteMode: "APPEND"},
+		Outputs: []iospec.Output{
+			{Bucket: "raw"},
+			{Table: "raw.orders", Write: &iospec.Write{Mode: "append"}},
 		},
 	}
 	return mustNewServerV2(t, cfg), t.TempDir()

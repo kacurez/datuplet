@@ -21,8 +21,9 @@ stages:
                   id: uuid
               rowInsertSpeed: 1000
         outputs:
-          defaultBucket: raw
-          defaultWriteMode: APPEND
+          - bucket: raw
+            write:
+              mode: append
   - name: transform
     components:
       - name: daily-summary
@@ -33,11 +34,8 @@ stages:
             SELECT country, count(*) AS events, sum(amount) AS revenue
             FROM events GROUP BY country;
         inputs:
-          tables:
-            - bucket: raw
-              table: events
+          - table: raw.events
         outputs:
-          tables:
-            - name: daily_summary
-              bucket: curated
-              writeMode: FULL_LOAD
+          - table: curated.daily_summary
+            write:
+              mode: replace

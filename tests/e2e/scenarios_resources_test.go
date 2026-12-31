@@ -139,8 +139,8 @@ stages:
           cpu: "4"
           memory: 1Gi
         outputs:
-          defaultBucket: resource-gate-overmax-bucket
-          defaultWriteMode: APPEND
+          - bucket: resource-gate-overmax-bucket
+            write: {mode: append}
 `
 
 // resourcesWithinMaxPipelineYAML sets a component resources block entirely
@@ -164,8 +164,8 @@ stages:
           cpu: "1"
           memory: 256Mi
         outputs:
-          defaultBucket: resource-gate-within-bucket
-          defaultWriteMode: APPEND
+          - bucket: resource-gate-within-bucket
+            write: {mode: append}
 `
 
 var (

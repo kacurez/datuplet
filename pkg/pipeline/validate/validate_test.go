@@ -1,14 +1,12 @@
 package validate
 
 import (
-	"os"
-	"sort"
+	"reflect"
 	"strings"
 	"testing"
 
-	"sigs.k8s.io/yaml"
-
 	datupletv1 "github.com/datuplet/datuplet/pkg/k8s/api/v1"
+	"github.com/datuplet/datuplet/pkg/pipeline/iospec"
 )
 
 // validYAML is a minimal, fully-valid pipeline used as the baseline for the
@@ -29,7 +27,7 @@ spec:
             nested:
               token: "$[api_token]"
           outputs:
-            defaultBucket: raw
+            - bucket: raw
 `
 
 func TestValidatePipeline_TableCases(t *testing.T) {
@@ -62,7 +60,7 @@ spec:
                 c:
                   token: "$[api_token]"
           outputs:
-            defaultBucket: raw
+            - bucket: raw
 `,
 			wantZero: true,
 		},
@@ -79,10 +77,8 @@ spec:
         - name: extractor
           component: extractor
           outputs:
-            tables:
-              - name: summary
-                bucket: curated
-                writeMod: APPEND
+            - table: curated.summary
+              writeMod: append
 `,
 			msgContains: "writeMod",
 		},
@@ -100,7 +96,7 @@ spec:
           component: extractor
           configJSON: "{}"
           outputs:
-            defaultBucket: raw
+            - bucket: raw
 `,
 			msgContains: "configJSON",
 		},
@@ -117,12 +113,12 @@ spec:
         - name: extractor
           component: extractor
           outputs:
-            defaultBucket: "RAW!"
+            - bucket: "RAW!"
 `,
 			msgContains: "RAW!",
 		},
 		{
-			name: "defaultBucket combined with outputs.tables",
+			name: "one entry with table and bucket",
 			yaml: `apiVersion: datuplet.io/v1
 kind: Pipeline
 metadata:
@@ -134,10 +130,8 @@ spec:
         - name: extractor
           component: extractor
           outputs:
-            defaultBucket: raw
-            tables:
-              - name: summary
-                bucket: curated
+            - bucket: raw
+              table: curated.summary
 `,
 			msgContains: "exclusive",
 		},
@@ -157,7 +151,7 @@ spec:
             nested:
               url: "x-$[a]-y"
           outputs:
-            defaultBucket: raw
+            - bucket: raw
 `,
 			msgContains: "whole-scalar",
 		},
@@ -174,12 +168,12 @@ spec:
         - name: extractor
           component: extractor
           outputs:
-            defaultBucket: raw
+            - bucket: raw
 `,
 			msgContains: "metadata.name is required",
 		},
 		{
-			name: "invalid writeMode UPSERT",
+			name: "write mode that is not available yet",
 			yaml: `apiVersion: datuplet.io/v1
 kind: Pipeline
 metadata:
@@ -191,15 +185,14 @@ spec:
         - name: extractor
           component: extractor
           outputs:
-            tables:
-              - name: summary
-                bucket: curated
-                writeMode: UPSERT
+            - table: curated.summary
+              write:
+                mode: upsert
 `,
-			msgContains: "UPSERT",
+			msgContains: `write.mode "upsert" is not available yet`,
 		},
 		{
-			name: "invalid processor type keep",
+			name: "old mapping shape",
 			yaml: `apiVersion: datuplet.io/v1
 kind: Pipeline
 metadata:
@@ -212,11 +205,8 @@ spec:
           component: extractor
           outputs:
             defaultBucket: raw
-            processors:
-              - type: keep
-                columns: [a]
 `,
-			msgContains: "keep",
+			msgContains: "cannot unmarshal object",
 		},
 		{
 			name: "invalid partition transform week",
@@ -231,12 +221,10 @@ spec:
         - name: extractor
           component: extractor
           outputs:
-            tables:
-              - name: summary
-                bucket: curated
-                partitionFields:
-                  - sourceColumn: created
-                    transform: week
+            - table: curated.summary
+              partitionBy:
+                - column: created
+                  transform: week
 `,
 			msgContains: "week",
 		},
@@ -253,14 +241,12 @@ spec:
         - name: extractor
           component: extractor
           outputs:
-            tables:
-              - name: summary
-                bucket: curated
-                columns:
-                  - name: id
-                    type: int
-                  - name: note
-                    type: string
+            - table: curated.summary
+              columns:
+                - name: id
+                  type: int
+                - name: note
+                  type: string
 `,
 			wantZero: true,
 		},
@@ -277,12 +263,10 @@ spec:
         - name: extractor
           component: extractor
           outputs:
-            tables:
-              - name: summary
-                bucket: curated
-                columns:
-                  - name: id
-                    type: varchar
+            - table: curated.summary
+              columns:
+                - name: id
+                  type: varchar
 `,
 			msgContains: "invalid type",
 		},
@@ -299,14 +283,12 @@ spec:
         - name: extractor
           component: extractor
           outputs:
-            tables:
-              - name: summary
-                bucket: curated
-                columns:
-                  - name: id
-                    type: int
-                  - name: id
-                    type: string
+            - table: curated.summary
+              columns:
+                - name: id
+                  type: int
+                - name: id
+                  type: string
 `,
 			msgContains: "duplicate column name",
 		},
@@ -323,17 +305,15 @@ spec:
         - name: extractor
           component: extractor
           outputs:
-            tables:
-              - name: summary
-                bucket: curated
-                columns:
-                  - name: ""
-                    type: int
+            - table: curated.summary
+              columns:
+                - name: ""
+                  type: int
 `,
-			msgContains: "columns[0]: name is required",
+			msgContains: "name is required",
 		},
 		{
-			name: "input since and sinceSnapshot mutually exclusive",
+			name: "input read mode that is not available yet",
 			yaml: `apiVersion: datuplet.io/v1
 kind: Pipeline
 metadata:
@@ -345,53 +325,11 @@ spec:
         - name: extractor
           component: extractor
           inputs:
-            tables:
-              - bucket: raw
-                table: orders
-                since: "3d"
-                sinceSnapshot: 12345
+            - table: raw.orders
+              read:
+                mode: window
 `,
-			msgContains: "mutually exclusive",
-		},
-		{
-			name: "input invalid since duration",
-			yaml: `apiVersion: datuplet.io/v1
-kind: Pipeline
-metadata:
-  name: test-pipeline
-spec:
-  stages:
-    - name: extract
-      components:
-        - name: extractor
-          component: extractor
-          inputs:
-            tables:
-              - bucket: raw
-                table: orders
-                since: "invalid"
-`,
-			msgContains: "invalid since duration",
-		},
-		{
-			name: "input sinceDays not positive",
-			yaml: `apiVersion: datuplet.io/v1
-kind: Pipeline
-metadata:
-  name: test-pipeline
-spec:
-  stages:
-    - name: extract
-      components:
-        - name: extractor
-          component: extractor
-          inputs:
-            tables:
-              - bucket: raw
-                table: orders
-                sinceDays: 0
-`,
-			msgContains: "sinceDays must be positive",
+			msgContains: `component extractor: read.mode "window" is not available yet`,
 		},
 		{
 			name: "duplicate component name in same stage",
@@ -406,11 +344,11 @@ spec:
         - name: c1
           component: extractor
           outputs:
-            defaultBucket: raw
+            - bucket: raw
         - name: c1
           component: extractor
           outputs:
-            defaultBucket: raw2
+            - bucket: raw2
 `,
 			msgContains: "not unique",
 		},
@@ -427,15 +365,15 @@ spec:
         - name: c1
           component: extractor
           outputs:
-            defaultBucket: raw
+            - bucket: raw
     - name: transform
       components:
         - name: c1
           component: transformer
           inputs:
-            buckets: [raw]
+            - bucket: raw
           outputs:
-            defaultBucket: curated
+            - bucket: curated
 `,
 			msgContains: "not unique",
 		},
@@ -487,7 +425,7 @@ func TestValidateTyped_Direct(t *testing.T) {
 				Components: []datupletv1.ComponentSpec{{
 					Name:      "extractor",
 					Component: "extractor",
-					Outputs:   &datupletv1.OutputSpec{DefaultBucket: "raw"},
+					Outputs:   []iospec.Output{{Bucket: "raw"}},
 				}},
 			}},
 		},
@@ -529,7 +467,7 @@ func TestValidatePipelineDocEffectiveName(t *testing.T) {
 		return []byte(nameLine + `stages:
   - name: a
     components:
-      - {name: c1, component: x, outputs: {defaultBucket: raw}}
+      - {name: c1, component: x, outputs: [{bucket: raw}]}
 `)
 	}
 
@@ -567,18 +505,42 @@ func TestUpstreamInputDemotedToWarning(t *testing.T) {
 stages:
   - name: a
     components:
-      - {name: c1, component: x, outputs: {defaultBucket: raw}}
+      - {name: c1, component: x, outputs: [{bucket: raw}]}
   - name: b
     components:
       - name: c2
         component: y
-        inputs: {tables: [{bucket: staging, table: preexisting}]}
-        outputs: {defaultBucket: out}
+        inputs: [{table: staging.preexisting}]
+        outputs: [{bucket: out}]
 `)
 	_, fs := ValidatePipelineDoc(body, "p", nil, nil)
-	f := findByPath(t, fs, "stages[1].components[0].inputs.tables[0]")
+	f := findByPath(t, fs, "stages[1].components[0].inputs[0]")
 	if f.Severity != "warning" || !strings.Contains(f.Message, "assumed to pre-exist in storage") {
 		t.Fatalf("want warning about pre-existing storage table, got %+v", f)
+	}
+}
+
+// TestIOFindingPaths: entry findings keep the component's path, name the
+// component, and a broken entry is not also reported as unavailable.
+func TestIOFindingPaths(t *testing.T) {
+	_, fs := ValidatePipelineDoc([]byte(`stages:
+  - name: a
+    components:
+      - {name: c1, component: x, outputs: [{table: raw.t}]}
+  - name: b
+    components:
+      - name: c2
+        component: y
+        inputs: [{table: raw.other}, {bucket: raw}, {bucket: nope}, {table: nodot}]
+        outputs: [{bucket: out}, {table: out.T}]
+`), "p", nil, nil)
+	want := []Finding{
+		{"stages[1].components[0].inputs[3].table", `component c2: table "nodot" must be <bucket>.<table>`, "error"},
+		{"stages[1].components[0].outputs[1].table", `component c2: table name "T" is invalid: must match ^[a-z_][a-z0-9_]*$`, "error"},
+		{"stages[1].components[0].inputs[2]", `component c2: input bucket "nope" not available from previous stages`, "error"},
+	}
+	if !reflect.DeepEqual(fs, want) {
+		t.Fatalf("findings = %+v, want %+v", fs, want)
 	}
 }
 
@@ -628,12 +590,10 @@ spec:
         - name: extractor
           component: extractor
           outputs:
-            tables:
-              - name: summary
-                bucket: curated
-                columns:
-                  - name: payload
-                    type: ` + typ + `
+            - table: curated.summary
+              columns:
+                - name: payload
+                  type: ` + typ + `
 `
 }
 
@@ -652,63 +612,6 @@ func TestValidateColumnsVariant(t *testing.T) {
 	}
 	if len(findings) != 1 || !strings.Contains(findings[0].Message, "variant") {
 		t.Fatalf("invalid type message must list variant, got %+v", findings)
-	}
-}
-
-func columnTypeEnum(node any) []string {
-	switch n := node.(type) {
-	case map[string]any:
-		if props, ok := n["properties"].(map[string]any); ok {
-			if cols, ok := props["columns"].(map[string]any); ok {
-				if items, ok := cols["items"].(map[string]any); ok {
-					if ip, ok := items["properties"].(map[string]any); ok {
-						if typ, ok := ip["type"].(map[string]any); ok {
-							var out []string
-							for _, v := range typ["enum"].([]any) {
-								out = append(out, v.(string))
-							}
-							return out
-						}
-					}
-				}
-			}
-		}
-		for _, v := range n {
-			if e := columnTypeEnum(v); e != nil {
-				return e
-			}
-		}
-	case []any:
-		for _, v := range n {
-			if e := columnTypeEnum(v); e != nil {
-				return e
-			}
-		}
-	}
-	return nil
-}
-
-func TestColumnTypeEnumMatchesCRD(t *testing.T) {
-	raw, err := os.ReadFile("../../../charts/datuplet-app/crds/datuplet.io_pipelines.yaml")
-	if err != nil {
-		t.Fatal(err)
-	}
-	var doc map[string]any
-	if err := yaml.Unmarshal(raw, &doc); err != nil {
-		t.Fatal(err)
-	}
-	crd := columnTypeEnum(doc)
-	if len(crd) == 0 {
-		t.Fatal("columns type enum not found in the CRD")
-	}
-	var want []string
-	for typ := range validColumnTypes {
-		want = append(want, typ)
-	}
-	sort.Strings(crd)
-	sort.Strings(want)
-	if strings.Join(crd, ",") != strings.Join(want, ",") {
-		t.Fatalf("CRD enum %v != validator vocabulary %v", crd, want)
 	}
 }
 
@@ -737,7 +640,7 @@ func TestValidateComponentName_DNSLabel(t *testing.T) {
 						Components: []datupletv1.ComponentSpec{{
 							Name:      tc.name,
 							Component: "extractor",
-							Outputs:   &datupletv1.OutputSpec{DefaultBucket: "raw"},
+							Outputs:   []iospec.Output{{Bucket: "raw"}},
 						}},
 					}},
 				},
@@ -769,7 +672,7 @@ func TestValidateComponentName_DNSLabel(t *testing.T) {
 			Name: "extract",
 			Components: []datupletv1.ComponentSpec{{
 				Component: "extractor",
-				Outputs:   &datupletv1.OutputSpec{DefaultBucket: "raw"},
+				Outputs:   []iospec.Output{{Bucket: "raw"}},
 			}},
 		}}}}
 		p.Name = "ok"

@@ -13,5 +13,5 @@ stages:
                 limit: {rowsCount: 10}
                 userErrorMessage: "simulated user error: bad config"
         outputs:
-          defaultBucket: "{{.RunPrefix}}-err"
-          defaultWriteMode: APPEND
+          - bucket: "{{.RunPrefix}}-err"
+            write: {mode: append}

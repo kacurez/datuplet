@@ -51,7 +51,7 @@ type Config struct {
 	Fields     []FieldMapping    `json:"fields"`
 
 	// SchemaInference selects the output column typing when no
-	// outputs.tables[].columns mapping applies (see columns.go's
+	// outputs `columns` mapping applies (see columns.go's
 	// newExtractorSink): "typed" (default, including "") infers a per-column
 	// Arrow type from the first batch; "strings" is the compatibility
 	// escape hatch restoring the pre-typed-inference all-String behavior. A

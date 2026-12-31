@@ -151,20 +151,29 @@ func effectiveName(alias, ref string) string {
 	return t
 }
 
-// ParseYAML decodes a YAML list of entries, rejecting unknown fields. String
-// fields keep their spelling (yes, off), and field names are case-sensitive.
-func ParseYAML[T Input | Output](data []byte) ([]T, error) {
+// DecodeYAML decodes the single YAML document in data into v, rejecting
+// unknown fields and a second document. String fields keep their spelling
+// (yes, off), and field names are case-sensitive. Empty data leaves v as is.
+func DecodeYAML(data []byte, v any) error {
 	dec := yaml.NewDecoder(bytes.NewReader(data))
 	dec.KnownFields(true)
-	var entries []T
-	if err := dec.Decode(&entries); errors.Is(err, io.EOF) {
-		return nil, nil
+	if err := dec.Decode(v); errors.Is(err, io.EOF) {
+		return nil
 	} else if err != nil {
-		return nil, parseError(err)
+		return explain(err)
 	}
 	var extra yaml.Node
 	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
-		return nil, errors.New("parse entries: unexpected data after the list")
+		return errors.New("unexpected data after the first YAML document")
+	}
+	return nil
+}
+
+// ParseYAML decodes a YAML list of entries as DecodeYAML does.
+func ParseYAML[T Input | Output](data []byte) ([]T, error) {
+	var entries []T
+	if err := DecodeYAML(data, &entries); err != nil {
+		return nil, fmt.Errorf("parse entries: %w", err)
 	}
 	return entries, nil
 }
@@ -173,10 +182,10 @@ func ParseYAML[T Input | Output](data []byte) ([]T, error) {
 func ParseJSON[T Input | Output](data []byte) ([]T, error) {
 	var entries []T
 	if err := json.Unmarshal(data, &entries); err != nil {
-		return nil, parseError(err)
+		return nil, fmt.Errorf("parse entries: %w", err)
 	}
 	if err := checkKeys(json.NewDecoder(bytes.NewReader(data)), reflect.TypeOf(entries)); err != nil {
-		return nil, parseError(err)
+		return nil, fmt.Errorf("parse entries: %w", err)
 	}
 	return entries, nil
 }
@@ -216,7 +225,7 @@ func checkKeys(dec *json.Decoder, t reflect.Type) error {
 			seen[key] = true
 			field, ok := jsonField(t, key)
 			if !ok {
-				return fmt.Errorf("unknown field %q", key)
+				return errors.New(unknownFieldError(typeName(t), key))
 			}
 			if err := checkKeys(dec, field); err != nil {
 				return err
@@ -227,6 +236,13 @@ func checkKeys(dec *json.Decoder, t reflect.Type) error {
 	}
 	_, err = dec.Token() // the closing delimiter
 	return err
+}
+
+func typeName(t reflect.Type) string {
+	if t == nil {
+		return ""
+	}
+	return t.Name()
 }
 
 func jsonField(t reflect.Type, key string) (reflect.Type, bool) {

@@ -72,7 +72,7 @@ func fieldColumns(fields []FieldMapping) ([]string, func(rec map[string]any, i i
 }
 
 // columnMappingFor returns the declared Columns of the cfg.OutputTables
-// entry whose (already logicalName-preferred) Name equals outputTable, or
+// entry whose (already alias-preferred) Name equals outputTable, or
 // nil when no entry matches or the matched entry declares no columns. The
 // first match wins; a pipeline doc is not expected to declare the same
 // output table twice.
@@ -91,7 +91,7 @@ func columnMappingFor(outputTables []sdk.OutputTableRef, outputTable string) []s
 //
 //  1. A declared output-column mapping exists for outputTable (found via
 //     columnMappingFor against sdkCfg.OutputTables, sourced from the
-//     pipeline doc's `outputs.tables[].columns`) -> DECLARED mode,
+//     pipeline doc's outputs entry's `columns`) -> DECLARED mode,
 //     regardless of schemaInference: dgarrow.WithTypedColumns writes exactly
 //     the mapped columns with the mapped types, no inference, extra source
 //     keys silently excluded. When `fields` is ALSO set, it composes by

@@ -13,7 +13,7 @@ import (
 	"github.com/datuplet/datuplet/pkg/datagateway/manifest"
 )
 
-// ErrInvalidPartition marks a partition_fields or table partition spec the
+// ErrInvalidPartition marks a partitionBy or table partition spec the
 // gateway cannot write (spec decision 3); the server returns it as gRPC
 // InvalidArgument (HTTP 400).
 var ErrInvalidPartition = errors.New("invalid partitioning")
@@ -124,7 +124,7 @@ func BuildPartitionSpec(fields []PartitionField, sc *iceberg.Schema) (iceberg.Pa
 	}
 	spec, err := iceberg.NewPartitionSpecOpts(opts...)
 	if err != nil {
-		return iceberg.PartitionSpec{}, fmt.Errorf("%w: partition_fields %v: %w", ErrInvalidPartition, fields, err)
+		return iceberg.PartitionSpec{}, fmt.Errorf("%w: partitionBy %v: %w", ErrInvalidPartition, fields, err)
 	}
 	return spec, nil
 }
@@ -213,6 +213,6 @@ func specDiffers(t *icebergtable.Table, fields []PartitionField) string {
 	for i, f := range fields {
 		want[i] = f.String()
 	}
-	return fmt.Sprintf("partition_fields [%s] differ from the existing table's partition spec [%s]; the table's spec is used (drop the table to change it)",
+	return fmt.Sprintf("partitionBy [%s] differ from the existing table's partition spec [%s]; the table's spec is used (drop the table to change it)",
 		strings.Join(want, ", "), strings.Join(have, ", "))
 }

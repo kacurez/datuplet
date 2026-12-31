@@ -9,13 +9,10 @@ import (
 	"regexp"
 )
 
-// validIdentifier matches table/column names (ASCII letters, digits, underscores,
-// hyphens, dots — must start with a letter or digit).
-var validIdentifier = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_.-]{0,127}$`)
+// validTableName is the table name pattern of the pipeline doc.
+var validTableName = regexp.MustCompile(`^[a-z_][a-z0-9_]*$`)
 
-// validColumnName matches column names. Slightly tighter than table names
-// — column names are referenced by SQL engines and shouldn't include dots
-// or hyphens. Letters, digits, underscores; must start with a letter or
+// validColumnName matches column names. Letters, digits, underscores; must start with a letter or
 // underscore; max 128 chars.
 var validColumnName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,127}$`)
 
@@ -107,8 +104,8 @@ func ParseAndValidate(cfg *Config) error {
 			errs = append(errs, fmt.Sprintf("%s: 'name' is required", prefix))
 			continue
 		}
-		if !validIdentifier.MatchString(t.Name) {
-			errs = append(errs, fmt.Sprintf("%s: name %q is not a valid identifier (must match ^[A-Za-z][A-Za-z0-9_.-]{0,127}$)", prefix, t.Name))
+		if !validTableName.MatchString(t.Name) {
+			errs = append(errs, fmt.Sprintf("%s: name %q is not a valid table name (must match %s)", prefix, t.Name, validTableName))
 		}
 
 		hasRandom := t.Random != nil

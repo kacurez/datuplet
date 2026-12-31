@@ -18,5 +18,5 @@ stages:
                   rowsCount: 100000000
                   timeoutInSeconds: 45
         outputs:
-          defaultBucket: "{{.RunPrefix}}-v3hold"
-          defaultWriteMode: APPEND
+          - bucket: "{{.RunPrefix}}-v3hold"
+            write: {mode: append}
