@@ -218,19 +218,21 @@ These are conventions a new contributor wouldn't infer from the code:
   for tests + local-mode-without-lakekeeper.
 - **Commits are inline in the Data Gateway; there is no files.json.** The
   per-table `files.json` breadcrumb and `_schema-*`/`_manifest-*` files were
-  removed with the Go data plane. `CloseWriter` closes the goplane writer
-  and dispatches the writer's parquet paths to the commit pool
-  (`pkg/datagateway/commit_pool.go`), which calls
+  removed with the Go data plane. Nothing is committed before the session
+  `Commit` RPC. `CloseWriter` only closes the goplane writer and records its
+  files; `Commit` ends the session for writes, fails without committing anything
+  unless every writer was closed and lost no chunk, and then makes one commit
+  per physical table, with the files of all its writers. The commit pool
+  (`pkg/datagateway/commit_pool.go`) runs them through
   `icebergjob.CommitTableFiles`: 409-conflict retry, idempotency key in the
   snapshot summary. `append` uses `txn.AddFiles`; `replace` (the default)
   `txn.ReplaceDataFiles`, or `txn.ReplaceFiles` when the table has delete
   files; `replace_partitions` `txn.ReplaceFiles` on the partitions of the new
   files. Partitioned tables (spec from `partitionBy` on create; an existing
   table's spec wins) get one file per partition tuple and commit with explicit
-  tuples via `txn.AddDataFiles` / `txn.ReplaceFiles`. The session Commit RPC is
-  the barrier that drains the pool and reconciles per-writer results. Zero rows:
-  `replace` empties the table (dispatched by Commit, not CloseWriter), the other
-  modes commit nothing.
+  tuples via `txn.AddDataFiles` / `txn.ReplaceFiles`. Zero rows: `replace`
+  empties the table, the other modes commit nothing. There is no atomicity
+  across tables.
 - **Per-run JWT**: pipeline-api mints **one RS256 JWT per run** via
   `tokens.MintRunToken`. Audience is `datuplet-catalog` (lakekeeper). The
   K8s run-token Secret carries a single `token` key.

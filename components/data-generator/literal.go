@@ -34,17 +34,9 @@ func runLiteral(ctx context.Context, client *sdk.Client, t *Table) (int, error) 
 		return 0, fmt.Errorf("table %q: failed to open writer: %w", t.Name, err)
 	}
 
-	// Best-effort close on every early return below. sdk.Writer has no
-	// double-close guard (no `closed` field on the struct in
-	// sdk/go/client.go — every Close call re-issues the CloseWriter RPC),
-	// and the gateway's CloseWriter handler is not safe to call twice for
-	// the same writer either: it unconditionally re-runs
-	// bufferMgr.Close()/partitionRouter.Close() on every call, and that
-	// code's own comment says a second buffer/router Close "is not
-	// guaranteed idempotent" (pkg/datagateway/server_v2_writing.go). So the
-	// `closed` guard here is load-bearing, not defensive boilerplate: it
-	// stops this defer from re-closing after the success path's explicit
-	// Close below already did.
+	// Best-effort close on every early return below. It commits nothing: the
+	// component then exits without Commit. The guard only saves a second
+	// CloseWriter RPC, which returns the same result.
 	closed := false
 	defer func() {
 		if !closed {

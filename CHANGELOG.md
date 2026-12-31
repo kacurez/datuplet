@@ -18,7 +18,14 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `write: {mode: append}`.
 - **`replace` with no rows empties the table.** It kept the old data before.
   `http-json-extractor` does this for an empty response. `replace` also removes
-  the table's delete files, and takes one writer per table and component run.
+  the table's delete files.
+- **Nothing is committed before the component calls `Commit`.** Tables used to
+  be committed as their writers closed. A component that fails before `Commit`
+  now changes no data. `Commit` makes one snapshot per table, with the files of
+  all its writers, and fails without committing anything if a writer was not
+  closed (open `append` writers used to be closed for the component) or lost a
+  chunk. After `Commit` the gateway refuses further writes; all writers of a
+  table need the same write mode. `TableCommitResult.snapshot_id` is now filled.
 - **The Data Gateway refuses reads and writes of tables no entry covers.**
 - Existing clusters need `make k8s-reload-crds` (or the equivalent
   `kubectl apply` of the chart CRDs): helm does not upgrade CRDs.

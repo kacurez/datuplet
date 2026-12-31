@@ -58,6 +58,7 @@ func TestIntegrationServerWriteV3Unpartitioned(t *testing.T) {
 	const ns, tbl = "gw_v3", "flat"
 	srv := startPartitionServer(t, fx, "0123456789abcdef-server-v3flat", ns, tbl, nil)
 	serverAppend(t, srv, ns, tbl, []partitionEvent{{0, "a", 0}, {1, "b", 0}, {2, "", 1}})
+	srv = startPartitionServer(t, fx, "1123456789abcdef-server-v3flat", ns, tbl, nil) // a server commits once
 	serverAppend(t, srv, ns, tbl, []partitionEvent{{3, "a", 0}, {4, "c", 2}})
 
 	tb := loadLK(t, resolver(t, fx), ns, tbl)
@@ -80,12 +81,12 @@ func TestIntegrationServerWriteV3Unpartitioned(t *testing.T) {
 func TestIntegrationServerPartitionedWriteV3(t *testing.T) {
 	fx := sharedFixture(t)
 	const ns, tbl = "gw_v3", "part"
-	srv := startPartitionServer(t, fx, "0123456789abcdef-server-v3part", ns, tbl, []iospec.PartitionField{
-		{Column: "name", Transform: "identity"},
-	})
+	fields := []iospec.PartitionField{{Column: "name", Transform: "identity"}}
+	srv := startPartitionServer(t, fx, "0123456789abcdef-server-v3part", ns, tbl, fields)
 	if files := serverAppend(t, srv, ns, tbl, []partitionEvent{{0, "a", 0}, {1, "b", 0}, {2, "a", 1}, {3, "", 0}}); files != 3 {
 		t.Fatalf("first run wrote %d files, want 3", files)
 	}
+	srv = startPartitionServer(t, fx, "1123456789abcdef-server-v3part", ns, tbl, fields) // a server commits once
 	serverAppend(t, srv, ns, tbl, []partitionEvent{{4, "b", 0}, {5, "c", 0}})
 
 	tb := loadLK(t, resolver(t, fx), ns, tbl)

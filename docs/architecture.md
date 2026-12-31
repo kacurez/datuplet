@@ -170,8 +170,16 @@ Responsibilities per write:
   properties.
 
 Responsibilities per commit (RFC 021 — inline, no separate Job):
-- On `CloseWriter`, dispatches the writer's parquet paths to an in-process
-  commit worker pool (`pkg/datagateway/commit_pool.go`).
+- Nothing is committed before the session `Commit` RPC. `CloseWriter` finishes
+  the uploads and records the writer's files.
+- `Commit` is a barrier. From then on the gateway refuses new writers, chunks
+  and closes. If a writer was not closed, or lost a chunk, the call fails and
+  nothing is committed. Otherwise it makes one commit per table, with the files
+  of all the table's writers, in a worker pool
+  (`pkg/datagateway/commit_pool.go`) and waits for every result. Cancelling the
+  call or the run keeps waiting commits from starting. A commit whose outcome
+  is unknown is a failure. A repeated `Commit` returns the first result, or is
+  refused when the first failed.
 - Each commit opens an Iceberg transaction at Lakekeeper via the
   `pkg/icebergjob` library: `txn.AddFiles` (`append`) or
   `txn.ReplaceDataFiles` (`replace`, the default), retried on 409 conflict with exponential backoff, with an
@@ -179,8 +187,8 @@ Responsibilities per commit (RFC 021 — inline, no separate Job):
   files are committed with their explicit tuples through `txn.AddDataFiles` /
   `txn.ReplaceFiles`, after checking that the table's spec did not change
   since the write. `replace` also removes the table's delete files (through
-  `txn.ReplaceFiles` when there are any), and empties the table when the writer
-  had no rows; that commit is dispatched by the session `Commit`.
+  `txn.ReplaceFiles` when there are any), and empties the table when its
+  writers had no rows.
   `replace_partitions` uses `txn.ReplaceFiles` with the data and delete files
   of the partitions the new files are in, selected again on every attempt.
 - New tables are created as Iceberg format-version 3 (existing tables keep
@@ -189,8 +197,6 @@ Responsibilities per commit (RFC 021 — inline, no separate Job):
   internal retry cannot overlap row-id ranges. A VARIANT column is written
   unshredded in v3 tables only (see
   [known-limitations.md](known-limitations.md)).
-- The session `Commit` RPC is the barrier: it drains the pool and reconciles
-  per-writer results.
 
 The gateway only opens readers and writers for tables the component's `inputs`
 and `outputs` cover. Entry types, validation and name resolution live in
@@ -283,15 +289,13 @@ A complete pipeline run from trigger to committed Iceberg table:
    the file rotates at the size cap.
 
 5. **Finalize.** Component closes each writer → DG completes the last upload and
-   dispatches the writer's parquet paths to its inline commit pool.
+   records the writer's files. Nothing is committed yet.
 
-6. **Commit.** The pool opens an iceberg-go transaction against Lakekeeper,
-   `AddFiles` / `ReplaceDataFiles`, commits (retrying on 409 conflict). The
-   component's session `Commit` call blocks until every dispatched commit
-   finishes, then reconciles the results. It fails, and commits nothing more, if
-   a writer lost a chunk or was not closed (an `append` writer with rows is
-   closed for the component), or if the call is cancelled. A commit whose result
-   is unknown is reported as failed.
+6. **Commit.** Component calls `Commit` once → DG checks that every writer was
+   closed and lost no chunk, then opens one iceberg-go transaction per table
+   against Lakekeeper and commits (retrying on 409 conflict). The call returns
+   when every table is committed or has failed, before the component exits, so
+   the next stage reads committed data.
 
 7. **Cancel.** If the run is cancelled, pipeline-api deletes the FGA tuples (blast
    radius: next STS renewal after ≤15 s will fail). Operator sets

@@ -442,7 +442,7 @@ func TestServerV2_CloseWriter(t *testing.T) {
 	server.mu.RUnlock()
 
 	if !ok {
-		t.Error("writer should still be in map after close (Commit removes it)")
+		t.Error("writer should still be in map after close (Commit needs it)")
 	}
 }
 
@@ -486,15 +486,6 @@ func TestServerV2_Commit(t *testing.T) {
 	if !commitResp.Success {
 		t.Errorf("Commit should succeed, got Success=%v, Error=%q",
 			commitResp.Success, commitResp.Error)
-	}
-
-	// Writers should be cleared after commit
-	server.mu.RLock()
-	writerCount := len(server.writers)
-	server.mu.RUnlock()
-
-	if writerCount != 0 {
-		t.Errorf("writers should be cleared after commit, got %d", writerCount)
 	}
 }
 

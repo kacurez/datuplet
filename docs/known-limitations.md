@@ -251,11 +251,19 @@ write with an error naming the partition field; it is never truncated.
 the audit properties in the snapshot summary. Tooling that listed them must read
 the snapshot instead.
 
-**A `replace` or `replace_partitions` table takes one writer per component
-run.** A second `OpenWriter` for the same table, also through another output
-entry, fails with a user error, because one commit would replace the other
-writer's rows. The built-in components open one writer
-per table; `append` tables take any number.
+**Tables are committed one by one.** A component's `Commit` makes one snapshot
+per table, with no atomicity across tables: when one fails, the run fails, and
+the error names the tables that are already committed.
+
+**A component that ends without `Commit` leaves orphan files.** Nothing is
+committed before `Commit`, so a failed or cancelled component changes no table's
+data (a table it was the first to write may exist, empty). The files it uploaded
+stay in storage until the `delete_orphan_files` task of `iceberg-maintenance`
+removes them.
+
+**All writers of a table need the same `write.mode`.** They share one commit. A
+second `OpenWriter` that reaches the table through an output entry with another
+mode fails with a user error.
 
 **`replace_partitions` does not empty partitions.** A partition the run writes
 no rows to keeps its data, so rows deleted upstream stay until a `replace`.

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -16,171 +17,142 @@ import (
 
 func okCatalogFn(context.Context) (catalog.Catalog, error) { return nil, nil }
 
-func TestCommitPool_DispatchAndBarrier(t *testing.T) {
-	var n atomic.Int32
-	pool := NewCommitPool(CommitPoolConfig{
-		Workers: 4, MaxQueueSize: 16, CatalogFn: okCatalogFn,
-		CommitFn: func(_ context.Context, _ catalog.Catalog, _ icebergtable.Identifier,
-			paths []string, _ *icebergjob.PartitionedFiles, mode icebergjob.WriteMode, _ string) (*icebergjob.CommitResult, error) {
-			n.Add(1)
-			return &icebergjob.CommitResult{DataFilesAdded: len(paths), WriteMode: mode}, nil
-		},
-	})
-	defer pool.Cancel()
-	for i := 0; i < 5; i++ {
-		if err := pool.Dispatch(context.Background(), CommitJob{
-			WriterID: fmt.Sprintf("w%d", i), Namespace: "ns", Table: fmt.Sprintf("t%d", i),
-			DataPaths: []string{"p"}, Mode: icebergjob.WriteModeAppend, RunID: "r",
-		}); err != nil {
-			t.Fatalf("dispatch %d: %v", i, err)
-		}
-	}
-	res := pool.Wait(context.Background())
-	if len(res) != 5 || n.Load() != 5 {
-		t.Fatalf("results=%d commits=%d, want 5/5", len(res), n.Load())
-	}
-}
-
-func TestCommitPool_QueueOverflow(t *testing.T) {
-	block := make(chan struct{})
-	pool := NewCommitPool(CommitPoolConfig{
-		Workers: 1, MaxQueueSize: 2, CatalogFn: okCatalogFn,
-		CommitFn: func(context.Context, catalog.Catalog, icebergtable.Identifier,
-			[]string, *icebergjob.PartitionedFiles, icebergjob.WriteMode, string) (*icebergjob.CommitResult, error) {
-			<-block
-			return &icebergjob.CommitResult{}, nil
-		},
-	})
-	defer func() { close(block); pool.Cancel() }()
-	for i := 0; i < 2; i++ {
-		if err := pool.Dispatch(context.Background(), CommitJob{
-			WriterID: fmt.Sprintf("w%d", i), Namespace: "ns", Table: "t",
-			DataPaths: []string{"p"}, Mode: icebergjob.WriteModeAppend, RunID: "r",
-		}); err != nil {
-			t.Fatalf("dispatch %d: %v", i, err)
-		}
-	}
-	err := pool.Dispatch(context.Background(), CommitJob{
-		WriterID: "of", Namespace: "ns", Table: "t",
-		DataPaths: []string{"p"}, Mode: icebergjob.WriteModeAppend, RunID: "r",
-	})
-	if !errors.Is(err, ErrCommitQueueFull) {
-		t.Errorf("want ErrCommitQueueFull, got %v", err)
-	}
-}
-
-func TestCommitPool_PartialFailureAggregated(t *testing.T) {
-	pool := NewCommitPool(CommitPoolConfig{
-		Workers: 2, MaxQueueSize: 8, CatalogFn: okCatalogFn,
-		CommitFn: func(_ context.Context, _ catalog.Catalog, ident icebergtable.Identifier,
-			_ []string, _ *icebergjob.PartitionedFiles, _ icebergjob.WriteMode, _ string) (*icebergjob.CommitResult, error) {
-			if ident[1] == "fail" {
-				return nil, errors.New("synthetic")
+// testPool returns a pool whose commits run commit with the table's name.
+func testPool(t *testing.T, workers int, commit func(ctx context.Context, table string) error) *CommitPool {
+	t.Helper()
+	p := NewCommitPool(CommitPoolConfig{Workers: workers, CatalogFn: okCatalogFn,
+		CommitFn: func(ctx context.Context, _ catalog.Catalog, ident icebergtable.Identifier,
+			paths []string, _ *icebergjob.PartitionedFiles, _ icebergjob.WriteMode, _ string) (*icebergjob.CommitResult, error) {
+			if err := commit(ctx, ident[1]); err != nil {
+				return nil, err
 			}
-			return &icebergjob.CommitResult{}, nil
-		},
-	})
-	defer pool.Cancel()
-	_ = pool.Dispatch(context.Background(), CommitJob{WriterID: "ok", Namespace: "ns", Table: "ok", DataPaths: []string{"p"}, Mode: icebergjob.WriteModeAppend, RunID: "r"})
-	_ = pool.Dispatch(context.Background(), CommitJob{WriterID: "bad", Namespace: "ns", Table: "fail", DataPaths: []string{"p"}, Mode: icebergjob.WriteModeAppend, RunID: "r"})
-	var ok, fail int
-	for _, r := range pool.Wait(context.Background()) {
-		if r.Err != nil {
-			fail++
-		} else {
-			ok++
-		}
+			return &icebergjob.CommitResult{DataFilesAdded: len(paths), SnapshotIDAfter: "1"}, nil
+		}})
+	t.Cleanup(p.Cancel)
+	return p
+}
+
+func poolJobs(tables ...string) []CommitJob {
+	jobs := make([]CommitJob, len(tables))
+	for i, table := range tables {
+		jobs[i] = CommitJob{Namespace: "ns", Table: table, DataPaths: []string{"p"}, Mode: icebergjob.WriteModeAppend, RunID: "r"}
 	}
-	if ok != 1 || fail != 1 {
-		t.Errorf("ok=%d fail=%d, want 1/1", ok, fail)
+	return jobs
+}
+
+// Any number of jobs is accepted, at most Workers run at once, and results
+// come back in job order.
+func TestCommitPool_RunBlocksForWorkers(t *testing.T) {
+	var running, peak, n atomic.Int32
+	pool := testPool(t, 2, func(_ context.Context, table string) error {
+		if r := running.Add(1); r > peak.Load() {
+			peak.Store(r)
+		}
+		defer running.Add(-1)
+		n.Add(1)
+		if table == "t7" {
+			return errors.New("synthetic")
+		}
+		return nil
+	})
+	var tables []string
+	for i := range 300 {
+		tables = append(tables, fmt.Sprintf("t%d", i))
+	}
+	res := pool.Run(context.Background(), poolJobs(tables...))
+	if len(res) != 300 || n.Load() != 300 || peak.Load() > 2 {
+		t.Fatalf("results=%d commits=%d peak=%d, want 300/300/<=2", len(res), n.Load(), peak.Load())
+	}
+	for i, r := range res {
+		if r.Table != tables[i] || (r.Err != nil) != (i == 7) {
+			t.Errorf("result %d = %+v", i, r)
+		}
 	}
 }
 
-func TestCommitPool_CancelUnblocksInFlight(t *testing.T) {
-	started := make(chan struct{}, 2)
-	pool := NewCommitPool(CommitPoolConfig{
-		Workers: 2, MaxQueueSize: 4, CatalogFn: okCatalogFn,
-		CommitFn: func(ctx context.Context, _ catalog.Catalog, _ icebergtable.Identifier,
-			_ []string, _ *icebergjob.PartitionedFiles, _ icebergjob.WriteMode, _ string) (*icebergjob.CommitResult, error) {
-			started <- struct{}{}
-			<-ctx.Done()
-			return nil, ctx.Err()
-		},
+// Cancelling Run's ctx drops the jobs that wait for a worker, and Run still
+// reports how the commit in flight ended.
+func TestCommitPool_CancelledRun(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	var ran []string // one worker
+	pool := testPool(t, 1, func(commitCtx context.Context, table string) error {
+		ran = append(ran, table)
+		cancel()
+		return commitCtx.Err() // not cancelled with ctx
 	})
-	for i := 0; i < 2; i++ {
-		_ = pool.Dispatch(context.Background(), CommitJob{WriterID: fmt.Sprintf("w%d", i), Namespace: "ns", Table: "t", DataPaths: []string{"p"}, Mode: icebergjob.WriteModeAppend, RunID: "r"})
+	res := pool.Run(ctx, poolJobs("a", "b", "c"))
+	if !slices.Equal(ran, []string{"a"}) || res[0].Err != nil {
+		t.Errorf("ran %q, first result %+v; want only a, committed", ran, res[0])
 	}
-	<-started
-	<-started
-	pool.Cancel()
-	for _, r := range pool.Wait(context.Background()) {
-		if r.Err == nil {
-			t.Errorf("cancelled job %s reported no error", r.WriterID)
+	for _, r := range res[1:] {
+		if !errors.Is(r.Err, context.Canceled) {
+			t.Errorf("result of a dropped job = %+v", r)
 		}
-	}
-	if err := pool.Dispatch(context.Background(), CommitJob{WriterID: "x", Namespace: "ns", Table: "t", DataPaths: []string{"p"}, Mode: icebergjob.WriteModeAppend, RunID: "r"}); err == nil {
-		t.Error("Dispatch after Cancel must error")
 	}
 }
 
-func TestCommitPool_WaitRespectsDeadline(t *testing.T) {
+// A commit that outlives the grace of a cancelled Run is a failure.
+func TestCommitPool_UnknownOutcomeFails(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
 	never := make(chan struct{})
-	pool := NewCommitPool(CommitPoolConfig{Workers: 1, MaxQueueSize: 4, CatalogFn: okCatalogFn,
-		CommitFn: func(context.Context, catalog.Catalog, icebergtable.Identifier, []string, *icebergjob.PartitionedFiles, icebergjob.WriteMode, string) (*icebergjob.CommitResult, error) {
-			<-never // block forever, ignore cancellation
-			return &icebergjob.CommitResult{}, nil
-		}})
-	defer func() { close(never); pool.Cancel() }()
-	_ = pool.Dispatch(context.Background(), CommitJob{WriterID: "w", Namespace: "ns", Table: "t", DataPaths: []string{"p"}, Mode: icebergjob.WriteModeAppend, RunID: "r"})
-	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
-	defer cancel()
-	start := time.Now()
-	pool.Wait(ctx)
-	if elapsed := time.Since(start); elapsed > 2*time.Second {
-		t.Errorf("Wait ignored deadline: blocked %v", elapsed)
+	defer close(never)
+	pool := testPool(t, 1, func(context.Context, string) error {
+		cancel()
+		<-never
+		return nil
+	})
+	pool.cfg.Grace = 10 * time.Millisecond
+	if res := pool.Run(ctx, poolJobs("a")); !errors.Is(res[0].Err, errCommitUnknown) {
+		t.Errorf("result = %+v, want errCommitUnknown", res[0])
 	}
+	pool.Cancel()
+	pool.Drain() // bounded too
 }
 
-func TestCommitPool_ReuseAcrossSessions(t *testing.T) {
-	pool := NewCommitPool(CommitPoolConfig{Workers: 2, MaxQueueSize: 8, CatalogFn: okCatalogFn,
-		CommitFn: func(_ context.Context, _ catalog.Catalog, _ icebergtable.Identifier, paths []string, _ *icebergjob.PartitionedFiles, mode icebergjob.WriteMode, _ string) (*icebergjob.CommitResult, error) {
-			return &icebergjob.CommitResult{DataFilesAdded: len(paths), WriteMode: mode}, nil
-		}})
-	defer pool.Cancel()
-	// Session 1
-	_ = pool.Dispatch(context.Background(), CommitJob{WriterID: "a", Namespace: "ns", Table: "t1", DataPaths: []string{"p"}, Mode: icebergjob.WriteModeAppend, RunID: "r"})
-	if got := pool.Wait(context.Background()); len(got) != 1 {
-		t.Fatalf("session1 results=%d want 1", len(got))
-	}
-	// Session 2 — must be clean, no carryover
-	_ = pool.Dispatch(context.Background(), CommitJob{WriterID: "b", Namespace: "ns", Table: "t2", DataPaths: []string{"p"}, Mode: icebergjob.WriteModeAppend, RunID: "r"})
-	got := pool.Wait(context.Background())
-	if len(got) != 1 || got[0].WriterID != "b" {
-		t.Fatalf("session2 results=%v want exactly [b]", got)
-	}
-	// Waiting again with no dispatched work is empty, repeatedly.
-	for i := 0; i < 2; i++ {
-		if got := pool.Wait(context.Background()); len(got) != 0 {
-			t.Errorf("idle wait %d results=%d want 0", i, len(got))
+// Cancel ends the commits in flight and keeps the others from starting, also
+// when a worker becomes free at the same moment.
+func TestCommitPool_Cancel(t *testing.T) {
+	for range 50 {
+		var n atomic.Int32
+		var pool *CommitPool
+		pool = testPool(t, 1, func(ctx context.Context, _ string) error {
+			n.Add(1)
+			pool.Cancel()
+			<-ctx.Done()
+			return ctx.Err()
+		})
+		for _, r := range pool.Run(context.Background(), poolJobs("a", "b", "c")) {
+			if r.Err == nil {
+				t.Errorf("job %s of a cancelled pool succeeded", r.Table)
+			}
 		}
+		if res := pool.Run(context.Background(), poolJobs("d")); res[0].Err == nil {
+			t.Error("Run after Cancel succeeded")
+		}
+		if n.Load() != 1 {
+			t.Fatalf("%d commits started, want 1", n.Load())
+		}
+		pool.Drain()
 	}
 }
 
-func TestComputeIdempotencyKey_Stable(t *testing.T) {
-	k1 := ComputeIdempotencyKey("r", "ns", "t", []string{"s3://b/b.parquet", "s3://b/a.parquet"})
-	k2 := ComputeIdempotencyKey("r", "ns", "t", []string{"s3://b/a.parquet", "s3://b/b.parquet"})
-	if k1 != k2 {
-		t.Errorf("not order-stable: %q vs %q", k1, k2)
+// The key does not depend on the order of the paths, and tells runs,
+// components and path sets apart. Empty commits have no paths to differ by.
+func TestComputeIdempotencyKey(t *testing.T) {
+	key := func(run, component string, paths ...string) string {
+		return ComputeIdempotencyKey(run, component, "ns", "t", paths)
 	}
-	if len(k1) != 64 {
-		t.Errorf("len=%d want 64", len(k1))
+	if k := key("r", "c", "a", "b"); k != key("r", "c", "b", "a") || len(k) != 64 {
+		t.Errorf("key %q is not order-stable", k)
 	}
-	if k1 == ComputeIdempotencyKey("r2", "ns", "t", []string{"s3://b/a.parquet", "s3://b/b.parquet"}) {
-		t.Error("collision across run IDs")
-	}
-	ka := ComputeIdempotencyKey("r", "ns", "t", []string{"a", "b|c"})
-	kb := ComputeIdempotencyKey("r", "ns", "t", []string{"a|b", "c"})
-	if ka == kb {
-		t.Error("path separator ambiguity: distinct path sets collided")
+	seen := map[string]bool{}
+	for _, k := range []string{
+		key("r", "c", "a", "b|c"), key("r", "c", "a|b", "c"), key("r2", "c", "a", "b|c"), key("r", "c2", "a", "b|c"),
+		key("r", "c"), key("r", "c2"),
+	} {
+		if seen[k] {
+			t.Error("key collision")
+		}
+		seen[k] = true
 	}
 }

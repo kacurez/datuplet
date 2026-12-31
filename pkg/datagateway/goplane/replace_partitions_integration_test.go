@@ -193,6 +193,15 @@ func TestIntegrationWindowReplacePartitionsRerun(t *testing.T) {
 
 func writeThroughServer(t *testing.T, srv *datagateway.ServerV2, tbl string, rec arrow.RecordBatch) {
 	t.Helper()
+	uploadThroughServer(t, srv, tbl, rec)
+	if commit, err := srv.Commit(context.Background(), &pb.CommitRequest{}); err != nil || !commit.Success {
+		t.Fatalf("Commit = %+v, %v", commit, err)
+	}
+}
+
+// uploadThroughServer writes rec through one closed writer, without a Commit.
+func uploadThroughServer(t *testing.T, srv *datagateway.ServerV2, tbl string, rec arrow.RecordBatch) {
+	t.Helper()
 	defer rec.Release()
 	ctx := context.Background()
 	open, err := srv.OpenWriter(ctx, &pb.OpenWriterRequest{Table: tbl, InputFormat: pb.DataFormat_FORMAT_ARROW_IPC})
@@ -210,8 +219,5 @@ func writeThroughServer(t *testing.T, srv *datagateway.ServerV2, tbl string, rec
 	}
 	if _, err := srv.CloseWriter(ctx, &pb.CloseWriterRequest{WriterId: open.WriterId}); err != nil {
 		t.Fatalf("CloseWriter: %v", err)
-	}
-	if commit, err := srv.Commit(ctx, &pb.CommitRequest{}); err != nil || !commit.Success {
-		t.Fatalf("Commit = %+v, %v", commit, err)
 	}
 }

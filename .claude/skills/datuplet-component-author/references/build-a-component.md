@@ -37,7 +37,9 @@ tables, write output tables, log, and signal status.
 - **Write an output table:**
   `w, err := client.OpenWriter(ctx, "<table>")` (or
   `OpenWriterToBucket(ctx, bucket, table, opts...)`); `w.Write(ctx, chunkBytes)`
-  in a loop; `w.Close(ctx)`. Options: `sdk.WithFormat(...)`, `sdk.WithSchema(...)`,
+  in a loop; `w.Close(ctx)`. Close every writer before `client.Commit(ctx)`,
+  which commits all tables and fails if one is still open; on failure exit
+  without it. Options: `sdk.WithFormat(...)`, `sdk.WithSchema(...)`,
   `sdk.WithBatchSize(n)`.
 - **Read an input table:**
   `r, err := client.OpenReader(ctx, bucket, table, opts...)`; loop

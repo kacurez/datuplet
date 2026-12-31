@@ -291,7 +291,7 @@ func nullTypedColumns(ctx context.Context, conn *sql.Conn, table string) ([]null
 // first problem: Iceberg has no NULL type, so the gateway rejects the Arrow
 // null column COPY would emit (HTTP 500 -> exit 20). Reported here as the
 // user-fixable problem it is (exit 1). Run it for all outputs before writing
-// any, so an earlier output is never committed when a later one fails.
+// any, so no output is uploaded in vain when a later one fails.
 func checkOutputTypes(ctx context.Context, conn *sql.Conn, outs []sdk.OutputTableRef) error {
 	for _, out := range outs {
 		srcTable, err := sanitizeIdent(out.Name)

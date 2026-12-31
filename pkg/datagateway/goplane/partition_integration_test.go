@@ -158,10 +158,11 @@ func lkScan(t *testing.T, tb *table.Table, filter iceberg.BooleanExpression) (in
 func TestIntegrationServerPartitionedWrite(t *testing.T) {
 	fx := sharedFixture(t)
 	const ns, tbl = "gw_part", "events"
-	srv := startPartitionServer(t, fx, "0123456789abcdef-server-part", ns, tbl, []iospec.PartitionField{
+	fields := []iospec.PartitionField{
 		{Column: "name", Transform: "identity"},
 		{Column: "ts", Transform: "day"},
-	})
+	}
+	srv := startPartitionServer(t, fx, "0123456789abcdef-server-part", ns, tbl, fields)
 
 	first := [][]partitionEvent{
 		{{0, "a", 0}, {1, "b", 0}, {2, "a", 1}, {3, "", 0}},
@@ -171,6 +172,7 @@ func TestIntegrationServerPartitionedWrite(t *testing.T) {
 	if files != 6 { // (a,0) (b,0) (a,1) (null,0) (b,1) (c,2)
 		t.Fatalf("first run wrote %d files, want 6 (one per tuple)", files)
 	}
+	srv = startPartitionServer(t, fx, "1123456789abcdef-server-part", ns, tbl, fields) // a server commits once
 	serverAppend(t, srv, ns, tbl, []partitionEvent{{7, "a", 0}, {8, "", 2}})
 
 	cat, err := resolver(t, fx).Catalog(context.Background())
@@ -321,18 +323,18 @@ func TestIntegrationServerTemporalColumns(t *testing.T) {
 	fx := sharedFixture(t)
 	const ns, tbl = "gw_part", "temporal"
 	ctx := context.Background()
-	srv := startPartitionServer(t, fx, "0123456789abcdef-server-temporal", ns, tbl,
-		[]iospec.PartitionField{{Column: "at", Transform: "day"}},
-		iospec.Column{Name: "id", Type: "long"},
-		iospec.Column{Name: "d", Type: "date"},
-		iospec.Column{Name: "local", Type: "timestamp"},
-		iospec.Column{Name: "at", Type: "timestamptz"})
-
-	for _, csv := range []string{
+	var srv *datagateway.ServerV2
+	for i, csv := range []string{
 		"id,d,local,at\n0,2026-01-02,2026-01-02T12:00:00,2026-01-02T01:00:00+02:00\n" +
 			"2,2026-01-01,2026-01-01T12:00:00,2026-01-01T23:30:00-02:00\n",
 		"id,d,local,at\n1,2026-01-03,2026-01-03T12:00:00+01:00,2026-01-03T12:00:00\n",
 	} {
+		srv = startPartitionServer(t, fx, fmt.Sprintf("%08d-server-temporal", i), ns, tbl,
+			[]iospec.PartitionField{{Column: "at", Transform: "day"}},
+			iospec.Column{Name: "id", Type: "long"},
+			iospec.Column{Name: "d", Type: "date"},
+			iospec.Column{Name: "local", Type: "timestamp"},
+			iospec.Column{Name: "at", Type: "timestamptz"})
 		open, err := srv.OpenWriter(ctx, &pb.OpenWriterRequest{Bucket: ns, Table: tbl, InputFormat: pb.DataFormat_FORMAT_CSV})
 		if err != nil {
 			t.Fatalf("OpenWriter: %v", err)

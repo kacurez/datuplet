@@ -57,10 +57,9 @@ type ServerV2 struct {
 	rowCap *rowCap
 
 	writers map[string]*writerState
-	// written holds every physical bucket.table a writer was opened for in
-	// this process: true when it takes no other writer (write mode replace or
-	// replace_partitions).
-	written map[string]bool
+	// outputs are the physical tables writers were opened for, in the order
+	// of their first writer. Commit makes one commit of each.
+	outputs []*outputTable
 	readers map[string]*readerState
 
 	writerCounter int
@@ -68,11 +67,13 @@ type ServerV2 struct {
 
 	mu sync.RWMutex
 
-	// commitMu serializes the Commit RPC. commitFailure, guarded by it, is
-	// why an earlier Commit failed: every later one fails too, because its
-	// outcome may be unknown and its writers are gone.
-	commitMu      sync.Mutex
+	// session is the state of the component's one write session. The write
+	// calls are admitted, and Commit validates and closes the session, under
+	// mu. commitFailure is why it failed; commitResult is what a repeated
+	// Commit returns once it is committed.
+	session       sessionState
 	commitFailure string
+	commitResult  *pb.CommitResponse
 
 	// gRPC and HTTP servers (published under mu by BootGate.Ready; used by
 	// Close for graceful stop).
@@ -106,9 +107,9 @@ type ServerV2 struct {
 	// nil when DG runs without lakekeeper (tests).
 	lakekeeperResolver tableResolver
 
-	// commitPool dispatches per-table iceberg commits inline after
-	// CloseWriter. nil when lakekeeperResolver is nil (test mode). In that
-	// case CloseWriter still writes metadata but skips the commit dispatch.
+	// commitPool runs the per-table iceberg commits of the session Commit.
+	// nil when lakekeeperResolver is nil (test mode): Commit then reports the
+	// written files as committed.
 	commitPool *CommitPool
 
 	// compactFn runs one table compaction against the catalog (seam over
@@ -136,6 +137,25 @@ type tableResolver interface {
 	LoadOrCreateForWrite(ctx context.Context, ns, tbl string, sp dglakekeeper.SchemaProvider, fields []dglakekeeper.PartitionField) (*dglakekeeper.WriterTarget, error)
 	Catalog(ctx context.Context) (catalog.Catalog, error)
 	Close() error
+}
+
+// sessionState is the state of the write session: open → committing →
+// committed or failed, or open → failed when Commit finds a writer it must not
+// commit. Only an open session takes OpenWriter, chunks and CloseWriter.
+type sessionState int
+
+const (
+	sessionOpen sessionState = iota
+	sessionCommitting
+	sessionCommitted
+	sessionFailed
+)
+
+// outputTable is a physical table and its writers.
+type outputTable struct {
+	bucket, table string
+	mode          icebergjob.WriteMode
+	writers       []*writerState
 }
 
 // writerState holds the state for an active writer.
@@ -190,21 +210,15 @@ type writerState struct {
 	// and s.mu.
 	tw TableWriter
 
-	// files are the Parquet files tw produced, set once it closed
-	// successfully. Set under s.mu.
-	files []WrittenFile
-
-	// pendingWrites counts the chunks being processed; writeErr is the first
-	// failure of one. closing is set when a close starts and refuses later
-	// chunks; closed is set when it succeeded. All under s.mu.
+	// pendingWrites counts the chunks being processed. closing is set when a
+	// close starts and refuses later chunks. closed is set, with the Parquet
+	// files tw produced, when the close succeeded. err is the first failed or
+	// refused chunk, or the failed close: the writer lost rows and can no
+	// longer be closed. All under s.mu.
 	pendingWrites   int
-	writeErr        error
 	closing, closed bool
-
-	// committed is set once finalizeAndDispatch has CLAIMED this writer,
-	// so a later defensive sweep in Commit() does not double-process it.
-	// Set under s.mu.
-	committed bool
+	files           []WrittenFile
+	err             error
 }
 
 // joinStoragePath joins a base path with a filename in a URL-safe way.
@@ -271,7 +285,6 @@ func NewServerV2(cfg *Config, newPlane DataPlaneFactory) (*ServerV2, error) {
 		allocator:       memory.NewGoAllocator(),
 		registry:        format.DefaultRegistry(),
 		writers:         make(map[string]*writerState),
-		written:         make(map[string]bool),
 		readers:         make(map[string]*readerState),
 		httpAddr:        httpAddr,
 		runToken:        runToken,
@@ -305,13 +318,8 @@ func NewServerV2(cfg *Config, newPlane DataPlaneFactory) (*ServerV2, error) {
 		// merges these with the idempotency key it adds.
 		auditProps := icebergjob.BuildSnapshotSummary(runToken, cfg.GetRunID())
 
-		// Inline-commit pool: dispatches per-table iceberg commits after
-		// CloseWriter. Workers/queue are small fixed defaults — RFC 021
-		// open-question: make them env-configurable in a later slice.
 		s.commitPool = NewCommitPool(CommitPoolConfig{
-			Workers:      4,
-			MaxQueueSize: 256,
-			CatalogFn:    res.Catalog,
+			CatalogFn: res.Catalog,
 			CommitFn: func(ctx context.Context, cat catalog.Catalog, ident icebergtable.Identifier, paths []string, part *icebergjob.PartitionedFiles, mode icebergjob.WriteMode, key string) (*icebergjob.CommitResult, error) {
 				return icebergjob.CommitTableFiles(ctx, cat, ident, paths, part, mode, auditProps, key)
 			},
@@ -678,15 +686,10 @@ func (s *ServerV2) Close() error {
 		}
 	}
 
-	// Drain the inline-commit pool before releasing the lakekeeper
-	// resolver. Cancel first so new Dispatches are rejected; then Wait
-	// with a bounded timeout so in-flight commits can finish cleanly
-	// before the catalog connection goes away.
+	// Commits in flight end before the catalog connection goes away.
 	if s.commitPool != nil {
 		s.commitPool.Cancel()
-		drainCtx, drainCancel := context.WithTimeout(context.Background(), 30*time.Second)
-		s.commitPool.Wait(drainCtx)
-		drainCancel()
+		s.commitPool.Drain()
 	}
 
 	// Close the data plane once no commit can still be running; open

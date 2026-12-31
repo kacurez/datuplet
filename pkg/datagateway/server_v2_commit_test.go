@@ -17,18 +17,16 @@ import (
 // Must only be used in test code.
 func (s *ServerV2) setCommitPoolForTest(p *CommitPool) { s.commitPool = p }
 
-// TestCloseWriter_DispatchesToPool verifies that CloseWriter dispatches exactly
-// one commit per writer to the pool, and that the Commit barrier returns
-// STATUS_COMMITTED for that writer.
-func TestCloseWriter_DispatchesToPool(t *testing.T) {
+// TestCommit_RunsInPool verifies that Commit, not CloseWriter, runs the
+// writer's commit in the pool and returns STATUS_COMMITTED for its table.
+func TestCommit_RunsInPool(t *testing.T) {
 	server, _ := createTestServerV2WithOutputTable(t)
 	ctx := context.Background()
 
 	var commitCalled int
 	pool := NewCommitPool(CommitPoolConfig{
-		Workers:      2,
-		MaxQueueSize: 16,
-		CatalogFn:    func(context.Context) (catalog.Catalog, error) { return nil, nil },
+		Workers:   2,
+		CatalogFn: func(context.Context) (catalog.Catalog, error) { return nil, nil },
 		CommitFn: func(_ context.Context, _ catalog.Catalog, _ icebergtable.Identifier,
 			paths []string, _ *icebergjob.PartitionedFiles, _ icebergjob.WriteMode, _ string) (*icebergjob.CommitResult, error) {
 			commitCalled++
@@ -60,10 +58,10 @@ func TestCloseWriter_DispatchesToPool(t *testing.T) {
 		t.Fatalf("CloseWriter: %v", err)
 	}
 
-	// Exactly one commit must have been dispatched.
-	// (The pool runs it asynchronously; Wait will drain it.)
+	if commitCalled != 0 {
+		t.Errorf("%d commits before Commit", commitCalled)
+	}
 
-	// Commit is the barrier.
 	commitResp, err := server.Commit(ctx, &pb.CommitRequest{})
 	if err != nil {
 		t.Fatalf("Commit: %v", err)
@@ -72,7 +70,7 @@ func TestCloseWriter_DispatchesToPool(t *testing.T) {
 		t.Errorf("Commit.Success = false")
 	}
 
-	// Verify exactly one commit was dispatched and executed.
+	// Verify exactly one commit was executed.
 	if commitCalled != 1 {
 		t.Errorf("commitCalled = %d, want 1", commitCalled)
 	}
@@ -95,23 +93,15 @@ func TestCloseWriter_DispatchesToPool(t *testing.T) {
 	if tableResult.FilesAdded == 0 {
 		t.Error("FilesAdded should be > 0")
 	}
-
-	// Writers map must be cleared.
-	server.mu.RLock()
-	n := len(server.writers)
-	server.mu.RUnlock()
-	if n != 0 {
-		t.Errorf("writers map should be empty after Commit, got %d", n)
-	}
 }
 
-// TestCloseWriter_PoolError propagates commit errors to the Commit response.
-func TestCloseWriter_PoolError(t *testing.T) {
+// TestCommit_PoolError propagates commit errors to the Commit response.
+func TestCommit_PoolError(t *testing.T) {
 	server, _ := createTestServerV2WithOutputTable(t)
 	ctx := context.Background()
 
 	pool := NewCommitPool(CommitPoolConfig{
-		Workers: 1, MaxQueueSize: 8,
+		Workers:   1,
 		CatalogFn: func(context.Context) (catalog.Catalog, error) { return nil, nil },
 		CommitFn: func(context.Context, catalog.Catalog, icebergtable.Identifier,
 			[]string, *icebergjob.PartitionedFiles, icebergjob.WriteMode, string) (*icebergjob.CommitResult, error) {
@@ -255,80 +245,18 @@ func TestWriteModeForTable(t *testing.T) {
 	}
 }
 
-// TestCommit_NoPool_WriterWithFiles verifies that in nil-pool (test) mode,
-// a writer that produced files reports STATUS_COMMITTED.
-func TestCommit_NoPool_WriterWithFiles(t *testing.T) {
-	ctx := context.Background()
-	cfg := &Config{RunID: "r", Outputs: []iospec.Output{{Bucket: "raw"}}}
-	server := &ServerV2{
-		config:  cfg,
-		writers: make(map[string]*writerState),
+// TestCommit_NoPool verifies that in nil-pool (test) mode a table with files
+// is reported COMMITTED and one without SKIPPED.
+func TestCommit_NoPool(t *testing.T) {
+	s, _ := newWriteTestServer(t, &Config{})
+	writeAndClose(t, s, "t1")
+	openClose(t, s, "empty")
+	resp, err := s.Commit(context.Background(), &pb.CommitRequest{})
+	if err != nil || !resp.Success {
+		t.Fatalf("Commit = %+v, %v", resp, err)
 	}
-
-	ws := &writerState{
-		writerID: "w1", bucket: "raw", table: "t1",
-		files:     []WrittenFile{{Path: "s3://b/f.parquet", Rows: 1, Bytes: 100}},
-		closed:    true,
-		committed: true, // already claimed (simulates CloseWriter path)
-	}
-	server.writers["w1"] = ws
-
-	resp, err := server.Commit(ctx, &pb.CommitRequest{})
-	if err != nil {
-		t.Fatalf("Commit: %v", err)
-	}
-	if !resp.Success {
-		t.Error("Success must be true in nil-pool mode")
-	}
-	found := false
-	for _, b := range resp.Buckets {
-		for _, tbl := range b.Tables {
-			if tbl.Table == "t1" {
-				found = true
-				if tbl.Status != pb.TableCommitResult_STATUS_COMMITTED {
-					t.Errorf("t1 status = %v, want COMMITTED", tbl.Status)
-				}
-			}
-		}
-	}
-	if !found {
-		t.Error("table t1 not found in response")
-	}
-}
-
-// TestCommit_NoPool_WriterWithNoFiles verifies that in nil-pool mode,
-// a writer that produced no files reports STATUS_SKIPPED.
-func TestCommit_NoPool_WriterWithNoFiles(t *testing.T) {
-	ctx := context.Background()
-	cfg := &Config{RunID: "r", Outputs: []iospec.Output{{Bucket: "raw"}}}
-	server := &ServerV2{
-		config:  cfg,
-		writers: make(map[string]*writerState),
-	}
-
-	ws := &writerState{
-		writerID:  "w1",
-		bucket:    "raw",
-		table:     "empty_table",
-		closed:    true,
-		committed: true,
-		// no table writer, no files
-	}
-	server.writers["w1"] = ws
-
-	resp, err := server.Commit(ctx, &pb.CommitRequest{})
-	if err != nil {
-		t.Fatalf("Commit: %v", err)
-	}
-	if !resp.Success {
-		t.Error("Success must be true when all tables are skipped")
-	}
-	for _, b := range resp.Buckets {
-		for _, tbl := range b.Tables {
-			if tbl.Table == "empty_table" && tbl.Status != pb.TableCommitResult_STATUS_SKIPPED {
-				t.Errorf("empty_table status = %v, want SKIPPED", tbl.Status)
-			}
-		}
+	if st := tableStatuses(resp); st["raw.t1"] != pb.TableCommitResult_STATUS_COMMITTED || st["raw.empty"] != pb.TableCommitResult_STATUS_SKIPPED {
+		t.Errorf("statuses = %v", st)
 	}
 }
 

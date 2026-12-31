@@ -5,7 +5,6 @@ import (
 	"net/http"
 	"slices"
 	"strings"
-	"sync"
 	"testing"
 
 	"github.com/apache/iceberg-go"
@@ -16,31 +15,8 @@ import (
 
 	dglakekeeper "github.com/datuplet/datuplet/pkg/datagateway/lakekeeper"
 	pb "github.com/datuplet/datuplet/pkg/datagateway/proto/v2"
-	"github.com/datuplet/datuplet/pkg/icebergjob"
 	"github.com/datuplet/datuplet/pkg/pipeline/iospec"
 )
-
-// recordCommits makes s's pool record "<table> <mode> <paths>" per commit
-// instead of committing.
-func recordCommits(s *ServerV2) func() []string {
-	var mu sync.Mutex
-	var got []string
-	s.setCommitPoolForTest(NewCommitPool(CommitPoolConfig{
-		Workers: 1, MaxQueueSize: 8, CatalogFn: okCatalogFn,
-		CommitFn: func(_ context.Context, _ catalog.Catalog, ident icebergtable.Identifier,
-			paths []string, _ *icebergjob.PartitionedFiles, mode icebergjob.WriteMode, _ string) (*icebergjob.CommitResult, error) {
-			mu.Lock()
-			defer mu.Unlock()
-			got = append(got, strings.Join(ident, ".")+" "+string(mode)+" "+strings.Join(paths, ","))
-			return &icebergjob.CommitResult{DataFilesAdded: len(paths), SnapshotIDAfter: "1"}, nil
-		},
-	}))
-	return func() []string {
-		mu.Lock()
-		defer mu.Unlock()
-		return slices.Clone(got)
-	}
-}
 
 func openClose(t *testing.T, s *ServerV2, table string) {
 	t.Helper()
@@ -105,19 +81,6 @@ func TestZeroRowsReplaceWithoutSchema(t *testing.T) {
 	if got, want := commits(), []string{"raw.orders FULL_LOAD "}; !slices.Equal(got, want) {
 		t.Fatalf("commits = %q, want %q", got, want)
 	}
-}
-
-func TestSecondWriterOfReplaceTableRejected(t *testing.T) {
-	s, _ := newWriteTestServer(t, &Config{Outputs: []iospec.Output{
-		{Table: "raw.orders", Alias: "o"}, {Bucket: "raw", Write: &iospec.Write{Mode: "append"}},
-	}})
-	openClose(t, s, "o")
-	_, err := s.OpenWriter(context.Background(), &pb.OpenWriterRequest{Table: "o", InputFormat: pb.DataFormat_FORMAT_CSV})
-	if status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), "raw.orders already has a writer") {
-		t.Fatalf("second replace writer: %v, want FailedPrecondition", err)
-	}
-	openClose(t, s, "log")
-	openClose(t, s, "log")
 }
 
 func replacePartitionsOutput(fields ...iospec.PartitionField) []iospec.Output {
@@ -265,46 +228,4 @@ func TestReplacePartitionsNeedsDeclaredSpec(t *testing.T) {
 			t.Fatalf("%d plane writers opened", len(p.writers))
 		}
 	})
-}
-
-// One writer per table, as for replace; without rows nothing is committed.
-func TestReplacePartitionsWriters(t *testing.T) {
-	s, _ := newWriteTestServer(t, &Config{Outputs: replacePartitionsOutput(iospec.PartitionField{Column: "name"})})
-	commits := recordCommits(s)
-	openClose(t, s, "orders")
-	_, err := s.OpenWriter(context.Background(), &pb.OpenWriterRequest{Table: "orders", InputFormat: pb.DataFormat_FORMAT_CSV})
-	if status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), "write.mode replace_partitions takes one writer") {
-		t.Fatalf("second writer: %v, want FailedPrecondition", err)
-	}
-	resp, err := s.Commit(context.Background(), &pb.CommitRequest{})
-	if err != nil || !resp.Success || resp.Buckets[0].Tables[0].Status != pb.TableCommitResult_STATUS_SKIPPED {
-		t.Fatalf("Commit = %+v, %v; want success, SKIPPED", resp, err)
-	}
-	if got := commits(); len(got) != 0 {
-		t.Fatalf("commits without rows: %q", got)
-	}
-}
-
-// Empty commits have no paths to tell two components of a run apart.
-func TestEmptyCommitKeyPerComponent(t *testing.T) {
-	keys := map[string]bool{}
-	for _, component := range []string{"a", "b", "a"} {
-		pool := NewCommitPool(CommitPoolConfig{
-			Workers: 1, MaxQueueSize: 1, CatalogFn: okCatalogFn,
-			CommitFn: func(_ context.Context, _ catalog.Catalog, _ icebergtable.Identifier,
-				_ []string, _ *icebergjob.PartitionedFiles, _ icebergjob.WriteMode, key string) (*icebergjob.CommitResult, error) {
-				keys[key] = true
-				return &icebergjob.CommitResult{}, nil
-			},
-		})
-		if err := pool.Dispatch(context.Background(), CommitJob{WriterID: "w1", Namespace: "raw", Table: "t", RunID: "r",
-			Mode: icebergjob.WriteModeFullLoad, Component: component}); err != nil {
-			t.Fatal(err)
-		}
-		pool.Wait(context.Background())
-		pool.Cancel()
-	}
-	if len(keys) != 2 {
-		t.Fatalf("%d keys for components a, b, a; want 2", len(keys))
-	}
 }

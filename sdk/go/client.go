@@ -608,7 +608,7 @@ func dataFormatToContentType(f pb.DataFormat) string {
 //   - threshold cross (this method)
 //   - WriteChunk call (to preserve call order)
 //   - Flush call (explicit)
-//   - Close call (final flush before commit)
+//   - Close call (final flush)
 func (w *Writer) Write(ctx context.Context, data []byte) error {
 	w.statsWriteCalls++
 	w.statsBytesIn += int64(len(data))
@@ -659,7 +659,11 @@ type CloseResult struct {
 	FilesWritten int32
 }
 
-// Close closes the writer and finalizes the output.
+// Close flushes the writer and uploads the last of its files. It commits
+// nothing: the rows become visible with Client.Commit, which fails unless
+// every writer was closed without an error. Close every writer before Commit,
+// also one that wrote no rows (with write mode replace it empties the table).
+// The counts returned are of the files uploaded, not committed.
 func (w *Writer) Close(ctx context.Context) (*CloseResult, error) {
 	return w.CloseWithExternalFiles(ctx, nil)
 }
@@ -682,7 +686,7 @@ type ExternalFile struct {
 // This is used when components bypass the DataGateway's buffering and write files directly (e.g., DuckDB).
 func (w *Writer) CloseWithExternalFiles(ctx context.Context, externalFiles []ExternalFile) (*CloseResult, error) {
 	// Drain any pending Write-batched data before closing. Otherwise the
-	// gateway would commit without seeing the tail of the stream.
+	// gateway would finish the files without seeing the tail of the stream.
 	if err := w.flushBatchLocked(ctx); err != nil {
 		return nil, fmt.Errorf("flush pending Write batch on close: %w", err)
 	}
@@ -967,12 +971,10 @@ type TableResult struct {
 // into one actionable line, so a component never has to say just "commit
 // returned failure" and leave the operator with nothing to act on.
 //
-// Why this walks all three levels: today the gateway populates ONLY the
-// per-table error (TableCommitResult.Error) — the top-level and per-bucket
-// Error fields exist in the wire type but are left empty for per-table commit
-// failures, so reading r.Error alone yields "" and the real reason (an iceberg
-// schema conflict, a 409, a credential error) is lost. Checking all three
-// keeps this honest if the gateway starts populating the outer fields.
+// Why this walks all three levels: the top-level Error names the tables that
+// failed and those already committed; the real reason (an iceberg schema
+// conflict, a 409, a credential error) is only in the per-table error. The
+// gateway leaves the per-bucket Error empty.
 //
 // Returns "" only when nothing failed and nothing was reported; callers should
 // treat an empty string as "no detail available" rather than "no failure".
@@ -997,7 +999,15 @@ func (r *CommitResult) FailureDetail() string {
 	return strings.Join(parts, "; ")
 }
 
-// Commit commits all outputs atomically (per-bucket).
+// Commit ends the writing and commits everything written, one snapshot per
+// table; nothing is committed before it. It returns when every table is
+// committed or has failed. Call it once, after closing every writer: a writer
+// that was not closed or that lost a chunk fails it (FailedPrecondition) and
+// nothing is committed. Afterwards the gateway takes no more writes.
+//
+// Tables are committed independently. When some fail, Success is false and
+// Buckets tells which were committed; exit non-zero then. A component that
+// fails earlier must exit without calling Commit.
 func (c *Client) Commit(ctx context.Context) (*CommitResult, error) {
 	resp, err := c.client.Commit(ctx, &pb.CommitRequest{})
 	if err != nil {

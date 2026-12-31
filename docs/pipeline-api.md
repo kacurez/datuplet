@@ -148,7 +148,6 @@ would lose its orders that were not updated.
   from the window column.
 - A partition the run writes no rows to is not emptied, and a run without rows
   changes nothing.
-- As with `replace`, a table takes one writer per component run.
 
 **Read modes.** `window` reads only the rows whose `column` is at or after a
 cutoff:

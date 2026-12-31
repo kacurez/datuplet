@@ -226,8 +226,8 @@ Pod's gateway sidecar log contains a commit error (e.g. "commit failed" or a
 lakekeeper 409 after retries exhausted).
 
 **Diagnosis.** Since RFC 021 the Data Gateway sidecar commits Iceberg tables
-inline via its commit pool — there is no separate TableCommit Job/Pod to
-inspect. Check the gateway sidecar container logs of the component Pod:
+inline when the component calls `Commit` — there is no separate TableCommit
+Job/Pod to inspect. Check the gateway sidecar container logs of the component Pod:
 
 ```bash
 kubectl logs -n datuplet <component-pod-name> -c gateway
@@ -235,6 +235,11 @@ kubectl logs -n datuplet <component-pod-name> -c gateway
 
 **Causes and fixes.**
 
+- `nothing was committed: table <ns>.<table>: a writer was not closed`, or
+  `… a chunk was not written: …`. The component did not close every writer
+  before `Commit`, or went on after a failed write. No table was changed.
+- `commit failed for <tables>; already committed: <tables>`. Tables are
+  committed independently; the error of each failed table follows.
 - No rows were produced for a table. This is expected when an upstream stage
   produced zero rows: an `append` or `replace_partitions` skips the commit, and a `replace` empties the
   table (or skips when it is empty already or does not exist). If you see this

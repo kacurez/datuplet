@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"slices"
 	"strings"
 
 	"github.com/apache/arrow-go/v18/arrow"
@@ -144,6 +145,14 @@ func (s *ServerV2) OpenWriter(ctx context.Context, req *pb.OpenWriterRequest) (*
 }
 
 func (s *ServerV2) openWriter(ctx context.Context, req *pb.OpenWriterRequest) (*pb.OpenWriterResponse, error) {
+	// Checked again when the writer is registered: this keeps a call after
+	// Commit from creating the table.
+	s.mu.RLock()
+	err := s.refusal()
+	s.mu.RUnlock()
+	if err != nil {
+		return nil, err
+	}
 	if req.Table == "" {
 		return nil, status.Error(codes.InvalidArgument, "table is required")
 	}
@@ -249,23 +258,7 @@ func (s *ServerV2) openWriter(ctx context.Context, req *pb.OpenWriterRequest) (*
 		}
 	}
 
-	// Generate writer ID and store state
-	s.mu.Lock()
-	// Each writer commits on its own, so a replace would erase the files of
-	// another writer of the table, whichever output entry that one came from.
-	key, replaces := bucket+"."+table, commitMode(out) != icebergjob.WriteModeAppend
-	if exclusive, open := s.written[key]; open && (exclusive || replaces) {
-		s.mu.Unlock()
-		if replaces {
-			return nil, status.Errorf(codes.FailedPrecondition, "table %s already has a writer in this component: a table with write.mode %s takes one writer; write all rows through it, or use write.mode append", key, out.WriteMode())
-		}
-		return nil, status.Errorf(codes.FailedPrecondition, "table %s already has a writer in this component that replaces its data, so it takes no other writer; write all rows through that one, or use write.mode append for both", key)
-	}
-	s.written[key] = replaces
-	s.writerCounter++
-	writerID := fmt.Sprintf("w%d", s.writerCounter)
-	s.writers[writerID] = &writerState{
-		writerID:       writerID,
+	ws := &writerState{
 		outputName:     table, // Use table name as output name
 		bucket:         bucket,
 		table:          table,
@@ -280,194 +273,185 @@ func (s *ServerV2) openWriter(ctx context.Context, req *pb.OpenWriterRequest) (*
 		parseCols:      parseCols,
 		parseSchema:    parseSchema,
 	}
-	ws := s.writers[writerID]
 	if target != nil {
 		adoptTarget(ws, target)
 	}
-	s.mu.Unlock()
+	if err := s.registerWriter(ws); err != nil {
+		return nil, err
+	}
 
 	// A component-supplied schema is known now; an inferred one is logged by
 	// processParsedRecord once the first chunk resolves it.
 	logWriterSchema(ws, "component")
 
 	// Build HTTP endpoint URL
-	httpEndpoint := s.getHTTPEndpoint(fmt.Sprintf("/data/write/%s", writerID))
+	httpEndpoint := s.getHTTPEndpoint(fmt.Sprintf("/data/write/%s", ws.writerID))
 
 	return &pb.OpenWriterResponse{
-		WriterId:     writerID,
+		WriterId:     ws.writerID,
 		HttpEndpoint: httpEndpoint,
 		Bucket:       bucket,
 		Table:        table,
 	}, nil
 }
 
-func (s *ServerV2) WriteChunk(ctx context.Context, req *pb.WriteChunkRequest) (*pb.WriteChunkResponse, error) {
-	s.mu.RLock()
-	ws, ok := s.writers[req.WriterId]
-	s.mu.RUnlock()
-
-	if !ok {
-		return nil, fmt.Errorf("unknown writer: %s", req.WriterId)
+// refusal returns why the session takes no write call, nil while it is open.
+// The caller holds s.mu.
+func (s *ServerV2) refusal() error {
+	switch s.session {
+	case sessionOpen:
+		return nil
+	case sessionFailed:
+		return status.Errorf(codes.FailedPrecondition, "the Commit of this session failed (%s); nothing more is written or committed", s.commitFailure)
 	}
+	return status.Error(codes.FailedPrecondition, "Commit was already called; open, write and close every writer before it")
+}
 
-	// Use shared processing logic
-	resp, err := s.trackWrite(ws, func() (*pb.WriteChunkResponse, error) {
+// registerWriter gives ws its id and adds it to the session. The writers of
+// one table, whichever output entry they came from, share its commit and so
+// its write mode.
+func (s *ServerV2) registerWriter(ws *writerState) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.refusal(); err != nil {
+		return err
+	}
+	mode := commitMode(ws.output)
+	i := slices.IndexFunc(s.outputs, func(t *outputTable) bool { return t.bucket == ws.bucket && t.table == ws.table })
+	if i < 0 {
+		i = len(s.outputs)
+		s.outputs = append(s.outputs, &outputTable{bucket: ws.bucket, table: ws.table, mode: mode})
+	}
+	t := s.outputs[i]
+	if t.mode != mode {
+		return status.Errorf(codes.FailedPrecondition, "table %s.%s already has a writer with another write.mode than %s in this component: two outputs entries cover the table; give them the same write.mode, or write through one of them", ws.bucket, ws.table, ws.output.WriteMode())
+	}
+	s.writerCounter++
+	ws.writerID = fmt.Sprintf("w%d", s.writerCounter)
+	s.writers[ws.writerID] = ws
+	t.writers = append(t.writers, ws)
+	return nil
+}
+
+// errUnknownWriter fails calls for a writer id that was never handed out.
+var errUnknownWriter = errors.New("unknown writer")
+
+func (s *ServerV2) WriteChunk(ctx context.Context, req *pb.WriteChunkRequest) (*pb.WriteChunkResponse, error) {
+	resp, err := s.writeChunk(req.WriterId, func(ws *writerState) (*pb.WriteChunkResponse, error) {
 		return s.processWriteChunk(ctx, ws, req.Data)
 	})
 	return resp, partitionStatus(err)
 }
 
-func (s *ServerV2) CloseWriter(ctx context.Context, req *pb.CloseWriterRequest) (*pb.CloseWriterResponse, error) {
-	s.mu.Lock()
-	ws, ok := s.writers[req.WriterId]
-	// Don't delete writer from map here - Commit needs to process it later.
-	s.mu.Unlock()
-
-	if !ok {
-		return nil, fmt.Errorf("unknown writer: %s", req.WriterId)
-	}
-
-	if len(req.GetExternalFiles()) > 0 {
-		return nil, fmt.Errorf("external data files are not supported (writer %s, table %s.%s)", req.WriterId, ws.bucket, ws.table)
-	}
-
-	// Close the plane writer (the writer stays in the map for Commit).
-	files, err := s.closeTableWriter(ctx, ws)
-	if err != nil {
-		return nil, fmt.Errorf("failed to close writer: %w", err)
-	}
-
-	// Dispatch the inline commit for the files just written. A writer without
-	// files is left to Commit: a component closes its writers on failure too,
-	// and that must not empty a replace table.
-	if len(files) > 0 {
-		if err := s.finalizeAndDispatch(ctx, ws, s.config.GetRunID()); err != nil {
-			return nil, err
-		}
-	}
-
-	var totalRows, totalBytes int64
-	for _, f := range files {
-		totalRows += f.Rows
-		totalBytes += f.Bytes
-	}
-	return &pb.CloseWriterResponse{
-		TotalRows:    totalRows,
-		TotalBytes:   totalBytes,
-		FilesWritten: int32(len(files)),
-	}, nil
-}
-
-// closeTableWriter closes ws's plane writer and records its files. A writer
-// that never received a chunk has no plane writer and no files. A writer with
-// a failed or unfinished chunk is not closed: its rows are incomplete. Safe to
-// call again (TableWriter.Close is idempotent): the Commit sweep relies on
-// that.
-func (s *ServerV2) closeTableWriter(ctx context.Context, ws *writerState) ([]WrittenFile, error) {
-	s.mu.Lock()
-	err := ws.incomplete()
-	if err == nil {
-		ws.closing = true
-	}
-	s.mu.Unlock()
+// writeChunk admits one chunk (gRPC or HTTP) of a writer, runs process on it
+// and records its failure. The writer cannot be closed while the chunk is
+// processed, nor after it failed or was refused, so Commit never misses it.
+func (s *ServerV2) writeChunk(writerID string, process func(*writerState) (*pb.WriteChunkResponse, error)) (*pb.WriteChunkResponse, error) {
+	ws, err := s.admitChunk(writerID)
 	if err != nil {
 		return nil, err
 	}
+	resp, err := process(ws)
 
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ws.pendingWrites--
+	if err != nil && ws.err == nil {
+		ws.err = fmt.Errorf("a chunk was not written: %w", err)
+	}
+	return resp, err
+}
+
+func (s *ServerV2) admitChunk(writerID string) (*writerState, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.refusal(); err != nil {
+		return nil, err
+	}
+	ws, ok := s.writers[writerID]
+	if !ok {
+		return nil, fmt.Errorf("%w: %s", errUnknownWriter, writerID)
+	}
+	if ws.closing {
+		err := status.Errorf(codes.FailedPrecondition, "writer %s is closed", writerID)
+		if ws.err == nil {
+			ws.err = fmt.Errorf("a chunk was not written: %w", err)
+		}
+		return nil, err
+	}
+	ws.pendingWrites++
+	return ws, nil
+}
+
+// CloseWriter ends the writer's files and records them for Commit. It commits
+// nothing: the response counts what was uploaded.
+func (s *ServerV2) CloseWriter(ctx context.Context, req *pb.CloseWriterRequest) (*pb.CloseWriterResponse, error) {
+	if len(req.GetExternalFiles()) > 0 {
+		return nil, fmt.Errorf("external data files are not supported (writer %s)", req.WriterId)
+	}
+	files, err := s.closeWriter(ctx, req.WriterId)
+	if err != nil {
+		return nil, fmt.Errorf("failed to close writer: %w", err)
+	}
+	resp := &pb.CloseWriterResponse{FilesWritten: int32(len(files))}
+	for _, f := range files {
+		resp.TotalRows += f.Rows
+		resp.TotalBytes += f.Bytes
+	}
+	return resp, nil
+}
+
+// closeWriter closes the plane writer and records its files. A writer that
+// never received a chunk has no plane writer and no files. Closing a closed
+// writer returns the recorded files.
+func (s *ServerV2) closeWriter(ctx context.Context, writerID string) ([]WrittenFile, error) {
+	ws, err := s.admitClose(writerID)
+	if err != nil {
+		return nil, err
+	}
 	ws.initMu.Lock()
 	defer ws.initMu.Unlock()
 	var files []WrittenFile
 	if ws.tw != nil {
-		if files, err = ws.tw.Close(ctx); err != nil {
-			return nil, err
-		}
+		files, err = ws.tw.Close(ctx) // idempotent
 	}
+
 	s.mu.Lock()
-	ws.files = files
-	ws.closed = true
-	s.mu.Unlock()
+	defer s.mu.Unlock()
+	if ws.closed {
+		return ws.files, nil
+	}
+	if ws.err != nil { // a chunk was refused meanwhile
+		return nil, ws.err
+	}
+	if err == nil {
+		err = s.refusal() // a Commit found the writer open and failed
+	}
+	if err != nil {
+		ws.err = err
+		return nil, err
+	}
+	ws.files, ws.closed = files, true
 	return files, nil
 }
 
-// incomplete returns why ws does not hold every chunk sent to it, nil when it
-// does. The caller holds s.mu.
-func (ws *writerState) incomplete() error {
-	if ws.writeErr != nil {
-		return fmt.Errorf("a chunk was not written: %w", ws.writeErr)
-	}
-	if ws.pendingWrites > 0 {
-		return errors.New("a chunk is still being written")
-	}
-	return nil
-}
-
-// notCommittable returns why Commit must not commit ws, nil when it may. Only
-// an append writer with rows may be left open. An open replace writer may lack
-// rows, and committing it would lose the table's data. The caller holds s.mu.
-func (ws *writerState) notCommittable() error {
-	if err := ws.incomplete(); err != nil {
-		return err
-	}
-	if ws.closed || ws.tw != nil && commitMode(ws.output) == icebergjob.WriteModeAppend {
-		return nil
-	}
-	return errors.New("the writer was not closed")
-}
-
-// needsCommit reports whether a closed writer has something to commit: files,
-// or a replace of an existing table, which empties it. A replace without rows
-// and without a schema has no table (basePath is empty) and creates none.
-func (ws *writerState) needsCommit() bool {
-	return len(ws.files) > 0 || commitMode(ws.output) == icebergjob.WriteModeFullLoad && ws.basePath != ""
-}
-
-// finalizeAndDispatch dispatches a closed writer's parquet files to the
-// commit pool. Zero files: a replace of an existing table is dispatched and
-// empties it; otherwise nothing is (the table result is SKIPPED).
-//
-// Claims the writer under s.mu (sets ws.committed) then releases the lock for
-// the dispatch. MUST be called WITHOUT s.mu held. No-op when the writer is
-// already claimed. When s.commitPool is nil (tests) the writer is still
-// claimed but no commit is dispatched.
-func (s *ServerV2) finalizeAndDispatch(ctx context.Context, ws *writerState, runID string) error {
+func (s *ServerV2) admitClose(writerID string) (*writerState, error) {
 	s.mu.Lock()
-	if ws.committed {
-		s.mu.Unlock()
-		return nil
+	defer s.mu.Unlock()
+	if err := s.refusal(); err != nil {
+		return nil, err
 	}
-	ws.committed = true
-	files := ws.files
-	s.mu.Unlock()
-
-	mode := commitMode(ws.output)
-	if s.commitPool == nil {
-		return nil
+	ws, ok := s.writers[writerID]
+	switch {
+	case !ok:
+		return nil, fmt.Errorf("%w: %s", errUnknownWriter, writerID)
+	case ws.err != nil:
+		return nil, ws.err
+	case ws.pendingWrites > 0:
+		return nil, status.Errorf(codes.FailedPrecondition, "a chunk of writer %s is still being written", writerID)
 	}
-	if !ws.needsCommit() {
-		if ws.basePath == "" {
-			log.Printf("writer=%s table=%s.%s closed without rows and without a schema: the table does not exist and is not created", ws.writerID, ws.bucket, ws.table)
-		}
-		return nil
-	}
-	paths := make([]string, len(files))
-	for i, f := range files {
-		paths[i] = f.Path
-	}
-	var part *icebergjob.PartitionedFiles
-	if len(files) > 0 && files[0].Partition != nil {
-		part = &icebergjob.PartitionedFiles{SpecID: files[0].SpecID, Tuples: make([]map[int]any, len(files))}
-		for i, f := range files {
-			part.Tuples[i] = f.Partition
-		}
-	}
-	if err := s.commitPool.Dispatch(ctx, CommitJob{
-		WriterID: ws.writerID, Namespace: ws.bucket, Table: ws.table,
-		DataPaths: paths, Partition: part, Mode: mode, RunID: runID, Component: s.config.ComponentName,
-	}); err != nil {
-		return fmt.Errorf("dispatch commit %s.%s: %w", ws.bucket, ws.table, err)
-	}
-	log.Printf("dispatched inline commit: writer=%s table=%s.%s files=%d mode=%s", ws.writerID, ws.bucket, ws.table, len(paths), mode)
-	return nil
+	ws.closing = true
+	return ws, nil
 }
 
 // credsSource keeps a nil *VendedCreds (file:// prefixes) from becoming a

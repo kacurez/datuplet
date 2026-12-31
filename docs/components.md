@@ -493,14 +493,18 @@ a user-error condition (map it to `sdk.ExitUserError`, not `ExitAppError`).
 Both are the writer-side counterpart of that module's existing Arrow reader;
 base `sdk/go` stays Arrow-free.
 
+**Close every writer, then call `Commit` once.** Nothing is committed before
+it, and a writer that was not closed, or lost a chunk, fails it with no table
+changed. On any earlier failure exit without `Commit`.
+
 **Always check `Commit`'s result, not just its error.** A per-table commit
 failure (an Iceberg schema conflict, a 409, a credential problem) comes back
 as a *successful* RPC carrying `Success: false` — so `if _, err :=
 client.Commit(ctx); err != nil` alone reports the component as having
 succeeded while its outputs were never committed. Check `result.Success`, and
-on failure use `result.FailureDetail()` for the message: the gateway populates
-only the **per-table** `Error`, so `result.Error` on its own is empty and the
-real reason is lost. Commit failures are `ExitAppError` (≥20) per the exit-code
+on failure use `result.FailureDetail()` for the message: `result.Error`
+only names the tables that failed and those already committed; the real reason
+is in the **per-table** `Error`. Commit failures are `ExitAppError` (≥20) per the exit-code
 contract.
 
 Write a `schema.json` next to your parser, following the Form Subset rules

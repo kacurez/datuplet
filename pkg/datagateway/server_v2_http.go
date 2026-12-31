@@ -3,6 +3,7 @@ package datagateway
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -47,16 +48,6 @@ func (s *ServerV2) handleWrite(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Look up writer state
-	s.mu.RLock()
-	ws, ok := s.writers[writerID]
-	s.mu.RUnlock()
-
-	if !ok {
-		s.httpError(w, http.StatusNotFound, fmt.Sprintf("unknown writer: %s", writerID), "WRITER_NOT_FOUND")
-		return
-	}
-
 	// Process the chunk. Pass the request's context through so a
 	// cancellation at the HTTP layer short-circuits the deferred
 	// lakekeeper round-trip.
@@ -66,7 +57,7 @@ func (s *ServerV2) handleWrite(w http.ResponseWriter, r *http.Request) {
 	// Otherwise (CSV/Parquet, or any non-streaming adapter) fall back to
 	// buffering the body and calling the []byte path.
 	var readErr error
-	resp, err := s.trackWrite(ws, func() (*pb.WriteChunkResponse, error) {
+	resp, err := s.writeChunk(writerID, func(ws *writerState) (*pb.WriteChunkResponse, error) {
 		if sa, ok := ws.adapter.(format.StreamingAdapter); ok {
 			return s.processWriteChunkReader(r.Context(), ws, r.Body, sa)
 		}
@@ -81,6 +72,10 @@ func (s *ServerV2) handleWrite(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
+		if errors.Is(err, errUnknownWriter) {
+			s.httpError(w, http.StatusNotFound, err.Error(), "WRITER_NOT_FOUND")
+			return
+		}
 		if isInvalidArgument(err) {
 			s.httpError(w, http.StatusBadRequest, err.Error(), "INVALID_ARGUMENT")
 			return
@@ -105,32 +100,6 @@ func (s *ServerV2) handleWrite(w http.ResponseWriter, r *http.Request) {
 		BufferSizeBytes: resp.BufferSizeBytes,
 		InferredSchema:  resp.InferredSchema,
 	})
-}
-
-// trackWrite runs write, which processes one chunk of ws, and records its
-// failure: a writer that lost a chunk is never committed.
-func (s *ServerV2) trackWrite(ws *writerState, write func() (*pb.WriteChunkResponse, error)) (*pb.WriteChunkResponse, error) {
-	s.mu.Lock()
-	if ws.closing {
-		err := fmt.Errorf("writer %s is closed", ws.writerID)
-		if ws.writeErr == nil {
-			ws.writeErr = err
-		}
-		s.mu.Unlock()
-		return nil, err
-	}
-	ws.pendingWrites++
-	s.mu.Unlock()
-
-	resp, err := write()
-
-	s.mu.Lock()
-	ws.pendingWrites--
-	if err != nil && ws.writeErr == nil {
-		ws.writeErr = err
-	}
-	s.mu.Unlock()
-	return resp, err
 }
 
 // processWriteChunk processes a data chunk (shared between gRPC and HTTP).

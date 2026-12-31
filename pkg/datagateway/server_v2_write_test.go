@@ -445,9 +445,9 @@ func TestCancelInterruptsPlaneAndAbortsWriters(t *testing.T) {
 }
 
 // CloseWriter closes the plane writer, reports totals from its files and
-// dispatches exactly those paths; a replace writer with no data dispatches an
-// empty commit, and only at Commit.
-func TestCloseWriterDispatchesWrittenFiles(t *testing.T) {
+// commits nothing; Commit commits exactly those paths, and an empty commit for
+// a replace writer with no data.
+func TestCloseWriterRecordsWrittenFiles(t *testing.T) {
 	dir := t.TempDir()
 	s, p := newWriteTestServer(t, &Config{
 		RunID: "0123456789abcdef", Outputs: []iospec.Output{{Bucket: "raw"}}, LocalDataDir: dir,
@@ -455,7 +455,7 @@ func TestCloseWriterDispatchesWrittenFiles(t *testing.T) {
 	var mu sync.Mutex
 	var dispatched [][]string
 	s.setCommitPoolForTest(NewCommitPool(CommitPoolConfig{
-		Workers: 1, MaxQueueSize: 8,
+		Workers:   1,
 		CatalogFn: func(context.Context) (catalog.Catalog, error) { return nil, nil },
 		CommitFn: func(_ context.Context, _ catalog.Catalog, _ icebergtable.Identifier,
 			paths []string, _ *icebergjob.PartitionedFiles, _ icebergjob.WriteMode, _ string) (*icebergjob.CommitResult, error) {
@@ -500,9 +500,11 @@ func TestCloseWriterDispatchesWrittenFiles(t *testing.T) {
 	if _, err := s.CloseWriter(ctx, &pb.CloseWriterRequest{WriterId: empty.WriterId}); err != nil {
 		t.Fatalf("CloseWriter (no data): %v", err)
 	}
-	if s.writers[empty.WriterId].committed {
-		t.Error("CloseWriter dispatched the writer without files; a failed component would empty the table")
+	mu.Lock()
+	if len(dispatched) != 0 {
+		t.Errorf("CloseWriter committed %v; a failed component would replace the table", dispatched)
 	}
+	mu.Unlock()
 
 	resp, err := s.Commit(ctx, &pb.CommitRequest{})
 	if err != nil || !resp.Success {
