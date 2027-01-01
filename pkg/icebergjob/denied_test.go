@@ -824,6 +824,27 @@ func TestOrphanCleanupComparesObjects(t *testing.T) {
 	}
 }
 
+// A key that S3 resolved is not reduced again: "t/http://host/t/a" and "t/a"
+// are two objects.
+func TestOrphanNamesKeepS3Keys(t *testing.T) {
+	s := &s3Answers{listStatus: 200}
+	nameOf := orphanNames(context.Background(), s.open(t))
+	odd, err := nameOf("s3://b/t/http://host/t/a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain, err := nameOf("s3://b/t/a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if odd != "t/http://host/t/a" || plain != "t/a" {
+		t.Errorf("names = %q, %q", odd, plain)
+	}
+	if err := liveFileGuard([]string{plain}, map[string]struct{}{odd: {}}); err != nil {
+		t.Errorf("guard = %v, want nil: they are two objects", err)
+	}
+}
+
 // tableCatalog has only the table tbl.
 type tableCatalog struct {
 	catalog.Catalog

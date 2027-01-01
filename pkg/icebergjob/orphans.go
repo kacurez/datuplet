@@ -11,7 +11,10 @@ import (
 
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/catalog"
+	iceio "github.com/apache/iceberg-go/io"
+	"github.com/apache/iceberg-go/io/gocloud/blobfs"
 	icebergtable "github.com/apache/iceberg-go/table"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"gocloud.dev/gcerrors"
 )
 
@@ -85,7 +88,7 @@ func DeleteOrphansOnTable(ctx context.Context, tbl *icebergtable.Table, opts Orp
 	if err != nil {
 		return nil, fmt.Errorf("table io: %w", err)
 	}
-	nameOf := objectNames(ctx, fsys)
+	nameOf := orphanNames(ctx, fsys)
 	names := make([]string, len(planned))
 	for i, p := range planned {
 		if names[i], err = nameOf(p); err != nil {
@@ -207,14 +210,14 @@ func liveFiles(ctx context.Context, tbl *icebergtable.Table) (map[string]struct{
 			}
 		}
 	}
-	nameOf := objectNames(ctx, fsys)
+	nameOf := orphanNames(ctx, fsys)
 	live := make(map[string]struct{}, len(paths))
 	for p := range paths {
 		name, err := nameOf(p)
 		if err != nil {
 			return nil, fmt.Errorf("referenced file %s: %w", p, err)
 		}
-		live[objectKey(name)] = struct{}{}
+		live[name] = struct{}{}
 	}
 	return live, nil
 }
@@ -236,11 +239,28 @@ func prefixCheck(planned []string, location string) error {
 	return nil
 }
 
-// liveFileGuard refuses a plan that names any live file, compared by object
-// key. On S3 planned must have the names of objectNames, as live has.
+// orphanNames is objectNames for the guards of orphan cleanup. A key that S3
+// resolved is compared as it is: it may itself hold "://". Elsewhere the path
+// is reduced with objectKey.
+func orphanNames(ctx context.Context, fsys iceio.IO) func(path string) (string, error) {
+	nameOf := objectNames(ctx, fsys)
+	var client *s3.Client
+	blobs, ok := fsys.(*blobfs.FileIO)
+	onS3 := ok && blobs.As(&client)
+	return func(path string) (string, error) {
+		name, err := nameOf(path)
+		if err != nil || onS3 {
+			return name, err
+		}
+		return objectKey(name), nil
+	}
+}
+
+// liveFileGuard refuses a plan that names any live file. planned and live must
+// both hold the names of orphanNames.
 func liveFileGuard(planned []string, live map[string]struct{}) error {
 	for _, p := range planned {
-		if _, ok := live[objectKey(p)]; ok {
+		if _, ok := live[p]; ok {
 			return fmt.Errorf("%w: live-file guard: planned orphan %s is referenced by table metadata; nothing deleted", ErrRefused, p)
 		}
 	}
