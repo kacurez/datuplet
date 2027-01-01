@@ -101,7 +101,7 @@ func DeleteOrphansOnTable(ctx context.Context, tbl *icebergtable.Table, opts Orp
 	_, err = tbl.ExecuteOrphanCleanup(ctx, plan,
 		icebergtable.WithCleanupMaxConcurrency(orphanDeleteConcurrency),
 		icebergtable.WithDeleteFunc(func(p string) error {
-			if err := fsys.Remove(p); err != nil && !isGone(ctx, fsys, p, err) {
+			if err := removeFile(ctx, fsys, p); err != nil {
 				return err
 			}
 			deleted.Add(1)

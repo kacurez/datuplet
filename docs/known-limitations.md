@@ -316,20 +316,24 @@ recreated or got another layout or schema before the commit was finished, or a d
 gone, the component's runs fail with `FailedUser` until an operator drops the
 commit. Tables that were already committed keep their new data.
 
-**A lost data file is not always recognised.** S3 can answer 403 instead of 404
-for an object that does not exist. The gateway then lists the file with the same
-credentials, and blocks the commit only if the listing succeeds without it. If
-the listing is denied too, for example because the role behind the warehouse
-lacks `s3:ListBucket`, and for any 403 from GCS, it cannot tell a lost file from
-a missing permission: the commit is not blocked, and each run fails on it with
-the storage's 403. Fix the permission, or abandon the commit.
+**A lost data file is not always recognised.** On S3 neither a 404 nor a 403,
+which S3 can answer instead, proves that a data file is lost. The gateway then
+lists the file with the same credentials, and blocks the commit only if it gets
+the complete listing of that name, to the last page, without the file. The
+answers must name the bucket and the prefix and carry `KeyCount` and
+`IsTruncated`. If the listing is denied, for example because the role behind the
+warehouse lacks `s3:ListBucket`, fails or is not such an answer, and for any 403
+from GCS, the gateway cannot tell: the commit is not blocked, and each run fails
+on it with the storage's error. Fix the permission or the store, or abandon the
+commit. `expire_snapshots` and `delete_orphan_files` use the same check before
+they count a file that they failed to delete as gone.
 
 **The object store must list what was just written.** The check above trusts the
 listing, and its verdict is permanent. The store must give strong
 read-after-write consistency for LIST, as AWS S3, GCS, MinIO and RustFS do. On a
-store with delayed listings, a file that exists but answers 403 could be judged
-missing and its commit blocked for good. Datuplet does not detect such a store
-([requirement](warehouse-setup.md#part-1--s3-bucket-preparation)).
+store with delayed listings, a file that exists but could not be read could be
+judged missing and its commit blocked for good. Datuplet does not detect such a
+store ([requirement](warehouse-setup.md#part-1--s3-bucket-preparation)).
 
 **An unfinished commit pauses cleanup of its tables.** The gateway knows that a
 table already has a commit from the key in the snapshot's summary, and the files

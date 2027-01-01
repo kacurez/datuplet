@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
+	"log/slog"
 	"net/http"
 	"slices"
 	"strings"
@@ -14,8 +14,10 @@ import (
 	iceio "github.com/apache/iceberg-go/io"
 	"github.com/apache/iceberg-go/io/gocloud/blobfs"
 	icebergtable "github.com/apache/iceberg-go/table"
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/smithy-go"
 	"github.com/google/uuid"
-	"gocloud.dev/blob"
 	"gocloud.dev/gcerrors"
 )
 
@@ -110,18 +112,22 @@ func missingFile(ctx context.Context, tbl *icebergtable.Table, paths []string, e
 			f.Close()
 		} else if isGone(ctx, fsys, path, openErr) {
 			return notApplicable("data file %s is gone: %w", path, err)
-		} else if denied && isDeniedErr(openErr) {
-			return err // a file that is there, or may be: permissions are the problem
+		} else if denied && isDeniedErr(openErr) || isNotFoundErr(openErr) {
+			return err // a file that is there, or may be: something else is the problem
 		}
 	}
 	return err
 }
 
 // isGone reports whether err, of an operation of fsys on the object at path,
-// means that the object does not exist. S3 can answer 403 instead of 404 to
-// credentials that may not list the whole bucket, as vended ones may not:
-// AWS documents it, RustFS does it. A 403 therefore counts only when a listing
-// with the same credentials succeeds and does not have the object.
+// means that the object does not exist.
+//
+// For S3 the answer of the IO is only a reason to look (isListed). S3 can answer
+// 403 instead of 404 to credentials that may not list the whole bucket, as vended
+// ones may not: AWS documents it, RustFS does it. And "not found" can be any
+// failed request: gocloud takes an error with "301" somewhere in its text, such
+// as the request id, for a missing bucket. Other storages are taken at their
+// typed word, where a denied access proves nothing.
 //
 // This assumes that a listing that starts after an object was written has it
 // (strong read-after-write consistency of LIST), which docs/warehouse-setup.md
@@ -130,48 +136,104 @@ func missingFile(ctx context.Context, tbl *icebergtable.Table, paths []string, e
 // verdict is final: the gateway blocks the commit. Asking again at once would not
 // help, as it can get the same stale listing.
 func isGone(ctx context.Context, fsys iceio.IO, path string, err error) bool {
-	if isNotFoundErr(err) {
-		return true
-	}
-	if !isDeniedErr(err) {
+	notFound := isNotFoundErr(err)
+	if !notFound && !isDeniedErr(err) {
 		return false
 	}
+	if !isS3(path) {
+		return notFound
+	}
 	exists, listErr := isListed(ctx, fsys, path)
+	if listErr != nil {
+		slog.Warn("cannot tell whether a file is gone", "path", path, "err", err, "listing", listErr)
+	}
 	return listErr == nil && !exists
 }
 
-// isListed reports whether a listing has the object at path, a full URI. The
-// whole key is the prefix, which the policy of vended credentials allows. Without
-// an error the listing was read to its end, or to the object.
-// Only iceberg-go's blob IO, which S3 uses, can be asked.
-func isListed(ctx context.Context, fsys iceio.IO, path string) (bool, error) {
-	bucket, ok := fsys.(*blobfs.FileIO)
-	_, rest, isURI := strings.Cut(path, "://")
-	_, key, hasKey := strings.Cut(rest, "/")
-	if !ok || !isURI || !hasKey || key == "" {
-		return false, fmt.Errorf("icebergjob: %T cannot list %s", fsys, path)
+// isS3 reports whether path is on S3: one of the schemes that iceberg-go opens
+// with the AWS SDK.
+func isS3(path string) bool {
+	scheme, _, _ := strings.Cut(path, "://")
+	return slices.Contains([]string{"s3", "s3a", "s3n", "oss"}, scheme)
+}
+
+// s3Object returns the S3 client of fsys, with its endpoint and credentials, and
+// the bucket and key of path.
+func s3Object(fsys iceio.IO, path string) (client *s3.Client, bucket, key string, err error) {
+	_, rest, _ := strings.Cut(path, "://")
+	bucket, key, _ = strings.Cut(rest, "/")
+	// gocloud writes control characters and the slash of "../" in another way.
+	escaped := strings.Contains(key, "../") || strings.ContainsFunc(key, func(r rune) bool { return r < ' ' })
+	blobs, ok := fsys.(*blobfs.FileIO)
+	if !ok || !blobs.As(&client) || bucket == "" || key == "" || escaped {
+		return nil, "", "", fmt.Errorf("icebergjob: %T has no S3 object %q", fsys, path)
 	}
-	objects := bucket.List(&blob.ListOptions{Prefix: key})
+	return client, bucket, key, nil
+}
+
+// isListed reports whether a listing has the S3 object at path. The whole key is
+// the prefix, which the policy of vended credentials allows. Without an error the
+// listing was read to its end, or to the object.
+//
+// It asks the S3 client itself, as gocloud's listing ends at a page that is
+// truncated but names no next one. And the client makes an empty listing of an
+// answer without a body, so every page must say what it lists.
+func isListed(ctx context.Context, fsys iceio.IO, path string) (bool, error) {
+	client, bucket, key, err := s3Object(fsys, path)
+	if err != nil {
+		return false, err
+	}
+	in := &s3.ListObjectsV2Input{Bucket: &bucket, Prefix: &key}
 	for {
-		obj, err := objects.Next(ctx)
-		// The iterator ends with io.EOF itself. One that is wrapped is a
-		// connection that broke off.
-		if err == io.EOF {
-			return false, nil
-		}
+		page, err := client.ListObjectsV2(ctx, in)
 		if err != nil {
 			return false, err
 		}
-		if obj.Key == key {
-			return true, nil
+		for _, obj := range page.Contents {
+			if aws.ToString(obj.Key) == key {
+				return true, nil
+			}
 		}
+		next := aws.ToString(page.NextContinuationToken)
+		switch {
+		case aws.ToString(page.Name) != bucket, aws.ToString(page.Prefix) != key,
+			page.KeyCount == nil, int(*page.KeyCount) != len(page.Contents), page.IsTruncated == nil:
+			return false, fmt.Errorf("icebergjob: the answer is not a listing of %s", path)
+		case *page.IsTruncated != (next != ""), next != "" && next == aws.ToString(in.ContinuationToken):
+			return false, fmt.Errorf("icebergjob: the listing of %s is broken off", path)
+		case next == "":
+			return false, nil
+		}
+		in.ContinuationToken = &next
 	}
+}
+
+// removeFile deletes the file at path, if it is there. On S3 it does not use the
+// IO, which after any answer that it takes for "not found" (see isGone) deletes
+// path + "/" and reports success.
+func removeFile(ctx context.Context, fsys iceio.IO, path string) error {
+	var err error
+	if isS3(path) {
+		var client *s3.Client
+		var bucket, key string
+		if client, bucket, key, err = s3Object(fsys, path); err == nil {
+			_, err = client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: &bucket, Key: &key})
+		}
+	} else {
+		err = fsys.Remove(path)
+	}
+	if err != nil && isGone(ctx, fsys, path, err) {
+		return nil
+	}
+	return err
 }
 
 // isDeniedErr reports whether err is a storage's typed answer that access is
 // denied. It does not say whether the object exists.
 func isDeniedErr(err error) bool {
-	return gcerrors.Code(err) == gcerrors.PermissionDenied
+	var api smithy.APIError
+	return gcerrors.Code(err) == gcerrors.PermissionDenied ||
+		errors.As(err, &api) && (api.ErrorCode() == "AccessDenied" || api.ErrorCode() == "Forbidden")
 }
 
 // isNotFoundErr reports whether err is a storage's typed answer that an object

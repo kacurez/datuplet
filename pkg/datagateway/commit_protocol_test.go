@@ -13,7 +13,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/catalog"
+	iceio "github.com/apache/iceberg-go/io"
 	icebergtable "github.com/apache/iceberg-go/table"
 	"github.com/google/uuid"
 	"google.golang.org/grpc/codes"
@@ -173,6 +175,47 @@ func (goneCatalog) CheckNamespaceExists(context.Context, icebergtable.Identifier
 	return true, nil
 }
 
+// unreadableFile is the error of a commit of a data file for which S3 answers
+// 404, and listing when it is asked which files there are.
+func unreadableFile(t *testing.T, listing string) error {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/xml")
+		if r.URL.Query().Has("list-type") {
+			fmt.Fprint(w, listing)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+		fmt.Fprint(w, "<Error><Code>NoSuchKey</Code></Error>")
+	}))
+	defer srv.Close()
+	schema := iceberg.NewSchema(0, iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64})
+	md, err := icebergtable.NewMetadata(schema, iceberg.UnpartitionedSpec, icebergtable.UnsortedSortOrder, "s3://b/t", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ident := icebergtable.Identifier{"raw", "append"}
+	tbl := icebergtable.New(ident, md, "s3://b/t/m.json", iceio.LoadFSFunc(map[string]string{
+		iceio.S3EndpointURL: srv.URL, iceio.S3Region: "local-01", iceio.S3AccessKeyID: "id", iceio.S3SecretAccessKey: "secret",
+	}, "s3://b/t"), nil)
+	_, err = icebergjob.CommitTableFiles(context.Background(), oneTable{tbl: tbl}, ident, []string{"s3://b/t/a.parquet"}, nil,
+		icebergjob.WriteModeAppend, nil, "k")
+	if err == nil || !strings.Contains(err.Error(), "a.parquet") {
+		t.Fatalf("commit = %v, want an error about the file", err)
+	}
+	return err
+}
+
+// oneTable is a catalog with one table.
+type oneTable struct {
+	catalog.Catalog
+	tbl *icebergtable.Table
+}
+
+func (c oneTable) LoadTable(context.Context, icebergtable.Identifier) (*icebergtable.Table, error) {
+	return c.tbl, nil
+}
+
 // A commit is prepared, made with the keys of the intent, and completed.
 func TestCommitProtocolHappyPath(t *testing.T) {
 	store := memproto.New()
@@ -253,6 +296,9 @@ func TestCommitFailsAfterPrepare(t *testing.T) {
 		"unknown":        {fmt.Errorf("%w: %w", errCommitUnknown, notApplicable()), false},
 		"passing error":  {errors.New("connection refused"), false},
 		"denied":         {catalog.ErrNoSuchTable, false},
+		"file gone": {unreadableFile(t, "<ListBucketResult><Name>b</Name><Prefix>t/a.parquet</Prefix>"+
+			"<KeyCount>0</KeyCount><IsTruncated>false</IsTruncated></ListBucketResult>"), true},
+		"file not listed by an empty answer": {unreadableFile(t, ""), false},
 	} {
 		store := memproto.New()
 		s, p := protocolServer(t, store)

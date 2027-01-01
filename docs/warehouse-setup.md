@@ -12,11 +12,13 @@ GKE + GCS deployment walkthrough, see [docs/quickstart-gke.md](quickstart-gke.md
 Works for AWS S3, MinIO, and any S3-compatible store that meets this requirement:
 
 **Listings must be strongly read-after-write consistent.** A `ListObjectsV2` that
-starts after an object was written must return it. S3 can answer 403 instead of
-404 for an object that does not exist, so the Data Gateway asks a listing whether
-the data file of a commit is lost, and a file that is not listed blocks the
-commit **for good**: an operator has to drop it. On a store with delayed listings
-a file that was just uploaded could be judged missing. AWS S3, GCS, MinIO and
+starts after an object was written must return it. When the data file of a commit
+cannot be read (404, or 403, which S3 can answer instead), the Data Gateway asks a
+listing whether the file is lost. A complete listing without it blocks the commit
+**for good**: an operator has to drop it. On a store with delayed listings a file
+that was just uploaded could be judged missing. The listing must be a full
+`ListObjectsV2` answer, with `Name`, `Prefix`, `KeyCount` and `IsTruncated`;
+without them a lost file is never recognised. AWS S3, GCS, MinIO and
 RustFS are strongly consistent. Datuplet does not check it, so ask the vendor of
 another store, and mind a cache or a replica in front of one.
 

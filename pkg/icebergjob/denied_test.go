@@ -7,9 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -21,34 +24,50 @@ import (
 
 // s3Answers is an S3 server with one bucket, "b". It answers a request for an
 // object with the status its key has in objects, or 404, and a listing with
-// listStatus and the keys in listed. fault breaks off every listing but those of
-// a directory.
+// listStatus and the keys in listed. fault changes every listing but those of a
+// directory, which always succeed: the plan of an orphan cleanup needs one.
 type s3Answers struct {
 	objects    map[string]int
 	listed     []string
 	listStatus int
 	fault      listFault
+	requestID  string
 	listings   atomic.Int32
+
+	mu      sync.Mutex
+	deletes []string // the keys of the DELETE requests
 }
 
 type listFault int
 
 const (
-	noAnswer   listFault = iota + 1 // the connection is closed instead of an answer
-	noNextPage                      // the same, after a first page that says there is more
-	cutAnswer                       // the connection is closed within the answer
+	noAnswer     listFault = iota + 1 // the connection is closed instead of an answer
+	noNextPage                        // the same, after a first page that says there is more
+	cutAnswer                         // the connection is closed within the answer
+	emptyBody                         // an answer without a body
+	noToken                           // a page that says there is more, but not where
+	sameToken                         // every page names the same next one
+	tokenAtEnd                        // the last page names a next one
+	otherBucket                       // the listing of another bucket
+	otherPrefix                       // the listing of another prefix
+	noKeyCount                        // a listing that does not count its keys
+	wrongCount                        // a listing that counts more keys than it has
+	noTruncated                       // a listing that does not say whether it is complete
+	onSecondPage                      // no fault: the keys are on a second page
 )
 
 func (s *s3Answers) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("X-Amz-Request-Id", s.requestID)
 	status, body := http.StatusOK, "x"
 	if key := strings.TrimPrefix(r.URL.Path, "/b"); strings.Trim(key, "/") == "" {
 		s.listings.Add(1)
 		q := r.URL.Query()
-		fault := s.fault
-		if strings.HasSuffix(q.Get("prefix"), "/") {
-			fault = 0
+		prefix, next := q.Get("prefix"), q.Has("continuation-token")
+		fault, listStatus := s.fault, s.listStatus
+		if strings.HasSuffix(prefix, "/") {
+			fault, listStatus = 0, http.StatusOK
 		}
-		if fault == noAnswer || q.Has("continuation-token") {
+		if fault == noAnswer || fault == noNextPage && next {
 			panic(http.ErrAbortHandler)
 		}
 		if fault == cutAnswer {
@@ -63,24 +82,55 @@ func (s *s3Answers) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		page := struct {
 			XMLName               xml.Name `xml:"ListBucketResult"`
+			Name, Prefix          string
+			KeyCount              *int
 			Contents              []object
-			IsTruncated           bool
+			IsTruncated           *bool
 			NextContinuationToken string `xml:",omitempty"`
-		}{}
-		if fault == noNextPage {
-			page.IsTruncated, page.NextContinuationToken = true, "next"
-		}
+		}{Name: "b", Prefix: prefix, KeyCount: new(int), IsTruncated: new(bool)}
 		for _, k := range s.listed {
-			if strings.HasPrefix(k, q.Get("prefix")) {
+			if strings.HasPrefix(k, prefix) && (fault != onSecondPage || next) {
 				page.Contents = append(page.Contents, object{Key: k, LastModified: "2026-01-01T00:00:00.000Z", Size: 1})
 			}
 		}
+		*page.KeyCount = len(page.Contents)
+		switch fault {
+		case noNextPage, sameToken:
+			*page.IsTruncated, page.NextContinuationToken = true, "next"
+		case onSecondPage:
+			if !next {
+				*page.IsTruncated, page.NextContinuationToken = true, "next"
+			}
+		case noToken:
+			*page.IsTruncated = true
+		case tokenAtEnd:
+			page.NextContinuationToken = "next"
+		case otherBucket:
+			page.Name = "other"
+		case otherPrefix:
+			page.Prefix = "other"
+		case noKeyCount:
+			page.KeyCount = nil
+		case wrongCount:
+			*page.KeyCount++
+		case noTruncated:
+			page.IsTruncated = nil
+		}
 		out, _ := xml.Marshal(page)
-		status, body = s.listStatus, string(out)
+		status, body = listStatus, string(out)
+		if fault == emptyBody {
+			body = ""
+		}
 	} else {
-		status = cmp.Or(s.objects[strings.TrimPrefix(key, "/")], http.StatusNotFound)
+		key = strings.TrimPrefix(key, "/")
+		if r.Method == http.MethodDelete {
+			s.mu.Lock()
+			s.deletes = append(s.deletes, key)
+			s.mu.Unlock()
+		}
+		status = cmp.Or(s.objects[key], http.StatusNotFound)
 	}
-	code := map[int]string{403: "AccessDenied", 404: "NoSuchKey", 400: "InvalidRequest"}[status]
+	code := map[int]string{403: "AccessDenied", 404: "NoSuchKey", 400: "InvalidRequest", 500: "InternalError"}[status]
 	if code != "" {
 		body = "<Error><Code>" + code + "</Code></Error>"
 	}
@@ -110,7 +160,7 @@ func (s *s3Answers) open(t *testing.T) iceio.IO {
 // otherIO is an IO that is not iceberg-go's blob IO, as that for GCS is not.
 type otherIO struct{ iceio.IO }
 
-// A 403 says that an object is gone only when a listing shows that it is.
+// A 403 or a 404 says that an object is gone only when a listing shows that it is.
 func TestIsGone(t *testing.T) {
 	const key = "t/data/a.parquet"
 	for name, tc := range map[string]struct {
@@ -120,7 +170,11 @@ func TestIsGone(t *testing.T) {
 		gone         bool
 		listings     int32
 	}{
-		"404":                             {object: 404, gone: true},
+		"404, not listed":                 {object: 404, list: 200, gone: true, listings: 1},
+		"404, longer names listed":        {object: 404, list: 200, listed: []string{key + ".tmp"}, gone: true, listings: 1},
+		"404, listed":                     {object: 404, list: 200, listed: []string{key, key + ".tmp"}, listings: 1},
+		"404, listing denied":             {object: 404, list: 403, listings: 1},
+		"404 of a storage without a list": {object: 404, list: 200, other: true},
 		"403, not listed":                 {object: 403, list: 200, gone: true, listings: 1},
 		"403, longer names listed":        {object: 403, list: 200, listed: []string{key + ".tmp"}, gone: true, listings: 1},
 		"403, listed":                     {object: 403, list: 200, listed: []string{key, key + ".tmp"}, listings: 1},
@@ -190,19 +244,125 @@ func TestBrokenListingIsNotGone(t *testing.T) {
 				t.Errorf("%d pages asked for, want at least %d", n, tc.pages)
 			}
 
-			_, cause := fsys.Open(path)
-			if got := missingFile(ctx, tbl, []string{path}, cause); got != cause || IsNotApplicable(got) {
-				t.Errorf("commit: missingFile = %v, want the 403 as it is, which does not block", got)
-			}
-			if deleted, left, bytes := deleteFiles(ctx, fsys, []string{path}, map[string]int64{path: 5}); deleted != 0 || left != 1 || bytes != 0 {
-				t.Errorf("expiry: deleted %d (%d bytes), left %d; want 0, 1 left", deleted, bytes, left)
-			}
-			s.listed = []string{"t/a.parquet"} // for the plan; a listing of the key still breaks off
-			res, err := DeleteOrphansOnTable(ctx, tbl, OrphanOpts{OlderThan: time.Hour, MaxFiles: 10})
-			if err == nil || !strings.Contains(err.Error(), "deleted 0 of 1 orphan files") {
-				t.Errorf("orphan cleanup = %+v, %v; want an error that says 0 of 1 deleted", res, err)
-			}
+			mustNotBeGone(t, s, fsys, tbl, path)
 		})
+	}
+}
+
+// mustNotBeGone asserts that the answers of s do not block a commit of the file
+// at path and do not count as its deletion, and that nothing else is deleted.
+func mustNotBeGone(t *testing.T, s *s3Answers, fsys iceio.IO, tbl *icebergtable.Table, path string) {
+	t.Helper()
+	ctx := context.Background()
+	_, cause := fsys.Open(path)
+	if got := missingFile(ctx, tbl, []string{path}, cause); got == nil || got != cause || IsNotApplicable(got) {
+		t.Errorf("commit: missingFile = %v, want the error of the storage as it is, which does not block", got)
+	}
+	if deleted, left, bytes := deleteFiles(ctx, fsys, []string{path}, map[string]int64{path: 5}); deleted != 0 || left != 1 || bytes != 0 {
+		t.Errorf("expiry: deleted %d (%d bytes), left %d; want 0, 1 left", deleted, bytes, left)
+	}
+	key := strings.TrimPrefix(path, "s3://b/")
+	s.listed = []string{key} // for the plan; a listing of the key stays as it is
+	res, err := DeleteOrphansOnTable(ctx, tbl, OrphanOpts{OlderThan: time.Hour, MaxFiles: 10})
+	if err == nil || !strings.Contains(err.Error(), "deleted 0 of 1 orphan files") {
+		t.Errorf("orphan cleanup = %+v, %v; want an error that says 0 of 1 deleted", res, err)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if slices.ContainsFunc(s.deletes, func(k string) bool { return k != key }) {
+		t.Errorf("DELETE of %q, want only %s", s.deletes, key)
+	}
+}
+
+// Neither a 403 nor a 404 is enough when the listing that must confirm it is not
+// a whole listing of the key.
+func TestUnprovenIsNotGone(t *testing.T) {
+	t.Setenv("AWS_MAX_ATTEMPTS", "1")
+	const path = "s3://b/t/a.parquet"
+	for name, answer := range map[string]*s3Answers{
+		"empty body":               {fault: emptyBody},
+		"truncated, no token":      {fault: noToken},
+		"truncated, same token":    {fault: sameToken},
+		"complete, but a token":    {fault: tokenAtEnd},
+		"another bucket":           {fault: otherBucket},
+		"another prefix":           {fault: otherPrefix},
+		"no key count":             {fault: noKeyCount},
+		"fewer keys than counted":  {fault: wrongCount},
+		"not said to be complete":  {fault: noTruncated},
+		"server error":             {listStatus: 500},
+		"server error, id has 301": {listStatus: 500, requestID: "7301A"},
+		"denied, id has 301":       {listStatus: 403, requestID: "7301A"},
+		"listed":                   {listed: []string{"t/a.parquet"}},
+		"listed on page 2":         {listed: []string{"t/a.parquet"}, fault: onSecondPage},
+	} {
+		for _, status := range []int{403, 404} {
+			t.Run(fmt.Sprintf("%d, %s", status, name), func(t *testing.T) {
+				s := &s3Answers{objects: map[string]int{"t/a.parquet": status}, listStatus: cmp.Or(answer.listStatus, 200),
+					listed: answer.listed, fault: answer.fault, requestID: answer.requestID}
+				fsys := s.open(t)
+				mustNotBeGone(t, s, fsys, deniedTable(t, fsys), path)
+			})
+		}
+	}
+}
+
+// gocloud takes any error with "301" in its text for "not found". The file is
+// there: its commit can be tried again, its deletion failed, and the object that
+// has its name and a slash, which iceberg-go deletes then, stays.
+func TestMisreadNotFoundIsNotGone(t *testing.T) {
+	t.Setenv("AWS_MAX_ATTEMPTS", "1")
+	const path = "s3://b/t/a.parquet"
+	for name, tc := range map[string]struct{ status, slash int }{
+		"500":                    {500, 404},
+		"403":                    {403, 404},
+		"500, a slash object":    {500, 200},
+		"403, a slash object":    {403, 200},
+		"500, slash not allowed": {500, 403},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := &s3Answers{objects: map[string]int{"t/a.parquet": tc.status, "t/a.parquet/": tc.slash}, listStatus: 200,
+				listed: []string{"t/a.parquet"}, requestID: "7301A"}
+			fsys := s.open(t)
+			if _, err := fsys.Open(path); !isNotFoundErr(err) {
+				t.Fatalf("open = %v, which is no longer taken for not found", err)
+			}
+			mustNotBeGone(t, s, fsys, deniedTable(t, fsys), path)
+		})
+	}
+}
+
+// A 404 and a 403 whose listing is whole and does not have the file, also over
+// two pages, prove that it is gone: the commit is blocked, the deletion done.
+func TestUnlistedIsGone(t *testing.T) {
+	ctx := context.Background()
+	const path = "s3://b/t/a.parquet"
+	for _, status := range []int{403, 404} {
+		for _, fault := range []listFault{0, onSecondPage} {
+			s := &s3Answers{objects: map[string]int{"t/a.parquet": status}, listStatus: 200, listed: []string{"t/a.parquet.tmp"}, fault: fault}
+			fsys := s.open(t)
+			_, cause := fsys.Open(path)
+			if got := missingFile(ctx, deniedTable(t, fsys), []string{path}, cause); !IsNotApplicable(got) {
+				t.Errorf("%d, fault %d: missingFile = %v, want an error that blocks the commit", status, fault, got)
+			}
+			if deleted, left, _ := deleteFiles(ctx, fsys, []string{path}, nil); deleted != 1 || left != 0 {
+				t.Errorf("%d, fault %d: deleted %d, left %d; want 1, 0", status, fault, deleted, left)
+			}
+		}
+	}
+}
+
+// gocloud gives the object of such a key another name, so a listing of the key
+// would prove nothing.
+func TestEscapedKeyIsNotGone(t *testing.T) {
+	s := &s3Answers{listStatus: 200}
+	fsys := s.open(t)
+	for _, path := range []string{"s3://b/t/a../b", "s3://b/t/a\nb", "s3://b", "s3://b/"} {
+		if isGone(context.Background(), fsys, path, fs.ErrNotExist) || removeFile(context.Background(), fsys, path) == nil {
+			t.Errorf("%q is taken for gone", path)
+		}
+	}
+	if len(s.deletes) != 0 {
+		t.Errorf("DELETE of %q", s.deletes)
 	}
 }
 

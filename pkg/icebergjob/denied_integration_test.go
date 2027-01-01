@@ -50,11 +50,15 @@ func TestIntegrationDeniedObject(t *testing.T) {
 		object    string
 		denied    bool // the answer is a 403, not a 404
 		gone      bool
+		removed   bool // S3 deletes a missing object without an error
 	}{
-		{"missing, as Lakekeeper vends", []string{objects, listTable}, "gone", true, true},
-		{"missing, the bucket can be listed", []string{objects, listAll}, "gone", false, true},
-		{"missing, no listing", []string{objects}, "gone", true, false},
-		{"there, not readable", []string{listTable}, "there", true, false},
+		{"missing, as Lakekeeper vends", []string{objects, listTable}, "gone", true, true, true},
+		{"missing, the bucket can be listed", []string{objects, listAll}, "gone", false, true, true},
+		{"missing, not deletable", []string{listTable}, "gone", true, true, true},
+		// RustFS must name the prefix as it was asked for.
+		{"missing, a name to encode", []string{objects, listTable}, "d=a b%20+&<é>/gone", true, true, true},
+		{"missing, no listing", []string{objects}, "gone", true, false, true},
+		{"there, not readable", []string{listTable}, "there", true, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			sts, err := credentials.NewSTSAssumeRole(endpoint, credentials.STSAssumeRoleOptions{
@@ -84,6 +88,9 @@ func TestIntegrationDeniedObject(t *testing.T) {
 				if got := isGone(ctx, fsys, path, err); got != tc.gone {
 					t.Errorf("%s: isGone(%v) = %v, want %v", op, err, got, tc.gone)
 				}
+			}
+			if err := removeFile(ctx, fsys, path); (err == nil) != tc.removed {
+				t.Errorf("removeFile = %v, want removed = %v", err, tc.removed)
 			}
 		})
 	}
