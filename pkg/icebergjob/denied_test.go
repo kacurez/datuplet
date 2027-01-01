@@ -795,6 +795,9 @@ func TestOrphanCleanupComparesObjects(t *testing.T) {
 			ctx := context.Background()
 			s := &s3Answers{listStatus: 200, listed: []string{kept, "t/orphan.parquet"}}
 			snap := s3Snapshot(t, s, 1, tc.referenced)
+			// Not testNow: the table below is made now, and a snapshot may not
+			// be a minute older than its table.
+			snap.TimestampMs = time.Now().UnixMilli()
 			s.objects[kept], s.objects["t/orphan.parquet"] = 200, 200
 			fsys := s.open(t)
 			b, err := icebergtable.MetadataBuilderFromBase(deniedTable(t, fsys).Metadata(), "s3://b/t/m.json")
