@@ -61,10 +61,19 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+# 0 when the datuplet-dev release exists, 1 when helm says it does not. Any other
+# helm failure stops the run: guessing "absent" would drop the dev bundle's rules.
+dev_release_installed() {
+  local err
+  if err=$(helm status -n "$NAMESPACE" datuplet-dev 2>&1 >/dev/null); then return 0; fi
+  case "$err" in *"release: not found"*) return 1 ;; esac
+  die "cannot tell whether datuplet-dev is installed in namespace $NAMESPACE: $err"
+}
+
 $WITH_DEV_DEPS || [ ${#DEV_VALUES[@]} -eq 0 ] || die "-f-dev needs --with-dev-deps"
 # As in install.sh: a values file without the flag drops the dev bundle's rules.
 if ! $WITH_DEV_DEPS && [ $((${#COMMON_VALUES[@]} + ${#DATUPLET_VALUES[@]})) -gt 0 ] \
-  && helm status -n "$NAMESPACE" datuplet-dev >/dev/null 2>&1; then
+  && dev_release_installed; then
   die "datuplet-dev is installed in namespace $NAMESPACE: pass --with-dev-deps as well as your values files, or uninstall it first if you no longer use it"
 fi
 

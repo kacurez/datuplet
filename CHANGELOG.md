@@ -12,15 +12,17 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   workloads, with OpenFGA and Lakekeeper as subcharts (on by default). There is
   **no upgrade path from the four-chart layout**: install fresh.
 - **Postgres and the object store are prerequisites**, no longer installed by
-  the chart. Postgres needs three databases and one Secret per consumer, key
-  `uri` (a full connection URL): `datuplet-pg-pipeline-api`,
-  `datuplet-pg-openfga`, `datuplet-pg-lakekeeper`. A pre-install check names a
-  missing one.
+  the chart. Each Postgres consumer needs its own database and one Secret, key
+  `uri` (a full connection URL): `datuplet-pg-pipeline-api`, and, while they
+  are bundled, `datuplet-pg-openfga` and `datuplet-pg-lakekeeper`. A
+  pre-install check names a missing one.
 - **Egress to the prerequisites is set in `networkPolicy.postgresEgress`,
   `objectStoreEgress` and `catalogEgress`.** `objectStoreEgress` is empty by
   default, so on a cluster that enforces NetworkPolicies ad-hoc queries cannot
   read data until you set it.
-- `warehouse.lakekeeperUrl` is replaced by `external.lakekeeper.url`.
+- `warehouse.lakekeeperUrl` is replaced by `external.lakekeeper.url`. Two combinations are supported: external OpenFGA
+  with the bundled Lakekeeper (also set
+  `lakekeeper.catalog.dbMigrations.extraInitContainers: []`), or both external.
 - `scripts/install.sh` and `upgrade.sh`: `-f-app` is renamed to `-f-datuplet`;
   `-f-infra`, `-f-operators` and `-f-lakekeeper` are gone; `--with-dev-deps`
   installs the development Postgres and MinIO. On a namespace that has them,
