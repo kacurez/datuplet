@@ -34,6 +34,7 @@ Status: written 2027-01-01. Execution starts only on the maintainer's go.
 | 4 | **Registration.** `register.sh` exec and Job modes read the OpenFGA and Lakekeeper endpoints, the database Secret reference and the signing and OpenFGA key Secret names from the pipeline-api Deployment; `/catalog` stripped for management calls; Job pods labelled for the bundled OpenFGA ingress policy; MinIO defaults still resolve against the dev bundle. Shell-level test with `--dry-run` for both modes and for external mode. | sonnet |
 | 5 | **Scripts, Makefile, release.** `install.sh` and `upgrade.sh` final shape (no phases, no CNPG repo, StorageClass check only with dev deps, `--wait --wait-for-jobs`); `undeploy-local`, `k8s-reload-crds`, `k8s-smoke`; `release.yml` tag check and chart-releaser over the two charts; `release-verify.yml` on the new chart with dev deps; `cli-prerelease-smoke.yml` if it installs charts; `.github/CODEOWNERS`. | sonnet |
 | 6 | **Docs.** `install.md` (prerequisites, the SQL for three databases, role rights and `pgcrypto`, external mode and what an external Lakekeeper needs), both quickstarts, `architecture.md`, `warehouse-setup.md`, `postgres-migrations.md`, `dependency-upgrades.md`, `known-limitations.md`, `troubleshooting.md`, `ad-hoc-query.md`, `components.md`, `pipeline-api.md`, `user-apps.md`, `README.md`, `CLAUDE.md` (chart count, key directories, conventions naming infra Secrets and CNPG), CHANGELOG. | sonnet |
+| 7 | **Object store: RustFS, and the fixes it needs** (added 2027-01-01 on the maintainer's decision; basis: [object store spike](../specs/2027-01-01-object-store-spike.md)). (a) The missing-file check treats a 403 on a missing object under scoped credentials like a 404, so a commit whose file is lost is blocked instead of retried; with a test that reproduces the 403. (b) Integration fixtures (`goplane`, `icebergjob`, `preview`, `queryengine`) move from `pgsty/silo` to a pinned RustFS image, with `RUSTFS_REGION=local-01` and whatever bucket creation it needs. (c) `charts/datuplet-dev` runs RustFS instead of the MinIO subchart: its own Deployment or the upstream chart, a bucket-creation Job, Service and Secret names that `register.sh` and `tests/e2e` resolve, egress values updated. (d) Docs and CHANGELOG. Done last so tasks 1 to 6 are not re-tested on a new store. | opus |
 
 The design listed eight work items; they are regrouped here so that each
 task leaves CI green: the old charts go in tasks 1 and 2 with the paths that
@@ -49,6 +50,7 @@ named them, rather than in a separate removal task.
 | 4 | Both modes pass their dry-run tests; CI e2e (which registers) green. |
 | 5 | `install.sh --dry-run` prints two helm installs and the registration; `verify-versions.sh` and `make lint` green; `release-verify.yml` passes on a prerelease tag cut by the maintainer, or is reported as not run. |
 | 6 | `grep` for the four old chart names finds nothing outside `docs/superpowers` and CHANGELOG. |
+| 7 | The integration packages CI runs pass on RustFS with no test skipped or weakened; CI e2e green on the RustFS dev bundle; no reference to `pgsty/silo` or the MinIO subchart remains outside `docs/superpowers` and CHANGELOG. **If a failure cannot be fixed on Datuplet's side, stop and report; the fallback is the current image at its latest release.** |
 
 ## Final gate
 
@@ -61,7 +63,5 @@ did not install.
 ## Not in this plan
 
 - Replacing `register.sh` with an init Job.
-- Replacing the dev bundle's object store image (design open point 4): a
-  separate spike.
 - Any change to what the GKE quickstart uses for Postgres beyond making it
   work; the choice is design open point 3.
