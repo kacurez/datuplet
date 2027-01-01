@@ -64,8 +64,8 @@ Test gates — `go test ./...` must stay green on a bare machine:
 
 OrbStack dev loop (namespace `datuplet`; `K8S_NS=datuplet-e2e` retargets):
 
-- `make deploy-local` builds every image and installs the three charts +
-  `scripts/register.sh`; `make deploy-local-helm` skips the image build;
+- `make deploy-local` builds every image, installs `datuplet-dev` and
+  `datuplet`, and runs `scripts/register.sh`; `make deploy-local-helm` skips the image build;
   `make undeploy-local` removes it all.
 - After code changes: `make k8s-rebuild-services` (gateway image),
   `make k8s-rebuild-operators` (operator image + CRDs + rollout restart),
@@ -344,12 +344,18 @@ These are conventions a new contributor wouldn't infer from the code:
   must be added to `authz.RequiredRelations`. pipeline-api starts without the
   model, answers 503 on authorized routes until it resolves it
   (`GET /healthz/authz`), and never crashes on a wrong version.
-- **`pg-lakekeeper` + `pg-lakekeeper-pw` Secrets** are created in the
-  `infra` chart's keygen Job and consumed cross-chart by the `datuplet`
-  chart's Lakekeeper subchart (Deployment and db-migration Job).
-- **CNPG CRDs** live in `charts/datuplet-operators/crds/` (sidesteps
-  helm's pre-flight REST-mapper validation issue for
-  `Cluster.postgresql.cnpg.io`).
+- **Postgres and the object store are prerequisites.** `charts/datuplet`
+  installs neither. Each Postgres consumer reads one Secret, key `uri`, a full
+  connection URL: `datuplet-pg-pipeline-api`, `datuplet-pg-openfga`,
+  `datuplet-pg-lakekeeper`; the chart never assembles a URL or sets `sslmode`.
+  The Lakekeeper subchart gets its Secret names from `global.datuplet.*`,
+  the only parent values its `tpl`-rendered `catalog.extraEnv` can see.
+  `charts/datuplet-dev` (development only) supplies all of it, plus
+  `values-for-datuplet.yaml` with the egress rules the main chart needs.
+- **Install hooks of `charts/datuplet`**, by weight: RBAC (-10),
+  `prerequisite-check` (-5), `keygen` (0), `pipeline-api-migrate` (5). keygen
+  creates `signing-key`, `datuplet-app-worker` and, with bundled OpenFGA,
+  `openfga-api-key`, and never overwrites an existing Secret.
 - **`pkg/appengine/embed/engine.wasm` is a committed build artifact**,
   produced by `make engine-wasm` (`utils/docker/engine-wasm.Dockerfile`,
   wasi-sdk) — not built by `go build` or CI. Regenerate and commit it
@@ -360,7 +366,7 @@ These are conventions a new contributor wouldn't infer from the code:
   pipeline-api's query route under a per-render `token_kind="app"`
   impersonation JWT (RFC 028 §5.4, `tokens.MintAppToken`). **Shared
   service-token wiring**: the `datuplet-app-worker` Secret (generated once by
-  the `datuplet-infra` keygen Job; `datuplet.appWorkerSecret` helper)
+  the `datuplet` chart's keygen hook; `datuplet.appWorkerSecret` helper)
   carries two keys — `service-token` (the SAME value mounted into both
   app-worker's `DATUPLET_APPWORKER_SERVICE_TOKEN_FILE` and pipeline-api's
   `DATUPLET_APPS_INTERNAL_TOKEN_FILE`, authenticating app-worker's calls to
@@ -404,7 +410,7 @@ These are conventions a new contributor wouldn't infer from the code:
 | `components/` | The three built-ins (`data-generator`, `http-json-extractor`, `sql-transform`) plus `queryengine` (the DuckDB engine behind query-worker and `datuplet-query`, not a pipeline component). |
 | `ui/product/` | Browser SPA (vanilla ES modules). |
 | `ui/appshell/` | Viewer-facing shell app-worker serves alongside a render (OutputDoc → DOM, Vega-Lite embed, DOMPurify/marked) — distinct from `ui/product/`'s author-facing SPA (RFC 028). |
-| `charts/` | Three Helm charts, installed in this order: `datuplet-operators`, `datuplet-infra`, `datuplet` (OpenFGA and Lakekeeper are its subcharts). |
+| `charts/` | Two Helm charts: `datuplet` (OpenFGA and Lakekeeper are its subcharts) and `datuplet-dev`, a development-only Postgres + MinIO installed before it. |
 | `utils/docker/` | Dockerfiles for all services. |
 | `examples/pipelines/` | Example PipelineDocs, envelope-free (CI-guarded; RFC 027). |
 | `scripts/` | `install.sh` / `upgrade.sh` (the single install path), `register.sh`, `verify-versions.sh` (CI), `e2e-port-forward.sh`. |
