@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -47,6 +46,7 @@ type runJSONOut struct {
 	Phase            string `json:"phase"`
 	CurrentStage     string `json:"current_stage,omitempty"`
 	Message          string `json:"message,omitempty"`
+	FullRefresh      bool   `json:"full_refresh,omitempty"`
 	CreatedAt        string `json:"created_at"`
 	EndedAt          string `json:"ended_at,omitempty"`
 	WallclockSeconds int    `json:"wallclock_seconds,omitempty"`
@@ -58,6 +58,8 @@ type createRunResp struct {
 	ID     string `json:"id"`
 	Status string `json:"status"`
 	K8sNS  string `json:"k8s_ns"`
+	// Warning says why the trigger's options change nothing.
+	Warning string `json:"warning,omitempty"`
 }
 
 // Phases — pkg/k8s/api/v1/pipelinerun_types.go + runbackend/k8s.go.
@@ -92,7 +94,7 @@ func computeWallclockSeconds(start, end time.Time) int {
 }
 
 // runTrigger implements `datuplet trigger ... <pipeline-name>`.
-func runTrigger(remoteFlag, tokenFileFlag, projectFlag, pipelineName string, wait bool, timeout time.Duration, asJSON bool) error {
+func runTrigger(remoteFlag, tokenFileFlag, projectFlag, pipelineName string, fullRefresh, wait bool, timeout time.Duration, asJSON bool) error {
 	if pipelineName == "" {
 		return fmt.Errorf("pipeline name is required (positional arg)")
 	}
@@ -107,15 +109,22 @@ func runTrigger(remoteFlag, tokenFileFlag, projectFlag, pipelineName string, wai
 
 	// 1. Trigger (no per-call timeout; the parent context governs).
 	ctx := context.Background()
-	runID, err := triggerRun(ctx, resolved.Remote, resolved.ID, pipelineName, resolved.APIToken)
+	created, err := triggerRun(ctx, resolved.Remote, resolved.ID, pipelineName, resolved.APIToken, fullRefresh)
 	if err != nil {
 		return fmt.Errorf("trigger run: %w", err)
+	}
+	runID := created.ID
+	if created.Warning != "" {
+		fmt.Fprintf(os.Stderr, "WARN: %s\n", created.Warning)
 	}
 
 	// Immediately fetch the full run record so we have created_at + phase.
 	first, err := getRun(ctx, resolved.Remote, resolved.ID, runID, resolved.APIToken)
 	if err != nil {
 		return fmt.Errorf("fetch run after trigger: %w", err)
+	}
+	if fullRefresh && !first.FullRefresh {
+		return fmt.Errorf("run %s was started, but not as the full refresh asked for", runID)
 	}
 
 	if !wait {
@@ -205,29 +214,33 @@ func runTrigger(remoteFlag, tokenFileFlag, projectFlag, pipelineName string, wai
 
 // --- HTTP helpers (all ctx-aware) ---
 
-func triggerRun(ctx context.Context, remote, projectID, pipelineName, token string) (runID string, err error) {
+func triggerRun(ctx context.Context, remote, projectID, pipelineName, token string, fullRefresh bool) (createRunResp, error) {
+	var out createRunResp
+	body := `{}`
+	if fullRefresh {
+		body = `{"fullRefresh":true}`
+	}
 	reqURL := fmt.Sprintf("%s/api/v1/projects/%s/pipelines/%s/runs",
 		strings.TrimRight(remote, "/"), url.PathEscape(projectID), url.PathEscape(pipelineName))
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, reqURL, bytes.NewReader([]byte(`{}`)))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, reqURL, strings.NewReader(body))
 	if err != nil {
-		return "", err
+		return out, err
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := triggerHTTPClient.Do(req)
 	if err != nil {
-		return "", err
+		return out, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode/100 != 2 {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-		return "", &httpStatusError{op: "trigger", code: resp.StatusCode, body: string(body)}
+		return out, &httpStatusError{op: "trigger", code: resp.StatusCode, body: string(body)}
 	}
-	var out createRunResp
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		return "", err
+		return out, err
 	}
-	return out.ID, nil
+	return out, nil
 }
 
 func getRun(ctx context.Context, remote, projectID, runID, token string) (*runJSONOut, error) {
@@ -323,8 +336,12 @@ func emitResult(r runJSONOut, asJSON bool) error {
 		enc.SetIndent("", "  ")
 		return enc.Encode(r)
 	}
-	fmt.Printf("run %s (pipeline=%s) phase=%s wallclock=%ds\n",
-		r.ID, r.PipelineName, r.Phase, r.WallclockSeconds)
+	full := ""
+	if r.FullRefresh {
+		full = " full-refresh"
+	}
+	fmt.Printf("run %s (pipeline=%s) phase=%s wallclock=%ds%s\n",
+		r.ID, r.PipelineName, r.Phase, r.WallclockSeconds, full)
 	if r.Message != "" {
 		fmt.Printf("message: %s\n", r.Message)
 	}

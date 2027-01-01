@@ -26,14 +26,15 @@ const (
 	DataGateway_CloseWriter_FullMethodName       = "/datuplet.gateway.v2.DataGateway/CloseWriter"
 	DataGateway_OpenReader_FullMethodName        = "/datuplet.gateway.v2.DataGateway/OpenReader"
 	DataGateway_ReadChunk_FullMethodName         = "/datuplet.gateway.v2.DataGateway/ReadChunk"
+	DataGateway_AckReader_FullMethodName         = "/datuplet.gateway.v2.DataGateway/AckReader"
 	DataGateway_CloseReader_FullMethodName       = "/datuplet.gateway.v2.DataGateway/CloseReader"
+	DataGateway_GetState_FullMethodName          = "/datuplet.gateway.v2.DataGateway/GetState"
+	DataGateway_SetState_FullMethodName          = "/datuplet.gateway.v2.DataGateway/SetState"
 	DataGateway_Commit_FullMethodName            = "/datuplet.gateway.v2.DataGateway/Commit"
 	DataGateway_CompactTable_FullMethodName      = "/datuplet.gateway.v2.DataGateway/CompactTable"
 	DataGateway_RewriteManifests_FullMethodName  = "/datuplet.gateway.v2.DataGateway/RewriteManifests"
 	DataGateway_ExpireSnapshots_FullMethodName   = "/datuplet.gateway.v2.DataGateway/ExpireSnapshots"
 	DataGateway_DeleteOrphanFiles_FullMethodName = "/datuplet.gateway.v2.DataGateway/DeleteOrphanFiles"
-	DataGateway_GetSchema_FullMethodName         = "/datuplet.gateway.v2.DataGateway/GetSchema"
-	DataGateway_GetSample_FullMethodName         = "/datuplet.gateway.v2.DataGateway/GetSample"
 	DataGateway_Log_FullMethodName               = "/datuplet.gateway.v2.DataGateway/Log"
 )
 
@@ -42,7 +43,7 @@ const (
 // For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
 //
 // DataGateway is the v2 gRPC service that components use to access the data lake.
-// This version supports bucket-based access, format conversion, transformations, and optimized Parquet output.
+// This version supports bucket-based access, format conversion, and optimized Parquet output.
 //
 // Key concepts:
 // - Tables are identified as bucket.table (e.g., "raw.orders")
@@ -63,7 +64,16 @@ type DataGatewayClient interface {
 	// Always explicit: OpenReader with bucket + table
 	OpenReader(ctx context.Context, in *OpenReaderRequest, opts ...grpc.CallOption) (*OpenReaderResponse, error)
 	ReadChunk(ctx context.Context, in *ReadChunkRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[DataChunk], error)
+	// AckReader says that the component has processed everything the reader has.
+	// Without it an input in read.mode new does not count as read.
+	AckReader(ctx context.Context, in *AckReaderRequest, opts ...grpc.CallOption) (*AckReaderResponse, error)
 	CloseReader(ctx context.Context, in *CloseReaderRequest, opts ...grpc.CallOption) (*CloseReaderResponse, error)
+	// Component state: a small JSON object the component keeps between runs, such
+	// as a cursor. It is stored together with what Commit commits.
+	GetState(ctx context.Context, in *GetStateRequest, opts ...grpc.CallOption) (*GetStateResponse, error)
+	// SetState sets one key before Commit; the latest set of a key wins. It needs
+	// every output of the component to set write.mode.
+	SetState(ctx context.Context, in *SetStateRequest, opts ...grpc.CallOption) (*SetStateResponse, error)
 	// Commit
 	Commit(ctx context.Context, in *CommitRequest, opts ...grpc.CallOption) (*CommitResponse, error)
 	// Compaction: bin-pack the small data files of one explicitly declared
@@ -73,9 +83,6 @@ type DataGatewayClient interface {
 	RewriteManifests(ctx context.Context, in *RewriteManifestsRequest, opts ...grpc.CallOption) (*RewriteManifestsResponse, error)
 	ExpireSnapshots(ctx context.Context, in *ExpireSnapshotsRequest, opts ...grpc.CallOption) (*ExpireSnapshotsResponse, error)
 	DeleteOrphanFiles(ctx context.Context, in *DeleteOrphanFilesRequest, opts ...grpc.CallOption) (*DeleteOrphanFilesResponse, error)
-	// Schema/Sampling (for discovery)
-	GetSchema(ctx context.Context, in *GetSchemaRequest, opts ...grpc.CallOption) (*SchemaResponse, error)
-	GetSample(ctx context.Context, in *GetSampleRequest, opts ...grpc.CallOption) (*SampleResponse, error)
 	// Logging
 	Log(ctx context.Context, in *LogRequest, opts ...grpc.CallOption) (*LogResponse, error)
 }
@@ -167,10 +174,40 @@ func (c *dataGatewayClient) ReadChunk(ctx context.Context, in *ReadChunkRequest,
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type DataGateway_ReadChunkClient = grpc.ServerStreamingClient[DataChunk]
 
+func (c *dataGatewayClient) AckReader(ctx context.Context, in *AckReaderRequest, opts ...grpc.CallOption) (*AckReaderResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(AckReaderResponse)
+	err := c.cc.Invoke(ctx, DataGateway_AckReader_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *dataGatewayClient) CloseReader(ctx context.Context, in *CloseReaderRequest, opts ...grpc.CallOption) (*CloseReaderResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(CloseReaderResponse)
 	err := c.cc.Invoke(ctx, DataGateway_CloseReader_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *dataGatewayClient) GetState(ctx context.Context, in *GetStateRequest, opts ...grpc.CallOption) (*GetStateResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(GetStateResponse)
+	err := c.cc.Invoke(ctx, DataGateway_GetState_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *dataGatewayClient) SetState(ctx context.Context, in *SetStateRequest, opts ...grpc.CallOption) (*SetStateResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(SetStateResponse)
+	err := c.cc.Invoke(ctx, DataGateway_SetState_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -227,26 +264,6 @@ func (c *dataGatewayClient) DeleteOrphanFiles(ctx context.Context, in *DeleteOrp
 	return out, nil
 }
 
-func (c *dataGatewayClient) GetSchema(ctx context.Context, in *GetSchemaRequest, opts ...grpc.CallOption) (*SchemaResponse, error) {
-	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	out := new(SchemaResponse)
-	err := c.cc.Invoke(ctx, DataGateway_GetSchema_FullMethodName, in, out, cOpts...)
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
-func (c *dataGatewayClient) GetSample(ctx context.Context, in *GetSampleRequest, opts ...grpc.CallOption) (*SampleResponse, error) {
-	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	out := new(SampleResponse)
-	err := c.cc.Invoke(ctx, DataGateway_GetSample_FullMethodName, in, out, cOpts...)
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
 func (c *dataGatewayClient) Log(ctx context.Context, in *LogRequest, opts ...grpc.CallOption) (*LogResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(LogResponse)
@@ -262,7 +279,7 @@ func (c *dataGatewayClient) Log(ctx context.Context, in *LogRequest, opts ...grp
 // for forward compatibility.
 //
 // DataGateway is the v2 gRPC service that components use to access the data lake.
-// This version supports bucket-based access, format conversion, transformations, and optimized Parquet output.
+// This version supports bucket-based access, format conversion, and optimized Parquet output.
 //
 // Key concepts:
 // - Tables are identified as bucket.table (e.g., "raw.orders")
@@ -283,7 +300,16 @@ type DataGatewayServer interface {
 	// Always explicit: OpenReader with bucket + table
 	OpenReader(context.Context, *OpenReaderRequest) (*OpenReaderResponse, error)
 	ReadChunk(*ReadChunkRequest, grpc.ServerStreamingServer[DataChunk]) error
+	// AckReader says that the component has processed everything the reader has.
+	// Without it an input in read.mode new does not count as read.
+	AckReader(context.Context, *AckReaderRequest) (*AckReaderResponse, error)
 	CloseReader(context.Context, *CloseReaderRequest) (*CloseReaderResponse, error)
+	// Component state: a small JSON object the component keeps between runs, such
+	// as a cursor. It is stored together with what Commit commits.
+	GetState(context.Context, *GetStateRequest) (*GetStateResponse, error)
+	// SetState sets one key before Commit; the latest set of a key wins. It needs
+	// every output of the component to set write.mode.
+	SetState(context.Context, *SetStateRequest) (*SetStateResponse, error)
 	// Commit
 	Commit(context.Context, *CommitRequest) (*CommitResponse, error)
 	// Compaction: bin-pack the small data files of one explicitly declared
@@ -293,9 +319,6 @@ type DataGatewayServer interface {
 	RewriteManifests(context.Context, *RewriteManifestsRequest) (*RewriteManifestsResponse, error)
 	ExpireSnapshots(context.Context, *ExpireSnapshotsRequest) (*ExpireSnapshotsResponse, error)
 	DeleteOrphanFiles(context.Context, *DeleteOrphanFilesRequest) (*DeleteOrphanFilesResponse, error)
-	// Schema/Sampling (for discovery)
-	GetSchema(context.Context, *GetSchemaRequest) (*SchemaResponse, error)
-	GetSample(context.Context, *GetSampleRequest) (*SampleResponse, error)
 	// Logging
 	Log(context.Context, *LogRequest) (*LogResponse, error)
 	mustEmbedUnimplementedDataGatewayServer()
@@ -329,8 +352,17 @@ func (UnimplementedDataGatewayServer) OpenReader(context.Context, *OpenReaderReq
 func (UnimplementedDataGatewayServer) ReadChunk(*ReadChunkRequest, grpc.ServerStreamingServer[DataChunk]) error {
 	return status.Error(codes.Unimplemented, "method ReadChunk not implemented")
 }
+func (UnimplementedDataGatewayServer) AckReader(context.Context, *AckReaderRequest) (*AckReaderResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method AckReader not implemented")
+}
 func (UnimplementedDataGatewayServer) CloseReader(context.Context, *CloseReaderRequest) (*CloseReaderResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method CloseReader not implemented")
+}
+func (UnimplementedDataGatewayServer) GetState(context.Context, *GetStateRequest) (*GetStateResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetState not implemented")
+}
+func (UnimplementedDataGatewayServer) SetState(context.Context, *SetStateRequest) (*SetStateResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method SetState not implemented")
 }
 func (UnimplementedDataGatewayServer) Commit(context.Context, *CommitRequest) (*CommitResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method Commit not implemented")
@@ -346,12 +378,6 @@ func (UnimplementedDataGatewayServer) ExpireSnapshots(context.Context, *ExpireSn
 }
 func (UnimplementedDataGatewayServer) DeleteOrphanFiles(context.Context, *DeleteOrphanFilesRequest) (*DeleteOrphanFilesResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method DeleteOrphanFiles not implemented")
-}
-func (UnimplementedDataGatewayServer) GetSchema(context.Context, *GetSchemaRequest) (*SchemaResponse, error) {
-	return nil, status.Error(codes.Unimplemented, "method GetSchema not implemented")
-}
-func (UnimplementedDataGatewayServer) GetSample(context.Context, *GetSampleRequest) (*SampleResponse, error) {
-	return nil, status.Error(codes.Unimplemented, "method GetSample not implemented")
 }
 func (UnimplementedDataGatewayServer) Log(context.Context, *LogRequest) (*LogResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method Log not implemented")
@@ -496,6 +522,24 @@ func _DataGateway_ReadChunk_Handler(srv interface{}, stream grpc.ServerStream) e
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type DataGateway_ReadChunkServer = grpc.ServerStreamingServer[DataChunk]
 
+func _DataGateway_AckReader_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(AckReaderRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(DataGatewayServer).AckReader(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: DataGateway_AckReader_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(DataGatewayServer).AckReader(ctx, req.(*AckReaderRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _DataGateway_CloseReader_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(CloseReaderRequest)
 	if err := dec(in); err != nil {
@@ -510,6 +554,42 @@ func _DataGateway_CloseReader_Handler(srv interface{}, ctx context.Context, dec 
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(DataGatewayServer).CloseReader(ctx, req.(*CloseReaderRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _DataGateway_GetState_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetStateRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(DataGatewayServer).GetState(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: DataGateway_GetState_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(DataGatewayServer).GetState(ctx, req.(*GetStateRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _DataGateway_SetState_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(SetStateRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(DataGatewayServer).SetState(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: DataGateway_SetState_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(DataGatewayServer).SetState(ctx, req.(*SetStateRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -604,42 +684,6 @@ func _DataGateway_DeleteOrphanFiles_Handler(srv interface{}, ctx context.Context
 	return interceptor(ctx, in, info, handler)
 }
 
-func _DataGateway_GetSchema_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
-	in := new(GetSchemaRequest)
-	if err := dec(in); err != nil {
-		return nil, err
-	}
-	if interceptor == nil {
-		return srv.(DataGatewayServer).GetSchema(ctx, in)
-	}
-	info := &grpc.UnaryServerInfo{
-		Server:     srv,
-		FullMethod: DataGateway_GetSchema_FullMethodName,
-	}
-	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
-		return srv.(DataGatewayServer).GetSchema(ctx, req.(*GetSchemaRequest))
-	}
-	return interceptor(ctx, in, info, handler)
-}
-
-func _DataGateway_GetSample_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
-	in := new(GetSampleRequest)
-	if err := dec(in); err != nil {
-		return nil, err
-	}
-	if interceptor == nil {
-		return srv.(DataGatewayServer).GetSample(ctx, in)
-	}
-	info := &grpc.UnaryServerInfo{
-		Server:     srv,
-		FullMethod: DataGateway_GetSample_FullMethodName,
-	}
-	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
-		return srv.(DataGatewayServer).GetSample(ctx, req.(*GetSampleRequest))
-	}
-	return interceptor(ctx, in, info, handler)
-}
-
 func _DataGateway_Log_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(LogRequest)
 	if err := dec(in); err != nil {
@@ -690,8 +734,20 @@ var DataGateway_ServiceDesc = grpc.ServiceDesc{
 			Handler:    _DataGateway_OpenReader_Handler,
 		},
 		{
+			MethodName: "AckReader",
+			Handler:    _DataGateway_AckReader_Handler,
+		},
+		{
 			MethodName: "CloseReader",
 			Handler:    _DataGateway_CloseReader_Handler,
+		},
+		{
+			MethodName: "GetState",
+			Handler:    _DataGateway_GetState_Handler,
+		},
+		{
+			MethodName: "SetState",
+			Handler:    _DataGateway_SetState_Handler,
 		},
 		{
 			MethodName: "Commit",
@@ -712,14 +768,6 @@ var DataGateway_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "DeleteOrphanFiles",
 			Handler:    _DataGateway_DeleteOrphanFiles_Handler,
-		},
-		{
-			MethodName: "GetSchema",
-			Handler:    _DataGateway_GetSchema_Handler,
-		},
-		{
-			MethodName: "GetSample",
-			Handler:    _DataGateway_GetSample_Handler,
 		},
 		{
 			MethodName: "Log",

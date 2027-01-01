@@ -109,7 +109,7 @@ func compactorRegistry(t *testing.T) validate.StaticRegistry {
 }
 
 // newFakeLakekeeper serves just enough of the REST catalog for a LoadTable
-// of raw.events; every other table is a NoSuchTable 404.
+// of raw.events, raw._events and raw.orders; every other table is a NoSuchTable 404.
 func newFakeLakekeeper(t *testing.T, warehouse *atomic.Value) string {
 	t.Helper()
 	mux := http.NewServeMux()
@@ -120,7 +120,7 @@ func newFakeLakekeeper(t *testing.T, warehouse *atomic.Value) string {
 	})
 	mux.HandleFunc("/v1/namespaces/raw/tables/", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		if tbl := strings.TrimPrefix(r.URL.Path, "/v1/namespaces/raw/tables/"); tbl == "events" || tbl == "orders" {
+		if tbl := strings.TrimPrefix(r.URL.Path, "/v1/namespaces/raw/tables/"); tbl == "events" || tbl == "orders" || tbl == "_events" {
 			_, _ = w.Write([]byte(fakeTableMetadataJSON("s3://datuplet/m.json", fakeUUID(1))))
 			return
 		}
@@ -315,11 +315,17 @@ func TestCompactTable_Handler(t *testing.T) {
 		doc, _ := config.Parse(p.Doc)
 		c := doc.Stages[0].Components[0]
 		if doc.Stages[0].Name != "compact" || c.Name != "compact" || c.Component != "iceberg-maintenance" ||
-			c.Outputs == nil || len(c.Outputs.Tables) != 1 || c.Outputs.Tables[0].Bucket != "raw" || c.Outputs.Tables[0].Name != "events" {
+			len(c.Outputs) != 1 || c.Outputs[0].Table != "raw.events" {
 			t.Errorf("doc = %+v", doc)
 		}
 		if got, _ := json.Marshal(c.Config); string(got) != `{"compact":{"enabled":true,"target_file_size_mb":64}}` {
 			t.Errorf("config = %s", got)
+		}
+	})
+	t.Run("a table name may start with an underscore", func(t *testing.T) {
+		env := newCompactEnv(t, compactEnvOpts{db: true})
+		if r := env.compact(t, "raw", "_events", ""); r.status != http.StatusAccepted || r.body["target"] != "raw._events" {
+			t.Fatalf("got %d %v, want 202 for raw._events", r.status, r.body)
 		}
 	})
 	t.Run("running compaction is 409 and the doc is unchanged", func(t *testing.T) {

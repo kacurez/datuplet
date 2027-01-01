@@ -111,7 +111,8 @@ func runGateway(opts gatewayOptions, getenv func(string) string) int {
 // is bound first and the HTTP one as soon as the config is loaded; both hold
 // every request until boot ends. A failed boot is served as the error (gRPC
 // Unavailable / HTTP 503) until SIGTERM/SIGINT or the hold, then the gateway
-// exits 20: exiting at once would make the kubelet restart the sidecar and
+// exits 20, or 0 when there was nothing left to do because the run already
+// committed the component: exiting at once would make the kubelet restart the sidecar and
 // race the component's call again.
 func runGatewayWith(opts gatewayOptions, getenv func(string) string, hooks gatewayHooks) int {
 	if limit, applied := datagateway.ApplyMemoryLimit(os.Getenv, os.ReadFile); applied {
@@ -157,6 +158,10 @@ func runGatewayWith(opts gatewayOptions, getenv func(string) string, hooks gatew
 	if err != nil {
 		err = datagateway.SanitizeBootError(err, opts.runTokenPath)
 		gate.Fail(err)
+		code := gatewayExitApplication
+		if datagateway.IsAlreadyCommitted(err) {
+			code = 0
+		}
 		hold := gatewayBootFailureHold
 		if hooks.bootFailureHold > 0 {
 			hold = hooks.bootFailureHold
@@ -175,7 +180,7 @@ func runGatewayWith(opts gatewayOptions, getenv func(string) string, hooks gatew
 			}
 		}
 		gate.Stop()
-		return gatewayExitApplication
+		return code
 	}
 	gate.Ready(server)
 

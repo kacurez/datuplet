@@ -496,3 +496,20 @@ func TestListAllTables_CancelledContextReturnsError(t *testing.T) {
 		t.Fatalf("expected the error to wrap context.Canceled, got: %v", err)
 	}
 }
+
+// Tables dropped between the listing and their load (a preview sweep, say)
+// leave an empty catalog, not an outage.
+func TestListAllTables_AllDroppedMeanwhileIsEmpty(t *testing.T) {
+	mux := newFakeCatalogMux(3, func(w http.ResponseWriter, _ string) {
+		w.WriteHeader(http.StatusNotFound)
+	})
+	p := newFakeCatalogProxy(t, mux)
+
+	out, err := p.listAllTables(context.Background())
+	if err != nil {
+		t.Fatalf("listAllTables: %v", err)
+	}
+	if len(out) != 0 {
+		t.Errorf("out = %v, want empty", out)
+	}
+}

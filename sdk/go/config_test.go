@@ -8,7 +8,7 @@ import (
 
 // TestClient_Accessors covers the Client's config accessors: Config()
 // surfacing an output table's explicit column mapping (set via
-// outputs.tables[].columns in the pipeline doc, so a component can look up its
+// an outputs entry's columns in the pipeline doc, so a component can look up its
 // target table's mapping by name), and StorageBootstrap() surfacing the
 // resolved inputs/outputs/credentials (nil when the gateway sent none).
 func TestClient_Accessors(t *testing.T) {
@@ -43,7 +43,7 @@ func TestClient_Accessors(t *testing.T) {
 						{
 							Name:      "summary",
 							Bucket:    "curated",
-							WriteMode: "APPEND",
+							WriteMode: "append",
 							Columns: []*pb.ColumnConfig{
 								{Name: "id", Type: "int"},
 								{Name: "note", Type: "string"},
@@ -59,7 +59,7 @@ func TestClient_Accessors(t *testing.T) {
 			config: &pb.ComponentConfig{
 				OutputConfig: &pb.OutputConfig{
 					Tables: []*pb.TableOutputConfig{
-						{Name: "summary", Bucket: "curated", WriteMode: "APPEND"},
+						{Name: "summary", Bucket: "curated", WriteMode: "append"},
 					},
 				},
 			},

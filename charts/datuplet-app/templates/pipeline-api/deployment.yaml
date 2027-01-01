@@ -175,8 +175,6 @@ spec:
             # "2.68435456e+08"), breaking strconv.ParseInt in pipeline-api.
             - name: PIPELINE_POLICY_GATEWAY_MAX_CHUNK_SIZE
               value: {{ .Values.pipelinePolicy.gateway.maxChunkSize | int64 | quote }}
-            - name: PIPELINE_POLICY_GATEWAY_MAX_BUFFER_SIZE
-              value: {{ .Values.pipelinePolicy.gateway.maxBufferSize | int64 | quote }}
             - name: PIPELINE_POLICY_GATEWAY_MAX_TARGET_FILE_SIZE
               value: {{ .Values.pipelinePolicy.gateway.maxTargetFileSize | int64 | quote }}
             # Pipeline preview caps; past one, preview create is a 409.

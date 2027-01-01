@@ -16,8 +16,8 @@ import (
 
 // CSVAdapter converts between CSV and Arrow RecordBatches.
 type CSVAdapter struct {
-	allocator    memory.Allocator
-	parseOpts    *ParseOptions
+	allocator     memory.Allocator
+	parseOpts     *ParseOptions
 	serializeOpts *SerializeOptions
 }
 
@@ -43,7 +43,8 @@ func (a *CSVAdapter) Format() DataFormat {
 	return FormatCSV
 }
 
-// Parse converts CSV bytes to an Arrow RecordBatch.
+// Parse converts CSV bytes to an Arrow RecordBatch. With a schema, the header
+// must name its columns, in any order; without a header they are positional.
 func (a *CSVAdapter) Parse(data []byte, s *schema.Schema) (arrow.Record, *schema.Schema, error) {
 	reader := csv.NewReader(bytes.NewReader(data))
 	reader.FieldsPerRecord = -1 // Allow variable fields
@@ -83,21 +84,23 @@ func (a *CSVAdapter) Parse(data []byte, s *schema.Schema) (arrow.Record, *schema
 	}
 
 	// Infer schema if not provided
+	var order []int
 	if s == nil {
 		inferConfig := a.parseOpts.InferenceConfig
 		s, err = schema.InferSchemaWithConfig(headers, dataRows, inferConfig)
 		if err != nil {
 			return nil, nil, fmt.Errorf("failed to infer schema: %w", err)
 		}
-	} else {
-		// Validate headers match schema column count
-		if len(headers) != s.NumColumns() {
-			return nil, nil, fmt.Errorf("CSV has %d columns, schema has %d", len(headers), s.NumColumns())
+	} else if a.parseOpts.HasHeader {
+		if order, err = columnOrder(headers, s.ArrowSchema()); err != nil {
+			return nil, nil, fmt.Errorf("CSV header: %w", err)
 		}
+	} else if len(headers) != s.NumColumns() {
+		return nil, nil, fmt.Errorf("CSV has %d columns, schema has %d", len(headers), s.NumColumns())
 	}
 
 	// Build the RecordBatch
-	record, err := a.buildRecord(s, dataRows)
+	record, err := a.buildRecord(s, dataRows, order)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -105,25 +108,31 @@ func (a *CSVAdapter) Parse(data []byte, s *schema.Schema) (arrow.Record, *schema
 	return record, s, nil
 }
 
-// buildRecord creates an Arrow RecordBatch from string rows.
-func (a *CSVAdapter) buildRecord(s *schema.Schema, rows [][]string) (arrow.Record, error) {
+// buildRecord creates an Arrow RecordBatch from string rows. order gives each
+// column's position in the rows; nil means the schema's own order. A value
+// missing at the end of a row is null.
+func (a *CSVAdapter) buildRecord(s *schema.Schema, rows [][]string, order []int) (arrow.Record, error) {
 	builder := array.NewRecordBuilder(a.allocator, s.ArrowSchema())
 	defer builder.Release()
 
 	inferrer := schema.NewTypeInferrer(a.parseOpts.InferenceConfig)
 
 	for rowIdx, row := range rows {
-		for colIdx := 0; colIdx < s.NumColumns() && colIdx < len(row); colIdx++ {
-			value := row[colIdx]
+		for colIdx := 0; colIdx < s.NumColumns(); colIdx++ {
+			from := colIdx
+			if order != nil {
+				from = order[colIdx]
+			}
+			if from >= len(row) {
+				builder.Field(colIdx).AppendNull()
+				continue
+			}
+			value := row[from]
 			col := s.Column(colIdx)
 
 			if err := appendCSVValue(builder.Field(colIdx), col.Type, value, inferrer); err != nil {
 				return nil, fmt.Errorf("row %d, column %q: %w", rowIdx, col.Name, err)
 			}
-		}
-		// Handle missing columns at end of row
-		for colIdx := len(row); colIdx < s.NumColumns(); colIdx++ {
-			builder.Field(colIdx).AppendNull()
 		}
 	}
 
@@ -154,7 +163,7 @@ func appendCSVValue(builder array.Builder, dataType schema.DataType, value strin
 		return nil
 	case schema.TypeBool:
 		return appendBoolFromString(builder.(*array.BooleanBuilder), value)
-	case schema.TypeTimestamp:
+	case schema.TypeTimestamp, schema.TypeTimestampTz:
 		return appendTimestampFromString(builder.(*array.TimestampBuilder), value)
 	case schema.TypeDate:
 		return appendDateFromString(builder.(*array.Date32Builder), value)

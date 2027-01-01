@@ -84,7 +84,7 @@ func duckdbQuery(target QueryTarget, bucket, table, sql string) ([]map[string]an
 	} else if target.WarehouseDir != "" {
 		// LocalFile mode: iceberg-go SQL+SQLite catalog allocates tables
 		// as <warehouseRoot>/<namespace>.db/<table>/... where namespace
-		// == bucket (the pipeline's defaultBucket / explicit bucket name).
+		// == bucket (as the pipeline's outputs name it).
 		tablePath := filepath.Join(target.WarehouseDir, bucket+".db", table)
 		icebergScan = fmt.Sprintf("iceberg_scan('%s', allow_moved_paths = true)", tablePath)
 		preamble = "INSTALL iceberg; LOAD iceberg; SET unsafe_enable_version_guessing = true;"
@@ -128,6 +128,32 @@ func duckdbQuery(target QueryTarget, bucket, table, sql string) ([]map[string]an
 	}
 
 	return rows, nil
+}
+
+// QueryRows runs sql against bucket.table with the duckdb CLI; {{TABLE}} in sql
+// stands for the table.
+func QueryRows(t *testing.T, target QueryTarget, bucket, table, sql string) []map[string]any {
+	t.Helper()
+	rows, err := duckdbQuery(target, bucket, table, sql)
+	if err != nil {
+		t.Fatalf("query %s/%s: %v", bucket, table, err)
+	}
+	return rows
+}
+
+// SnapshotCount returns the number of snapshots of bucket.table (K8s tier only).
+func SnapshotCount(t *testing.T, target QueryTarget, bucket, table string) int {
+	t.Helper()
+	if target.Resolver == nil {
+		t.Fatalf("SnapshotCount %s/%s: query target has no lakekeeper resolver", bucket, table)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	tbl, err := target.Resolver.LoadTable(ctx, bucket, table)
+	if err != nil {
+		t.Fatalf("load %s/%s: %v", bucket, table, err)
+	}
+	return len(tbl.Metadata().Snapshots())
 }
 
 // AssertBrowseTableSucceeds verifies that the Iceberg table is browsable via

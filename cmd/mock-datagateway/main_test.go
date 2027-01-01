@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"strings"
 	"testing"
 
@@ -9,7 +10,10 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/ipc"
 	"github.com/apache/arrow-go/v18/arrow/memory"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
+	"github.com/datuplet/datuplet/pkg/commitproto/memproto"
 	pb "github.com/datuplet/datuplet/pkg/datagateway/proto/v2"
 )
 
@@ -494,5 +498,113 @@ func TestIngest_SchemaDriftAcrossWrites(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "drift") {
 		t.Fatalf("second ingest: error = %q, want substring %q", err.Error(), "drift")
+	}
+}
+
+// The mock resolves table names as the gateway does: an undeclared bucket is
+// refused, a bare or qualified name reaches the declared table.
+func TestOpenWriter_ResolvesDeclaredOutputs(t *testing.T) {
+	g := &mockGateway{
+		bucket:       "raw",
+		writers:      map[string]*writerState{},
+		outputTables: []*pb.TableOutputConfig{{Name: "posts", Bucket: "raw"}},
+	}
+	for _, name := range []string{"posts", "raw.posts", "other"} {
+		resp, err := g.OpenWriter(context.Background(), &pb.OpenWriterRequest{Table: name})
+		if err != nil {
+			t.Fatalf("OpenWriter(%s): %v", name, err)
+		}
+		if want := strings.TrimPrefix(name, "raw."); resp.Bucket != "raw" || resp.Table != want {
+			t.Errorf("OpenWriter(%s) = %s.%s, want raw.%s", name, resp.Bucket, resp.Table, want)
+		}
+	}
+	if _, err := g.OpenWriter(context.Background(), &pb.OpenWriterRequest{Bucket: "mart", Table: "posts"}); status.Code(err) != codes.PermissionDenied {
+		t.Errorf("OpenWriter(mart.posts) = %v, want PermissionDenied", err)
+	}
+}
+
+// Like the gateway, the mock commits nothing while a writer is open.
+func TestCommit_RefusesUnclosedWriter(t *testing.T) {
+	g := newTestGateway()
+	g.protocol = memproto.New().Session("run", "c", false)
+	ctx := context.Background()
+	if err := g.begin(ctx); err != nil {
+		t.Fatal(err)
+	}
+	g.writers["w1"] = &writerState{bucket: "raw", table: "t"}
+	if resp, err := g.Commit(ctx, &pb.CommitRequest{}); status.Code(err) != codes.FailedPrecondition {
+		t.Errorf("Commit with an open writer = %+v, %v; want FailedPrecondition", resp, err)
+	}
+	if _, err := g.CloseWriter(ctx, &pb.CloseWriterRequest{WriterId: "w1"}); err != nil {
+		t.Fatal(err)
+	}
+	if resp, err := g.Commit(ctx, &pb.CommitRequest{}); err != nil || !resp.Success {
+		t.Errorf("Commit = %+v, %v", resp, err)
+	}
+}
+
+// A state set before Commit is in the file, and a later process starts from it.
+func TestStateFile(t *testing.T) {
+	ctx := context.Background()
+	path := t.TempDir() + "/state.json"
+	start := func() *mockGateway {
+		store := memproto.New()
+		if err := loadStateFile(store, path); err != nil {
+			t.Fatal(err)
+		}
+		g := &mockGateway{protocol: store.Session("local-mock", mockComponent, false), stateFile: path}
+		if _, err := g.GetConfig(ctx, &pb.GetConfigRequest{}); err != nil {
+			t.Fatal(err)
+		}
+		return g
+	}
+	g := start()
+	if _, err := g.SetState(ctx, &pb.SetStateRequest{Key: "cursor", Value: []byte(`5`)}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := g.Commit(ctx, &pb.CommitRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := start().GetState(ctx, &pb.GetStateRequest{})
+	if err != nil || string(resp.State) != `{"cursor":5}` {
+		t.Errorf("state of the next process = %s, %v", resp.GetState(), err)
+	}
+}
+
+// As in the real gateway, a refused SetState fails the Commit, also when a later
+// one succeeds. The next attempt starts clean.
+func TestCommit_RefusesAfterRefusedState(t *testing.T) {
+	ctx := context.Background()
+	store := memproto.New()
+	g := &mockGateway{protocol: store.Session("local-mock", mockComponent, false)}
+	begin := func() {
+		t.Helper()
+		if _, err := g.GetConfig(ctx, &pb.GetConfigRequest{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	set := func(value string) error {
+		_, err := g.SetState(ctx, &pb.SetStateRequest{Key: "cursor", Value: []byte(value)})
+		return err
+	}
+	begin()
+	if err := set(`{`); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("SetState = %v", err)
+	}
+	if err := set(`5`); err != nil {
+		t.Fatal(err)
+	}
+	if resp, err := g.Commit(ctx, &pb.CommitRequest{}); status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), "SetState was refused") {
+		t.Errorf("Commit = %+v, %v; want FailedPrecondition", resp, err)
+	}
+	if got := string(store.State(mockComponent)); got != `{}` {
+		t.Errorf("stored = %s", got)
+	}
+	begin()
+	if err := set(`5`); err != nil {
+		t.Fatal(err)
+	}
+	if resp, err := g.Commit(ctx, &pb.CommitRequest{}); err != nil || !resp.Success {
+		t.Errorf("Commit = %+v, %v", resp, err)
 	}
 }

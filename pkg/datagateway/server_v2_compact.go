@@ -19,9 +19,9 @@ import (
 
 type compactFunc func(ctx context.Context, ident icebergtable.Identifier, opts icebergjob.CompactOpts, operationKey string) (*icebergjob.CompactResult, error)
 
-// CompactTable compacts one table the component declared explicitly in
-// output_tables (spec 2026-11-08-table-compaction §5). A bucket-level grant
-// (default_bucket, output_buckets) does not authorize it. The work runs on
+// CompactTable compacts one table that a table entry of the component's
+// outputs names (spec 2026-11-08-table-compaction §5). A bucket entry does not
+// authorize it. The work runs on
 // the server's lifetime context, not the RPC's, so a client disconnect does
 // not abort a commit in flight; the cancel annotation does.
 func (s *ServerV2) CompactTable(ctx context.Context, req *pb.CompactTableRequest) (*pb.CompactTableResponse, error) {
@@ -51,6 +51,7 @@ func (s *ServerV2) CompactTable(ctx context.Context, req *pb.CompactTableRequest
 		MinInputFiles:       uint(req.GetMinInputFiles()),
 		MaxInputFiles:       int(req.GetMaxInputFiles()),
 		DryRun:              req.GetDryRun(),
+		DeletedKeyBytes:     CompactDeletedKeyBudget(),
 	}
 	if opts.TargetFileSizeBytes == 0 {
 		opts.TargetFileSizeBytes = s.config.TargetFileSize
@@ -82,10 +83,13 @@ func (s *ServerV2) CompactTable(ctx context.Context, req *pb.CompactTableRequest
 		compactionFiles.WithLabelValues("removed").Add(float64(res.FilesRemoved))
 		compactionFiles.WithLabelValues("added").Add(float64(res.FilesAdded))
 	}
-	log.Printf("compaction %s.%s (component=%s): status=%s files=%d->%d removed=%d added=%d skipped=%d deferred=%d groups=%d bytes=%d->%d snapshot=%d->%d duration=%s",
+	log.Printf("compaction %s.%s (component=%s): status=%s files=%d->%d removed=%d added=%d skipped=%d deferred=%d groups=%d deletes_removed=%d bytes=%d->%d snapshot=%d->%d duration=%s",
 		bucket, table, component, st, res.FilesBefore, res.FilesAfter, res.FilesRemoved, res.FilesAdded,
-		res.FilesSkipped, res.FilesDeferred, res.Groups, res.BytesBefore, res.BytesAfter,
+		res.FilesSkipped, res.FilesDeferred, res.Groups, res.DeletesRemoved, res.BytesBefore, res.BytesAfter,
 		res.SnapshotBefore, res.SnapshotAfter, res.Duration.Round(time.Millisecond))
+	if res.Reason != "" {
+		log.Printf("compaction %s.%s (component=%s): %s because %s", bucket, table, component, st, res.Reason)
+	}
 
 	return &pb.CompactTableResponse{
 		Status:         st,
@@ -105,12 +109,7 @@ func (s *ServerV2) CompactTable(ctx context.Context, req *pb.CompactTableRequest
 }
 
 func (s *ServerV2) isDeclaredOutputTable(bucket, table string) bool {
-	for _, t := range s.config.OutputTables {
-		if t.Bucket == bucket && t.Name == table {
-			return true
-		}
-	}
-	return false
+	return s.config.outputTable(bucket, table) != nil
 }
 
 func compactStatusError(bucket, table string, err error) error {
@@ -119,7 +118,7 @@ func compactStatusError(bucket, table string, err error) error {
 	case errors.Is(err, icebergjob.ErrHistoryUnverifiable), errors.Is(err, icebergjob.ErrCommitOutcomeUnknown):
 	case errors.Is(err, catalog.ErrNoSuchTable), errors.Is(err, catalog.ErrNoSuchNamespace):
 		code = codes.NotFound
-	case errors.Is(err, icebergjob.ErrUnsupportedFile):
+	case errors.Is(err, icebergjob.ErrUnsupportedFile), errors.Is(err, icebergjob.ErrDeletedKeyBudget), icebergjob.IsNotApplicable(err):
 		code = codes.FailedPrecondition
 	case catalogwriter.IsCommitConflict(err):
 		code = codes.Aborted

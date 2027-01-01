@@ -7,11 +7,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"testing"
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/ipc"
+	"github.com/apache/arrow-go/v18/arrow/memory"
 	sdk "github.com/datuplet/datuplet/sdk/go"
 )
 
@@ -689,5 +691,61 @@ func TestFacadeSinks_ZeroRecordsNeverOpenWriter(t *testing.T) {
 				t.Fatal("Writer() must be nil for zero records")
 			}
 		})
+	}
+}
+
+func TestDeclaredTemporalColumns(t *testing.T) {
+	for _, tc := range []struct {
+		typ   string
+		value any
+		fits  bool
+	}{
+		{"date", "2026-01-02", true},
+		{"date", "2026-01-02T00:00:00Z", false},
+		{"date", json.Number("20455"), false},
+		{"timestamp", "2026-01-02T12:00:00+01:00", true},
+		{"timestamptz", "2026-01-02T12:00:00", true},
+		{"timestamptz", json.Number("1767355200"), false},
+		{"timestamptz", "2026-01-02T12:00:00+24:00", false},
+		{"timestamptz", "2026-01-02T12:00:00+01:60", false},
+		{"timestamp", "2026-01-02T1:00:00Z", false},
+		{"timestamp", "2026-01-02 12:00:00", false},
+		{"timestamptz", nil, true},
+	} {
+		dt, err := ArrowTypeFor(tc.typ)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := declaredValueFits(tc.value, dt); got != tc.fits {
+			t.Errorf("%s %v: fits = %v, want %v", tc.typ, tc.value, got, tc.fits)
+			continue
+		}
+		if !tc.fits {
+			continue
+		}
+		b := array.NewBuilder(memory.DefaultAllocator, dt)
+		appendValueToBuilder(b, dt, tc.value)
+		a := b.NewArray()
+		if a.Len() != 1 || a.IsNull(0) != (tc.value == nil) {
+			t.Errorf("%s %v: appended %s", tc.typ, tc.value, a)
+		}
+		a.Release()
+		b.Release()
+	}
+}
+
+func TestTypeViolationNamesRow(t *testing.T) {
+	sink, err := NewInferringSink(context.Background(), func() (ChunkWriter, error) { return nil, errors.New("not opened") },
+		WithTypedColumns([]TypedColumn{{Name: "d", Type: "date"}}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sink.Add(map[string]any{"d": "2026-01-02"}); err != nil {
+		t.Fatal(err)
+	}
+	err = sink.Add(map[string]any{"d": "soon"})
+	var v *TypeViolationError
+	if !errors.As(err, &v) || v.Row != 1 || !strings.Contains(err.Error(), `column "d", row 1`) || !strings.Contains(err.Error(), "soon") {
+		t.Fatalf("err = %v", err)
 	}
 }

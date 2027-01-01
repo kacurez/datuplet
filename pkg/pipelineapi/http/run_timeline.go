@@ -26,6 +26,15 @@ type timelineStage struct {
 	Exported    []timelineTable `json:"exported"`
 }
 
+// declaredTable is the timeline form of an input or output entry; table is
+// empty for a bucket entry.
+func declaredTable(bucket, table string) timelineTable {
+	if table == "" {
+		return timelineTable{Kind: "bucket", Bucket: bucket, Label: bucket}
+	}
+	return timelineTable{Kind: "table", Bucket: bucket, Table: table, Label: bucket + "." + table}
+}
+
 // buildTimeline reconstructs the per-stage timeline from the persisted
 // StageStatuses JSON snapshot, annotating each stage with the imported/exported
 // tables/buckets DECLARED in the (current) pipeline doc. A nil/empty/"null"/"[]"
@@ -50,24 +59,11 @@ func buildTimeline(stageStatusesJSON []byte, doc *config.Pipeline) ([]timelineSt
 			st := &doc.Stages[i]
 			for j := range st.Components {
 				c := &st.Components[j]
-				if c.Inputs != nil {
-					for _, b := range c.Inputs.Buckets {
-						imp[st.Name] = appendUniqTable(imp[st.Name], timelineTable{Kind: "bucket", Bucket: b, Label: b})
-					}
-					for _, tbl := range c.Inputs.Tables {
-						imp[st.Name] = appendUniqTable(imp[st.Name], timelineTable{Kind: "table", Bucket: tbl.Bucket, Table: tbl.Table, Label: tbl.Bucket + "." + tbl.Table})
-					}
+				for k := range c.Inputs {
+					imp[st.Name] = appendUniqTable(imp[st.Name], declaredTable(c.Inputs[k].BucketAndTable()))
 				}
-				if c.Outputs != nil {
-					if c.Outputs.DefaultBucket != "" {
-						exp[st.Name] = appendUniqTable(exp[st.Name], timelineTable{Kind: "bucket", Bucket: c.Outputs.DefaultBucket, Label: c.Outputs.DefaultBucket})
-					}
-					for _, b := range c.Outputs.Buckets {
-						exp[st.Name] = appendUniqTable(exp[st.Name], timelineTable{Kind: "bucket", Bucket: b.Name, Label: b.Name})
-					}
-					for _, tbl := range c.Outputs.Tables {
-						exp[st.Name] = appendUniqTable(exp[st.Name], timelineTable{Kind: "table", Bucket: tbl.Bucket, Table: tbl.Name, Label: tbl.Bucket + "." + tbl.Name})
-					}
+				for k := range c.Outputs {
+					exp[st.Name] = appendUniqTable(exp[st.Name], declaredTable(c.Outputs[k].BucketAndTable()))
 				}
 			}
 		}

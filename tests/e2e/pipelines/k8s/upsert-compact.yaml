@@ -1,0 +1,15 @@
+# Last run of TestWrite_UpsertKeepsLatestPerKey: compacts upsert_t, which applies
+# and removes its equality deletes.
+name: "{{.RunPrefix}}-upsert-compact"
+stages:
+  - name: compact
+    components:
+      - name: compactor
+        component: iceberg-maintenance
+        version: dev
+        config:
+          compact:
+            min_input_files: 2
+        outputs:
+          - table: "{{.RunPrefix}}-upsert.upsert_t"
+            write: {mode: append}

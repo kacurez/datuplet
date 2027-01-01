@@ -16,15 +16,16 @@ stages: [ … ]                # required — ordered list; each stage runs, the
 
 ## gateway (optional)
 
-Byte-valued tuning for the storage sidecar. Omit it entirely to accept
+Tuning for the storage sidecar. Omit it entirely to accept
 defaults; set only what you need.
 
 ```yaml
 gateway:
   chunkSize: 33554432        # component<->gateway streaming chunk (default 32MB)
-  bufferSize: 67108864       # in-memory buffer before a Parquet row group (default 64MB)
-  rowGroupSize: 67108864     # target Parquet row-group size (default = bufferSize)
   targetFileSize: 134217728  # Parquet file rotation size (default 128MB)
+  bufferSize: 67108864       # bytes buffered before row groups are written, 1 MiB-1 GiB
+                             # (default 64 MiB when sorting by clusterBy, else unset)
+  rowGroupSize: 229376       # ROWS per row group, 1024-1048576
 ```
 
 ## stages and components
@@ -41,8 +42,8 @@ stages:
         component: http-json-extractor   # required — registry reference (a catalog name)
         version: v0.9.1            # optional — omit for the registry default version
         config: { … }             # component config — MUST match `components get <c> --schema`
-        inputs: { … }             # optional — tables this component reads
-        outputs: { … }            # optional — tables/buckets this component writes
+        inputs: [ … ]             # optional — tables this component reads
+        outputs: [ … ]            # optional — tables/buckets this component writes
         resources: { … }          # optional — cpu/memory limits (usually omit; registry defaults apply)
 ```
 
@@ -53,51 +54,80 @@ stages:
 - `version` omitted → the registry's default (highest stable) version. Pin it
   only when you need a specific one.
 
-## inputs
+## inputs and outputs
 
-What a component reads. Tables are addressed by `bucket` + `table`:
+Both are flat lists. Each entry names one `table` (`<bucket>.<table>`) or one
+whole `bucket`.
 
 ```yaml
 inputs:
-  tables:
-    - bucket: raw
-      table: posts
-    - bucket: raw
-      table: users
+  - table: raw.posts
+  - table: raw.users
+    alias: authors          # optional — the name the component sees
 ```
 
 An input table must already exist — either produced by an earlier stage in the
 same pipeline, or a pre-existing table in storage.
 
-## outputs
-
-What a component writes. Two forms:
-
-**Explicit tables** (use this for transforms and when you name output tables):
-
 ```yaml
 outputs:
-  tables:
-    - name: user_summary       # table name written
-      bucket: etl              # destination bucket
-      writeMode: FULL_LOAD     # APPEND | FULL_LOAD
-      # logicalName: …         # optional — output table's logical name
-      # partitionSpec: …       # optional — partitioning
+  - table: etl.user_summary   # one table
+    write: {mode: replace}    # replace (default) | append | replace_partitions | upsert
+  - bucket: raw               # any table in this bucket (the component names it)
+    write: {mode: append}
 ```
 
-**Extractor convenience defaults** (common for extractors that emit one table):
+`alias`, `partitionBy`, `clusterBy` and `columns` belong to `table` entries only. An
+input table is read whole unless its entry sets a time window, e.g.
+`read: {mode: window, column: order_ts, last: 7d}` (whole days `d` or hours `h`;
+a `date`, `timestamp` or `timestamptz` column). The cutoff is the run's trigger
+time rounded down to the UTC day or hour, minus `last`.
 
-```yaml
-outputs:
-  defaultBucket: raw
-  defaultWriteMode: APPEND
-```
+`read: {mode: new}` reads only the rows added since the component's last
+successful run (the first run reads everything). Then `read.mode` is required on
+every table input and `write.mode` on every output of the component; normally
+`append`, never `replace_partitions` when all inputs are `new`. If the input was
+replaced, updated, recreated or its snapshot expired, the run fails, or with
+`onRewrite: rebuild` reads everything again and replaces the `append` outputs. A
+table that this pipeline writes with `replace` needs `rebuild`, and an upsert into
+a table with rows is a rewrite as well. No other component
+or pipeline may write the `append` outputs of such a component: they are lost when
+it starts over. To process
+everything again and replace the `append` outputs: `datuplet trigger <name>
+--full-refresh` (`docs/incremental.md`, "Full refresh"). `sql-transform` SQL can
+read `getvariable('datuplet_refresh')` and, per `new` input,
+`datuplet_from_snapshot_<name>` / `datuplet_to_snapshot_<name>`.
+
+Table names and aliases match
+`^[a-z_][a-z0-9_]{0,127}$`.
+
+The gateway refuses a table no entry covers. A component may use an alias or
+`<bucket>.<table>`, or a bare table name when it is unambiguous and the entry
+has no alias (see `docs/pipeline-api.md`).
 
 ### Write modes
 
-- `APPEND` — add rows to the table (incremental ingestion).
-- `FULL_LOAD` — replace the table's data (idempotent rebuilds; typical for
-  transforms and for re-runnable extracts).
+- `replace` — **the default**. Replaces the table's data (idempotent rebuilds);
+  a run that opens the output and writes no rows empties the table (an output
+  the component never opens is left untouched).
+- `append` — adds rows. Set it explicitly when runs should accumulate.
+- `replace_partitions` — replaces the partitions the run writes rows to; table
+  entries with `partitionBy` only. The component must write **every** row of
+  those partitions. A run without rows changes nothing. With a `window` input
+  `partitionBy` needs a `day` or `hour` field (`hour` for a window in hours) and
+  no coarser time field; put it on the window column
+  (`examples/pipelines/incremental-window.yaml`, `docs/incremental.md`).
+
+- `upsert` — `write: {mode: upsert, key: [id]}`, table entries only. A row
+  replaces the one with the same key. Key columns: top-level, non-null, int,
+  long, string, boolean, date or timestamp; one row per key per run; the
+  `partitionBy` columns must be in the key. Add an `iceberg-maintenance`
+  component for the table (`examples/pipelines/upsert.yaml`), or deletes pile
+  up. A run takes at most 2 million keys by default; load more with `replace`.
+  `strategy` defaults to `equality_delete`; `copy_on_write` rewrites the files
+  with replaced rows instead: a slower commit, no deletes and no need to compact.
+
+Nothing is visible before the component's `Commit`.
 
 ## Secret references
 
@@ -113,31 +143,30 @@ config:
 that isn't set surfaces as a `warning` at validate time and a `FailedUser` at
 run time — set the secret (project secrets API/UI) before triggering.
 
-## Partitioning and output field names
+## Partitioning
 
-An output table may declare partitioning under `partitionSpec` — a list where
-each entry has `source_column` (the data column to partition on) and `transform`
-(`identity` | `year` | `month` | `day` | `hour` | `void` | `bucket[N]` |
-`truncate[W]`, N and W positive integers). One column may appear in several
-fields (e.g. `bucket[16]` and `truncate[4]`), but not twice with the same
-transform, and with at most one of `year`/`month`/`day`/`hour`. The spec applies
-when the gateway creates the table; an existing table keeps its own spec:
+A table entry under `outputs` may declare `partitionBy`: a list of
+`{column, transform}`. `transform` is `identity` (default) | `year` | `month` |
+`day` | `hour` | `void` | `bucket[N]` | `truncate[W]`, N and W positive
+integers. One column may appear in several fields (e.g. `bucket[16]` and
+`truncate[4]`), but not twice with the same transform, and with at most one of
+`year`/`month`/`day`/`hour`. The spec applies when the gateway creates the
+table and when `replace` rewrites it; under the other modes it must match an
+existing table's:
 
 ```yaml
 outputs:
-  tables:
-    - name: events
-      bucket: curated
-      writeMode: APPEND
-      logicalName: events          # optional SDK identifier (defaults to name)
-      partitionSpec:
-        - source_column: created_at
-          transform: day
+  - table: curated.events
+    write: {mode: append}
+    partitionBy:
+      - {column: created_at, transform: day}
 ```
 
-Use these exact doc field names — `logicalName`, `partitionSpec`,
-`source_column`, `transform`. They are the normative names `datuplet pipeline
-validate` accepts.
+`clusterBy: [customer_id]` sets the table's sort order (ascending, nulls first)
+in the same way; the gateway sorts each write buffer by it, not the whole table,
+and sorts at most 128 MiB at a time by default. Columns: int, long, float,
+double, boolean, string, binary, date, timestamp, timestamptz. Cluster by the
+key you look rows up by.
 
 ## The definitive check
 

@@ -1,9 +1,12 @@
 package v1
 
 import (
+	"reflect"
 	"testing"
 
 	"sigs.k8s.io/yaml"
+
+	"github.com/datuplet/datuplet/pkg/pipeline/iospec"
 )
 
 func TestComponentSpecStructuredConfig(t *testing.T) {
@@ -46,26 +49,40 @@ func TestComponentSpecEmptyConfig(t *testing.T) {
 	}
 }
 
-// TestOutputTableSpec_DeepCopy_ColumnsIsolation proves DeepCopy gives the
-// Columns slice its own backing array — mutating the copy must not leak
-// back into the original.
-func TestOutputTableSpec_DeepCopy_ColumnsIsolation(t *testing.T) {
-	orig := &OutputTableSpec{
-		Name:   "t",
-		Bucket: "b",
-		Columns: []ColumnSpec{
-			{Name: "id", Type: "int"},
-		},
+// TestComponentSpec_DeepCopy_IOIsolation proves DeepCopy gives the input and
+// output entries their own memory: changing the copy must not leak back.
+func TestComponentSpec_DeepCopy_IOIsolation(t *testing.T) {
+	orig := &ComponentSpec{
+		Inputs: []iospec.Input{{Table: "b.in", Read: &iospec.Read{Mode: "all"}}},
+		Outputs: []iospec.Output{{
+			Table:       "b.t",
+			Write:       &iospec.Write{Mode: "append"},
+			PartitionBy: []iospec.PartitionField{{Column: "id"}},
+			Columns:     []iospec.Column{{Name: "id", Type: "int"}},
+		}},
+	}
+	want := orig.DeepCopy()
+	if !reflect.DeepEqual(orig, want) {
+		t.Fatalf("copy = %+v, want %+v", want, orig)
 	}
 
 	cp := orig.DeepCopy()
-	cp.Columns[0].Name = "mutated"
-	cp.Columns[0].Type = "string"
-
-	if orig.Columns[0].Name != "id" || orig.Columns[0].Type != "int" {
-		t.Errorf("mutation on copy leaked into original: %+v", orig.Columns[0])
+	cp.Inputs[0].Table = "mutated"
+	cp.Inputs[0].Read.Mode = "mutated"
+	cp.Outputs[0].Table = "mutated"
+	cp.Outputs[0].Write.Mode = "mutated"
+	cp.Outputs[0].PartitionBy[0].Column = "mutated"
+	cp.Outputs[0].Columns[0].Name = "mutated"
+	if !reflect.DeepEqual(orig, want) {
+		t.Errorf("changing the copy changed the original: %+v", orig)
 	}
-	if &cp.Columns[0] == &orig.Columns[0] {
-		t.Error("cp.Columns aliases orig.Columns; expected distinct backing array")
+}
+
+func TestGatewaySpecDeepCopy(t *testing.T) {
+	in := &PipelineSpec{Gateway: GatewaySpec{UpsertMaxKeys: new(int64(1)), MaxPendingDeleteKeys: new(int64(2))}}
+	out := in.DeepCopy()
+	*out.Gateway.UpsertMaxKeys, *out.Gateway.MaxPendingDeleteKeys = 3, 4
+	if *in.Gateway.UpsertMaxKeys != 1 || *in.Gateway.MaxPendingDeleteKeys != 2 {
+		t.Errorf("the copy shares the limits: %d, %d", *in.Gateway.UpsertMaxKeys, *in.Gateway.MaxPendingDeleteKeys)
 	}
 }

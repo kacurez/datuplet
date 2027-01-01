@@ -22,7 +22,8 @@
 //
 // This is the U3 shell: outline + catalog modal + editor (name / version /
 // config form) + gateway settings + Save/Validate. The Inputs picker (U4),
-// Outputs editor (U5) and YAML mode (U6) build on the state contract below
+// the inputs/outputs list editors (lib/io-editor.js) and YAML mode (U6) build
+// on the state contract below
 // (`doc`, `sel`, renderOutline, renderEditor, saveDoc, validateDoc,
 // getComponentMeta).
 
@@ -31,6 +32,11 @@ import { timeTag, phaseToPillClass, formatDuration, durationFrom } from '/ui/for
 import { renderFindings } from '/ui/lib/findings.js';
 import { buildSchemaForm } from '/ui/lib/schema-form.js';
 import { resolveProduces } from '/ui/lib/produces.js';
+import { renderIOEditor } from '/ui/lib/io-editor.js';
+import { expandAliases, placeFindings, splitRef } from '/ui/lib/io-entries.js';
+import { GATEWAY_FIELDS, mergeGateway } from '/ui/lib/gateway.js';
+import { newRender } from '/ui/lib/render-guard.js';
+import { summarizeState } from '/ui/lib/state.js';
 import { load as yamlLoad, dump as yamlDump } from '/ui/vendor/js-yaml.mjs';
 
 // ---- Module-level builder state (state contract for U4–U6) ----------------
@@ -49,7 +55,6 @@ let mode = 'form';
 let pid = null;
 let pipelineName = '';
 let isNew = false;
-let pagePath = '';
 
 let catalog = [];                 // getComponents() list (each carries `io`)
 let secretKeys = [];
@@ -59,20 +64,17 @@ const detailCache = new Map();    // component name → getComponent() detail
 let activeForm = null;
 // Bumped on every renderEditor() call; async continuations bail if it changed.
 let editorToken = 0;
+// The last validate/save findings, placed on the inputs/outputs rows they are
+// about. yamlFindings keeps those of a YAML-mode request until the text is
+// parsed back into the doc.
+let ioFindings = placeFindings(null, []);
+let yamlFindings = null;
 
-const GATEWAY_FIELDS = [
-  ['chunkSize', 'Chunk size', 'default: 33554432 (32 MiB)'],
-  ['bufferSize', 'Buffer size', 'default: 67108864 (64 MiB)'],
-  ['rowGroupSize', 'Row group size', 'default: same as bufferSize (64 MiB)'],
-  ['targetFileSize', 'Target file size', 'default: 134217728 (128 MiB)'],
-];
-const GATEWAY_KEYS = GATEWAY_FIELDS.map(([k]) => k);
-
-// isStale reports whether the user navigated away since this page render
-// started; every post-await DOM write guards on it.
-function isStale() {
-  return window.location.pathname !== pagePath;
-}
+// isStale reports whether the user navigated away since the current page render
+// started; every post-await DOM write guards on it. It is the newest render's, so
+// work that an older one may have started must capture it before its first await
+// (`const stale = isStale`) or also check editorToken.
+let isStale = () => false;
 
 export async function renderPipelineDetail(ctx) {
   const app = document.getElementById('app');
@@ -85,7 +87,9 @@ export async function renderPipelineDetail(ctx) {
   }
   pipelineName = ctx.params[0];
   isNew = pipelineName === '_new';
-  pagePath = window.location.pathname;
+  const stale = newRender();
+  isStale = stale;
+  editorToken++; // drops the previous page's editor continuations
 
   // Reset module state for this page instance.
   doc = { name: '', stages: [{ name: 'stage-1', components: [] }] };
@@ -93,12 +97,14 @@ export async function renderPipelineDetail(ctx) {
   mode = 'form';
   activeForm = null;
   detailCache.clear();
+  ioFindings = placeFindings(null, []);
+  yamlFindings = null;
 
   let updatedAt = '';
   let pipelineID = '';
   if (!isNew) {
     const pipe = await api(`/api/v1/projects/${encodeURIComponent(pid)}/pipelines/${encodeURIComponent(pipelineName)}`);
-    if (isStale()) return;
+    if (stale()) return;
     // `pipe.doc` is the full canonical PipelineDoc (RFC 027 §5.1) — keep it
     // whole; the form mutates only the subpaths it renders.
     doc = normalizeDoc(pipe.doc);
@@ -160,6 +166,7 @@ export async function renderPipelineDetail(ctx) {
     </div>
     <div id="catalog-host"></div>
     ${isNew ? '' : `
+    <section id="pipeline-state" style="margin-top:var(--s-5);" hidden></section>
     <section style="margin-top:var(--s-5);">
       <h2>Recent runs</h2>
       <div id="pipeline-runs"><p><small>Loading…</small></p></div>
@@ -183,10 +190,11 @@ export async function renderPipelineDetail(ctx) {
         if (!confirm(`Delete pipeline "${pipelineName}"? Runs that reference it by ID stay in history, but you won't be able to trigger new ones.`)) return;
         try {
           await api(`/api/v1/projects/${encodeURIComponent(pid)}/pipelines/${encodeURIComponent(pipelineName)}`, { method: 'DELETE' });
+          if (stale()) return;
           window.history.replaceState({}, '', '/ui/pipelines');
           if (typeof window.renderRoute === 'function') window.renderRoute();
         } catch (err) {
-          if (String(err.message) !== 'not authenticated') {
+          if (String(err.message) !== 'not authenticated' && !stale()) {
             document.getElementById('builder-msg').innerHTML = `<div class="callout callout--warn">${esc(err.message)}</div>`;
           }
         }
@@ -194,10 +202,21 @@ export async function renderPipelineDetail(ctx) {
     }
   }
 
+  if (!isNew) {
+    // Best-effort, like the runs below; nothing is shown when nothing is stored.
+    loadState(pid, pipelineName, stale).catch((err) => {
+      if (String(err.message) === 'not authenticated' || stale()) return;
+      const section = document.getElementById('pipeline-state');
+      if (!section) return;
+      section.innerHTML = `<p><small>Couldn't load incremental state: ${esc(err.message)}</small></p>`;
+      section.hidden = false;
+    });
+  }
+
   if (!isNew && pipelineID) {
     // Best-effort: a slow/failing runs fetch must not block the builder above.
-    loadRecentRuns(pid, pipelineID).catch((err) => {
-      if (String(err.message) === 'not authenticated') return;
+    loadRecentRuns(pid, pipelineID, stale).catch((err) => {
+      if (String(err.message) === 'not authenticated' || stale()) return;
       const container = document.getElementById('pipeline-runs');
       if (container) container.innerHTML = `<p><small>Couldn't load recent runs: ${esc(err.message)}</small></p>`;
     });
@@ -206,19 +225,21 @@ export async function renderPipelineDetail(ctx) {
   // Secret keys populate the config form's $[...] pickers (optional).
   try {
     const s = await listSecrets(pid);
-    if (isStale()) return;
+    if (stale()) return;
     secretKeys = (s || []).map((x) => x.key);
   } catch { /* secrets optional */ }
 
   // Component catalog: powers the "+ Add component" modal and getComponentMeta.
+  let components;
   try {
-    catalog = await getComponents();
+    components = await getComponents();
   } catch {
     // Swallow the centralized 401 redirect; on any other error leave the
     // catalog empty (the "+ Add component" modal then shows an empty state).
-    catalog = [];
+    components = [];
   }
-  if (isStale()) return;
+  if (stale()) return;
+  catalog = components;
 
   renderGateway();
   renderOutline();
@@ -316,37 +337,31 @@ function renderGateway() {
   const host = document.getElementById('pipeline-settings-body');
   if (!host) return;
   const g = doc.gateway || {};
-  host.innerHTML = GATEWAY_FIELDS.map(([key, label, ph]) => `
+  const field = ({ key, label, placeholder, min, max }) => `
     <label class="field">
       <span class="sform-label">${esc(label)} <code class="mono">${esc(key)}</code></span>
-      <input class="input" type="number" min="0" step="1" spellcheck="false"
-        data-gwkey="${esc(key)}" placeholder="${esc(ph)}"
+      <input class="input" type="number" min="${min}" ${max ? `max="${max}"` : ''} step="1" spellcheck="false"
+        data-gwkey="${esc(key)}" placeholder="${esc(placeholder)}"
         value="${g[key] != null ? esc(String(g[key])) : ''}">
-    </label>`).join('');
+    </label>`;
+  const advanced = GATEWAY_FIELDS.filter((f) => f.advanced);
+  host.innerHTML = `
+    ${GATEWAY_FIELDS.filter((f) => !f.advanced).map(field).join('')}
+    <details class="sform-group sform-advanced"${advanced.some((f) => g[f.key] != null) ? ' open' : ''}>
+      <summary>Advanced</summary>
+      <div class="sform-group-body">${advanced.map(field).join('')}</div>
+    </details>`;
   host.querySelectorAll('[data-gwkey]').forEach((inp) => inp.addEventListener('input', syncGateway));
 }
 
-// syncGateway rebuilds doc.gateway from the four inputs. Defaults are
-// metadata, not stored values: an empty field contributes nothing, and when
-// all four are empty `doc.gateway` is dropped entirely (never `{}`). Any
-// gateway key the form doesn't render is preserved (hidden-subtree rule).
+// syncGateway rebuilds doc.gateway from the settings inputs (see mergeGateway).
 function syncGateway() {
   const host = document.getElementById('pipeline-settings-body');
   if (!host) return;
-  const cur = doc.gateway || {};
-  // Null-prototype accumulator: `cur` keys are doc-derived, so a stored gateway
-  // key named "__proto__" copied via g[k] = … must land as a safe own property,
-  // not mutate the prototype chain (same hardening as unrenderedKeys).
-  const g = Object.create(null);
-  for (const k of Object.keys(cur)) {
-    if (!GATEWAY_KEYS.includes(k)) g[k] = cur[k]; // preserve unknown keys
-  }
-  host.querySelectorAll('[data-gwkey]').forEach((inp) => {
-    const v = inp.value.trim();
-    if (v === '' || !/^\d+$/.test(v)) return;
-    g[inp.dataset.gwkey] = parseInt(v, 10);
-  });
-  if (Object.keys(g).length) doc.gateway = g;
+  const values = {};
+  host.querySelectorAll('[data-gwkey]').forEach((inp) => { values[inp.dataset.gwkey] = inp.value; });
+  const g = mergeGateway(doc.gateway, values);
+  if (g) doc.gateway = g;
   else delete doc.gateway;
 }
 
@@ -537,62 +552,59 @@ export function renderEditor() {
     if (form) form.innerHTML = `<div class="callout callout--warn">${esc(String(e && e.message || e))}</div>`;
   });
 
-  renderInputsSection(el, comp, meta, sel.s, token);
-  renderOutputsSection(el, comp, meta, sel.s, token);
+  renderIOSection(el, comp, meta, 'inputs', token);
+  renderIOSection(el, comp, meta, 'outputs', token);
 }
 
-// ---- Inputs (RFC 027 U4) ---------------------------------------------------
+// ---- Inputs / Outputs -------------------------------------------------------
 //
-// Rendered only when the component can consume tables at all (io.inputs !==
-// 'none' — data-generator / http-json-extractor both
-// declare 'none' and get no Inputs section, spec §6). Current inputs show as
-// chips; "+ Add input table…" opens a modal picker over two groups — tables
-// produced by earlier stages, and tables already in project storage.
-function renderInputsSection(el, comp, meta, si, token) {
-  const io = (meta && meta.io) || {};
-  if (io.inputs === 'none') return;
+// A section is rendered only when the component can consume (io.inputs) or
+// produce (io.outputs) tables at all; 'none' gets no section (spec §6). Inputs
+// can also be added from the table picker, over two groups — tables produced by
+// earlier stages, and tables already in project storage.
+function renderIOSection(el, comp, meta, list, token) {
+  const need = ((meta && meta.io) || {})[list];
+  if (need === 'none') return;
 
+  const title = list === 'inputs' ? 'Inputs' : 'Outputs';
+  const verb = list === 'inputs' ? 'reads' : 'writes';
   const wrap = document.createElement('div');
   wrap.innerHTML = `
-    <div class="section-h">Inputs<span class="sform-desc"> — tables this component reads${io.inputs === 'required' ? ' (required)' : ''}</span></div>
-    <div id="inputs-chips"></div>
-    <button type="button" class="btn" id="inputs-add">+ Add input table…</button>`;
+    <div class="section-h">${title}<span class="sform-desc"> — tables this component ${verb}${need === 'required' ? ' (required)' : ''}</span></div>
+    <div id="io-${list}"></div>`;
   el.appendChild(wrap);
-
-  renderInputsChips(comp);
-
-  document.getElementById('inputs-add').addEventListener('click', () => {
-    openInputTablePicker(comp, si, token).catch((e) => {
-      if (token !== editorToken || isStale()) return;
-      const host = document.getElementById('catalog-host');
-      if (host) host.innerHTML = `<div class="catalog-back" id="pickback"><div class="catalog"><div class="callout callout--warn">${esc(String(e && e.message || e))}</div><button type="button" class="btn" id="pick-cancel">Close</button></div></div>`;
-      const cancel = document.getElementById('pick-cancel');
-      if (cancel) cancel.addEventListener('click', () => { host.innerHTML = ''; });
-    });
-  });
+  renderIOList(comp, list, token);
 }
 
-// renderInputsChips (re)draws the current comp.inputs.tables as chips with a
-// remove control. Removing the last table drops the now-empty `tables` key
-// (and `inputs` itself only if it's now fully empty) — hidden-subtree rule:
-// other inputs-level fields (e.g. `buckets`) and other per-table fields (e.g.
-// `since`, `as`) on entries we don't touch ride along untouched.
-function renderInputsChips(comp) {
-  const host = document.getElementById('inputs-chips');
+function renderIOList(comp, list, token) {
+  const host = document.getElementById(`io-${list}`);
   if (!host) return;
-  const tables = (comp.inputs && Array.isArray(comp.inputs.tables)) ? comp.inputs.tables : [];
-  host.innerHTML = tables.map((t, i) => `
-    <span class="chip chip--table">
-      <code class="mono">${esc(t.bucket)}.${esc(t.table)}</code>
-      <button type="button" class="icon-btn" data-rminput="${i}" title="Remove input">✕</button>
-    </span>`).join('');
-  host.querySelectorAll('[data-rminput]').forEach((n) => n.addEventListener('click', () => {
-    const i = Number(n.dataset.rminput);
-    comp.inputs.tables.splice(i, 1);
-    if (comp.inputs.tables.length === 0) delete comp.inputs.tables;
-    if (comp.inputs && Object.keys(comp.inputs).length === 0) delete comp.inputs;
-    renderInputsChips(comp);
-  }));
+  const si = sel.s;
+  const onPick = list !== 'inputs' ? undefined : () => {
+    openInputTablePicker(comp, si, token).catch((e) => {
+      if (token !== editorToken || isStale()) return;
+      const modal = document.getElementById('catalog-host');
+      if (modal) modal.innerHTML = `<div class="catalog-back" id="pickback"><div class="catalog"><div class="callout callout--warn">${esc(String(e && e.message || e))}</div><button type="button" class="btn" id="pick-cancel">Close</button></div></div>`;
+      const cancel = document.getElementById('pick-cancel');
+      if (cancel) cancel.addEventListener('click', () => { modal.innerHTML = ''; });
+    });
+  };
+  renderIOEditor(host, comp, list, { findings: ioFindings, onPick });
+}
+
+// showIOFindings places a validate/save result on the rows of the open editor.
+// The rows are matched against the doc the request was sent from, so in YAML
+// mode they are placed once the same text is parsed (see setMode).
+function showIOFindings(findings, yamlText) {
+  if (yamlText !== undefined) {
+    yamlFindings = { text: yamlText, findings };
+    return;
+  }
+  ioFindings = placeFindings(doc, findings);
+  const comp = sel && doc.stages[sel.s]?.components[sel.c];
+  if (!comp) return;
+  renderIOList(comp, 'inputs', editorToken);
+  renderIOList(comp, 'outputs', editorToken);
 }
 
 // resolveComponentProducesPath fetches (via the cached component detail) the
@@ -616,36 +628,28 @@ async function resolveComponentProducesPath(componentName, version) {
 
 // upstreamTables enumerates candidate input tables produced by stages BEFORE
 // stage index `si` (spec §6):
-//   (a) explicit outputs.tables entries — used verbatim (bucket + name);
-//   (b) a dynamic output (outputs.defaultBucket, no explicit outputs.tables)
-//       whose component schema declares x-datuplet-produces — resolved via
-//       resolveProduces() over that component's config, paired with
-//       defaultBucket;
-//   (c) a dynamic output with no resolvable produces path (unknown component,
-//       no annotation, or the path resolves to nothing) — surfaced as a
-//       single disabled `<bucket> (dynamic)` row, not selectable.
+//   (a) a `table` output entry — used verbatim;
+//   (b) a `bucket` output entry whose component schema declares
+//       x-datuplet-produces — resolved via resolveProduces() over that
+//       component's config, paired with the bucket;
+//   (c) a `bucket` output entry with no resolvable produces path (unknown
+//       component, no annotation, or the path resolves to nothing) — surfaced
+//       as a single disabled `<bucket> (dynamic)` row, not selectable.
 async function upstreamTables(si) {
   const out = [];
   for (let i = 0; i < si; i++) {
     for (const comp of doc.stages[i].components) {
-      const o = comp.outputs || {};
-      if (Array.isArray(o.tables) && o.tables.length) {
-        for (const t of o.tables) {
-          if (t && t.bucket && t.name) {
-            out.push({ bucket: t.bucket, table: t.name, from: doc.stages[i].name, disabled: false });
-          }
-        }
-      } else if (o.defaultBucket) {
-        const producesPath = await resolveComponentProducesPath(comp.component, comp.version);
-        const names = producesPath ? resolveProduces(producesPath, comp.config || {}) : [];
-        if (names.length) {
+      for (const o of Array.isArray(comp.outputs) ? comp.outputs : []) {
+        if (o && o.table) {
+          const { bucket, table } = splitRef(o.table);
+          if (bucket && table) out.push({ bucket, table, from: doc.stages[i].name, disabled: false });
+        } else if (o && o.bucket) {
+          const producesPath = await resolveComponentProducesPath(comp.component, comp.version);
+          const names = (producesPath ? resolveProduces(producesPath, comp.config || {}) : []).filter(Boolean);
           for (const name of names) {
-            if (typeof name === 'string' && name) {
-              out.push({ bucket: o.defaultBucket, table: name, from: doc.stages[i].name, disabled: false });
-            }
+            out.push({ bucket: o.bucket, table: name, from: doc.stages[i].name, disabled: false });
           }
-        } else {
-          out.push({ bucket: o.defaultBucket, from: doc.stages[i].name, disabled: true });
+          if (!names.length) out.push({ bucket: o.bucket, from: doc.stages[i].name, disabled: true });
         }
       }
     }
@@ -671,18 +675,15 @@ async function storageTableRows() {
 // off to openInputPicker to render the modal. `token` guards against a stale
 // async continuation after the editor rebuilt for a different component.
 async function openInputTablePicker(comp, si, token) {
-  const have = (comp.inputs && Array.isArray(comp.inputs.tables))
-    ? comp.inputs.tables.map((t) => ({ bucket: t.bucket, table: t.table }))
-    : [];
+  const have = (Array.isArray(comp.inputs) ? comp.inputs : []).filter((e) => e && e.table).map((e) => splitRef(e.table));
   const host = document.getElementById('catalog-host');
   if (host) host.innerHTML = `<div class="catalog-back" id="pickback"><div class="catalog"><p aria-busy="true">Loading tables…</p></div></div>`;
   const [upstreamRows, storageRows] = await Promise.all([upstreamTables(si), storageTableRows()]);
   if (token !== editorToken || isStale()) return;
   openInputPicker(upstreamRows, storageRows, have, (list) => {
-    comp.inputs = comp.inputs || {};
-    comp.inputs.tables = comp.inputs.tables || [];
-    for (const x of list) comp.inputs.tables.push({ bucket: x.bucket, table: x.table });
-    renderInputsChips(comp);
+    if (!Array.isArray(comp.inputs)) comp.inputs = [];
+    for (const x of list) comp.inputs.push({ table: `${x.bucket}.${x.table}` });
+    renderIOList(comp, 'inputs', token);
   });
 }
 
@@ -752,157 +753,6 @@ function openInputPicker(upstreamRows, storageRows, have, onAdd) {
     }
     host.innerHTML = '';
     onAdd(list);
-  });
-}
-
-// ---- Outputs (RFC 027 U5) --------------------------------------------------
-//
-// Rendered only when the component can produce tables at all (io.outputs !==
-// 'none' — such a component gets no Outputs section, spec §6). Dual-mode, mirroring the RFC 027 UX mockup's renderOutputs(box, comp):
-// "Dynamic — bucket only" (outputs.defaultBucket [+ defaultWriteMode]) vs
-// "Explicit tables" (outputs.tables[] rows of {name, bucket, writeMode?}).
-// Switching modes carries the first table's bucket (+ writeMode) over, and
-// vice versa — same as the mockup.
-//
-// A stored doc can carry outputs.buckets[] — a legacy/advanced multi-bucket
-// shape this editor has no mode for. That subtree is preserved verbatim
-// (hidden-subtree rule, same convention as unrenderedKeys/renderInputsChips):
-// the section renders a read-only note instead of the toggle, and nothing in
-// renderOutputs ever reads or writes comp.outputs while buckets[] is present.
-function renderOutputsSection(el, comp, meta, si, token) {
-  const io = (meta && meta.io) || {};
-  if (io.outputs === 'none') return;
-
-  const wrap = document.createElement('div');
-  el.appendChild(wrap);
-  renderOutputs(wrap, comp, si, token);
-}
-
-// setOutMode stashes the dynamic/explicit toggle choice as a NON-enumerable
-// own property. It has to live somewhere that survives re-renders of the same
-// comp object, but comp is part of `doc` and rides straight into
-// JSON.stringify(doc) on Save/Validate (§6) — a plain enumerable
-// `comp.__outMode = …` (as the mockup does) would leak into the saved
-// PipelineDoc. Non-enumerable keeps it invisible to JSON.stringify, object
-// spreads, and Object.keys, while remaining readable via comp.__outMode.
-function setOutMode(comp, mode) {
-  Object.defineProperty(comp, '__outMode', { value: mode, enumerable: false, configurable: true, writable: true });
-}
-
-function renderOutputs(box, comp, si, token) {
-  const o = comp.outputs || {};
-  // outputs.processors has no control here, but it's a valid OutputSpec sibling
-  // of buckets/tables (§6 hidden-subtree preservation). Every comp.outputs
-  // rebuild below (mode switches, dynamic sync, explicit init) must carry it
-  // along untouched, or it silently vanishes on any Outputs interaction.
-  const existingProcessors = (comp.outputs && comp.outputs.processors) ? comp.outputs.processors : undefined;
-
-  // outputs.buckets[] preservation (see header comment) — read-only note,
-  // no toggle, comp.outputs untouched.
-  if (Array.isArray(o.buckets)) {
-    box.innerHTML = `<div class="section-h">Outputs<span class="sform-desc"> — tables this component writes</span></div>
-      <p class="hint">multi-bucket outputs — edit in YAML mode</p>`;
-    return;
-  }
-
-  if (!comp.__outMode) setOutMode(comp, (Array.isArray(o.tables) && o.tables.length) ? 'explicit' : 'dynamic');
-  const mode = comp.__outMode;
-  box.innerHTML = `<div class="section-h">Outputs<span class="sform-desc"> — tables this component writes</span></div>
-    <div class="seg">
-      <button type="button" id="om-dyn" class="${mode === 'dynamic' ? 'on' : ''}">Dynamic — bucket only</button>
-      <button type="button" id="om-exp" class="${mode === 'explicit' ? 'on' : ''}">Explicit tables</button>
-    </div>
-    <div id="out-body"></div>`;
-  box.querySelector('#om-dyn').addEventListener('click', () => {
-    if (comp.__outMode === 'dynamic') return;
-    setOutMode(comp, 'dynamic');
-    const first = ((comp.outputs || {}).tables || [])[0];
-    if (first && first.bucket) comp.outputs = { defaultBucket: first.bucket, ...(first.writeMode ? { defaultWriteMode: first.writeMode } : {}), ...(existingProcessors ? { processors: existingProcessors } : {}) };
-    else if (existingProcessors) comp.outputs = { processors: existingProcessors };
-    else delete comp.outputs;
-    renderOutputs(box, comp, si, token);
-  });
-  box.querySelector('#om-exp').addEventListener('click', () => {
-    if (comp.__outMode === 'explicit') return;
-    setOutMode(comp, 'explicit');
-    const b = (comp.outputs || {}).defaultBucket, m = (comp.outputs || {}).defaultWriteMode;
-    comp.outputs = { tables: b ? [{ name: '', bucket: b, ...(m ? { writeMode: m } : {}) }] : [], ...(existingProcessors ? { processors: existingProcessors } : {}) };
-    renderOutputs(box, comp, si, token);
-  });
-
-  const body = box.querySelector('#out-body');
-  if (mode === 'dynamic') {
-    body.innerHTML = `<p class="hint">The component decides table names at runtime (e.g. from its config); they all land in this bucket.</p>
-      <div class="grid2">
-        <label class="field"><b>bucket</b><input class="input input--mono" id="ob" value="${esc(o.defaultBucket || '')}" placeholder="raw" spellcheck="false"></label>
-        <label class="field"><b>writeMode</b><select class="input" id="omw">
-          <option value=""${!o.defaultWriteMode ? ' selected' : ''}>— default (FULL_LOAD) —</option>
-          <option${o.defaultWriteMode === 'APPEND' ? ' selected' : ''}>APPEND</option>
-          <option${o.defaultWriteMode === 'FULL_LOAD' ? ' selected' : ''}>FULL_LOAD</option></select></label>
-      </div><p class="field" id="ochips"></p>`;
-    const sync = () => {
-      const b = body.querySelector('#ob').value.trim(), m = body.querySelector('#omw').value;
-      if (!b && !m) { if (existingProcessors) comp.outputs = { processors: existingProcessors }; else delete comp.outputs; }
-      else comp.outputs = { ...(b ? { defaultBucket: b } : {}), ...(m ? { defaultWriteMode: m } : {}), ...(existingProcessors ? { processors: existingProcessors } : {}) };
-      body.querySelector('#ochips').innerHTML = b ? `<span class="chip">${esc(b)} (dynamic)</span>` : '';
-    };
-    body.querySelector('#ob').addEventListener('input', sync);
-    body.querySelector('#omw').addEventListener('change', sync);
-    sync();
-  } else {
-    const tables = (comp.outputs && Array.isArray(comp.outputs.tables)) ? comp.outputs.tables : [];
-    comp.outputs = { tables, ...(existingProcessors ? { processors: existingProcessors } : {}) };
-    body.innerHTML = `<p class="hint">One mapping per table — bucket + table name. Name a new table, or select an existing one to write into.</p>
-      <div id="orows"></div>
-      <div class="out-actions">
-        <button type="button" class="btn" id="o-new">+ New table</button>
-        <button type="button" class="btn" id="o-exist">Select existing…</button>
-      </div>`;
-    const orows = body.querySelector('#orows');
-    tables.forEach((t, i) => {
-      const r = document.createElement('div'); r.className = 'maprow';
-      const bi = document.createElement('input'); bi.className = 'input input--mono'; bi.placeholder = 'bucket'; bi.value = t.bucket || ''; bi.spellcheck = false;
-      const ti = document.createElement('input'); ti.className = 'input input--mono'; ti.placeholder = 'table name'; ti.value = t.name || ''; ti.spellcheck = false;
-      const ws = document.createElement('select'); ws.className = 'input';
-      ws.innerHTML = `<option value=""${!t.writeMode ? ' selected' : ''}>— default (FULL_LOAD) —</option>
-        <option${t.writeMode === 'APPEND' ? ' selected' : ''}>APPEND</option>
-        <option${t.writeMode === 'FULL_LOAD' ? ' selected' : ''}>FULL_LOAD</option>`;
-      const rm = document.createElement('button'); rm.type = 'button'; rm.className = 'icon-btn'; rm.title = 'Remove mapping'; rm.textContent = '✕';
-      bi.addEventListener('input', () => { t.bucket = bi.value.trim(); });
-      ti.addEventListener('input', () => { t.name = ti.value.trim(); });
-      ws.addEventListener('change', () => { if (ws.value) t.writeMode = ws.value; else delete t.writeMode; });
-      rm.addEventListener('click', () => { tables.splice(i, 1); renderOutputs(box, comp, si, token); });
-      r.append(bi, ti, ws, rm); orows.appendChild(r);
-    });
-    body.querySelector('#o-new').addEventListener('click', () => { tables.push({ name: '', bucket: '' }); renderOutputs(box, comp, si, token); });
-    body.querySelector('#o-exist').addEventListener('click', () => {
-      openOutputTablePicker(tables, si, token, () => renderOutputs(box, comp, si, token)).catch((e) => {
-        if (token !== editorToken || isStale()) return;
-        const host = document.getElementById('catalog-host');
-        if (host) host.innerHTML = `<div class="catalog-back" id="pickback"><div class="catalog"><div class="callout callout--warn">${esc(String(e && e.message || e))}</div><button type="button" class="btn" id="pick-cancel">Close</button></div></div>`;
-        const cancel = document.getElementById('pick-cancel');
-        if (cancel) cancel.addEventListener('click', () => { host.innerHTML = ''; });
-      });
-    });
-  }
-}
-
-// openOutputTablePicker gathers the two groups (upstream + storage) then
-// hands off to openInputPicker — the same shared modal U4 built for the
-// Inputs section's "+ Add input table…" (the RFC 027 UX mockup uses a single
-// openTablePicker for both Inputs and Outputs) — so picking an existing table
-// appends a {name, bucket} mapping to this component's explicit
-// outputs.tables list. `token` guards against a stale async continuation
-// after the editor rebuilt for a different component.
-async function openOutputTablePicker(tables, si, token, onAdded) {
-  const have = tables.map((t) => ({ bucket: t.bucket, table: t.name }));
-  const host = document.getElementById('catalog-host');
-  if (host) host.innerHTML = `<div class="catalog-back" id="pickback"><div class="catalog"><p aria-busy="true">Loading tables…</p></div></div>`;
-  const [upstreamRows, storageRows] = await Promise.all([upstreamTables(si), storageTableRows()]);
-  if (token !== editorToken || isStale()) return;
-  openInputPicker(upstreamRows, storageRows, have, (list) => {
-    for (const x of list) tables.push({ name: x.table, bucket: x.bucket });
-    onAdded();
   });
 }
 
@@ -986,7 +836,7 @@ export function setMode(m) {
   const err = document.getElementById('yaml-err');
   let parsed;
   try {
-    parsed = yamlLoad(ta ? ta.value : '');
+    parsed = expandAliases(yamlLoad(ta ? ta.value : ''));
   } catch (e) {
     if (err) err.innerHTML = `<div class="callout callout--warn">YAML parse error: ${esc(String(e && e.message || e))}</div>`;
     return; // stay in YAML mode; textarea text is left exactly as-is
@@ -996,6 +846,7 @@ export function setMode(m) {
   // couldn't reconcile. normalizeDoc guarantees the shape the renderers assume
   // (and coerces a scalar/empty document to an empty doc).
   doc = normalizeDoc(parsed);
+  ioFindings = placeFindings(doc, yamlFindings && yamlFindings.text === ta.value ? yamlFindings.findings : []);
   sel = null;
   activeForm = null;
   // Keep the (new-pipeline) name field in sync with the parsed doc.
@@ -1023,6 +874,7 @@ function applyMode(m) {
 // ---- Save / Validate ------------------------------------------------------
 
 export async function saveDoc() {
+  const stale = isStale;
   const msg = document.getElementById('builder-msg');
   // In YAML mode the textarea is authoritative; the server parses/validates
   // it (S6 content negotiation). Do NOT commitForm (the hidden form is stale)
@@ -1053,10 +905,13 @@ export async function saveDoc() {
   }
   const btn = document.getElementById('builder-save');
   if (btn) btn.disabled = true;
+  const yamlText = yamlMode ? document.getElementById('yaml-ta').value : undefined;
   try {
     const res = yamlMode
-      ? await putPipelineYAML(pid, targetName, document.getElementById('yaml-ta').value)
+      ? await putPipelineYAML(pid, targetName, yamlText)
       : await putPipelineDoc(pid, targetName, doc);
+    if (stale()) return;
+    showIOFindings(res.findings || [], yamlText);
     if (res.ok && (!res.findings || res.findings.length === 0)) {
       msg.innerHTML = `<div class="callout">Saved.</div>`;
     } else if (res.ok) {
@@ -1082,12 +937,14 @@ export async function validateDoc() {
   // Mode-aware, mirroring saveDoc: YAML mode sends the raw textarea text with
   // application/yaml (server is authoritative); form mode POSTs the doc as
   // JSON. The validate endpoint negotiates both (S6/S7).
+  const stale = isStale;
   const yamlMode = mode === 'yaml';
   if (!yamlMode) commitForm();
   const msg = document.getElementById('builder-msg');
   const targetName = isNew ? String(doc.name || '').trim() : pipelineName;
   const btn = document.getElementById('builder-validate');
   if (btn) btn.disabled = true;
+  const yamlText = yamlMode ? document.getElementById('yaml-ta').value : undefined;
   try {
     const qs = targetName ? `?name=${encodeURIComponent(targetName)}` : '';
     const r = await fetch(
@@ -1096,7 +953,7 @@ export async function validateDoc() {
         method: 'POST',
         credentials: 'include',
         headers: { 'Content-Type': yamlMode ? 'application/yaml' : 'application/json' },
-        body: yamlMode ? document.getElementById('yaml-ta').value : JSON.stringify(doc),
+        body: yamlMode ? yamlText : JSON.stringify(doc),
       },
     );
     if (r.status === 401) {
@@ -1105,6 +962,7 @@ export async function validateDoc() {
     }
     const ct = r.headers.get('content-type') || '';
     const raw = await r.text();
+    if (stale()) return;
     let body = null;
     if (ct.includes('application/json') && raw) {
       try { body = JSON.parse(raw); } catch { /* leave null */ }
@@ -1114,6 +972,7 @@ export async function validateDoc() {
     if (!r.ok && !findings) {
       throw new Error(`${r.status}: ${(body && body.error) || raw || r.statusText}`);
     }
+    showIOFindings(findings || [], yamlText);
     if (!findings || findings.length === 0) {
       msg.innerHTML = `<div class="callout">Valid — no errors or warnings.</div>`;
     } else {
@@ -1167,10 +1026,46 @@ async function putPipelineDoc(projectId, name, docObj) {
 // loadRecentRuns fetches the pipeline's most recent runs via the paged runs
 // API (filtered by pipeline_id) and renders a compact table into
 // #pipeline-runs. Fired once on page load — no live poll here.
-async function loadRecentRuns(pid, pipelineID) {
+async function loadState(pid, name, stale) {
+  const resp = await api(`/api/v1/projects/${encodeURIComponent(pid)}/pipelines/${encodeURIComponent(name)}/state`);
+  const section = document.getElementById('pipeline-state');
+  if (!section || stale()) return;
+  const components = summarizeState(resp, name);
+  if (!components.length) return;
+  const warnings = components.filter((c) => c.warning).map((c) => `
+    <div class="callout callout--warn" role="alert">
+      <strong>${esc(c.component)}: ${esc(c.warning.title)}</strong>
+      ${c.warning.reason ? `<div>${esc(c.warning.reason)}</div>` : ''}
+      <div>${esc(c.warning.note)} <code class="inline">${esc(c.warning.command)}</code></div>
+    </div>`).join('');
+  const rows = components.map((c) => {
+    const checkpoints = c.checkpoints.map((cp) =>
+      `<div><code class="mono">${esc(cp.input)}</code> <span class="muted">${esc(cp.table)} @</span> <code class="mono">${esc(cp.snapshot)}</code></div>`
+    ).join('') || '<span class="muted">—</span>';
+    const commit = c.commit
+      ? `<a href="/ui/runs/${encodeURIComponent(c.commit.run_id)}"><code class="mono">${esc(String(c.commit.run_id).slice(0, 8))}</code></a> ${timeTag(c.commit.completed_at)}`
+      : '<span class="muted">—</span>';
+    return `<tr>
+        <td><code class="mono">${esc(c.component)}</code>${c.committing ? ' <span class="muted">committing…</span>' : ''}</td>
+        <td>${checkpoints}</td>
+        <td>${commit}</td>
+      </tr>`;
+  }).join('');
+  section.innerHTML = `
+    <h2>Incremental state</h2>
+    ${warnings}
+    <table class="table">
+      <thead><tr><th>Component</th><th>Checkpoints</th><th>Last commit</th></tr></thead>
+      <tbody>${rows}</tbody>
+    </table>
+  `;
+  section.hidden = false;
+}
+
+async function loadRecentRuns(pid, pipelineID, stale) {
   const resp = await api(`/api/v1/projects/${encodeURIComponent(pid)}/runs?pipeline_id=${encodeURIComponent(pipelineID)}&limit=10`);
   const container = document.getElementById('pipeline-runs');
-  if (!container) return; // navigated away
+  if (!container || stale()) return;
   const runs = resp.runs || [];
   if (runs.length === 0) {
     container.innerHTML = '<p><small>No runs yet.</small></p>';

@@ -567,6 +567,68 @@ func TestCommitTableFiles_IdempotencyHit(t *testing.T) {
 	}
 }
 
+// Which errors say that the files can never be committed.
+func TestCommitTableFiles_NotApplicable(t *testing.T) {
+	ctx, ident := context.Background(), icebergtable.Identifier{"ns1", "tbl"}
+	fx := newCommitSharedFixture(t, ident)
+	path := fx.writeParquet("data/a.parquet", 1)
+	missing := "file://" + fx.tmpDir + "/data/gone.parquet"
+	load := func() *icebergtable.Table {
+		tbl, err := fx.cat.LoadTable(ctx, ident)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tbl
+	}
+	first := load().Metadata().TableUUID()
+	pinned := PinTable(fx.cat, first)
+	flat := &PartitionedFiles{SpecID: 0}
+	sorted := &PartitionedFiles{SpecID: 0, Tuples: []map[int]any{nil}, SortOrderIDs: []int{1}}
+
+	for _, mode := range []WriteMode{WriteModeAppend, WriteModeFullLoad} {
+		for _, part := range []*PartitionedFiles{flat, sorted} {
+			_, err := CommitTableFiles(ctx, pinned, ident, []string{missing}, part, mode, nil, "k0")
+			if !IsNotApplicable(err) || !strings.Contains(err.Error(), "gone.parquet is gone") {
+				t.Errorf("%s of a missing file: %v", mode, err)
+			}
+		}
+	}
+	res, err := CommitTableFiles(ctx, pinned, ident, []string{path}, flat, WriteModeAppend, nil, "k1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The key answers before the files are read, which can be gone by then.
+	again, err := CommitTableFiles(ctx, pinned, ident, []string{missing}, sorted, WriteModeFullLoad, nil, "k1")
+	if err != nil || !again.IdempotencyHit || again.SnapshotIDAfter != res.SnapshotIDAfter {
+		t.Errorf("repeated commit = %+v, %v", again, err)
+	}
+	if _, err := CommitTableFiles(ctx, pinned, ident, []string{path}, &PartitionedFiles{SpecID: 7}, WriteModeAppend, nil, "k2"); !IsNotApplicable(err) {
+		t.Errorf("other spec: %v", err)
+	}
+
+	if err := fx.cat.DropTable(ctx, ident); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := CommitTableFiles(ctx, pinned, ident, []string{path}, flat, WriteModeAppend, nil, "k3"); !IsNotApplicable(err) || !strings.Contains(err.Error(), "was dropped") {
+		t.Errorf("dropped table: %v", err)
+	}
+	if _, err := fx.cat.CreateTable(ctx, ident, fx.schema); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := CommitTableFiles(ctx, pinned, ident, []string{path}, flat, WriteModeAppend, nil, "k4"); !IsNotApplicable(err) || !strings.Contains(err.Error(), first.String()) {
+		t.Errorf("recreated table: %v", err)
+	}
+	if load().CurrentSnapshot() != nil {
+		t.Error("the recreated table got the files")
+	}
+
+	ended, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := CommitTableFiles(ended, fx.cat, ident, []string{path}, flat, WriteModeAppend, nil, "k5"); err == nil || IsNotApplicable(err) {
+		t.Errorf("cancelled: %v", err)
+	}
+}
+
 // TestCommitTableFiles_RejectsCallerCommitKey: CommitTableFiles must return
 // an error immediately when the caller places "datuplet.commit-key" in
 // snapshotProps (the idempotency key must only be passed via idempotencyKey).

@@ -13,18 +13,38 @@
 // "output_columns": [{"name":..., "type":...}] array — a mock-only
 // convenience for exercising the extractor's DECLARED output-column-mapping
 // mode locally. When present, GetConfig serves it back as a single
-// OutputConfig.Tables entry (mirroring outputs.tables[].columns from a real
-// pipeline doc) for the table the mock resolves the same way the component
+// OutputConfig.Tables entry (mirroring the `columns` of an outputs entry of a
+// real pipeline doc) for the table the mock resolves the same way the component
 // does: table_name > array_path > "data" — AND every payload written to
 // that table is validated against it (validateAgainstMapping): names,
 // types, and order must match exactly, so a broken extractor emitting the
 // wrong schema fails the local run instead of silently passing.
+//
+// It may also carry a top-level "inputs" array, mock-only too, of the tables that
+// the component can read:
+//
+//	{"table":"raw.events", "alias":"ev", "file":"events.jsonl", "range":{"from":3,"to":5}, "refresh":false}
+//
+// The rows come from the file (CSV, JSON, JSONL, Parquet or Arrow, by extension)
+// or from "rows", an array of objects. An input with a range is one in read.mode
+// new: Commit fails if it was opened and its reader not acknowledged.
+//
+// It follows the commit protocol of the real gateway, on an in-memory store in
+// place of pipeline-api: GetConfig, a component's first call, begins an attempt,
+// and Commit prepares and completes it. The mock is one run: a component that
+// starts again after a Commit is told that it already committed.
+//
+// It serves GetState and SetState. A state set before a Commit is stored by it
+// and, with -state-file, read again by the next process, so two local runs show
+// a cursor at work. As in the real gateway, SetState needs an explicit write
+// mode: pass -write-mode.
 //
 // Dev/test tool only — NOT a deployment surface.
 package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -32,6 +52,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"net"
 	"net/http"
 	"os"
@@ -41,9 +62,15 @@ import (
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/ipc"
+	"github.com/google/uuid"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
+	"github.com/datuplet/datuplet/pkg/commitproto"
+	"github.com/datuplet/datuplet/pkg/commitproto/memproto"
 	pb "github.com/datuplet/datuplet/pkg/datagateway/proto/v2"
+	"github.com/datuplet/datuplet/pkg/pipeline/iospec"
 )
 
 type writerState struct {
@@ -51,6 +78,7 @@ type writerState struct {
 	rows          int64
 	batches       int64
 	bytes         int64
+	closed        bool
 	schema        string   // "name:type[?], ..." label of the first payload (logging)
 	schemaFields  []string // first payload's per-column "name:type[?]" signature (name+type+nullability) — later payloads must match exactly
 }
@@ -65,40 +93,81 @@ type mockGateway struct {
 	httpBase     string
 	nextID       int
 	writers      map[string]*writerState
-	expectCols   []string                // from the config's fields[].name; empty = names not enforced
+	inputs       []*mockInput
+	readers      map[string]*readerState
+	expectCols   []string // from the config's fields[].name; empty = names not enforced
+	protocol     *memproto.Session
+	epoch        int64                   // of the attempt
 	outputTables []*pb.TableOutputConfig // from the config's optional output_columns; empty = no declared mapping served (GetConfig omits OutputConfig.Tables)
+
+	modeDefaulted bool                       // -write-mode was not given
+	state         map[string]json.RawMessage // of the attempt
+	stateChanged  bool
+	stateRefused  error // the first refused SetState of the attempt
+	stateFile     string
+}
+
+// begin starts an attempt: a component that connects again is a retry.
+func (g *mockGateway) begin(ctx context.Context) error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	resp, err := g.protocol.Begin(ctx)
+	if err != nil {
+		return status.Errorf(codes.Unavailable, "gateway boot failed: %v", err)
+	}
+	if resp.AlreadyCommitted != nil {
+		return status.Errorf(codes.AlreadyExists, "an earlier attempt of this run already committed this component (commit %s)", resp.AlreadyCommitted.IntentID)
+	}
+	g.epoch, g.writers, g.readers = resp.Epoch, map[string]*writerState{}, map[string]*readerState{}
+	g.state, g.stateChanged, g.stateRefused = map[string]json.RawMessage{}, false, nil
+	if err := json.Unmarshal(resp.State, &g.state); err != nil {
+		return status.Errorf(codes.Internal, "component state: %v", err)
+	}
+	return nil
 }
 
 func (g *mockGateway) GetConfig(ctx context.Context, _ *pb.GetConfigRequest) (*pb.ComponentConfig, error) {
+	if err := g.begin(ctx); err != nil {
+		return nil, err
+	}
 	return &pb.ComponentConfig{
 		ExecutionId:   "local-mock",
-		ComponentName: "http-json-extractor",
+		ComponentName: mockComponent,
 		Config:        g.cfgBytes,
-		ChunkSize:     32 * 1024 * 1024,
+
+		DefaultedModeOutputs: g.defaultedModes(),
+
+		ChunkSize:   32 * 1024 * 1024,
+		InputTables: g.inputTables(),
 		OutputConfig: &pb.OutputConfig{
-			DefaultBucket:    g.bucket,
-			DefaultWriteMode: g.writeMode,
-			Tables:           g.outputTables,
+			DefaultBucket: g.bucket,
+			Buckets:       []*pb.BucketOutputConfig{{Name: g.bucket, WriteMode: g.writeMode}},
+			Tables:        g.outputTables,
 		},
 	}, nil
 }
 
 func (g *mockGateway) OpenWriter(ctx context.Context, req *pb.OpenWriterRequest) (*pb.OpenWriterResponse, error) {
+	outputs := []iospec.Output{{Bucket: g.bucket}}
+	for _, t := range g.outputTables {
+		outputs = append(outputs, iospec.Output{Table: t.Bucket + "." + t.Name})
+	}
+	_, bucket, table, err := iospec.ResolveOutput(outputs, req.Bucket, req.Table)
+	if err != nil {
+		return nil, status.Error(codes.PermissionDenied, err.Error())
+	}
+
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.nextID++
 	id := fmt.Sprintf("w%d", g.nextID)
-	bucket := req.Bucket
-	if bucket == "" {
-		bucket = g.bucket
-	}
-	g.writers[id] = &writerState{bucket: bucket, table: req.Table}
-	log.Printf("mock-dg: OpenWriter id=%s table=%s.%s format=%s", id, bucket, req.Table, req.InputFormat)
+	g.writers[id] = &writerState{bucket: bucket, table: table}
+	log.Printf("mock-dg: OpenWriter id=%s table=%s.%s format=%s", id, bucket, table, req.InputFormat)
 	return &pb.OpenWriterResponse{
 		WriterId:     id,
 		HttpEndpoint: g.httpBase + "/data/write/" + id,
 		Bucket:       bucket,
-		Table:        req.Table,
+		Table:        table,
 	}, nil
 }
 
@@ -117,6 +186,7 @@ func (g *mockGateway) CloseWriter(ctx context.Context, req *pb.CloseWriterReques
 	if !ok {
 		return nil, fmt.Errorf("unknown writer: %s", req.WriterId)
 	}
+	ws.closed = true
 	log.Printf("mock-dg: CloseWriter id=%s table=%s.%s rows=%d batches=%d bytes=%d",
 		req.WriterId, ws.bucket, ws.table, ws.rows, ws.batches, ws.bytes)
 	return &pb.CloseWriterResponse{TotalRows: ws.rows, TotalBytes: ws.bytes}, nil
@@ -125,26 +195,67 @@ func (g *mockGateway) CloseWriter(ctx context.Context, req *pb.CloseWriterReques
 func (g *mockGateway) Commit(ctx context.Context, _ *pb.CommitRequest) (*pb.CommitResponse, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	byBucket := map[string]*pb.BucketCommitResult{}
-	for _, ws := range g.writers {
-		b, ok := byBucket[ws.bucket]
+	for id, ws := range g.writers {
+		if !ws.closed {
+			return nil, status.Errorf(codes.FailedPrecondition, "nothing was committed: table %s.%s: writer %s was not closed", ws.bucket, ws.table, id)
+		}
+	}
+	if name := g.unread(); name != "" {
+		return nil, status.Errorf(codes.FailedPrecondition, "nothing was committed: input %q has a range and was opened but not read to the end", name)
+	}
+	state, err := g.intentState()
+	if err != nil {
+		return nil, err
+	}
+	intent := &commitproto.Intent{State: state}
+	tables := map[string]int{} // index in intent.Tables
+	for _, id := range slices.Sorted(maps.Keys(g.writers)) {
+		ws := g.writers[id]
+		name := ws.bucket + "." + ws.table
+		i, ok := tables[name]
 		if !ok {
-			b = &pb.BucketCommitResult{Bucket: ws.bucket, Status: pb.BucketCommitResult_STATUS_COMMITTED}
-			byBucket[ws.bucket] = b
+			i = len(intent.Tables)
+			tables[name] = i
+			intent.Tables = append(intent.Tables, commitproto.TableIntent{Namespace: ws.bucket, Table: ws.table,
+				TableUUID: uuid.NewSHA1(uuid.NameSpaceURL, []byte(name)), Mode: cmp.Or(g.writeMode, iospec.WriteModeReplace), Files: []commitproto.File{}})
+		}
+		if ws.batches > 0 {
+			t := &intent.Tables[i]
+			t.Files = append(t.Files, commitproto.File{Path: "mock://" + name + "/" + id, Content: commitproto.ContentData, Rows: ws.rows, Bytes: ws.bytes})
+		}
+		log.Printf("mock-dg: COMMIT %s rows=%d batches=%d bytes=%d schema=[%s]", name, ws.rows, ws.batches, ws.bytes, ws.schema)
+	}
+	prepared, err := g.protocol.Prepare(ctx, commitproto.PrepareRequest{Epoch: g.epoch, Intent: intent})
+	if err != nil {
+		return nil, status.Errorf(codes.Aborted, "nothing was committed: %v", err)
+	}
+	results := make([]commitproto.TableResult, len(intent.Tables))
+	buckets := map[string]*pb.BucketCommitResult{}
+	resp := &pb.CommitResponse{Success: true}
+	for i := range intent.Tables {
+		t := &intent.Tables[i]
+		results[i] = commitproto.TableResult{Table: t.Name(), SnapshotID: 1, Files: int64(len(t.Files))}
+		for _, f := range t.Files {
+			results[i].Rows += f.Rows
+		}
+		b := buckets[t.Namespace]
+		if b == nil {
+			b = &pb.BucketCommitResult{Bucket: t.Namespace, Status: pb.BucketCommitResult_STATUS_COMMITTED}
+			buckets[t.Namespace] = b
+			resp.Buckets = append(resp.Buckets, b)
 		}
 		b.Tables = append(b.Tables, &pb.TableCommitResult{
-			Table:      ws.table,
-			Bucket:     ws.bucket,
-			Status:     pb.TableCommitResult_STATUS_COMMITTED,
-			RowsAdded:  ws.rows,
-			FilesAdded: int32(ws.batches),
+			Table: t.Table, Bucket: t.Namespace, Status: pb.TableCommitResult_STATUS_COMMITTED,
+			RowsAdded: results[i].Rows, FilesAdded: int32(results[i].Files), SnapshotId: results[i].SnapshotID,
 		})
-		log.Printf("mock-dg: COMMIT %s.%s rows=%d batches=%d bytes=%d schema=[%s]",
-			ws.bucket, ws.table, ws.rows, ws.batches, ws.bytes, ws.schema)
 	}
-	resp := &pb.CommitResponse{Success: true}
-	for _, b := range byBucket {
-		resp.Buckets = append(resp.Buckets, b)
+	if err := g.protocol.Complete(ctx, commitproto.CompleteRequest{Epoch: g.epoch, IntentID: prepared.IntentID, Tables: results}); err != nil {
+		return nil, status.Errorf(codes.Unavailable, "the end of the commit was not recorded: %v", err)
+	}
+	if state != nil && g.stateFile != "" {
+		if err := os.WriteFile(g.stateFile, state, 0o600); err != nil {
+			return nil, status.Errorf(codes.Unavailable, "write the state file: %v", err)
+		}
 	}
 	return resp, nil
 }
@@ -156,7 +267,8 @@ func (g *mockGateway) Log(ctx context.Context, req *pb.LogRequest) (*pb.LogRespo
 
 // mockArrowTypeFor mirrors sdk/go/arrow.ArrowTypeFor's canonical
 // config-type-string -> Arrow-type vocabulary (int -> Int32, long -> Int64,
-// float/double -> Float64, boolean -> Boolean, string -> String), so
+// float/double -> Float64, boolean -> Boolean, string -> String, date ->
+// Date32, timestamp/timestamptz -> microseconds without/with UTC), so
 // validateAgainstMapping can check a declared output_columns mapping's
 // types against what a real writer actually emits. Duplicated rather than
 // imported: this mock deliberately depends on neither sdk/go nor
@@ -175,6 +287,12 @@ func mockArrowTypeFor(t string) (arrow.DataType, bool) {
 		return arrow.FixedWidthTypes.Boolean, true
 	case "string":
 		return arrow.BinaryTypes.String, true
+	case "date":
+		return arrow.FixedWidthTypes.Date32, true
+	case "timestamp":
+		return &arrow.TimestampType{Unit: arrow.Microsecond}, true
+	case "timestamptz":
+		return arrow.FixedWidthTypes.Timestamp_us, true
 	default:
 		return nil, false
 	}
@@ -218,7 +336,7 @@ func validateAgainstMapping(sch *arrow.Schema, mapping []*pb.ColumnConfig) error
 		if !ok {
 			// A bug in the fixture's own output_columns, not the component's
 			// output — still fail loudly rather than silently accept anything.
-			return fmt.Errorf("schema violation: declared column %q has unrecognized config type %q (want one of int, long, float, double, boolean, string)", want.Name, want.Type)
+			return fmt.Errorf("schema violation: declared column %q has unrecognized config type %q (want one of int, long, float, double, boolean, string, date, timestamp, timestamptz)", want.Name, want.Type)
 		}
 		if got.Type.ID() != wantType.ID() {
 			return fmt.Errorf("schema violation: declared-columns mismatch: column %q is %s, want %s (declared type %q)", want.Name, got.Type, wantType, want.Type)
@@ -244,7 +362,7 @@ func validateAgainstMapping(sch *arrow.Schema, mapping []*pb.ColumnConfig) error
 //     wins outright when present: the emitted schema must match it EXACTLY
 //     (validateAgainstMapping) — names, types, AND order — regardless of
 //     whether the config also has a `fields` projection. This mirrors the
-//     real component: once a declared outputs.tables[].columns mapping
+//     real component: once a declared `columns` mapping
 //     applies to a table, `fields` (when also set) only reshapes the
 //     record BEFORE the declared (WithTypedColumns) sink types it — the
 //     wire schema is always exactly the mapping's names/types/order, never
@@ -406,8 +524,11 @@ func main() {
 	httpAddr := flag.String("http-addr", "localhost:50052", "HTTP data-plane listen address")
 	configPath := flag.String("config", "", "path to the component config JSON (required)")
 	bucket := flag.String("bucket", "raw", "default output bucket name")
-	writeMode := flag.String("write-mode", "FULL_LOAD", "default write mode")
+	writeMode := flag.String("write-mode", "replace", "write mode of the outputs (append or replace)")
+	stateFile := flag.String("state-file", "", "file the component state is read from and written to by Commit")
 	flag.Parse()
+	modeDefaulted := true
+	flag.Visit(func(f *flag.Flag) { modeDefaulted = modeDefaulted && f.Name != "write-mode" })
 
 	if *configPath == "" {
 		fmt.Fprintln(os.Stderr, "usage: mock-datagateway -config <component-config.json> [-bucket raw]")
@@ -433,9 +554,13 @@ func main() {
 			Name string `json:"name"`
 			Type string `json:"type"`
 		} `json:"output_columns"`
+		Inputs []*mockInput `json:"inputs"`
 	}
 	if err := json.Unmarshal(cfgBytes, &cfgFields); err != nil {
 		log.Fatalf("parse config: %v", err)
+	}
+	if err := loadInputs(cfgFields.Inputs); err != nil {
+		log.Fatal(err)
 	}
 	expectCols := make([]string, 0, len(cfgFields.Fields))
 	for _, f := range cfgFields.Fields {
@@ -465,14 +590,24 @@ func main() {
 		}
 	}
 
+	store := memproto.New()
+	if err := loadStateFile(store, *stateFile); err != nil {
+		log.Fatalf("read state file: %v", err)
+	}
+
 	g := &mockGateway{
+		modeDefaulted: modeDefaulted,
+		stateFile:     *stateFile,
+
 		cfgBytes:     cfgBytes,
 		bucket:       *bucket,
 		writeMode:    *writeMode,
 		httpBase:     "http://" + *httpAddr,
 		writers:      map[string]*writerState{},
+		protocol:     store.Session("local-mock", mockComponent, false),
 		expectCols:   expectCols,
 		outputTables: outputTables,
+		inputs:       cfgFields.Inputs,
 	}
 	if len(outputTables) > 0 {
 		log.Printf("mock-dg: serving declared output_columns mapping for table %q: %+v", outputTable, cfgFields.OutputColumns)
@@ -498,6 +633,7 @@ func main() {
 	log.Printf("mock-dg: gRPC on %s, HTTP data plane on %s (config=%s bucket=%s)", *grpcAddr, *httpAddr, *configPath, *bucket)
 
 	http.HandleFunc("/data/write/", g.handleHTTPWrite)
+	http.HandleFunc("/data/read/", g.handleHTTPRead)
 	if err := http.ListenAndServe(*httpAddr, nil); err != nil {
 		log.Fatalf("http serve: %v", err)
 	}

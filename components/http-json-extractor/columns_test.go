@@ -100,12 +100,13 @@ func TestFinishQuietly(t *testing.T) {
 }
 
 // TestColumnMappingFor covers the lookup newExtractorSink's mode-selection
-// relies on: match by (already logicalName-preferred) Name, nil when the
-// matched entry declares no columns, nil when nothing matches.
+// relies on: match by alias, or by table name when the entry has no
+// alias, nil when the matched entry declares no columns, nil when nothing matches.
 func TestColumnMappingFor(t *testing.T) {
 	tables := []sdk.OutputTableRef{
 		{Name: "a", Columns: []sdk.ColumnRef{{Name: "x", Type: "int"}}},
 		{Name: "b"}, // matched but no columns declared
+		{Name: "alias", Table: "c", Columns: []sdk.ColumnRef{{Name: "y", Type: "int"}}},
 	}
 	if got := columnMappingFor(tables, "a"); len(got) != 1 || got[0].Name != "x" {
 		t.Fatalf("columnMappingFor(a) = %v, want [{x int}]", got)
@@ -113,8 +114,13 @@ func TestColumnMappingFor(t *testing.T) {
 	if got := columnMappingFor(tables, "b"); got != nil {
 		t.Fatalf("columnMappingFor(b) = %v, want nil (matched entry declares no columns)", got)
 	}
-	if got := columnMappingFor(tables, "missing"); got != nil {
-		t.Fatalf("columnMappingFor(missing) = %v, want nil", got)
+	if got := columnMappingFor(tables, "alias"); len(got) != 1 || got[0].Name != "y" {
+		t.Fatalf("columnMappingFor(alias) = %v, want [{y int}]", got)
+	}
+	for _, name := range []string{"c", "missing"} {
+		if got := columnMappingFor(tables, name); got != nil {
+			t.Fatalf("columnMappingFor(%s) = %v, want nil", name, got)
+		}
 	}
 }
 
@@ -228,7 +234,7 @@ func TestNewExtractorSink_ModeSelection(t *testing.T) {
 // can return: an unrecognized type string in a declared mapping is a
 // construction-time config problem (the caller must map it to
 // sdk.ExitUserError — see main.go), and the error must name the output
-// table so the operator can find the offending outputs.tables entry.
+// table so the operator can find the offending outputs entry.
 func TestNewExtractorSink_BadDeclaredType(t *testing.T) {
 	sdkCfg := &sdk.Config{OutputTables: []sdk.OutputTableRef{
 		{Name: "out", Columns: []sdk.ColumnRef{{Name: "x", Type: "not_a_real_type"}}},
@@ -354,5 +360,36 @@ func TestFieldsProjectingSink_ComposesDeclaredColumns(t *testing.T) {
 	}
 	if len(row) != 2 {
 		t.Fatalf("row has %d columns, want exactly 2 (user_id, amount): %v", len(row), row)
+	}
+}
+
+// TestEmptyTableSchema: an empty replace output is created from its declared
+// columns, with the types the sink's batches would have.
+func TestEmptyTableSchema(t *testing.T) {
+	var cols []sdk.ColumnRef
+	for name := range gatewayTypes {
+		if _, err := dgarrow.ArrowTypeFor(name); err != nil {
+			t.Errorf("gatewayTypes has %q: %v", name, err)
+		}
+		cols = append(cols, sdk.ColumnRef{Name: "c_" + name, Type: name})
+	}
+	tables := []sdk.OutputTableRef{
+		{Name: "replaced", WriteMode: "replace", Columns: cols},
+		{Name: "appended", WriteMode: "append", Columns: cols},
+		{Name: "inferred", WriteMode: "replace"},
+	}
+	s := emptyTableSchema(tables, "replaced")
+	if s == nil || len(s.Columns) != len(cols) {
+		t.Fatalf("schema = %v, want %d columns", s, len(cols))
+	}
+	for i, c := range s.Columns {
+		if c.Name != cols[i].Name || c.Type != gatewayTypes[cols[i].Type] || !c.Nullable {
+			t.Errorf("column %d = %v for %v", i, c, cols[i])
+		}
+	}
+	for _, name := range []string{"appended", "inferred", "missing"} {
+		if got := emptyTableSchema(tables, name); got != nil {
+			t.Errorf("emptyTableSchema(%s) = %v, want nil", name, got)
+		}
 	}
 }

@@ -25,6 +25,7 @@ import (
 	dglakekeeper "github.com/datuplet/datuplet/pkg/datagateway/lakekeeper"
 	pb "github.com/datuplet/datuplet/pkg/datagateway/proto/v2"
 	"github.com/datuplet/datuplet/pkg/datagateway/schema"
+	"github.com/datuplet/datuplet/pkg/pipeline/iospec"
 )
 
 // variantJSON renders a variant column row by row: "NULL" for SQL NULL,
@@ -74,10 +75,9 @@ func textBatch(t *testing.T, texts ...string) arrow.RecordBatch {
 	return b.NewRecordBatch()
 }
 
-func variantColumnsConfig(cols ...ColumnConfig) *Config {
+func variantColumnsConfig(cols ...iospec.Column) *Config {
 	return &Config{
-		DefaultBucket: "raw",
-		OutputTables:  []OutputTableConfig{{Name: "orders", Bucket: "raw", Columns: cols}},
+		Outputs: []iospec.Output{{Bucket: "raw"}, {Table: "raw.orders", Columns: cols}},
 	}
 }
 
@@ -110,7 +110,7 @@ func checkCanonical(t *testing.T, sch *arrow.Schema, col int) {
 // chunk; JSON-native values are then written as they are.
 func TestVariantDeclaredBeforeEagerCreate(t *testing.T) {
 	t.Run("component schema", func(t *testing.T) {
-		s, p := newWriteTestServer(t, &Config{DefaultBucket: "raw"})
+		s, p := newWriteTestServer(t, &Config{Outputs: []iospec.Output{{Bucket: "raw"}}})
 		fr := &fakeResolver{}
 		s.lakekeeperResolver = fr
 		open, err := s.OpenWriter(context.Background(), &pb.OpenWriterRequest{Table: "orders", InputFormat: pb.DataFormat_FORMAT_JSON,
@@ -129,7 +129,7 @@ func TestVariantDeclaredBeforeEagerCreate(t *testing.T) {
 		}
 	})
 	t.Run("output columns over a string declaration", func(t *testing.T) {
-		s, p := newWriteTestServer(t, variantColumnsConfig(ColumnConfig{Name: "v", Type: "variant"}))
+		s, p := newWriteTestServer(t, variantColumnsConfig(iospec.Column{Name: "v", Type: "variant"}))
 		fr := &fakeResolver{}
 		s.lakekeeperResolver = fr
 		open, err := s.OpenWriter(context.Background(), &pb.OpenWriterRequest{Table: "orders", InputFormat: pb.DataFormat_FORMAT_ARROW_IPC,
@@ -163,7 +163,7 @@ func TestVariantDeclaredBeforeDeferredCreate(t *testing.T) {
 		{"jsonl", pb.DataFormat_FORMAT_JSONL, "{\"id\":1,\"v\":\"hello\"}\n{\"id\":2,\"v\":{\"n\":9007199254740993}}\n{\"id\":3,\"v\":\"42\"}\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			s, p := newWriteTestServer(t, variantColumnsConfig(ColumnConfig{Name: "v", Type: "variant"}))
+			s, p := newWriteTestServer(t, variantColumnsConfig(iospec.Column{Name: "v", Type: "variant"}))
 			fr := &fakeResolver{}
 			s.lakekeeperResolver = fr
 			open, err := s.OpenWriter(context.Background(), &pb.OpenWriterRequest{Table: "orders", InputFormat: tc.fmt})
@@ -190,7 +190,7 @@ func TestVariantDeclaredBeforeDeferredCreate(t *testing.T) {
 // Text input (Arrow utf8, CSV) is parsed as JSON text; invalid JSON fails
 // the write naming the row and the column.
 func TestVariantTextInput(t *testing.T) {
-	cfg := variantColumnsConfig(ColumnConfig{Name: "v", Type: "variant"})
+	cfg := variantColumnsConfig(iospec.Column{Name: "v", Type: "variant"})
 	t.Run("arrow utf8", func(t *testing.T) {
 		s, p := newWriteTestServer(t, cfg)
 		s.lakekeeperResolver = &fakeResolver{}
@@ -268,7 +268,7 @@ var (
 func TestVariantExistingTableColumnWins(t *testing.T) {
 	ctx := context.Background()
 	t.Run("text input", func(t *testing.T) {
-		s, p, cat := catalogServer(t, &Config{DefaultBucket: "raw"})
+		s, p, cat := catalogServer(t, &Config{Outputs: []iospec.Output{{Bucket: "raw"}}})
 		createOrders(t, cat, "3", idField, variantField)
 		open, err := s.OpenWriter(ctx, &pb.OpenWriterRequest{Table: "orders", InputFormat: pb.DataFormat_FORMAT_ARROW_IPC})
 		if err != nil {
@@ -284,7 +284,7 @@ func TestVariantExistingTableColumnWins(t *testing.T) {
 		}
 	})
 	t.Run("json input keeps native strings", func(t *testing.T) {
-		s, p, cat := catalogServer(t, &Config{DefaultBucket: "raw"})
+		s, p, cat := catalogServer(t, &Config{Outputs: []iospec.Output{{Bucket: "raw"}}})
 		createOrders(t, cat, "3", idField, variantField)
 		open, err := s.OpenWriter(ctx, &pb.OpenWriterRequest{Table: "orders", InputFormat: pb.DataFormat_FORMAT_JSONL})
 		if err != nil {
@@ -298,8 +298,8 @@ func TestVariantExistingTableColumnWins(t *testing.T) {
 	})
 	t.Run("conflicting declarations", func(t *testing.T) {
 		for name, cfg := range map[string]*Config{
-			"component schema": {DefaultBucket: "raw"},
-			"output columns":   variantColumnsConfig(ColumnConfig{Name: "v", Type: "variant"}),
+			"component schema": {Outputs: []iospec.Output{{Bucket: "raw"}}},
+			"output columns":   variantColumnsConfig(iospec.Column{Name: "v", Type: "variant"}),
 		} {
 			s, p, cat := catalogServer(t, cfg)
 			createOrders(t, cat, "3", idField, stringField)
@@ -357,7 +357,7 @@ func TestVariantConcurrentCreateRace(t *testing.T) {
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			s, p := newWriteTestServer(t, &Config{DefaultBucket: "raw"})
+			s, p := newWriteTestServer(t, &Config{Outputs: []iospec.Output{{Bucket: "raw"}}})
 			cat, err := hadoop.NewCatalog("unit", t.TempDir(), nil)
 			if err != nil {
 				t.Fatal(err)
@@ -384,8 +384,8 @@ func TestVariantConcurrentCreateRace(t *testing.T) {
 			if len(p.writers) != 0 {
 				t.Fatalf("plane writers opened: %d", len(p.writers))
 			}
-			if _, err := s.CloseWriter(ctx, &pb.CloseWriterRequest{WriterId: open.WriterId}); err != nil {
-				t.Fatalf("CloseWriter: %v", err)
+			if _, err := s.CloseWriter(ctx, &pb.CloseWriterRequest{WriterId: open.WriterId}); err == nil || !strings.Contains(err.Error(), "did not declare it variant") {
+				t.Fatalf("CloseWriter = %v, want the chunk's failure", err)
 			}
 			tb, err := cat.LoadTable(ctx, catalog.ToIdentifier("raw", "orders"))
 			if err != nil {
@@ -403,7 +403,7 @@ func TestVariantConcurrentCreateRace(t *testing.T) {
 
 // A declared variant column survives the same race: the chunk is written.
 func TestVariantConcurrentCreateRaceDeclared(t *testing.T) {
-	s, p := newWriteTestServer(t, variantColumnsConfig(ColumnConfig{Name: "v", Type: "variant"}))
+	s, p := newWriteTestServer(t, variantColumnsConfig(iospec.Column{Name: "v", Type: "variant"}))
 	cat, err := hadoop.NewCatalog("unit", t.TempDir(), nil)
 	if err != nil {
 		t.Fatal(err)
@@ -427,14 +427,14 @@ func TestVariantConcurrentCreateRaceDeclared(t *testing.T) {
 // raceResolver is catalogResolver over any catalog.
 type raceResolver struct{ cat catalog.Catalog }
 
-func (r *raceResolver) LoadOrCreateForWrite(ctx context.Context, ns, tbl string, sp dglakekeeper.SchemaProvider, fields []dglakekeeper.PartitionField) (*dglakekeeper.WriterTarget, error) {
-	t, warning, err := dglakekeeper.LoadOrCreateTable(ctx, r.cat, ns, tbl, sp, fields)
+func (r *raceResolver) LoadOrCreateForWrite(ctx context.Context, ns, tbl string, sp dglakekeeper.SchemaProvider, layout dglakekeeper.Layout) (*dglakekeeper.WriterTarget, error) {
+	t, plan, err := dglakekeeper.LoadOrCreateTable(ctx, r.cat, ns, tbl, sp, layout)
 	if err != nil {
 		return nil, err
 	}
 	return &dglakekeeper.WriterTarget{
 		BasePath: strings.TrimRight(t.Location(), "/") + "/data/", Spec: t.Spec(), Schema: t.Schema(),
-		FormatVersion: t.Metadata().Version(), SpecWarning: warning,
+		FormatVersion: t.Metadata().Version(), Plan: plan, TableUUID: t.Metadata().TableUUID(),
 	}, nil
 }
 
@@ -444,7 +444,7 @@ func (r *raceResolver) Close() error                                     { retur
 // Every chunk after the first is normalized too: text and other variant
 // layouts all reach the plane in the canonical layout.
 func TestVariantSubsequentChunksNormalized(t *testing.T) {
-	s, p := newWriteTestServer(t, variantColumnsConfig(ColumnConfig{Name: "v", Type: "variant"}))
+	s, p := newWriteTestServer(t, variantColumnsConfig(iospec.Column{Name: "v", Type: "variant"}))
 	s.lakekeeperResolver = &fakeResolver{}
 	open, err := s.OpenWriter(context.Background(), &pb.OpenWriterRequest{Table: "orders", InputFormat: pb.DataFormat_FORMAT_ARROW_IPC})
 	if err != nil {
@@ -497,7 +497,7 @@ func shreddedVariantBatch(t *testing.T, values ...string) arrow.RecordBatch {
 func TestVariantToV2TableFailsBeforeUpload(t *testing.T) {
 	ctx := context.Background()
 	t.Run("component schema", func(t *testing.T) {
-		s, p, cat := catalogServer(t, &Config{DefaultBucket: "raw"})
+		s, p, cat := catalogServer(t, &Config{Outputs: []iospec.Output{{Bucket: "raw"}}})
 		createOrders(t, cat, "2", idField)
 		_, err := s.OpenWriter(ctx, &pb.OpenWriterRequest{Table: "orders", InputFormat: pb.DataFormat_FORMAT_JSON,
 			Schema: &pb.Schema{Columns: []*pb.ColumnDef{{Name: "id", Type: "int64", Nullable: true}, {Name: "v", Type: "variant", Nullable: true}}}})
@@ -509,7 +509,7 @@ func TestVariantToV2TableFailsBeforeUpload(t *testing.T) {
 		}
 	})
 	t.Run("output columns", func(t *testing.T) {
-		s, _, cat := catalogServer(t, variantColumnsConfig(ColumnConfig{Name: "v", Type: "variant"}))
+		s, _, cat := catalogServer(t, variantColumnsConfig(iospec.Column{Name: "v", Type: "variant"}))
 		createOrders(t, cat, "2", idField)
 		_, err := s.OpenWriter(ctx, &pb.OpenWriterRequest{Table: "orders", InputFormat: pb.DataFormat_FORMAT_ARROW_IPC})
 		if status.Code(err) != codes.InvalidArgument || !strings.Contains(err.Error(), "format v3") {
@@ -517,7 +517,7 @@ func TestVariantToV2TableFailsBeforeUpload(t *testing.T) {
 		}
 	})
 	t.Run("variant in the data", func(t *testing.T) {
-		s, p, cat := catalogServer(t, &Config{DefaultBucket: "raw"})
+		s, p, cat := catalogServer(t, &Config{Outputs: []iospec.Output{{Bucket: "raw"}}})
 		createOrders(t, cat, "2", idField)
 		open, err := s.OpenWriter(ctx, &pb.OpenWriterRequest{Table: "orders", InputFormat: pb.DataFormat_FORMAT_ARROW_IPC})
 		if err != nil {
@@ -538,7 +538,7 @@ func TestVariantToV2TableFailsBeforeUpload(t *testing.T) {
 // A shredded Arrow variant written to a new table is created as variant
 // and reaches the plane in the canonical layout.
 func TestVariantArrowLayoutNormalized(t *testing.T) {
-	s, p := newWriteTestServer(t, &Config{DefaultBucket: "raw"})
+	s, p := newWriteTestServer(t, &Config{Outputs: []iospec.Output{{Bucket: "raw"}}})
 	fr := &fakeResolver{}
 	s.lakekeeperResolver = fr
 	open, err := s.OpenWriter(context.Background(), &pb.OpenWriterRequest{Table: "orders", InputFormat: pb.DataFormat_FORMAT_ARROW_IPC})
@@ -569,7 +569,7 @@ func TestVariantPartitionSourceRejected(t *testing.T) {
 		}
 	}
 
-	s, p, _ := partitionedServer(t, PartitionFieldConfig{SourceColumn: "v", Transform: "identity"})
+	s, p, _ := partitionedServer(t, iospec.PartitionField{Column: "v", Transform: "identity"})
 	_, err := s.OpenWriter(context.Background(), &pb.OpenWriterRequest{Bucket: "raw", Table: "orders", InputFormat: pb.DataFormat_FORMAT_JSON,
 		Schema: &pb.Schema{Columns: []*pb.ColumnDef{{Name: "id", Type: "int64", Nullable: true}, {Name: "v", Type: "variant", Nullable: true}}}})
 	if status.Code(err) != codes.InvalidArgument || !strings.Contains(err.Error(), "cannot partition by variant source field") {

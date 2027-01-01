@@ -27,6 +27,7 @@ import (
 const (
 	defaultTargetFileBytes = 128 << 20
 	defaultRowGroupRows    = 229376
+	defaultSortBufferBytes = 64 << 20
 	rotationFactor         = 4 // a file ends once 4 × TargetFileBytes uncompressed Arrow bytes were fed into it
 	channelBatches         = 4
 )
@@ -45,11 +46,13 @@ type writer struct {
 	spec        datagateway.WriterSpec
 	specID      int
 	part        *partitioner // nil: unpartitioned, one file at a time (cur)
+	sorter      *sorter      // nil: not clustered
+	keys        *keyColumns  // nil: not an upsert
 	maxOpen     int
 	local       bool
 	openSink    sinkOpener
 	upload      *blob.WriterOptions // nil: the IO's default upload buffers
-	writeSchema *arrow.Schema       // spec.Schema without PARQUET:field_id metadata
+	writeSchema *arrow.Schema       // see fileSchema
 	props       *parquet.WriterProperties
 	arrowProps  pqarrow.ArrowWriterProperties
 
@@ -78,7 +81,7 @@ type writer struct {
 	open    map[string]*dataFile // by tuple key
 	tick    uint64               // LRU clock
 	nextSeq int                  // writer-wide file sequence
-	budget  int64                // row-group bytes shared by the open files
+	budget  int64                // buffered bytes shared by the open files
 	hook    func(budgetEvent)    // nil in production
 	seed    maphash.Seed
 	tuples  map[uint64]struct{} // hashes of every tuple key seen (lifetime)
@@ -88,27 +91,34 @@ type writer struct {
 // budgetEvent is what the test hook sees of the row-group budget, from
 // inside run: a flush about to happen ("share": the file about to be written
 // holds at least its fair share; "largest": the open files hold more than
-// the budget after a write) or the state after a sub-batch ("enforced").
+// the budget after a write), the state after a sub-batch ("enforced"), or the
+// sort of a clustered table's buffer about to start ("sort").
 type budgetEvent struct {
 	site    string
-	path    string // the file whose row group ends ("share", "largest")
+	path    string // the file whose row group ends ("share", "largest") or whose buffer is sorted
 	writing string // the file the sub-batch went to
-	sum     int64  // buffered page bytes of all open files ("enforced")
+	sum     int64  // buffered bytes of all open files ("enforced", "sort")
 	budget  int64
 	open    int
+
+	// The buffer to sort ("sort"): what it is charged, its batches' buffers and
+	// its rows.
+	charged, bytes, rows int64
 }
 
-func newWriter(parent context.Context, spec datagateway.WriterSpec, local bool, open sinkOpener, part *partitioner, maxOpen int, budget int64, hook func(budgetEvent)) *writer {
+func newWriter(parent context.Context, spec datagateway.WriterSpec, writeSchema *arrow.Schema, local bool, open sinkOpener, part *partitioner, sort *sorter, keys *keyColumns, maxOpen int, budget int64, hook func(budgetEvent)) *writer {
 	ctx, cancel := context.WithCancelCause(parent)
 	w := &writer{
 		spec:        spec,
 		part:        part,
+		sorter:      sort,
+		keys:        keys,
 		maxOpen:     maxOpen,
 		budget:      budget,
 		hook:        hook,
 		local:       local,
 		openSink:    open,
-		writeSchema: stripFieldIDMetadata(spec.Schema),
+		writeSchema: writeSchema,
 		props: parquet.NewWriterProperties(
 			writerProps(spec, part != nil)...,
 		),
@@ -120,6 +130,9 @@ func newWriter(parent context.Context, spec datagateway.WriterSpec, local bool, 
 		closing:    make(chan struct{}),
 	}
 	w.idle = sync.NewCond(&w.mu)
+	if sort != nil {
+		w.budget /= 2 // the rest is for a sort, see sortRowBytes
+	}
 	if spec.PartitionSpec != nil {
 		w.specID = spec.PartitionSpec.ID()
 	}
@@ -273,10 +286,10 @@ func (w *writer) checkRecord(rec arrow.RecordBatch) error {
 	if rec == nil {
 		return errors.New("goplane: nil record")
 	}
-	if int(rec.NumCols()) != w.writeSchema.NumFields() {
-		return fmt.Errorf("goplane: record has %d columns, writer schema %d", rec.NumCols(), w.writeSchema.NumFields())
+	if int(rec.NumCols()) != w.spec.Schema.NumFields() {
+		return fmt.Errorf("goplane: record has %d columns, writer schema %d", rec.NumCols(), w.spec.Schema.NumFields())
 	}
-	for i, f := range w.writeSchema.Fields() {
+	for i, f := range w.spec.Schema.Fields() {
 		if got := rec.Column(i).DataType(); !arrow.TypeEqual(got, f.Type) {
 			return fmt.Errorf("goplane: record column %d has type %s, writer schema %s", i, got, f.Type)
 		}
@@ -384,8 +397,20 @@ func (w *writer) writeRecord(rec arrow.RecordBatch) error {
 	if rec.NumRows() == 0 {
 		return nil
 	}
+	if w.keys != nil {
+		var err error
+		if rec, err = w.keys.normalize(rec, w.writeSchema); err != nil {
+			return err
+		}
+		defer rec.Release()
+	}
 	if w.part != nil {
 		return w.writePartitioned(rec)
+	}
+	if w.keys != nil {
+		if err := w.keys.add(rec, nil, nil); err != nil {
+			return err
+		}
 	}
 	if w.cur == nil {
 		f, err := w.openFile(len(w.files))
@@ -400,15 +425,41 @@ func (w *writer) writeRecord(rec arrow.RecordBatch) error {
 		out = array.NewRecordBatch(w.writeSchema, rec.Columns(), rec.NumRows())
 		defer out.Release()
 	}
-	if err := w.cur.fw.WriteBuffered(out); err != nil {
-		return fmt.Errorf("goplane: encode %s: %w", w.cur.path, err)
+	if err := w.feed(w.cur, out, recordBytes(rec)); err != nil {
+		return err
 	}
-	w.cur.rows += rec.NumRows()
-	w.cur.fed += recordBytes(rec)
 	if w.cur.fed >= rotationFactor*w.spec.TargetFileBytes {
 		f := w.cur
 		w.cur = nil
 		return w.finish(f)
+	}
+	return nil
+}
+
+// feed adds rec, size uncompressed bytes, to f. When f's buffer is full, a
+// clustered table's file is flushed at once and another one before its next
+// rows, so that it does not end with an empty row group.
+func (w *writer) feed(f *dataFile, rec arrow.RecordBatch, size int64) error {
+	f.rows += rec.NumRows()
+	f.fed += size
+	if w.sorter != nil {
+		return w.bufferSorted(f, rec, size)
+	}
+	if limit := w.spec.BufferBytes; limit > 0 && f.buffered >= limit {
+		if err := flushRowGroup(f); err != nil {
+			return err
+		}
+	}
+	if err := f.fw.WriteBuffered(rec); err != nil {
+		return fmt.Errorf("goplane: encode %s: %w", f.path, err)
+	}
+	f.buffered += size
+	inGroup, err := f.fw.RowGroupNumRows()
+	if err != nil {
+		return fmt.Errorf("goplane: encode %s: %w", f.path, err)
+	}
+	if n := int64(inGroup); n <= rec.NumRows() { // rec started this row group, or RowGroupRows ended one within rec
+		f.buffered = size * n / rec.NumRows()
 	}
 	return nil
 }
@@ -443,6 +494,13 @@ func (w *writer) writePartitioned(rec arrow.RecordBatch) error {
 	if err != nil {
 		return err
 	}
+	if w.keys != nil {
+		for _, g := range groups {
+			if err := w.keys.add(rec, g, w.part); err != nil {
+				return err
+			}
+		}
+	}
 	out := rec
 	if !rec.Schema().Equal(w.writeSchema) {
 		out = array.NewRecordBatch(w.writeSchema, rec.Columns(), rec.NumRows())
@@ -458,7 +516,7 @@ func (w *writer) writePartitioned(rec arrow.RecordBatch) error {
 }
 
 func (w *writer) writeGroup(rec arrow.RecordBatch, g *rowGroup, parentBytes int64) error {
-	sub, fed, err := subBatch(w.ctx, rec, g, parentBytes)
+	sub, fed, err := subBatch(w.ctx, rec, g, parentBytes, w.sorter != nil)
 	if err != nil {
 		return err
 	}
@@ -469,14 +527,14 @@ func (w *writer) writeGroup(rec arrow.RecordBatch, g *rowGroup, parentBytes int6
 			return err
 		}
 	}
-	if err := w.flushShare(f); err != nil {
+	if w.sorter == nil {
+		if err := w.flushShare(f); err != nil {
+			return err
+		}
+	}
+	if err := w.feed(f, sub, fed); err != nil {
 		return err
 	}
-	if err := f.fw.WriteBuffered(sub); err != nil {
-		return fmt.Errorf("goplane: encode %s: %w", f.path, err)
-	}
-	f.rows += sub.NumRows()
-	f.fed += fed
 	w.tick++
 	f.lastUsed = w.tick
 	if f.fed >= rotationFactor*w.spec.TargetFileBytes {
@@ -485,7 +543,7 @@ func (w *writer) writeGroup(rec arrow.RecordBatch, g *rowGroup, parentBytes int6
 			return err
 		}
 	}
-	return w.enforceBudget(f.path)
+	return w.makeRoom(f.path, 0)
 }
 
 // flushShare ends f's row group before a write when f already holds its
@@ -501,21 +559,25 @@ func (w *writer) flushShare(f *dataFile) error {
 	return flushRowGroup(f)
 }
 
-// enforceBudget ends the largest buffered row group while the open files
-// hold more than the budget. Buffered page bytes are an approximate trigger:
-// encoder state and not-yet-paged values are not counted.
-func (w *writer) enforceBudget(writing string) error {
+// makeRoom ends the largest buffered row group, or sorts and writes the largest
+// buffer of a clustered table, while the open files and extra more bytes take
+// more than the budget and any file has something buffered. Buffered page bytes are an approximate trigger: encoder state and
+// not-yet-paged values are not counted.
+func (w *writer) makeRoom(writing string, extra int64) error {
 	for {
 		var sum, most int64
 		var largest *dataFile
 		for _, f := range w.open {
 			n := f.fw.RowGroupTotalCompressedBytes()
+			if w.sorter != nil {
+				n = f.buffered
+			}
 			sum += n
 			if largest == nil || n > most {
 				largest, most = f, n
 			}
 		}
-		if sum <= w.budget || most == 0 {
+		if sum+extra <= w.budget || most == 0 {
 			if w.hook != nil {
 				w.hook(budgetEvent{site: "enforced", writing: writing, sum: sum, budget: w.budget, open: len(w.open)})
 			}
@@ -524,7 +586,11 @@ func (w *writer) enforceBudget(writing string) error {
 		if w.hook != nil {
 			w.hook(budgetEvent{site: "largest", path: largest.path, writing: writing, budget: w.budget, open: len(w.open)})
 		}
-		if err := flushRowGroup(largest); err != nil {
+		flush := flushRowGroup
+		if w.sorter != nil {
+			flush = w.flushSorted
+		}
+		if err := flush(largest); err != nil {
 			return err
 		}
 	}
@@ -536,20 +602,22 @@ func flushRowGroup(f *dataFile) error {
 	if err := f.fw.NewBufferedRowGroupChecked(); err != nil {
 		return fmt.Errorf("goplane: flush row group of %s: %w", f.path, err)
 	}
+	f.buffered = 0
 	return nil
 }
 
 // subBatch returns the rows of g as a batch and the uncompressed bytes it
 // counts toward rotation: the whole batch, a zero-copy slice of a contiguous
 // run (parent bytes x rows / parent rows), or a Take of scattered rows (its
-// own buffers).
-func subBatch(ctx context.Context, rec arrow.RecordBatch, g *rowGroup, parentBytes int64) (arrow.RecordBatch, int64, error) {
+// own buffers). With own it never returns a slice, which would keep all of rec
+// in memory.
+func subBatch(ctx context.Context, rec arrow.RecordBatch, g *rowGroup, parentBytes int64, own bool) (arrow.RecordBatch, int64, error) {
 	n := len(g.rows)
 	if n == int(rec.NumRows()) {
 		rec.Retain()
 		return rec, parentBytes, nil
 	}
-	if g.contiguous() {
+	if g.contiguous() && !own {
 		first := int64(g.rows[0])
 		return rec.NewSlice(first, first+int64(n)), parentBytes * int64(n) / rec.NumRows(), nil
 	}
@@ -660,6 +728,10 @@ func (w *writer) openPath(path string) (*dataFile, error) {
 // finish writes the footer and completes the upload; on failure the file is
 // aborted.
 func (w *writer) finish(f *dataFile) error {
+	if err := w.flushSorted(f); err != nil {
+		f.abort()
+		return err
+	}
 	if err := f.fw.Close(); err != nil {
 		f.abort()
 		return fmt.Errorf("goplane: finish %s: %w", f.path, err)
@@ -669,7 +741,14 @@ func (w *writer) finish(f *dataFile) error {
 		return fmt.Errorf("goplane: upload %s: %w", f.path, err)
 	}
 	f.cancel()
-	w.files = append(w.files, datagateway.WrittenFile{Path: f.path, Rows: f.rows, Bytes: f.out.n, SpecID: w.specID, Partition: f.partition})
+	written := datagateway.WrittenFile{Path: f.path, Rows: f.rows, Bytes: f.out.n, SpecID: w.specID, Partition: f.partition}
+	if f.flushes == 1 {
+		written.SortOrderID = w.spec.SortOrderID
+	}
+	w.files = append(w.files, written)
+	if w.spec.OnFile != nil {
+		return w.spec.OnFile(written)
+	}
 	return nil
 }
 
@@ -685,6 +764,13 @@ type dataFile struct {
 	fw     *pqarrow.FileWriter
 	rows   int64
 	fed    int64 // uncompressed Arrow bytes fed
+
+	buffered int64 // the bytes of fed not yet in a finished row group
+
+	// Clustered tables only.
+	buffer       []arrow.RecordBatch // the rows of buffered, unsorted
+	bufferedRows int64
+	flushes      int // buffers written
 
 	// Partitioned writers only.
 	seq       int
@@ -707,11 +793,19 @@ func (f *dataFile) closeSink() error {
 // the upload on Close instead of completing it; see openIOSink for S3),
 // closes the sink and removes a partial local file.
 func (f *dataFile) abort() {
+	f.dropBuffer()
 	f.cancel()
 	_ = f.closeSink()
 	if f.local {
 		_ = removeLocal(f.path)
 	}
+}
+
+func (f *dataFile) dropBuffer() {
+	for _, rec := range f.buffer {
+		rec.Release()
+	}
+	f.buffer, f.buffered, f.bufferedRows = nil, 0, 0
 }
 
 type countingWriter struct {
@@ -745,6 +839,18 @@ func dataBytes(d arrow.ArrayData) int64 {
 		n += dataBytes(c)
 	}
 	return n
+}
+
+// fileSchema is the schema the files of a writer of spec have: with the table's
+// field ids if spec asks for them, else without any.
+func fileSchema(spec datagateway.WriterSpec, columns *arrow.Schema) (*arrow.Schema, error) {
+	if !spec.FieldIDs && spec.Keys == nil {
+		return stripFieldIDMetadata(columns), nil
+	}
+	if spec.TableSchema == nil {
+		return nil, errors.New("goplane: field ids need a table schema")
+	}
+	return withFieldIDs(columns, spec.TableSchema)
 }
 
 // stripFieldIDMetadata returns s without PARQUET:field_id field metadata

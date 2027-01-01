@@ -15,31 +15,33 @@ import (
 
 	dglakekeeper "github.com/datuplet/datuplet/pkg/datagateway/lakekeeper"
 	pb "github.com/datuplet/datuplet/pkg/datagateway/proto/v2"
+	"github.com/datuplet/datuplet/pkg/pipeline/iospec"
 )
 
 // catalogResolver resolves write targets through the gateway's
 // load-or-create against a local Hadoop catalog.
 type catalogResolver struct{ cat *hadoop.Catalog }
 
-func (r *catalogResolver) LoadOrCreateForWrite(ctx context.Context, ns, tbl string, sp dglakekeeper.SchemaProvider, fields []dglakekeeper.PartitionField) (*dglakekeeper.WriterTarget, error) {
-	t, warning, err := dglakekeeper.LoadOrCreateTable(ctx, r.cat, ns, tbl, sp, fields)
+func (r *catalogResolver) LoadOrCreateForWrite(ctx context.Context, ns, tbl string, sp dglakekeeper.SchemaProvider, layout dglakekeeper.Layout) (*dglakekeeper.WriterTarget, error) {
+	t, plan, err := dglakekeeper.LoadOrCreateTable(ctx, r.cat, ns, tbl, sp, layout)
 	if err != nil {
 		return nil, err
 	}
+	clusterBy, orderID := dglakekeeper.ClusterColumns(t)
 	return &dglakekeeper.WriterTarget{
+		ClusterBy: clusterBy, SortOrderID: orderID,
 		BasePath: strings.TrimRight(t.Location(), "/") + "/data/", Spec: t.Spec(), Schema: t.Schema(),
-		FormatVersion: t.Metadata().Version(), SpecWarning: warning,
+		FormatVersion: t.Metadata().Version(), Plan: plan, TableUUID: t.Metadata().TableUUID(),
 	}, nil
 }
 
 func (r *catalogResolver) Catalog(context.Context) (catalog.Catalog, error) { return r.cat, nil }
 func (r *catalogResolver) Close() error                                     { return nil }
 
-func partitionedServer(t *testing.T, fields ...PartitionFieldConfig) (*ServerV2, *fakeDataPlane, *hadoop.Catalog) {
+func partitionedServer(t *testing.T, fields ...iospec.PartitionField) (*ServerV2, *fakeDataPlane, *hadoop.Catalog) {
 	t.Helper()
 	s, p := newWriteTestServer(t, &Config{
-		DefaultBucket: "raw",
-		OutputTables:  []OutputTableConfig{{Name: "orders", Bucket: "raw", PartitionFields: fields}},
+		Outputs: []iospec.Output{{Bucket: "raw"}, {Table: "raw.orders", PartitionBy: fields}},
 	})
 	cat, err := hadoop.NewCatalog("unit", t.TempDir(), nil)
 	if err != nil {
@@ -53,7 +55,7 @@ func partitionedServer(t *testing.T, fields ...PartitionFieldConfig) (*ServerV2,
 // chunk: an invalid one fails that chunk with HTTP 400 (gRPC
 // InvalidArgument), and no table is created.
 func TestInferredSchemaPartitionErrorOnFirstChunk(t *testing.T) {
-	s, p, cat := partitionedServer(t, PartitionFieldConfig{SourceColumn: "missing", Transform: "identity"})
+	s, p, cat := partitionedServer(t, iospec.PartitionField{Column: "missing", Transform: "identity"})
 	ctx := context.Background()
 	open, err := s.OpenWriter(ctx, &pb.OpenWriterRequest{Bucket: "raw", Table: "orders", InputFormat: pb.DataFormat_FORMAT_CSV})
 	if err != nil {
@@ -90,7 +92,7 @@ func TestInferredSchemaPartitionErrorOnFirstChunk(t *testing.T) {
 // InvalidArgument and HTTP 400 (the real goplane error is pinned by
 // TestIntegrationServerPartitionedWrite and goplane's unit tests).
 func TestPartitionTypePairErrorAtRPC(t *testing.T) {
-	s, p, _ := partitionedServer(t, PartitionFieldConfig{SourceColumn: "id", Transform: "identity"})
+	s, p, _ := partitionedServer(t, iospec.PartitionField{Column: "id", Transform: "identity"})
 	p.openWriterErr = fmt.Errorf("goplane: table raw.orders: %w: partition field id: column \"id\" has Arrow type utf8, which cannot be converted to the table type long", ErrInvalidPartition)
 	ctx := context.Background()
 	open, err := s.OpenWriter(ctx, &pb.OpenWriterRequest{Bucket: "raw", Table: "orders", InputFormat: pb.DataFormat_FORMAT_CSV})
@@ -107,30 +109,32 @@ func TestPartitionTypePairErrorAtRPC(t *testing.T) {
 	}
 }
 
-// partition_fields of a same-named table in another bucket do not apply.
+// partitionBy of a same-named table in another bucket do not apply.
 func TestPartitionFieldsMatchBucketAndTable(t *testing.T) {
-	s, _ := newWriteTestServer(t, &Config{
-		DefaultBucket: "raw",
-		OutputTables: []OutputTableConfig{
-			{Name: "orders", Bucket: "", PartitionFields: []PartitionFieldConfig{{SourceColumn: "a", Transform: "identity"}}},
-			{Name: "orders", Bucket: "curated", PartitionFields: []PartitionFieldConfig{{SourceColumn: "b", Transform: "day"}}},
-		},
-	})
-	if got := s.partitionFieldsFor("raw", "orders"); len(got) != 0 {
+	outputs := []iospec.Output{
+		{Bucket: "raw"},
+		{Table: "staging.orders", PartitionBy: []iospec.PartitionField{{Column: "a", Transform: "identity"}}},
+		{Table: "curated.orders", PartitionBy: []iospec.PartitionField{{Column: "b", Transform: "day"}}},
+	}
+	fieldsFor := func(bucket string) []dglakekeeper.PartitionField {
+		out, _, _, err := iospec.ResolveOutput(outputs, bucket, "orders")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return partitionFields(out)
+	}
+	if got := fieldsFor("raw"); len(got) != 0 {
 		t.Fatalf("raw.orders fields = %v, want none", got)
 	}
-	if got := s.partitionFieldsFor("curated", "orders"); len(got) != 1 || got[0].SourceColumn != "b" {
+	if got := fieldsFor("curated"); len(got) != 1 || got[0].SourceColumn != "b" {
 		t.Fatalf("curated.orders fields = %v, want [day(b)]", got)
-	}
-	if got := s.partitionFieldsFor("other", "orders"); len(got) != 0 {
-		t.Fatalf("other.orders fields = %v, want none", got)
 	}
 }
 
 // A valid spec reaches the plane writer: the writer spec carries the
-// catalog's spec and schema, and no "ignored" warning remains.
+// catalog's spec and schema.
 func TestPartitionSpecReachesWriter(t *testing.T) {
-	s, p, _ := partitionedServer(t, PartitionFieldConfig{SourceColumn: "name", Transform: "identity"})
+	s, p, _ := partitionedServer(t, iospec.PartitionField{Column: "name", Transform: "identity"})
 	ctx := context.Background()
 	open, err := s.OpenWriter(ctx, &pb.OpenWriterRequest{Bucket: "raw", Table: "orders", InputFormat: pb.DataFormat_FORMAT_CSV})
 	if err != nil {

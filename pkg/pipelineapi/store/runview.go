@@ -22,6 +22,7 @@ type RunView struct {
 	Phase               string
 	CurrentStage        string
 	Message             string
+	FullRefresh         bool
 	StageStatuses       []byte // raw JSON snapshot; nil when none recorded
 	CreatedAt           time.Time
 	UpdatedAt           time.Time
@@ -38,7 +39,7 @@ func ToRunView(r *Run) RunView {
 	v := RunView{
 		ID: r.ID, PipelineID: r.PipelineID, Phase: r.Phase,
 		CurrentStage: r.CurrentStage, Message: r.Message,
-		CreatedAt: r.CreatedAt, UpdatedAt: r.UpdatedAt,
+		CreatedAt: r.CreatedAt, UpdatedAt: r.UpdatedAt, FullRefresh: r.FullRefresh,
 		StartedAt: r.StartedAt, CompletedAt: r.CompletedAt,
 	}
 	v.PipelineName = r.PipelineName

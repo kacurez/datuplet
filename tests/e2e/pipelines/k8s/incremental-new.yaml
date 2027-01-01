@@ -1,0 +1,19 @@
+# read.mode new (run repeatedly by the test): the rows added to events since the
+# last run are appended to events_copy; a full refresh replaces it.
+name: "{{.RunPrefix}}-new"
+stages:
+  - name: transform
+    components:
+      - name: copy
+        component: sql-transform
+        version: dev
+        inputs:
+          - table: "{{.RunPrefix}}-new.events"
+            read: {mode: new}
+        outputs:
+          - table: "{{.RunPrefix}}-new.events_copy"
+            write: {mode: append}
+        config:
+          sql: |
+            CREATE TABLE events_copy AS
+            SELECT id, getvariable('datuplet_refresh') AS refreshed FROM events;

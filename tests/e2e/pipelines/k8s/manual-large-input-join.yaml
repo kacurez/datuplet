@@ -45,8 +45,8 @@ stages:
                   - [8, xl]
                   - [9, xl]
         outputs:
-          defaultBucket: "{{.RunPrefix}}-raw"
-          defaultWriteMode: FULL_LOAD
+          - bucket: "{{.RunPrefix}}-raw"
+            write: {mode: replace}
 
   # Stage 2: Join 400MB facts × 10-row dimensions. In the CR era this ran
   # under a 256Mi ephemeral-storage cap; the doc keeps only the memory limit.
@@ -58,16 +58,11 @@ stages:
         resources:
           memory: 2Gi
         inputs:
-          tables:
-            - bucket: "{{.RunPrefix}}-raw"
-              table: facts
-            - bucket: "{{.RunPrefix}}-raw"
-              table: dimensions
+          - table: "{{.RunPrefix}}-raw.facts"
+          - table: "{{.RunPrefix}}-raw.dimensions"
         outputs:
-          tables:
-            - name: summary
-              bucket: "{{.RunPrefix}}-out"
-              writeMode: FULL_LOAD
+          - table: "{{.RunPrefix}}-out.summary"
+            write: {mode: replace}
         config:
           sql: |
             CREATE TABLE summary AS

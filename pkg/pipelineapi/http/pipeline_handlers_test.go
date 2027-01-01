@@ -54,7 +54,7 @@ const validPipelineYAML = `{
         {
           "name": "c1",
           "component": "datuplet/test:latest",
-          "outputs": {"defaultBucket": "raw", "defaultWriteMode": "APPEND"}
+          "outputs": [{"bucket": "raw", "write": {"mode": "append"}}]
         }
       ]
     }
@@ -74,7 +74,7 @@ const pipelineYAMLWithSecretRef = `{
           "name": "c1",
           "component": "datuplet/test:latest",
           "config": {"token": "$[api_token]"},
-          "outputs": {"defaultBucket": "raw", "defaultWriteMode": "APPEND"}
+          "outputs": [{"bucket": "raw", "write": {"mode": "append"}}]
         }
       ]
     }
@@ -166,7 +166,7 @@ const pipelineDocWithDescription = `{
         {
           "name": "c1",
           "component": "datuplet/test:latest",
-          "outputs": {"defaultBucket": "raw", "defaultWriteMode": "APPEND"}
+          "outputs": [{"bucket": "raw", "write": {"mode": "append"}}]
         }
       ]
     }
@@ -320,7 +320,7 @@ func TestGetPipeline_FormatYAML(t *testing.T) {
 // gate exists for: a JSON-content-typed PUT of these bytes must be rejected,
 // not silently accepted because config.Parse's YAML decoder also understands
 // them.
-const yamlFlowNotJSON = `{name: etl, stages: [{name: extract, components: [{name: c1, component: datuplet/test:latest, outputs: {defaultBucket: raw, defaultWriteMode: APPEND}}]}]}`
+const yamlFlowNotJSON = `{name: etl, stages: [{name: extract, components: [{name: c1, component: datuplet/test:latest, outputs: [{bucket: raw, write: {mode: append}}]}]}]}`
 
 func TestPutPipeline_ValidYAML(t *testing.T) {
 	ts, pool, fakeAuthz, cleanup := freshServer(t)
@@ -355,12 +355,12 @@ func TestPutPipeline_ValidationOutcomes(t *testing.T) {
     {
       "name": "extract",
       "components": [
-        {"name": "c1", "component": "datuplet/test:latest", "outputs": {"defaultBucket": "raw", "defaultWriteMode": "APPEND"}}
+        {"name": "c1", "component": "datuplet/test:latest", "outputs": [{"bucket": "raw", "write": {"mode": "append"}}]}
       ]
     }
   ]
 }`
-	// "writeMod" is a typo of "writeMode" — an unknown field under strict
+	// "writeMod" is an unknown field under strict
 	// decode, which comes back as a single Finding with an empty Path.
 	const unknownFieldDoc = `{
   "name": "etl",
@@ -371,7 +371,7 @@ func TestPutPipeline_ValidationOutcomes(t *testing.T) {
         {
           "name": "c1",
           "component": "datuplet/test:latest",
-          "outputs": {"buckets": [{"name": "raw", "writeMod": "APPEND"}]}
+          "outputs": [{"bucket": "raw", "writeMod": "append"}]
         }
       ]
     }
@@ -384,7 +384,7 @@ func TestPutPipeline_ValidationOutcomes(t *testing.T) {
     {
       "name": "extract",
       "components": [
-        {"name": "c1", "component": "datuplet/test:latest", "outputs": {"defaultBucket": "RAW!", "defaultWriteMode": "APPEND"}}
+        {"name": "c1", "component": "datuplet/test:latest", "outputs": [{"bucket": "RAW!", "write": {"mode": "append"}}]}
       ]
     }
   ]
@@ -810,7 +810,7 @@ func pipelineYAMLWithCPU(cpu string) []byte {
           "name": "c1",
           "component": "datuplet/test:latest",
           "resources": {"cpu": "` + cpu + `"},
-          "outputs": {"defaultBucket": "raw", "defaultWriteMode": "APPEND"}
+          "outputs": [{"bucket": "raw", "write": {"mode": "append"}}]
         }
       ]
     }
@@ -818,16 +818,16 @@ func pipelineYAMLWithCPU(cpu string) []byte {
 }`)
 }
 
-// pipelineYAMLBigBuffer sets gateway.bufferSize (no resources block) so the
+// pipelineYAMLBigChunk sets gateway.chunkSize (no resources block) so the
 // gateway-bound gate is what trips, not the resources modification gate.
-const pipelineYAMLBigBuffer = `{
+const pipelineYAMLBigChunk = `{
   "name": "etl",
-  "gateway": {"bufferSize": 200},
+  "gateway": {"chunkSize": 200},
   "stages": [
     {
       "name": "extract",
       "components": [
-        {"name": "c1", "component": "datuplet/test:latest", "outputs": {"defaultBucket": "raw", "defaultWriteMode": "APPEND"}}
+        {"name": "c1", "component": "datuplet/test:latest", "outputs": [{"bucket": "raw", "write": {"mode": "append"}}]}
       ]
     }
   ]
@@ -953,7 +953,7 @@ func TestPutPipeline_Superadmin_ResourcesOverMax_BadRequest(t *testing.T) {
 // Case 7: a non-superadmin exceeding a gateway bound is 403 (the handler maps a
 // gateway-bound finding to 403, not the 400 the finding would otherwise be).
 func TestPutPipeline_NonSuperadmin_OverGatewayBound_Forbidden(t *testing.T) {
-	pol := &validate.Policy{Gateway: validate.GatewayBounds{MaxBufferSize: 100}}
+	pol := &validate.Policy{Gateway: validate.GatewayBounds{MaxChunkSize: 100}}
 	ts, pool, fakeAuthz, cleanup := freshServerT6(t, t6Registry("4"), pol, stubServerAdminT6{result: false})
 	defer cleanup()
 	cookie, _, proj := seedProject(t, ts, pool, fakeAuthz, "lk-gw-bound", "data_admin")
@@ -962,7 +962,7 @@ func TestPutPipeline_NonSuperadmin_OverGatewayBound_Forbidden(t *testing.T) {
 		t.Fatalf("seed stored pipeline: %v", err)
 	}
 
-	resp := putYAML(t, ts.URL+"/api/v1/projects/"+pid.String()+"/pipelines/etl", []byte(pipelineYAMLBigBuffer), cookie)
+	resp := putYAML(t, ts.URL+"/api/v1/projects/"+pid.String()+"/pipelines/etl", []byte(pipelineYAMLBigChunk), cookie)
 	defer resp.Body.Close()
 	body, _ := readAll(resp)
 	if resp.StatusCode != 403 {
@@ -1168,7 +1168,7 @@ func TestValidatePipeline_NonSuperadmin_NameMismatchFindingSurvives(t *testing.T
     {
       "name": "extract",
       "components": [
-        {"name": "c1", "component": "datuplet/test:latest", "outputs": {"defaultBucket": "raw", "defaultWriteMode": "APPEND"}}
+        {"name": "c1", "component": "datuplet/test:latest", "outputs": [{"bucket": "raw", "write": {"mode": "append"}}]}
       ]
     }
   ]

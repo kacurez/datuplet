@@ -72,10 +72,11 @@ func fieldColumns(fields []FieldMapping) ([]string, func(rec map[string]any, i i
 }
 
 // columnMappingFor returns the declared Columns of the cfg.OutputTables
-// entry whose (already logicalName-preferred) Name equals outputTable, or
-// nil when no entry matches or the matched entry declares no columns. The
-// first match wins; a pipeline doc is not expected to declare the same
-// output table twice.
+// entry named outputTable, or nil when no entry matches or the matched entry
+// declares no columns. Name is the alias when one is set: the gateway does not
+// open such an entry by its bare table name, so its columns do not apply to
+// that name either. The first match wins; a pipeline doc is not expected to
+// declare the same output table twice.
 func columnMappingFor(outputTables []sdk.OutputTableRef, outputTable string) []sdk.ColumnRef {
 	for _, t := range outputTables {
 		if t.Name == outputTable {
@@ -91,7 +92,7 @@ func columnMappingFor(outputTables []sdk.OutputTableRef, outputTable string) []s
 //
 //  1. A declared output-column mapping exists for outputTable (found via
 //     columnMappingFor against sdkCfg.OutputTables, sourced from the
-//     pipeline doc's `outputs.tables[].columns`) -> DECLARED mode,
+//     pipeline doc's outputs entry's `columns`) -> DECLARED mode,
 //     regardless of schemaInference: dgarrow.WithTypedColumns writes exactly
 //     the mapped columns with the mapped types, no inference, extra source
 //     keys silently excluded. When `fields` is ALSO set, it composes by
@@ -157,6 +158,50 @@ func newExtractorSink(ctx context.Context, client *sdk.Client, outputTable strin
 		return nil, fmt.Errorf("output table %q: %w", outputTable, err)
 	}
 	return sink, nil
+}
+
+// gatewayTypes maps a declared column type to the gateway schema type the
+// sink's batches would have for it (dgarrow.ArrowTypeFor).
+var gatewayTypes = map[string]string{
+	"int": "int32", "long": "int64", "float": "float64", "double": "float64",
+	"boolean": "boolean", "string": "string",
+	"date": "date", "timestamp": "timestamp", "timestamptz": "timestamptz",
+}
+
+// emptyTableSchema returns the schema to create outputTable with when there
+// are no records: its declared columns, nil when it has none. It is nil for an
+// append output too, for which no records mean no change.
+func emptyTableSchema(outputTables []sdk.OutputTableRef, outputTable string) *pb.Schema {
+	for _, t := range outputTables {
+		if t.Name != outputTable {
+			continue
+		}
+		if t.WriteMode == "append" || len(t.Columns) == 0 {
+			return nil
+		}
+		s := &pb.Schema{}
+		for _, c := range t.Columns {
+			s.Columns = append(s.Columns, &pb.ColumnDef{Name: c.Name, Type: gatewayTypes[c.Type], Nullable: true})
+		}
+		return s
+	}
+	return nil
+}
+
+// writeEmptyOutput opens and closes a writer for outputTable without writing,
+// which is how a replace output is emptied. The sinks open none without
+// records. Call it only after a successful extraction.
+func writeEmptyOutput(ctx context.Context, client *sdk.Client, outputTable string) error {
+	cfg := client.Config()
+	w, err := client.OpenWriter(ctx, outputTable, sdk.WithFormat(pb.DataFormat_FORMAT_ARROW_IPC),
+		sdk.WithSchema(emptyTableSchema(cfg.OutputTables, outputTable)))
+	if err == nil {
+		_, err = w.Close(ctx)
+	}
+	if err != nil {
+		return &dgarrow.WriteError{Err: err}
+	}
+	return nil
 }
 
 // finishQuietly calls sink.Finish() and discards the result. It exists

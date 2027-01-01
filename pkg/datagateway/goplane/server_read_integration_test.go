@@ -23,10 +23,13 @@ import (
 	"github.com/apache/arrow-go/v18/parquet/pqarrow"
 	"github.com/apache/iceberg-go"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 
 	"github.com/datuplet/datuplet/pkg/datagateway"
 	pb "github.com/datuplet/datuplet/pkg/datagateway/proto/v2"
+	"github.com/datuplet/datuplet/pkg/pipeline/iospec"
 )
 
 const (
@@ -44,7 +47,7 @@ var serverReadSchema = arrow.NewSchema([]arrow.Field{
 // startReadServer boots a real ServerV2 on the Go plane (run token validated
 // against a JWKS) serving gRPC and HTTP; it returns the server and its gRPC
 // address.
-func startReadServer(t *testing.T, fx *fixture, runID, ns string) (*datagateway.ServerV2, string) {
+func startReadServer(t *testing.T, fx *fixture, runID string, in iospec.Input, out iospec.Output) (*datagateway.ServerV2, string) {
 	t.Helper()
 	iss := newRunTokenIssuer(t)
 	tokenPath := filepath.Join(t.TempDir(), "token")
@@ -57,11 +60,12 @@ func startReadServer(t *testing.T, fx *fixture, runID, ns string) (*datagateway.
 	grpcAddr := fmt.Sprintf("127.0.0.1:%d", freePort(t))
 	srv, err := datagateway.NewServerV2(&datagateway.Config{
 		RunID:              runID,
+		RunTime:            jan(10, 15),
 		ComponentName:      "gw-it",
-		DefaultBucket:      ns,
-		DefaultWriteMode:   "APPEND",
+		Inputs:             []iospec.Input{in},
+		Outputs:            []iospec.Output{out},
 		LakekeeperURL:      fx.catalogURL(),
-		PipelineAPIJWKSURL: iss.jwks.URL,
+		PipelineAPIJWKSURL: iss.jwksURL,
 		RunTokenPath:       tokenPath,
 		HTTPAddr:           httpAddr,
 		TargetFileSize:     64 << 10, // rotation at 256 KiB fed → several files
@@ -159,8 +163,8 @@ func checkIDs(t *testing.T, ids map[int64]int, want int64) {
 // rows are the written rows minus the deleted one.
 func TestIntegrationServerReadParquetEndToEnd(t *testing.T) {
 	fx := sharedFixture(t)
-	const ns, tbl = "gw_server_read", "parquet"
-	srv, _ := startReadServer(t, fx, "0123456789abcdef-server-read-pq", ns)
+	const ns, tbl = "gw-server-read", "parquet"
+	srv, _ := startReadServer(t, fx, "0123456789abcdef-server-read-pq", iospec.Input{Bucket: ns}, iospec.Output{Bucket: ns, Write: &iospec.Write{Mode: "append"}})
 	want := writeServerReadTable(t, fx, srv, ns, tbl)
 
 	ctx := context.Background()
@@ -259,7 +263,7 @@ func expectedSDKWire(t *testing.T, s *pb.Schema) *arrow.Schema {
 			typ = arrow.PrimitiveTypes.Int64
 		case "string":
 			typ = arrow.BinaryTypes.String
-		case "timestamp":
+		case "timestamptz":
 			typ = arrow.FixedWidthTypes.Timestamp_us
 		default:
 			t.Fatalf("column %q: unexpected advertised type %q", c.Name, c.Type)
@@ -274,8 +278,8 @@ func expectedSDKWire(t *testing.T, s *pb.Schema) *arrow.Schema {
 // the SDK wire schema of the advertised proto schema.
 func TestIntegrationServerReadArrowIPCWithSDKWire(t *testing.T) {
 	fx := sharedFixture(t)
-	const ns, tbl = "gw_server_read", "ipc"
-	srv, grpcAddr := startReadServer(t, fx, "0123456789abcdef-server-read-ipc", ns)
+	const ns, tbl = "gw-server-read", "ipc"
+	srv, grpcAddr := startReadServer(t, fx, "0123456789abcdef-server-read-ipc", iospec.Input{Bucket: ns}, iospec.Output{Bucket: ns, Write: &iospec.Write{Mode: "append"}})
 	want := writeServerReadTable(t, fx, srv, ns, tbl)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
@@ -352,4 +356,42 @@ func TestIntegrationServerReadArrowIPCWithSDKWire(t *testing.T) {
 		t.Errorf("rows read = %d, want %d (written − deleted)", rows, want)
 	}
 	checkIDs(t, ids, want)
+}
+
+// The run token may read and write the whole warehouse; the gateway still
+// refuses a table the component did not declare, also one in the bucket of a
+// declared table, over real gRPC.
+func TestIntegrationServerRefusesUndeclaredTables(t *testing.T) {
+	fx := sharedFixture(t)
+	const ns, tbl, other = "gw-declared", "orders", "customers"
+	_, grpcAddr := startReadServer(t, fx, "0123456789abcdef-server-undeclared", iospec.Input{Table: ns + "." + tbl}, iospec.Output{Table: ns + "." + tbl})
+	r := resolver(t, fx)
+	createReadTableWith(t, r, ns, tbl, serverReadSchema)
+	createReadTableWith(t, r, ns, other, serverReadSchema)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	conn, err := grpc.NewClient(grpcAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	client := pb.NewDataGatewayClient(conn)
+
+	for table, want := range map[string]codes.Code{tbl: codes.OK, other: codes.PermissionDenied} {
+		read, err := client.OpenReader(ctx, &pb.OpenReaderRequest{Bucket: ns, Table: table, OutputFormat: pb.DataFormat_FORMAT_PARQUET})
+		if status.Code(err) != want {
+			t.Errorf("OpenReader(%s.%s) = %v, want %s", ns, table, err, want)
+		}
+		if err == nil {
+			client.CloseReader(ctx, &pb.CloseReaderRequest{ReaderId: read.ReaderId}) //nolint:errcheck
+		}
+		write, err := client.OpenWriter(ctx, &pb.OpenWriterRequest{Bucket: ns, Table: table, InputFormat: pb.DataFormat_FORMAT_ARROW_IPC})
+		if status.Code(err) != want {
+			t.Errorf("OpenWriter(%s.%s) = %v, want %s", ns, table, err, want)
+		}
+		if err == nil {
+			client.CloseWriter(ctx, &pb.CloseWriterRequest{WriterId: write.WriterId}) //nolint:errcheck
+		}
+	}
 }

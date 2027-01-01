@@ -4,19 +4,18 @@ import (
 	"encoding/json"
 
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/resource"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	datupletv1 "github.com/datuplet/datuplet/pkg/k8s/api/v1"
+	"github.com/datuplet/datuplet/pkg/pipeline/iospec"
 )
 
 // DocToCR and CRToDoc are the ONLY bridge between the flat, envelope-free
 // PipelineDoc (RFC 027 §3) and the typed CRD-shaped datupletv1.Pipeline.
-// They are pure structural conversions (no defaulting, no validation) and
-// own the two field-name renames the CRD and the doc disagree on:
-//   - InputTableSpec: doc "as"            <-> CRD "logicalName"
-//   - PartitionFieldSpec: doc "source_column" <-> CRD "sourceColumn"
+// They are pure structural conversions (no defaulting, no validation). Inputs
+// and outputs are the same iospec entries on both sides and are deep-copied.
 //
 // PipelineSpec has no Description field (the CRD is unchanged by RFC 027 -
 // see spec §3): Description does NOT round-trip through the CR at all.
@@ -58,19 +57,23 @@ func CRToDoc(cr *datupletv1.Pipeline) *Pipeline {
 
 func gatewayToCRD(g GatewayConfig) datupletv1.GatewaySpec {
 	return datupletv1.GatewaySpec{
-		ChunkSize:      g.ChunkSize,
-		BufferSize:     g.BufferSize,
-		RowGroupSize:   g.RowGroupSize,
-		TargetFileSize: g.TargetFileSize,
+		ChunkSize:            g.ChunkSize,
+		TargetFileSize:       g.TargetFileSize,
+		BufferSize:           g.BufferSize,
+		RowGroupSize:         g.RowGroupSize,
+		UpsertMaxKeys:        g.UpsertMaxKeys,
+		MaxPendingDeleteKeys: g.MaxPendingDeleteKeys,
 	}
 }
 
 func gatewayFromCRD(g datupletv1.GatewaySpec) GatewayConfig {
 	return GatewayConfig{
-		ChunkSize:      g.ChunkSize,
-		BufferSize:     g.BufferSize,
-		RowGroupSize:   g.RowGroupSize,
-		TargetFileSize: g.TargetFileSize,
+		ChunkSize:            g.ChunkSize,
+		TargetFileSize:       g.TargetFileSize,
+		BufferSize:           g.BufferSize,
+		RowGroupSize:         g.RowGroupSize,
+		UpsertMaxKeys:        g.UpsertMaxKeys,
+		MaxPendingDeleteKeys: g.MaxPendingDeleteKeys,
 	}
 }
 
@@ -96,8 +99,8 @@ func componentToCRD(c Component) datupletv1.ComponentSpec {
 		Component: c.Component,
 		Version:   c.Version,
 		Config:    configToCRD(c.Config),
-		Inputs:    inputsToCRD(c.Inputs),
-		Outputs:   outputsToCRD(c.Outputs),
+		Inputs:    copyInputs(c.Inputs),
+		Outputs:   copyOutputs(c.Outputs),
 		Resources: resourcesToCRD(c.Resources),
 	}
 }
@@ -108,8 +111,8 @@ func componentFromCRD(c datupletv1.ComponentSpec) Component {
 		Component: c.Component,
 		Version:   c.Version,
 		Config:    configFromCRD(c.Config),
-		Inputs:    inputsFromCRD(c.Inputs),
-		Outputs:   outputsFromCRD(c.Outputs),
+		Inputs:    copyInputs(c.Inputs),
+		Outputs:   copyOutputs(c.Outputs),
 		Resources: resourcesFromCRD(c.Resources),
 	}
 }
@@ -143,128 +146,24 @@ func configFromCRD(j apiextensionsv1.JSON) map[string]any {
 	return m
 }
 
-func inputsToCRD(in *InputSpec) *datupletv1.InputSpec {
+func copyInputs(in []iospec.Input) []iospec.Input {
 	if in == nil {
 		return nil
 	}
-	out := &datupletv1.InputSpec{Buckets: in.Buckets}
-	for _, t := range in.Tables {
-		out.Tables = append(out.Tables, datupletv1.InputTableSpec{
-			Bucket:          t.Bucket,
-			Table:           t.Table,
-			LogicalName:     t.As, // runtime "as" is the CRD logicalName.
-			Since:           t.Since,
-			SinceSnapshot:   t.SinceSnapshot,
-			SinceDays:       t.SinceDays,
-			TimestampColumn: t.TimestampColumn,
-		})
+	out := make([]iospec.Input, len(in))
+	for i := range in {
+		in[i].DeepCopyInto(&out[i])
 	}
 	return out
 }
 
-func inputsFromCRD(in *datupletv1.InputSpec) *InputSpec {
+func copyOutputs(in []iospec.Output) []iospec.Output {
 	if in == nil {
 		return nil
 	}
-	out := &InputSpec{Buckets: in.Buckets}
-	for _, t := range in.Tables {
-		out.Tables = append(out.Tables, InputTableSpec{
-			Bucket:          t.Bucket,
-			Table:           t.Table,
-			As:              t.LogicalName, // CRD logicalName is the runtime "as".
-			Since:           t.Since,
-			SinceSnapshot:   t.SinceSnapshot,
-			SinceDays:       t.SinceDays,
-			TimestampColumn: t.TimestampColumn,
-		})
-	}
-	return out
-}
-
-func outputsToCRD(o *OutputSpec) *datupletv1.OutputSpec {
-	if o == nil {
-		return nil
-	}
-	out := &datupletv1.OutputSpec{
-		DefaultBucket:    o.DefaultBucket,
-		DefaultWriteMode: o.DefaultWriteMode,
-	}
-	for _, b := range o.Buckets {
-		out.Buckets = append(out.Buckets, datupletv1.OutputBucketSpec{
-			Name:      b.Name,
-			WriteMode: b.WriteMode,
-		})
-	}
-	for _, t := range o.Tables {
-		ot := datupletv1.OutputTableSpec{
-			Name:        t.Name,
-			Bucket:      t.Bucket,
-			WriteMode:   t.WriteMode,
-			LogicalName: t.LogicalName,
-		}
-		for _, pf := range t.PartitionSpec {
-			ot.PartitionFields = append(ot.PartitionFields, datupletv1.PartitionFieldSpec{
-				SourceColumn: pf.SourceColumn,
-				Transform:    pf.Transform,
-			})
-		}
-		for _, cs := range t.Columns {
-			ot.Columns = append(ot.Columns, datupletv1.ColumnSpec{
-				Name: cs.Name,
-				Type: cs.Type,
-			})
-		}
-		out.Tables = append(out.Tables, ot)
-	}
-	for _, p := range o.Processors {
-		out.Processors = append(out.Processors, datupletv1.ProcessorSpec{
-			Type:    p.Type,
-			Columns: p.Columns,
-		})
-	}
-	return out
-}
-
-func outputsFromCRD(o *datupletv1.OutputSpec) *OutputSpec {
-	if o == nil {
-		return nil
-	}
-	out := &OutputSpec{
-		DefaultBucket:    o.DefaultBucket,
-		DefaultWriteMode: o.DefaultWriteMode,
-	}
-	for _, b := range o.Buckets {
-		out.Buckets = append(out.Buckets, OutputBucketSpec{
-			Name:      b.Name,
-			WriteMode: b.WriteMode,
-		})
-	}
-	for _, t := range o.Tables {
-		ot := OutputTableSpec{
-			Name:        t.Name,
-			Bucket:      t.Bucket,
-			WriteMode:   t.WriteMode,
-			LogicalName: t.LogicalName,
-		}
-		for _, pf := range t.PartitionFields {
-			ot.PartitionSpec = append(ot.PartitionSpec, PartitionFieldSpec{
-				SourceColumn: pf.SourceColumn,
-				Transform:    pf.Transform,
-			})
-		}
-		for _, cs := range t.Columns {
-			ot.Columns = append(ot.Columns, ColumnSpec{
-				Name: cs.Name,
-				Type: cs.Type,
-			})
-		}
-		out.Tables = append(out.Tables, ot)
-	}
-	for _, p := range o.Processors {
-		out.Processors = append(out.Processors, Processor{
-			Type:    p.Type,
-			Columns: p.Columns,
-		})
+	out := make([]iospec.Output, len(in))
+	for i := range in {
+		in[i].DeepCopyInto(&out[i])
 	}
 	return out
 }

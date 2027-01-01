@@ -14,6 +14,9 @@ import (
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/memory"
+	"github.com/google/uuid"
+
+	"github.com/datuplet/datuplet/pkg/icebergjob"
 )
 
 // fakeDataPlane is an in-memory DataPlane for tests of everything above the
@@ -62,6 +65,39 @@ type fakeDataPlane struct {
 	beforeOpenReader func()
 	// readerSpecs records the ReaderSpec of every OpenTableReader call.
 	readerSpecs []ReaderSpec
+	// pins are the tables PinTable knows; pinned counts its calls.
+	pins   map[string]fakePin
+	pinned int
+}
+
+// fakePin is a table with one snapshot.
+type fakePin struct {
+	plane    *fakeDataPlane
+	uuid     uuid.UUID
+	snapshot int64
+	rewrite  error  // of CheckIncrement
+	failed   error  // of CheckIncrement
+	other    string // of OtherWriter
+}
+
+func (p *fakeDataPlane) PinTable(_ context.Context, ns, table string) (PinnedTable, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.pinned++
+	pin, ok := p.pins[ns+"."+table]
+	if !ok {
+		return nil, fmt.Errorf("fake: unknown table %s.%s", ns, table)
+	}
+	pin.plane = p
+	return pin, nil
+}
+
+func (f fakePin) UUID() uuid.UUID                                      { return f.uuid }
+func (f fakePin) SnapshotID() int64                                    { return f.snapshot }
+func (f fakePin) CheckIncrement(context.Context, int64) (error, error) { return f.rewrite, f.failed }
+func (f fakePin) OtherWriter(string, string) string                    { return f.other }
+func (f fakePin) OpenReader(ctx context.Context, spec ReaderSpec) (TableReader, error) {
+	return f.plane.OpenTableReader(ctx, spec)
 }
 
 type fakeTable struct {
@@ -124,6 +160,17 @@ func (p *fakeDataPlane) OpenTableWriter(_ context.Context, spec WriterSpec) (Tab
 	p.writers = append(p.writers, w)
 	return w, nil
 }
+
+// OpenKeySet returns a set that is always empty.
+func (p *fakeDataPlane) OpenKeySet(KeySetSpec) (KeySet, error) { return fakeKeySet{}, nil }
+
+// OpenRewriter is not faked: these planes commit to no catalog.
+func (p *fakeDataPlane) OpenRewriter(string, string) icebergjob.Rewriter { return nil }
+
+type fakeKeySet struct{}
+
+func (fakeKeySet) Len() int64                                          { return 0 }
+func (fakeKeySet) WriteDeletes(context.Context) ([]WrittenFile, error) { return nil, nil }
 
 func (p *fakeDataPlane) OpenTableReader(_ context.Context, spec ReaderSpec) (TableReader, error) {
 	if p.beforeOpenReader != nil {
@@ -421,6 +468,9 @@ func (w *fakeTableWriter) Close(_ context.Context) ([]WrittenFile, error) {
 			Rows:  w.rows,
 			Bytes: w.bytes,
 		}}
+		if w.spec.OnFile != nil {
+			w.closeErr = w.spec.OnFile(w.files[0])
+		}
 	}
 	w.releaseLocked()
 	return w.files, w.closeErr

@@ -88,7 +88,7 @@ CI via `pkg/pipeline/schemalint/schemalint_test.go`) and fails on:
 
 - `description` is the always-visible one-line hint and is lint-mandatory.
 - `default` is **display metadata only** — rendered as placeholder text or an
-  empty-option label (e.g. `— default (FULL_LOAD) —`). An untouched field
+  empty-option label (e.g. `— default (1GB) —`). An untouched field
   stores nothing in the saved doc; the component applies its own default at
   runtime. This is also why `required` + `default` on the same property is a
   lint error: a required field can never be left unfilled, so a display-only
@@ -197,6 +197,64 @@ config:
       name: country
 ```
 
+**Cursor:** `cursor` makes each run fetch only what is newer than the last
+committed run saw.
+
+```yaml
+- name: events
+  component: http-json-extractor
+  config:
+    url: https://api.example.com/events?order=asc
+    table_name: events
+    cursor:
+      field: updated_at              # dot-path in the record
+      param: since                   # query parameter sent with each request
+      initial: "2026-01-01T00:00:00Z"  # optional, used while nothing is stored
+  outputs:
+    - table: raw.events
+      write: { mode: append }        # required: a defaulted mode is refused
+```
+
+- The stored value is the largest `field` among the records written, sent as
+  `param` on every request (every page) of the next run. It is stored together
+  with the rows: a run that fails before its commit is
+  [recorded](incremental.md#how-a-commit-works) fetches the same records again; a
+  recorded commit is completed later, and the value advances with it. A run
+  without newer records keeps it.
+- Values are numbers (compared by value) or RFC 3339 timestamps (compared by
+  instant), and are sent back as the API wrote them. A record without the field,
+  or with another kind of value, fails the run. Numbers may have 128 characters,
+  timestamps 9 digits after the second. Changing `field` starts again from
+  `initial`. Logs and messages never show the values.
+- The API does the filtering: the component writes every record it gets back.
+  The API should return records *strictly* newer than `param`. An inclusive
+  filter returns the last record again, which `append` duplicates. With an
+  exclusive one, a record that arrives in the source later with the same value as
+  the last one is missed.
+- A run that `pagination.max_records` or `max_pages` cuts needs records in
+  ascending order of `field`, else it fails: what it did not write would be
+  skipped for good. It never stops between records of the same value: it leaves
+  all of them to the next run, and fails if the limit holds no other value. To
+  see the record after the limit it may request one page more, or up to three if
+  they are empty and neither `page_size` nor `stop_when_empty` makes an empty page
+  the end. If all three are empty, it leaves the last value to the next run too.
+  The records of the last value are kept in memory until the next value; more than
+  10,000 of them, or about 16 MiB, fail the run.
+- `datuplet trigger --full-refresh` ignores the stored value and fetches
+  everything again. If there was one, the `append` output is **replaced**.
+- `write.mode: replace` keeps only the latest run's records (none, if nothing is
+  new).
+- A preview sends the stored value of the saved pipeline, so it shows what the
+  next run would fetch, and stores nothing.
+- The stored value is [component state](incremental.md#cursors-and-component-state):
+  `datuplet pipeline state <name>` shows it and `--reset` clears it.
+
+To try two runs locally:
+
+```bash
+make extractor-local CONFIG=cursor.json WRITE_MODE=append STATE_FILE=/tmp/cursor-state.json
+```
+
 **Output format:** the component streams **Arrow IPC** to the Data Gateway —
 not JSONL. The 64 KiB JSONL per-line limit from earlier releases no longer
 applies to this component.
@@ -225,13 +283,20 @@ typed inference to fit reliably.
 
 **Declared output columns.** A pipeline doc can declare, for this
 component's output table, an explicit `{name, type}` column mapping under
-`outputs.tables[].columns` (`int`/`long`/`float`/`double`/`boolean`/`string`/`variant`
-— see [docs/pipeline-api.md](pipeline-api.md#output-column-mapping-outputstablescolumns); for `variant`, including how scalar values behave, see [Raw JSON into VARIANT](pipeline-api.md#raw-json-into-variant)). When
+the `columns` of its `outputs` entry (`int`/`long`/`float`/`double`/`boolean`/`string`/`variant`/`date`/`timestamp`/`timestamptz`
+— see [docs/pipeline-api.md](pipeline-api.md#output-column-mapping-columns); for `variant`, including how scalar values behave, see [Raw JSON into VARIANT](pipeline-api.md#raw-json-into-variant)). When
 present it overrides `schema_inference` and column inference entirely: only
 the mapped columns are written, with the mapped types, from every record —
 no sampling, no inference for that table. `fields` still composes with a
 declared mapping: `fields` selects/renames from the source record first, and
 the mapping then types the resulting (already-renamed) columns by name.
+
+`date`, `timestamp` and `timestamptz` columns take JSON **strings only**
+(`YYYY-MM-DD`; `YYYY-MM-DDTHH:MM:SS[.fraction]` with or without `Z`/`±HH:MM`); null stays null. A value
+with an offset is converted to UTC (a `timestamp` column then drops the zone),
+and one without a zone is taken as UTC. Epoch numbers and unparseable strings
+fail the run as a user error naming the column, row index and value. Rules:
+[pipeline-api.md](pipeline-api.md#output-column-mapping-columns).
 
 Note `int` is **32-bit** (Iceberg's `int`) and `long` is 64-bit — declare
 `long` for anything that may exceed ±2³¹, such as an epoch-millis timestamp
@@ -241,7 +306,7 @@ always chooses Int64 for integers: it cannot know from the first batch that a
 later value will still fit 32 bits, so narrowing there would turn a
 late large value into a failed run.
 
-**Schema:** with a declared `outputs.tables[].columns` mapping, the output
+**Schema:** with a declared `columns` mapping, the output
 columns are exactly the mapped names, in mapped order and type — regardless
 of `fields`/`schema_inference`. Otherwise, with `fields` set, the output
 columns are the projected names, in declared order (typed per
@@ -258,7 +323,7 @@ records while it infers columns. Mitigation: the run logs one `WARN` naming
 the dropped field(s) (capped at 64 distinct names — the affected-record
 count itself is always exact) and the number of affected records. If the
 response's shape is not uniform within its first 8192 records, set `fields`
-explicitly (or declare `outputs.tables[].columns`) so every column you need
+explicitly (or declare `columns` on the output entry) so every column you need
 is guaranteed from record one. See
 [docs/known-limitations.md](known-limitations.md).
 
@@ -267,16 +332,16 @@ only).** A later value that no longer fits its column's already-fixed Arrow
 type — e.g. a column of `1, 2, 3` followed later by `"n/a"` — fails the run
 (exit code 1) naming the offending column, rather than being coerced or
 silently dropped. Mitigation: declare that column as `string` in
-`outputs.tables[].columns`, or set `schema_inference: strings` to sidestep
+the output entry's `columns`, or set `schema_inference: strings` to sidestep
 type-fit failures entirely. See [docs/known-limitations.md](known-limitations.md).
 
 **Compatibility caveat.** Writing into a **pre-existing table whose emitted
 schema does not match it** — a different column set, or the same column
 name now inferred/declared with a different Arrow type than the table
-already has — fails Iceberg's schema check, for both `APPEND` and
-`FULL_LOAD` — `ReplaceDataFiles` (used by `FULL_LOAD`) replaces the table's
-data files, not its catalog schema. Use a fresh table name, declare
-`outputs.tables[].columns` to pin a stable schema across runs, or drop the
+already has — fails Iceberg's schema check, for both `append` and
+`replace` — `replace` replaces the table's data and delete files, not its
+catalog schema. Use a fresh table name, declare
+`columns` to pin a stable schema across runs, or drop the
 old table first.
 
 **Tables created before 0.12.0 may carry a schema this component can no
@@ -356,16 +421,21 @@ component.
   endpoint, are staged on the component's ephemeral disk and exposed to the user
   SQL as `read_parquet` views (bounded RAM; a one-shot stream cannot be scanned
   twice, so nothing is materialized in memory).
-- The SQL `CREATE TABLE <name>` must match the `outputs.tables[].name` (or its
-  `logicalName` if set); `logicalName` on inputs overrides the view name used in SQL.
-- `writeMode: FULL_LOAD` replaces the entire Iceberg table; `APPEND` adds rows.
+- Each input table entry is a view named after its `alias`, else its table name.
+  A bucket entry in `inputs` creates no view.
+- The SQL `CREATE TABLE <name>` must match the output entry's `alias`, else its
+  table name. Only table entries in `outputs` are written.
+- `write.mode: replace` (the default) replaces the table's data; `append` adds rows;
+  `replace_partitions` replaces the partitions the SQL writes rows to, so the SQL
+  must write each of them whole; `upsert` replaces the rows with the same
+  `write.key`, so the SQL must return one row per key
+  ([incremental.md](incremental.md#upsert)).
 - The component is credentials-clean: it holds no S3 or Lakekeeper credentials.
 
 **Limitations:**
 
-- No UPSERT (delete support deferred).
-- `sinceDays` time-filter is wired through the CRD but the column-predicate push
-  is not yet honoured by the Lakekeeper read path; full-snapshot reads are used.
+- Every input is read in full, unless its entry sets `read: {mode: window, ...}`;
+  the SQL then sees only the rows of the window.
 - Schema evolution: if your SQL creates an output table with a different schema than
   the existing Iceberg target, the commit fails with `FailedUser`.
 
@@ -390,7 +460,7 @@ are `x-datuplet-advanced`).
 | Key | Default | Floor / range | Meaning |
 |-----|---------|---------------|---------|
 | `dry_run` | `false` | | Plan only: every enabled task reports what it would do and changes nothing. |
-| `compact.enabled` | `true` | | Bin-pack small files into one atomic `replace` snapshot. |
+| `compact.enabled` | `true` | | Bin-pack small files, and rewrite files with deleted rows, into one atomic `replace` snapshot that also removes the equality deletes nothing needs any more. |
 | `compact.target_file_size_mb` | pipeline `gateway.targetFileSize` | 16-2048 | Target compacted file size. |
 | `compact.min_input_files` | 5 | >= 2 | Small files needed in a partition before it is rewritten. |
 | `compact.max_input_files` | 2000 | >= 1 | Input files rewritten per run; the rest waits for a later run. |
@@ -417,13 +487,14 @@ default of 10 applies only when the field is omitted.
     rewrite_manifests: { enabled: true }
     expire_snapshots: { enabled: true, older_than_hours: 168, retain_last: 10 }
     delete_orphan_files: { enabled: true, older_than_hours: 72 }
-  outputs: { tables: [ { name: events, bucket: raw } ] }
+  outputs:
+    - table: raw.events
 ```
 
 **Key points:**
 
-- Outputs must be explicit `outputs.tables`; `defaultBucket`/`buckets`-only
-  outputs exit 1. `writeMode` is ignored.
+- List each table as `- table: <bucket>.<table>`; outputs with only `bucket`
+  entries exit 1. `write` is ignored.
 - With every task disabled (`compact.enabled: false` and nothing else on) the
   run exits 1 with `no maintenance task enabled`.
 - Statuses, per task: `compact` `COMPACTED`, `ALREADY_COMMITTED`,
@@ -434,6 +505,12 @@ default of 10 applies only when the field is omitted.
   `maintenance: `) summarises every table and task. `files_left unknown` in the
   expire summary means the expiry committed but the deletion set could not be
   computed; the files are left for `delete_orphan_files`.
+- `expire_snapshots` and `delete_orphan_files` (dry runs too) leave a table alone
+  while a commit that writes it is unfinished or blocked: the summary says
+  `SKIPPED: unresolved commit intent (prepared)` or `(blocked)`. Find the
+  pipeline that writes the table with `datuplet pipeline state <name>`, then run
+  it again, or abandon the commit. If the gateway cannot ask pipeline-api, it skips as well
+  and says so. Both exit 0; the other tasks and tables run as usual.
 - gRPC `NotFound`, `PermissionDenied`, `InvalidArgument`, `FailedPrecondition`
   exit 1 (FailedUser); anything else (conflict exhaustion, storage/catalog
   errors, cancellation) exits 20. With several tables the worst outcome wins.
@@ -481,14 +558,46 @@ a user-error condition (map it to `sdk.ExitUserError`, not `ExitAppError`).
 Both are the writer-side counterpart of that module's existing Arrow reader;
 base `sdk/go` stays Arrow-free.
 
+**End with `sdk.ExitStartError(err)` when `sdk.New` fails.** On a retry of a run
+that already committed the component, the error is `sdk.ErrAlreadyCommitted` and the
+component exits 0 with the status message `already committed`; the gateway would
+refuse all its reads and writes. `New` waits up to 15 minutes: the gateway may first
+wait for another run or finish the commit of an earlier one.
+
+**Close every writer, then call `Commit` once.** Nothing is committed before
+it, and a writer that was not closed, or lost a chunk, fails it with no table
+changed. On any earlier failure exit without `Commit`.
+
+**Read every `read.mode: new` input you open to the end**, or `Commit` fails: it
+records the input as consumed. The end is the `io.EOF` of `NextChunk` (or
+`NextChunkTo`, which streams a chunk to a writer), not `Chunk.IsLast`: with that
+call the SDK acknowledges the read, so make it only when all chunks before are
+processed. Without the SDK, call `AckReader` or `POST <http_endpoint>/ack` with
+`{"rows": N}`, the sum of the chunks' rows. `Reader.Range()` returns the table snapshots such an
+input covers, and `Reader.Refresh()` whether the component starts over and has to
+drop what it kept from earlier runs. See
+[incremental.md](incremental.md#only-new-rows-readmode-new).
+
+**Keep what a later run needs in the component state.** `State()` returns a
+small JSON object that is kept per pipeline and component, and
+`SetState(key, value)` changes one key of it, for example a cursor. Set it
+before `Commit`: the state is stored only together with what that call commits. A
+run that fails before its commit is [recorded](incremental.md#how-a-commit-works)
+keeps the old state; a recorded commit is completed by the next attempt or run,
+and the state advances with it. The state is limited to 64 KiB,
+and every output needs an explicit `write.mode` (`SetState` is refused
+otherwise, see `Config().DefaultedModeOutputs`). It is empty in a full refresh
+(`datuplet trigger --full-refresh`), which replaces the `append` outputs of a
+component that had state and leaves only the state that run sets; a preview reads it but stores nothing.
+
 **Always check `Commit`'s result, not just its error.** A per-table commit
 failure (an Iceberg schema conflict, a 409, a credential problem) comes back
 as a *successful* RPC carrying `Success: false` — so `if _, err :=
 client.Commit(ctx); err != nil` alone reports the component as having
 succeeded while its outputs were never committed. Check `result.Success`, and
-on failure use `result.FailureDetail()` for the message: the gateway populates
-only the **per-table** `Error`, so `result.Error` on its own is empty and the
-real reason is lost. Commit failures are `ExitAppError` (≥20) per the exit-code
+on failure use `result.FailureDetail()` for the message: `result.Error`
+only names the tables that failed and those already committed; the real reason
+is in the **per-table** `Error`. Commit failures are `ExitAppError` (≥20) per the exit-code
 contract.
 
 Write a `schema.json` next to your parser, following the Form Subset rules

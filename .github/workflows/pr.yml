@@ -20,7 +20,7 @@ jobs:
   go:
     name: go vet + go test
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v6
 
@@ -42,6 +42,21 @@ jobs:
       - name: go test (iceberg-maintenance)
         run: cd components/iceberg-maintenance && go test -count=1 ./...
 
+      # The goplane integration tests also read upserted tables with DuckDB,
+      # through this binary (another module, cgo). The extensions come from
+      # extensions.duckdb.org, as in the image builds of the e2e job.
+      - name: build datuplet-query with DuckDB extensions
+        env:
+          CGO_ENABLED: "1"
+        run: |
+          go build -C components/queryengine -tags duckdb_arrow -o "$RUNNER_TEMP/datuplet-query" ./cmd/datuplet-query
+          go build -C utils/docker/install-duckdb-ext -tags duckdb_arrow -o "$RUNNER_TEMP/install-duckdb-ext" .
+          for try in 1 2 3 4 5; do
+            "$RUNNER_TEMP/install-duckdb-ext" && exit 0
+            sleep $((try * 10))
+          done
+          exit 1
+
       - name: go test (integration — goplane + datupleticeio + authz + preview)
         # Validates pkg/datagateway/goplane (Lakekeeper + object-store
         # fixtures), pkg/datupleticeio (fsouza/fake-gcs-server),
@@ -50,9 +65,13 @@ jobs:
         # Docker/testcontainers. Docker is available on ubuntu-latest
         # runners by default; no extra setup.
         # See RFC 019 §B.3-B.4 for what this covers.
+        env:
+          # Set, a DuckDB that does not work fails the tests; unset, they skip it.
+          GOPLANE_DATUPLET_QUERY: ${{ runner.temp }}/datuplet-query
         run: |
-          go test -tags=integration -count=1 -timeout 10m \
+          go test -tags=integration -count=1 -timeout 25m \
             ./pkg/datagateway/goplane/... \
+            ./pkg/icebergjob/... \
             ./pkg/datupleticeio/... \
             ./pkg/pipelineapi/authz/... \
             ./pkg/pipelineapi/preview/...

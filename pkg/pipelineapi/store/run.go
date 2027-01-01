@@ -31,8 +31,10 @@ type Run struct {
 	StartedAt     *time.Time
 	CompletedAt   *time.Time
 	TriggeredBy   uuid.UUID // zero-value if system-triggered
-	CreatedAt     time.Time
-	UpdatedAt     time.Time
+	// FullRefresh is how the run was triggered; it never changes.
+	FullRefresh bool
+	CreatedAt   time.Time
+	UpdatedAt   time.Time
 }
 
 // ErrRunNotFound is returned when no run matches the lookup.
@@ -44,6 +46,7 @@ type CreateRunOpts struct {
 	ProjectID   uuid.UUID
 	PipelineID  uuid.UUID
 	TriggeredBy uuid.UUID // uuid.Nil if no user in context (system trigger)
+	FullRefresh bool
 }
 
 // CreateRun inserts a new runs row in phase "Pending".
@@ -54,13 +57,13 @@ func CreateRun(ctx context.Context, pool *pgxpool.Pool, opts CreateRunOpts) (*Ru
 	}
 	r := &Run{
 		ID: opts.ID, ProjectID: opts.ProjectID, PipelineID: opts.PipelineID,
-		Phase: "Pending",
+		Phase: "Pending", FullRefresh: opts.FullRefresh,
 	}
 	err := pool.QueryRow(ctx,
-		`INSERT INTO runs(id, project_id, pipeline_id, triggered_by)
-		 VALUES ($1, $2, $3, $4)
+		`INSERT INTO runs(id, project_id, pipeline_id, triggered_by, full_refresh)
+		 VALUES ($1, $2, $3, $4, $5)
 		 RETURNING created_at, updated_at`,
-		opts.ID, opts.ProjectID, opts.PipelineID, triggeredBy,
+		opts.ID, opts.ProjectID, opts.PipelineID, triggeredBy, opts.FullRefresh,
 	).Scan(&r.CreatedAt, &r.UpdatedAt)
 	if err != nil {
 		return nil, fmt.Errorf("insert run: %w", err)
@@ -78,13 +81,13 @@ func GetRunByID(ctx context.Context, pool *pgxpool.Pool, id uuid.UUID) (*Run, er
 	err := pool.QueryRow(ctx,
 		`SELECT r.id, r.project_id, r.pipeline_id, pl.name, pl.description, r.phase, r.current_stage,
 		        r.message, r.started_at, r.completed_at, r.triggered_by,
-		        r.created_at, r.updated_at, r.stage_statuses
+		        r.created_at, r.updated_at, r.stage_statuses, r.full_refresh
 		   FROM runs r
 		   JOIN pipelines pl ON pl.id = r.pipeline_id
 		  WHERE r.id = $1`, id,
 	).Scan(&r.ID, &r.ProjectID, &r.PipelineID, &r.PipelineName, &r.PipelineDescription, &r.Phase, &r.CurrentStage,
 		&r.Message, &r.StartedAt, &r.CompletedAt, &triggeredBy,
-		&r.CreatedAt, &r.UpdatedAt, &r.StageStatuses)
+		&r.CreatedAt, &r.UpdatedAt, &r.StageStatuses, &r.FullRefresh)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrRunNotFound
@@ -97,6 +100,19 @@ func GetRunByID(ctx context.Context, pool *pgxpool.Pool, id uuid.UUID) (*Run, er
 	return r, nil
 }
 
+// RunFullRefresh reports whether the run was triggered with a full refresh.
+func RunFullRefresh(ctx context.Context, pool *pgxpool.Pool, runID uuid.UUID) (bool, error) {
+	var full bool
+	err := pool.QueryRow(ctx, `SELECT full_refresh FROM runs WHERE id = $1`, runID).Scan(&full)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, ErrRunNotFound
+	}
+	if err != nil {
+		return false, fmt.Errorf("select run full_refresh: %w", err)
+	}
+	return full, nil
+}
+
 // ListRunsForProject returns the most-recent `limit` runs in the project,
 // newest first.
 func ListRunsForProject(ctx context.Context, pool *pgxpool.Pool, projectID uuid.UUID, limit int) ([]*Run, error) {
@@ -105,7 +121,7 @@ func ListRunsForProject(ctx context.Context, pool *pgxpool.Pool, projectID uuid.
 	}
 	rows, err := pool.Query(ctx,
 		`SELECT id, project_id, pipeline_id, phase, current_stage, message,
-		        started_at, completed_at, triggered_by, created_at, updated_at
+		        started_at, completed_at, triggered_by, created_at, updated_at, full_refresh
 		   FROM runs WHERE project_id = $1
 		  ORDER BY created_at DESC
 		  LIMIT $2`, projectID, limit)
@@ -118,7 +134,7 @@ func ListRunsForProject(ctx context.Context, pool *pgxpool.Pool, projectID uuid.
 		r := &Run{}
 		var triggeredBy *uuid.UUID
 		if err := rows.Scan(&r.ID, &r.ProjectID, &r.PipelineID, &r.Phase, &r.CurrentStage, &r.Message,
-			&r.StartedAt, &r.CompletedAt, &triggeredBy, &r.CreatedAt, &r.UpdatedAt); err != nil {
+			&r.StartedAt, &r.CompletedAt, &triggeredBy, &r.CreatedAt, &r.UpdatedAt, &r.FullRefresh); err != nil {
 			return nil, fmt.Errorf("scan: %w", err)
 		}
 		if triggeredBy != nil {
@@ -199,7 +215,7 @@ func ListRunsPage(ctx context.Context, pool *pgxpool.Pool, projectID uuid.UUID, 
 	q := fmt.Sprintf(`
 		SELECT r.id, r.project_id, r.pipeline_id, pl.name, pl.description, r.phase, r.current_stage,
 		       r.message, r.started_at, r.completed_at, r.triggered_by,
-		       r.created_at, r.updated_at
+		       r.created_at, r.updated_at, r.full_refresh
 		  FROM runs r
 		  JOIN pipelines pl ON pl.id = r.pipeline_id
 		 WHERE %s
@@ -217,7 +233,7 @@ func ListRunsPage(ctx context.Context, pool *pgxpool.Pool, projectID uuid.UUID, 
 		var triggeredBy *uuid.UUID
 		if err := rows.Scan(&r.ID, &r.ProjectID, &r.PipelineID, &r.PipelineName, &r.PipelineDescription, &r.Phase,
 			&r.CurrentStage, &r.Message, &r.StartedAt, &r.CompletedAt, &triggeredBy,
-			&r.CreatedAt, &r.UpdatedAt); err != nil {
+			&r.CreatedAt, &r.UpdatedAt, &r.FullRefresh); err != nil {
 			return RunPage{}, fmt.Errorf("scan: %w", err)
 		}
 		if triggeredBy != nil {

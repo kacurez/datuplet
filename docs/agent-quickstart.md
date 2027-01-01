@@ -172,7 +172,7 @@ Save this as `events-etl.yaml` — the spec §3 example, verbatim:
 ```yaml
 name: events-etl          # optional in body; must equal the URL/CLI name when present
 description: Generate demo events and aggregate revenue per country.  # optional
-gateway:                  # optional, GatewayConfig unchanged (chunkSize, bufferSize, …)
+gateway:                  # optional: chunkSize, targetFileSize, bufferSize (bytes), rowGroupSize (rows)
   chunkSize: 33554432
 stages:                   # sequential; components within a stage run in parallel
   - name: generate
@@ -188,23 +188,21 @@ stages:                   # sequential; components within a stage run in paralle
                 schema: { id: uuid, created: timestamp, amount: double, country: string }
                 limit: { rowsCount: 100000 }
         outputs:
-          defaultBucket: raw          # dynamic mode: component names tables at runtime
-          defaultWriteMode: APPEND
+          - bucket: raw               # any table in this bucket; the component names it
   - name: transform
     components:
       - name: daily-summary
         component: sql-transform
         inputs:
-          tables:
-            - { bucket: raw, table: events }
+          - table: raw.events
         config:
           sql: |
             CREATE TABLE daily_summary AS
             SELECT country, count(*) AS events, sum(amount) AS revenue
             FROM events GROUP BY country;
         outputs:
-          tables:                     # explicit mode: one mapping per table
-            - { name: daily_summary, bucket: curated, writeMode: FULL_LOAD }
+          - table: curated.daily_summary
+            write: {mode: replace}    # the default; use append to accumulate
 ```
 
 ## Step 3 — Validate before persisting
@@ -326,7 +324,7 @@ How to read it:
 - `outputs[]` has one entry per table the preview wrote. `rows` is the row
   count in the scratch table; `at_cap: true` means the `--rows` cap truncated
   it, so counts and aggregates are partial. `columns_hint` is the schema in
-  the PipelineDoc `columns:` vocabulary: paste it into `outputs.tables[].columns`
+  the PipelineDoc `columns:` vocabulary: paste it into the output entry's `columns`
   to pin the output types.
 - `warnings` carries non-fatal notes (a column type with no `columns:`
   equivalent hinted as `string`, a log tail or sample that could not be
@@ -365,10 +363,11 @@ Behaviour that differs from a real run:
   stage* of the same doc reads the scratch copy, even if a real table of that
   name already exists. Inputs from buckets no stage produces read the real
   tables, uncapped.
-- **`APPEND` vs `FULL_LOAD` is not observable.** Each preview starts from
-  empty scratch tables, so both write modes produce the same result.
-- **Undeclared buckets fail.** A component that writes a bucket not in its
-  `outputs` is rejected by the gateway (this is true for real runs too).
+- **The write mode is not observable.** Each preview starts from empty scratch
+  tables, so every write mode produces the same result.
+- **Undeclared tables fail.** The gateway rejects a component that reads a
+  table its `inputs` do not cover or writes one its `outputs` do not cover
+  (this is true for real runs too).
 - **Previews expire.** A preview times out after 5 min by default (`--timeout`)
   and is kept for 1 h after that (`--ttl`); the server sweeps expired previews
   and their scratch tables. Delete your workspace when the task is done. The server also
@@ -471,6 +470,27 @@ going and the error names it — check with `datuplet runs get <id>`).
 A compaction already running on the table exits non-zero naming that run;
 a "server busy" error means retry shortly. v1 does not reclaim storage — the
 old files stay until snapshots are expired.
+
+## When a run is stuck on an earlier commit
+
+```bash
+datuplet pipeline state events-etl --json     # per component: checkpoints, last_commit, unresolved
+datuplet pipeline state events-etl --component load --abandon --yes --json
+```
+
+A `prepared` commit is carried out by the next run; only a `blocked` one needs
+abandoning. It is refused with `409` for up to about an hour after the run ended,
+until its pods are gone. Abandon does not roll committed tables back, so read the returned
+`tables` and `warning`, and ask the user before abandoning or using `--reset`.
+See [incremental.md](incremental.md#state-and-recovery).
+
+To read every `read.mode: new` input in full again and replace the `append`
+outputs built from them, trigger with `--full-refresh` (ask the user first: it
+replaces data):
+
+```bash
+datuplet trigger events-etl --full-refresh --wait --json
+```
 
 ## Full loop, back to back
 

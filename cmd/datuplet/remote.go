@@ -128,9 +128,10 @@ func loadRemoteArgs(remote, tokenFileFlag, projectFlag string) (*remoteArgs, err
 	// resolved from flags/env — no ~/.datuplet file needs to be read.
 	if tokenFileFlag == "" && effectiveRemote != "" && envAPITokenVal != "" {
 		return &remoteArgs{
-			Remote:   effectiveRemote,
-			APIToken: envAPITokenVal, // SECURITY: never logged or printed
-			ID:       effectiveProject,
+			Remote:      effectiveRemote,
+			APIToken:    envAPITokenVal, // SECURITY: never logged or printed
+			ID:          effectiveProject,
+			ProjectName: effectiveProject, // for messages: no name is known here
 		}, nil
 	}
 

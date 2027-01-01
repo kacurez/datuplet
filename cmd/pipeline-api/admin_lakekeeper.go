@@ -197,14 +197,14 @@ func buildWarehouseBody(spec warehouseSpec) (map[string]any, error) {
 // + warehouse-creation flow against a lakekeeper instance. Every management
 // endpoint requires a valid JWT, so this subcommand:
 //
-//   1. Loads pipeline-api's signing key (same one that signs run-tokens).
-//   2. Mints a short-lived service JWT. Lakekeeper's `allowall` authz means
-//      signature + audience + expiry are the only checks that matter.
-//   3. Calls /management/v1/info to check `bootstrapped`. Skips if true.
-//   4. Otherwise POSTs /management/v1/bootstrap.
-//   5. Calls /management/v1/warehouse to check the named warehouse exists.
-//      Skips if true.
-//   6. Otherwise POSTs the warehouse spec (S3 or GCS).
+//  1. Loads pipeline-api's signing key (same one that signs run-tokens).
+//  2. Mints a short-lived service JWT. Lakekeeper's `allowall` authz means
+//     signature + audience + expiry are the only checks that matter.
+//  3. Calls /management/v1/info to check `bootstrapped`. Skips if true.
+//  4. Otherwise POSTs /management/v1/bootstrap.
+//  5. Calls /management/v1/warehouse to check the named warehouse exists.
+//     Skips if true.
+//  6. Otherwise POSTs the warehouse spec (S3 or GCS).
 //
 // All steps are idempotent via the probe-first pattern; safe to re-run.
 func adminLakekeeperBootstrap(args []string) error {

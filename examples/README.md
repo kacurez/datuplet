@@ -9,8 +9,15 @@ This directory contains runnable pipeline examples demonstrating Datuplet's core
 | `pipelines/simple-http-extract.yaml` | Basic extraction: fetch JSON from public API and write to table | `http-json-extractor` |
 | `pipelines/full-etl.yaml` | Full ETL: extract JSON, then SQL-transform into curated table | `http-json-extractor`, `sql-transform` |
 | `pipelines/etl-duckdb.yaml` | Extract JSON, then aggregate with DuckDB SQL transform | `http-json-extractor`, `sql-transform` |
-| `pipelines/processors-drop.yaml` | Generate data, then drop columns with a gateway processor before commit | `data-generator` |
+| `pipelines/drop-columns.yaml` | Generate data, then drop columns in a SQL transform | `data-generator`, `sql-transform` |
+| `pipelines/incremental-window.yaml` | Recompute the last 7 days on every run: a `window` input and a `replace_partitions` output | `data-generator`, `sql-transform` |
+| `pipelines/upsert.yaml` | Keep one row per key: `write.mode: upsert`, then compaction | `data-generator`, `iceberg-maintenance` |
 | `pipelines/secrets-http-auth.yaml` | HTTP extraction authenticated with a secret-backed header | `http-json-extractor` |
+
+`inputs` and `outputs` are lists of entries (`table: <bucket>.<table>` or
+`bucket: <name>`). The default write mode is `replace`; examples that accumulate
+set `write: {mode: append}`. See
+[`docs/pipeline-api.md`](../docs/pipeline-api.md#inputs-and-outputs).
 
 ## How to Run
 

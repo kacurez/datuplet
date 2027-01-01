@@ -1,0 +1,34 @@
+# Fill run of TestWrite_ReplaceWithZeroRowsEmptiesTable: two 3-row tables.
+name: "{{.RunPrefix}}-empty-fill"
+stages:
+  - name: seed
+    components:
+      - name: data-generator
+        component: data-generator
+        version: dev
+        config:
+          tables:
+            - name: seed
+              literal:
+                columns: ["n"]
+                rows: [[1]]
+        outputs:
+          - table: "{{.RunPrefix}}-empty.seed"
+            write: {mode: replace}
+  - name: fill
+    components:
+      - name: fill
+        component: sql-transform
+        version: dev
+        inputs:
+          - table: "{{.RunPrefix}}-empty.seed"
+        outputs:
+          - table: "{{.RunPrefix}}-empty.replaced"
+            write: {mode: replace}
+          - table: "{{.RunPrefix}}-empty.appended"
+            write: {mode: replace}
+        config:
+          sql: |
+            CREATE TABLE replaced AS
+            SELECT r.i AS id, 'row-' || r.i AS name FROM seed, range(1, 4) r(i);
+            CREATE TABLE appended AS SELECT * FROM replaced;

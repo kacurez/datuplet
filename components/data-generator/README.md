@@ -7,7 +7,7 @@ A Datuplet component that generates random or literal data inline from a pipelin
 ```yaml
 components:
   - name: gen
-    image: datuplet/data-generator:latest
+    component: data-generator
     config:
       tables:
         - name: products
@@ -20,8 +20,8 @@ components:
             limit:
               rowsCount: 100
     outputs:
-      defaultBucket: my-bucket
-      defaultWriteMode: FULL_LOAD
+      - bucket: my-bucket
+        write: {mode: replace}
 ```
 
 ## Two modes

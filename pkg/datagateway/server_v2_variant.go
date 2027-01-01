@@ -14,6 +14,7 @@ import (
 
 	"github.com/datuplet/datuplet/pkg/datagateway/format"
 	"github.com/datuplet/datuplet/pkg/datagateway/schema"
+	"github.com/datuplet/datuplet/pkg/pipeline/iospec"
 )
 
 // ErrInvalidVariant marks a variant column the gateway cannot write: a
@@ -26,18 +27,13 @@ func invalidVariant(format string, args ...any) error {
 	return fmt.Errorf("%w: "+format, append([]any{ErrInvalidVariant}, args...)...)
 }
 
-// configuredVariantColumns returns the output columns of (bucket, table)
-// declared with type variant (spec C3c), matching both as
-// partitionFieldsFor does.
-func (s *ServerV2) configuredVariantColumns(bucket, table string) map[string]bool {
+// configuredVariantColumns returns the columns of an output entry declared
+// with type variant (spec C3c).
+func configuredVariantColumns(out *iospec.Output) map[string]bool {
 	cols := map[string]bool{}
-	for _, t := range s.config.OutputTables {
-		if t.Name == table && t.Bucket == bucket {
-			for _, c := range t.Columns {
-				if strings.EqualFold(c.Type, "variant") {
-					cols[c.Name] = true
-				}
-			}
+	for _, c := range out.Columns {
+		if c.Type == "variant" {
+			cols[c.Name] = true
 		}
 	}
 	return cols
@@ -89,8 +85,8 @@ func checkVariantTarget(names []string, table *iceberg.Schema, formatVersion int
 	return nil
 }
 
-// variantDestination returns the destination schema of the post-drop input
-// schema out (spec C4): a column is variant when out has it as variant
+// variantDestination returns the destination schema of the input schema
+// out (spec C4): a column is variant when out has it as variant
 // (C3a), it is in declared (C3c) or the table has it as variant (C3b). Every
 // other column keeps its input type. Variant columns use the canonical
 // layout.
@@ -142,17 +138,35 @@ func isTextFormat(f format.DataFormat) bool {
 	return f == format.FormatCSV || f == format.FormatJSON || f == format.FormatJSONL
 }
 
-// overlayVariant returns s with the columns in cols typed variant. changed is
-// false (and s returned) when s already has them so.
-func overlayVariant(s *schema.Schema, cols map[string]bool) (*schema.Schema, bool, error) {
-	if len(cols) == 0 {
+// destinationSchema applies variantDestination, then temporalDestination.
+func destinationSchema(in *schema.Schema, variantCols map[string]bool, temporalCols map[string]schema.DataType, table *iceberg.Schema, formatVersion int) (*schema.Schema, error) {
+	dest, err := variantDestination(in, variantCols, table, formatVersion)
+	if err != nil {
+		return nil, err
+	}
+	return temporalDestination(dest, temporalCols, table)
+}
+
+// overlayColumns returns s with the columns in variantCols typed variant and
+// those in temporalCols typed string, so that their text reaches
+// normalizeRecord unconverted. changed is false (and s returned) when s
+// already has them so.
+func overlayColumns(s *schema.Schema, variantCols map[string]bool, temporalCols map[string]schema.DataType) (*schema.Schema, bool, error) {
+	if len(variantCols) == 0 && len(temporalCols) == 0 {
 		return s, false, nil
 	}
 	defs := s.Columns()
 	changed := false
 	for i := range defs {
-		if cols[defs[i].Name] && defs[i].Type != schema.TypeVariant {
-			defs[i].Type = schema.TypeVariant
+		want := defs[i].Type
+		if _, ok := temporalCols[defs[i].Name]; ok {
+			want = schema.TypeString
+		}
+		if variantCols[defs[i].Name] {
+			want = schema.TypeVariant
+		}
+		if want != defs[i].Type {
+			defs[i].Type = want
 			changed = true
 		}
 	}
@@ -177,7 +191,8 @@ func sortedNames(cols map[string]bool) []string {
 }
 
 // normalizedSchema is the schema normalizeRecord turns a record of schema
-// in into for dest. A variant destination column whose input cannot be
+// in into for dest. A date or timestamp destination column takes any input
+// convertibleToTemporal accepts. A variant destination column whose input cannot be
 // converted is an error; any other mismatch is left to acceptRecordTypes.
 func normalizedSchema(in, dest *arrow.Schema) (*arrow.Schema, error) {
 	if in.NumFields() != dest.NumFields() {
@@ -187,6 +202,11 @@ func normalizedSchema(in, dest *arrow.Schema) (*arrow.Schema, error) {
 	changed := false
 	for i, f := range fields {
 		dt := dest.Field(i).Type
+		if (dt.ID() == arrow.TIMESTAMP || dt.ID() == arrow.DATE32) && !arrow.TypeEqual(f.Type, dt) && convertibleToTemporal(f.Type, dt) {
+			fields[i].Type = dt
+			changed = true
+			continue
+		}
 		if !format.IsCanonicalVariant(dt) || format.IsCanonicalVariant(f.Type) {
 			continue
 		}
@@ -205,7 +225,8 @@ func normalizedSchema(in, dest *arrow.Schema) (*arrow.Schema, error) {
 
 // normalizeRecord converts rec's variant destination columns to the
 // canonical variant layout (spec C4): other variant layouts are rebuilt and
-// text is parsed as JSON text. Other columns are left as they are. The caller
+// text is parsed as JSON text. Date and timestamp destination columns are
+// converted by toTemporal. Other columns are left as they are. The caller
 // releases the result.
 func normalizeRecord(rec arrow.RecordBatch, dest *arrow.Schema, mem memory.Allocator) (arrow.RecordBatch, error) {
 	sch, err := normalizedSchema(rec.Schema(), dest)
@@ -230,7 +251,12 @@ func normalizeRecord(rec arrow.RecordBatch, dest *arrow.Schema, mem memory.Alloc
 			cols[i].Retain()
 			continue
 		}
-		if cols[i], err = format.ToCanonicalVariant(rec.Column(i), mem); err != nil {
+		if format.IsCanonicalVariant(sch.Field(i).Type) {
+			cols[i], err = format.ToCanonicalVariant(rec.Column(i), mem)
+		} else {
+			cols[i], err = toTemporal(rec.Column(i), sch.Field(i).Type, mem)
+		}
+		if err != nil {
 			return nil, fmt.Errorf("column %q: %w", sch.Field(i).Name, err)
 		}
 	}

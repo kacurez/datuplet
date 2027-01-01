@@ -12,7 +12,7 @@ import (
 type ComponentConfig struct {
 	// SQL is the user-provided SQL to execute. Required.
 	// The SQL should reference input tables by their logical names (e.g. FROM orders)
-	// and CREATE TABLE <output-logical-name> AS SELECT ... for outputs.
+	// and CREATE TABLE <output-name> AS SELECT ... for outputs.
 	// No bucket-templating — DG mediates reads/writes so the SQL stays
 	// environment-agnostic.
 	SQL string `json:"sql"`

@@ -12,15 +12,18 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/datuplet/datuplet/pkg/commitproto"
+	"github.com/datuplet/datuplet/pkg/commitproto/memproto"
 	pb "github.com/datuplet/datuplet/pkg/datagateway/proto/v2"
 	"github.com/datuplet/datuplet/pkg/icebergjob"
+	"github.com/datuplet/datuplet/pkg/pipeline/iospec"
 )
 
 func maintenanceServer(maintenance bool, cfg Config) *ServerV2 {
 	cfg.RunID = "run-1"
 	cfg.ComponentName = "maint-a"
 	cfg.TableMaintenance = maintenance
-	return &ServerV2{config: &cfg}
+	return &ServerV2{config: &cfg, protocol: memproto.New().Session(cfg.RunID, cfg.ComponentName, false)}
 }
 
 // maintenanceCalls invokes every maintenance RPC on the declared raw.events
@@ -45,9 +48,8 @@ func TestMaintenanceRPCs_RequireTableMaintenance(t *testing.T) {
 
 func TestMaintenanceRPCs_RequireDeclaredTable(t *testing.T) {
 	for name, cfg := range map[string]Config{
-		"otherTable":    declaredRawEvents(),
-		"bucketOnly":    {OutputBuckets: []string{"raw"}},
-		"defaultBucket": {DefaultBucket: "raw", OutputBuckets: []string{"raw"}},
+		"otherTable": declaredRawEvents(),
+		"bucketOnly": {Outputs: []iospec.Output{{Bucket: "raw"}}},
 	} {
 		s := maintenanceServer(true, cfg)
 		table := "events"
@@ -196,5 +198,58 @@ func TestExpireSnapshots_FilesLeftUnknownPassesThrough(t *testing.T) {
 	resp, err := s.ExpireSnapshots(context.Background(), &pb.ExpireSnapshotsRequest{Bucket: "raw", Table: "events"})
 	if err != nil || resp.GetFilesLeft() != -1 || resp.GetStatus() != "EXPIRED_PARTIAL" {
 		t.Fatalf("resp = %+v, %v; want files_left -1", resp, err)
+	}
+}
+
+type unresolvedFn struct {
+	commitProtocol
+	fn func(commitproto.UnresolvedRequest) (*commitproto.UnresolvedResponse, error)
+}
+
+func (u unresolvedFn) Unresolved(_ context.Context, req commitproto.UnresolvedRequest) (*commitproto.UnresolvedResponse, error) {
+	return u.fn(req)
+}
+
+func TestMaintenanceRPCs_SkipWithoutAClearAnswer(t *testing.T) {
+	ctx := context.Background()
+	for name, tc := range map[string]struct {
+		resp commitproto.UnresolvedResponse
+		err  error
+		want string
+	}{
+		"prepared": {resp: commitproto.UnresolvedResponse{State: commitproto.TablePrepared}, want: "SKIPPED: unresolved commit intent (prepared)"},
+		"blocked":  {resp: commitproto.UnresolvedResponse{State: commitproto.TableBlocked}, want: "SKIPPED: unresolved commit intent (blocked)"},
+		"empty":    {want: `SKIPPED: invalid answer about unresolved commit intents (clear=false, state="")`},
+		"contradictory": {resp: commitproto.UnresolvedResponse{Clear: true, State: commitproto.TableBlocked},
+			want: `SKIPPED: invalid answer about unresolved commit intents (clear=true, state="blocked")`},
+		"clear, unknown state": {resp: commitproto.UnresolvedResponse{Clear: true, State: "fine"},
+			want: `SKIPPED: invalid answer about unresolved commit intents (clear=true, state="fine")`},
+		"unknown state": {resp: commitproto.UnresolvedResponse{State: "fine"},
+			want: `SKIPPED: invalid answer about unresolved commit intents (clear=false, state="fine")`},
+		"checkFailed": {err: errors.New("boom"), want: "SKIPPED: cannot check for unresolved commit intents: boom"},
+	} {
+		s := maintenanceServer(true, declaredRawEvents())
+		s.protocol = unresolvedFn{fn: func(req commitproto.UnresolvedRequest) (*commitproto.UnresolvedResponse, error) {
+			if req.Namespace != "raw" || req.Table != "events" {
+				t.Errorf("asked about %s.%s", req.Namespace, req.Table)
+			}
+			return &tc.resp, tc.err
+		}}
+		s.expireFn = func(context.Context, icebergtable.Identifier, icebergjob.ExpireOpts) (*icebergjob.ExpireResult, error) {
+			t.Errorf("%s: expiry ran", name)
+			return &icebergjob.ExpireResult{}, nil
+		}
+		s.orphansFn = func(context.Context, icebergtable.Identifier, icebergjob.OrphanOpts) (*icebergjob.OrphanResult, error) {
+			t.Errorf("%s: orphan cleanup ran", name)
+			return &icebergjob.OrphanResult{}, nil
+		}
+		ex, err := s.ExpireSnapshots(ctx, &pb.ExpireSnapshotsRequest{Bucket: "raw", Table: "events"})
+		if err != nil || ex.GetStatus() != tc.want {
+			t.Errorf("%s: expire = %q, %v", name, ex.GetStatus(), err)
+		}
+		or, err := s.DeleteOrphanFiles(ctx, &pb.DeleteOrphanFilesRequest{Bucket: "raw", Table: "events"})
+		if err != nil || or.GetStatus() != tc.want {
+			t.Errorf("%s: orphans = %q, %v", name, or.GetStatus(), err)
+		}
 	}
 }

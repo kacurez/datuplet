@@ -6,32 +6,29 @@ import (
 	"testing"
 
 	"github.com/apache/iceberg-go/catalog"
-	icebergtable "github.com/apache/iceberg-go/table"
 
 	pb "github.com/datuplet/datuplet/pkg/datagateway/proto/v2"
 	"github.com/datuplet/datuplet/pkg/icebergjob"
+	"github.com/datuplet/datuplet/pkg/pipeline/iospec"
 )
 
 // setCommitPoolForTest injects a CommitPool for testing purposes.
 // Must only be used in test code.
 func (s *ServerV2) setCommitPoolForTest(p *CommitPool) { s.commitPool = p }
 
-// TestCloseWriter_DispatchesToPool verifies that CloseWriter dispatches exactly
-// one commit per writer to the pool, and that the Commit barrier returns
-// STATUS_COMMITTED for that writer.
-func TestCloseWriter_DispatchesToPool(t *testing.T) {
+// TestCommit_RunsInPool verifies that Commit, not CloseWriter, runs the
+// writer's commit in the pool and returns STATUS_COMMITTED for its table.
+func TestCommit_RunsInPool(t *testing.T) {
 	server, _ := createTestServerV2WithOutputTable(t)
 	ctx := context.Background()
 
 	var commitCalled int
 	pool := NewCommitPool(CommitPoolConfig{
-		Workers:      2,
-		MaxQueueSize: 16,
-		CatalogFn:    func(context.Context) (catalog.Catalog, error) { return nil, nil },
-		CommitFn: func(_ context.Context, _ catalog.Catalog, _ icebergtable.Identifier,
-			paths []string, _ *icebergjob.PartitionedFiles, _ icebergjob.WriteMode, _ string) (*icebergjob.CommitResult, error) {
+		Workers:   2,
+		CatalogFn: func(context.Context) (catalog.Catalog, error) { return nil, nil },
+		CommitFn: func(_ context.Context, _ catalog.Catalog, job CommitJob) (*icebergjob.CommitResult, error) {
 			commitCalled++
-			return &icebergjob.CommitResult{DataFilesAdded: len(paths)}, nil
+			return &icebergjob.CommitResult{DataFilesAdded: len(job.DataPaths), SnapshotIDAfter: "1"}, nil
 		},
 	})
 	server.setCommitPoolForTest(pool)
@@ -59,10 +56,10 @@ func TestCloseWriter_DispatchesToPool(t *testing.T) {
 		t.Fatalf("CloseWriter: %v", err)
 	}
 
-	// Exactly one commit must have been dispatched.
-	// (The pool runs it asynchronously; Wait will drain it.)
+	if commitCalled != 0 {
+		t.Errorf("%d commits before Commit", commitCalled)
+	}
 
-	// Commit is the barrier.
 	commitResp, err := server.Commit(ctx, &pb.CommitRequest{})
 	if err != nil {
 		t.Fatalf("Commit: %v", err)
@@ -71,7 +68,7 @@ func TestCloseWriter_DispatchesToPool(t *testing.T) {
 		t.Errorf("Commit.Success = false")
 	}
 
-	// Verify exactly one commit was dispatched and executed.
+	// Verify exactly one commit was executed.
 	if commitCalled != 1 {
 		t.Errorf("commitCalled = %d, want 1", commitCalled)
 	}
@@ -94,26 +91,17 @@ func TestCloseWriter_DispatchesToPool(t *testing.T) {
 	if tableResult.FilesAdded == 0 {
 		t.Error("FilesAdded should be > 0")
 	}
-
-	// Writers map must be cleared.
-	server.mu.RLock()
-	n := len(server.writers)
-	server.mu.RUnlock()
-	if n != 0 {
-		t.Errorf("writers map should be empty after Commit, got %d", n)
-	}
 }
 
-// TestCloseWriter_PoolError propagates commit errors to the Commit response.
-func TestCloseWriter_PoolError(t *testing.T) {
+// TestCommit_PoolError propagates commit errors to the Commit response.
+func TestCommit_PoolError(t *testing.T) {
 	server, _ := createTestServerV2WithOutputTable(t)
 	ctx := context.Background()
 
 	pool := NewCommitPool(CommitPoolConfig{
-		Workers: 1, MaxQueueSize: 8,
+		Workers:   1,
 		CatalogFn: func(context.Context) (catalog.Catalog, error) { return nil, nil },
-		CommitFn: func(context.Context, catalog.Catalog, icebergtable.Identifier,
-			[]string, *icebergjob.PartitionedFiles, icebergjob.WriteMode, string) (*icebergjob.CommitResult, error) {
+		CommitFn: func(_ context.Context, _ catalog.Catalog, job CommitJob) (*icebergjob.CommitResult, error) {
 			return nil, errors.New("synthetic commit error")
 		},
 	})
@@ -149,13 +137,13 @@ func TestCloseWriter_PoolError(t *testing.T) {
 	}
 }
 
-// TestWriteModeForTable verifies write-mode resolution. Two tables with the
-// same name in different buckets resolve to their own configured modes —
-// FULL_LOAD must not bleed across buckets — and no match yields "" (the caller
-// defaults to APPEND). The defaultBucket form (defaultBucket +
-// defaultWriteMode=FULL_LOAD, no explicit OutputTables) must replace data
-// (ReplaceDataFiles) on a second run, not accumulate duplicates (AddFiles).
+// TestWriteModeForTable verifies write-mode resolution: the table's entry
+// (matched on bucket and table, so replace must not bleed into a same-named
+// table of another bucket), else its bucket's entry, else refused. A bucket
+// output with replace must replace data (ReplaceDataFiles) on a second run,
+// not accumulate duplicates (AddFiles).
 func TestWriteModeForTable(t *testing.T) {
+	const refused = "" // no entry covers the table
 	type probe struct {
 		bucket, table string
 		want          icebergjob.WriteMode
@@ -169,49 +157,58 @@ func TestWriteModeForTable(t *testing.T) {
 			name: "bucket scoped",
 			config: &Config{
 				RunID: "r",
-				OutputTables: []OutputTableConfig{
-					{Bucket: "raw", Name: "events", WriteMode: "APPEND"},
-					{Bucket: "staging", Name: "events", WriteMode: "FULL_LOAD"},
+				Outputs: []iospec.Output{
+					{Table: "raw.events", Write: &iospec.Write{Mode: "append"}},
+					{Table: "staging.events", Write: &iospec.Write{Mode: "replace"}},
 				},
 			},
 			probes: []probe{
 				{"raw", "events", icebergjob.WriteModeAppend},
 				{"staging", "events", icebergjob.WriteModeFullLoad},
-				{"unknown", "events", ""}, // unknown bucket
-				{"raw", "nope", ""},       // unknown table
+				{"unknown", "events", refused}, // unknown bucket
+				{"raw", "nope", refused},       // unknown table
 			},
 		},
 		{
 			name: "table name matches but bucket differs",
 			config: &Config{
 				RunID: "r",
-				OutputTables: []OutputTableConfig{
-					{Bucket: "raw", Name: "orders", WriteMode: "FULL_LOAD"},
+				Outputs: []iospec.Output{
+					{Table: "raw.orders", Write: &iospec.Write{Mode: "replace"}},
 				},
 			},
-			probes: []probe{{"staging", "orders", ""}},
+			probes: []probe{{"staging", "orders", refused}},
 		},
 		{
-			name: "defaultBucket FULL_LOAD without OutputTables",
+			name: "bucket output, default mode",
 			config: &Config{
-				RunID:            "r",
-				DefaultBucket:    "out",
-				DefaultWriteMode: "FULL_LOAD",
+				RunID:   "r",
+				Outputs: []iospec.Output{{Bucket: "out"}},
 			},
 			probes: []probe{
 				{"out", "orders", icebergjob.WriteModeFullLoad},
 				{"out", "users", icebergjob.WriteModeFullLoad},
-				{"other", "orders", ""}, // different bucket: no default-bucket match
+				{"other", "orders", refused}, // different bucket
 			},
 		},
 		{
-			name: "explicit OutputTables entry overrides the default write mode",
+			name: "each bucket entry has its own mode",
+			config: &Config{Outputs: []iospec.Output{
+				{Bucket: "raw", Write: &iospec.Write{Mode: "append"}},
+				{Bucket: "curated", Write: &iospec.Write{Mode: "replace"}},
+			}},
+			probes: []probe{
+				{"raw", "t", icebergjob.WriteModeAppend},
+				{"curated", "t", icebergjob.WriteModeFullLoad},
+			},
+		},
+		{
+			name: "table entry overrides its bucket entry",
 			config: &Config{
-				RunID:            "r",
-				DefaultBucket:    "out",
-				DefaultWriteMode: "FULL_LOAD",
-				OutputTables: []OutputTableConfig{
-					{Bucket: "out", Name: "archive", WriteMode: "APPEND"},
+				RunID: "r",
+				Outputs: []iospec.Output{
+					{Bucket: "out", Write: &iospec.Write{Mode: "replace"}},
+					{Table: "out.archive", Write: &iospec.Write{Mode: "append"}},
 				},
 			},
 			probes: []probe{
@@ -220,21 +217,24 @@ func TestWriteModeForTable(t *testing.T) {
 			},
 		},
 		{
-			name: "no default bucket and no match",
+			name: "no bucket entry and no match",
 			config: &Config{
 				RunID: "r",
-				OutputTables: []OutputTableConfig{
-					{Bucket: "raw", Name: "events", WriteMode: "APPEND"},
+				Outputs: []iospec.Output{
+					{Table: "raw.events", Write: &iospec.Write{Mode: "append"}},
 				},
 			},
-			probes: []probe{{"unknown", "events", ""}},
+			probes: []probe{{"unknown", "events", refused}},
 		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			s := &ServerV2{config: tc.config}
 			for _, p := range tc.probes {
-				if got := s.writeModeForTable(p.bucket, p.table); got != p.want {
+				got := icebergjob.WriteMode(refused)
+				if out, _, _, err := iospec.ResolveOutput(tc.config.Outputs, p.bucket, p.table); err == nil {
+					got = commitMode(out)
+				}
+				if got != p.want {
 					t.Errorf("%s.%s = %q, want %q", p.bucket, p.table, got, p.want)
 				}
 			}
@@ -242,94 +242,34 @@ func TestWriteModeForTable(t *testing.T) {
 	}
 }
 
-// TestCommit_NoPool_WriterWithFiles verifies that in nil-pool (test) mode,
-// a writer that produced files reports STATUS_COMMITTED.
-func TestCommit_NoPool_WriterWithFiles(t *testing.T) {
-	ctx := context.Background()
-	cfg := &Config{RunID: "r", DefaultBucket: "raw"}
-	server := &ServerV2{
-		config:  cfg,
-		writers: make(map[string]*writerState),
+// TestCommit_NoPool verifies that in nil-pool (test) mode a table with files
+// is reported COMMITTED and one without SKIPPED.
+func TestCommit_NoPool(t *testing.T) {
+	s, _ := newWriteTestServer(t, &Config{})
+	writeAndClose(t, s, "t1")
+	openClose(t, s, "empty")
+	resp, err := s.Commit(context.Background(), &pb.CommitRequest{})
+	if err != nil || !resp.Success {
+		t.Fatalf("Commit = %+v, %v", resp, err)
 	}
-
-	ws := &writerState{
-		writerID: "w1", bucket: "raw", table: "t1",
-		files:     []WrittenFile{{Path: "s3://b/f.parquet", Rows: 1, Bytes: 100}},
-		committed: true, // already claimed (simulates CloseWriter path)
-	}
-	server.writers["w1"] = ws
-
-	resp, err := server.Commit(ctx, &pb.CommitRequest{})
-	if err != nil {
-		t.Fatalf("Commit: %v", err)
-	}
-	if !resp.Success {
-		t.Error("Success must be true in nil-pool mode")
-	}
-	found := false
-	for _, b := range resp.Buckets {
-		for _, tbl := range b.Tables {
-			if tbl.Table == "t1" {
-				found = true
-				if tbl.Status != pb.TableCommitResult_STATUS_COMMITTED {
-					t.Errorf("t1 status = %v, want COMMITTED", tbl.Status)
-				}
-			}
-		}
-	}
-	if !found {
-		t.Error("table t1 not found in response")
-	}
-}
-
-// TestCommit_NoPool_WriterWithNoFiles verifies that in nil-pool mode,
-// a writer that produced no files reports STATUS_SKIPPED.
-func TestCommit_NoPool_WriterWithNoFiles(t *testing.T) {
-	ctx := context.Background()
-	cfg := &Config{RunID: "r", DefaultBucket: "raw"}
-	server := &ServerV2{
-		config:  cfg,
-		writers: make(map[string]*writerState),
-	}
-
-	ws := &writerState{
-		writerID:  "w1",
-		bucket:    "raw",
-		table:     "empty_table",
-		committed: true,
-		// no table writer, no files
-	}
-	server.writers["w1"] = ws
-
-	resp, err := server.Commit(ctx, &pb.CommitRequest{})
-	if err != nil {
-		t.Fatalf("Commit: %v", err)
-	}
-	if !resp.Success {
-		t.Error("Success must be true when all tables are skipped")
-	}
-	for _, b := range resp.Buckets {
-		for _, tbl := range b.Tables {
-			if tbl.Table == "empty_table" && tbl.Status != pb.TableCommitResult_STATUS_SKIPPED {
-				t.Errorf("empty_table status = %v, want SKIPPED", tbl.Status)
-			}
-		}
+	if st := tableStatuses(resp); st["raw.t1"] != pb.TableCommitResult_STATUS_COMMITTED || st["raw.empty"] != pb.TableCommitResult_STATUS_SKIPPED {
+		t.Errorf("statuses = %v", st)
 	}
 }
 
 // ── helpers ──────────────────────────────────────────────────────────────────
 
 // createTestServerV2WithOutputTable returns a server with a configured
-// output table ("raw.orders") so writeModeForTable and the pool path can match it.
+// output table ("raw.orders") so its write mode and the pool path can match it.
 func createTestServerV2WithOutputTable(t *testing.T) (*ServerV2, string) {
 	t.Helper()
 	cfg := &Config{
 		RunID:         "test-pool-exec",
 		ComponentName: "test-component",
-		DefaultBucket: "raw",
 		LocalDataDir:  t.TempDir(),
-		OutputTables: []OutputTableConfig{
-			{Name: "orders", Bucket: "raw", WriteMode: "APPEND"},
+		Outputs: []iospec.Output{
+			{Bucket: "raw"},
+			{Table: "raw.orders", Write: &iospec.Write{Mode: "append"}},
 		},
 	}
 	return mustNewServerV2(t, cfg), t.TempDir()

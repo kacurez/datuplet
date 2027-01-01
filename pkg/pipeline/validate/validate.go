@@ -5,17 +5,14 @@
 package validate
 
 import (
+	"cmp"
 	"fmt"
-	"regexp"
-	"strconv"
-	"strings"
-	"time"
-
-	"github.com/apache/iceberg-go"
+	"slices"
 
 	datupletv1 "github.com/datuplet/datuplet/pkg/k8s/api/v1"
 	"github.com/datuplet/datuplet/pkg/lib/secrets"
 	"github.com/datuplet/datuplet/pkg/pipeline/config"
+	"github.com/datuplet/datuplet/pkg/pipeline/iospec"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"sigs.k8s.io/yaml"
 )
@@ -33,63 +30,6 @@ const (
 	severityError   = "error"
 	severityWarning = "warning"
 )
-
-// Validation patterns (ported verbatim from pkg/pipeline/config/parser.go).
-var (
-	// bucketNameRegex validates bucket names: lowercase alphanumeric and hyphens,
-	// no dots. Must start and end with alphanumeric, 3-63 characters (DNS-safe).
-	bucketNameRegex = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$`)
-
-	// tableNameRegex validates table names: alphanumeric and underscores.
-	tableNameRegex = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
-)
-
-// Write modes for table outputs (ported to avoid an import cycle with the
-// config package, which now delegates to this package).
-const (
-	writeModeAppend   = "APPEND"
-	writeModeFullLoad = "FULL_LOAD"
-)
-
-// supportedPartitionTransforms is the user-facing list of partition
-// transforms the Data Gateway writes.
-const supportedPartitionTransforms = "identity, year, month, day, hour, void, bucket[N], truncate[W]"
-
-// parsePartitionTransform parses a transform as the Data Gateway does
-// (iceberg.ParseTransform, an unknown transform rejected) and accepts only its
-// canonical spelling, which the Pipeline CRD's pattern admits.
-func parsePartitionTransform(s string) (iceberg.Transform, bool) {
-	tr, err := iceberg.ParseTransform(s)
-	if err != nil {
-		return nil, false
-	}
-	if _, unknown := tr.(iceberg.UnknownTransform); unknown || tr.String() != s {
-		return nil, false
-	}
-	return tr, true
-}
-
-// isTimeTransform reports whether tr is year, month, day or hour: two of them
-// on one column are redundant, and the gateway rejects the spec.
-func isTimeTransform(tr iceberg.Transform) bool {
-	switch tr.(type) {
-	case iceberg.YearTransform, iceberg.MonthTransform, iceberg.DayTransform, iceberg.HourTransform:
-		return true
-	}
-	return false
-}
-
-// validColumnTypes lists the allowed types for an output table's explicit
-// column mapping (outputs.tables[].columns).
-var validColumnTypes = map[string]bool{
-	"int":     true,
-	"long":    true,
-	"float":   true,
-	"double":  true,
-	"boolean": true,
-	"string":  true,
-	"variant": true,
-}
 
 // ValidatePipeline strict-decodes YAML into a datupletv1.Pipeline and runs the
 // semantic checks. The returned error is reserved for non-YAML / IO-level
@@ -196,9 +136,8 @@ func ValidateTyped(p *datupletv1.Pipeline, reg RegistryView, pol *Policy) []Find
 		})
 	}
 
-	// Track available outputs for cross-stage input validation.
-	availableTables := make(map[string]bool)  // bucket.table -> true
-	availableBuckets := make(map[string]bool) // bucket -> true
+	// Buckets that earlier stages write to, for cross-stage input validation.
+	availableBuckets := make(map[string]bool)
 
 	for i := range p.Spec.Stages {
 		stage := &p.Spec.Stages[i]
@@ -219,12 +158,13 @@ func ValidateTyped(p *datupletv1.Pipeline, reg RegistryView, pol *Policy) []Find
 
 		for j := range stage.Components {
 			comp := &stage.Components[j]
-			findings = append(findings, validateComponent(comp, i, j, availableTables, availableBuckets)...)
+			findings = append(findings, validateComponent(comp, i, j, availableBuckets)...)
 			findings = append(findings, validateRegistry(comp, i, j, reg)...)
 
 			// Register this component's outputs for subsequent stages.
-			if comp.Outputs != nil {
-				registerOutputs(comp.Outputs, availableTables, availableBuckets)
+			for k := range comp.Outputs {
+				bucket, _ := comp.Outputs[k].BucketAndTable()
+				availableBuckets[bucket] = true
 			}
 		}
 	}
@@ -234,6 +174,9 @@ func ValidateTyped(p *datupletv1.Pipeline, reg RegistryView, pol *Policy) []Find
 	// run, so duplicate names (same stage or across stages) are ambiguous.
 	// Structural check — runs independent of registry wiring.
 	findings = append(findings, checkUniqueComponentNames(p)...)
+	findings = append(findings, checkIncrementSources(p)...)
+	findings = append(findings, checkSoleWriters(p)...)
+	findings = append(findings, checkUpserts(p)...)
 
 	// Secret-reference syntax validation (pkg/lib/secrets). $[name] markers are
 	// restricted to component.config — we walk only that subtree per component
@@ -245,6 +188,8 @@ func ValidateTyped(p *datupletv1.Pipeline, reg RegistryView, pol *Policy) []Find
 		}
 	}
 
+	findings = append(findings, checkRowGroupSettings(p)...)
+
 	// Phase 3: gateway-knob bounds are enforced only when a policy is supplied.
 	if pol != nil {
 		findings = append(findings, checkGatewayBounds(p, pol)...)
@@ -252,6 +197,190 @@ func ValidateTyped(p *datupletv1.Pipeline, reg RegistryView, pol *Policy) []Find
 
 	return findings
 }
+
+// checkIncrementSources checks the inputs in read.mode new against what the
+// pipeline itself writes: a table written with replace or replace_partitions is
+// rewritten in every run, so its new rows can never be told. An error if an
+// output entry names the table, a warning if one covers only its bucket: that
+// the component writes the table is then not known.
+func checkIncrementSources(p *datupletv1.Pipeline) []Finding {
+	type output struct{ component, mode string }
+	tables, buckets := map[string]output{}, map[string]output{}
+	for _, stage := range p.Spec.Stages {
+		for _, c := range stage.Components {
+			if c.Component == maintenanceComponent { // its outputs are not written to
+				continue
+			}
+			for i := range c.Outputs {
+				out := &c.Outputs[i]
+				switch mode := out.WriteMode(); {
+				case mode != iospec.WriteModeReplace && mode != iospec.WriteModeReplacePartitions:
+				case out.IsBucket():
+					buckets[out.Bucket] = output{c.Name, mode}
+				default:
+					tables[out.Table] = output{c.Name, mode}
+				}
+			}
+		}
+	}
+	var findings []Finding
+	for i, stage := range p.Spec.Stages {
+		for j, c := range stage.Components {
+			for k := range c.Inputs {
+				in := &c.Inputs[k]
+				if in.ReadMode() != iospec.ReadModeNew || in.OnRewrite() == iospec.OnRewriteRebuild {
+					continue
+				}
+				path := fmt.Sprintf("stages[%d].components[%d].inputs[%d].read.mode", i, j, k)
+				bucket, _ := in.BucketAndTable()
+				if out, ok := tables[in.Table]; ok {
+					findings = append(findings, Finding{Path: path, Severity: severityError, Message: fmt.Sprintf(
+						"component %s: read.mode new cannot read table %q, which component %s writes with write.mode %s: every run rewrites it, so its new rows cannot be told; write it with append, read it with all or window, or set read.onRewrite: rebuild",
+						c.Name, in.Table, out.component, out.mode)})
+				} else if out, ok := buckets[bucket]; ok {
+					findings = append(findings, Finding{Path: path, Severity: severityWarning, Message: fmt.Sprintf(
+						"component %s: read.mode new fails if component %s writes table %q, because its output bucket %q has write.mode %s: a table that is rewritten has no new rows that can be told",
+						c.Name, out.component, in.Table, bucket, out.mode)})
+				}
+			}
+		}
+	}
+	return findings
+}
+
+// checkSoleWriters checks the append outputs of the components with an input in
+// read.mode new. When such a component starts over, on a full refresh or a
+// rebuild, it replaces them, and with them the rows of any other component. An
+// error if another one writes the same table, a warning if only a bucket entry
+// says that it may.
+func checkSoleWriters(p *datupletv1.Pipeline) []Finding {
+	type output struct {
+		component     string
+		bucket, table string // table is "" for a bucket entry
+	}
+	var all []output
+	for _, stage := range p.Spec.Stages {
+		for _, c := range stage.Components {
+			if c.Component == maintenanceComponent {
+				continue
+			}
+			for i := range c.Outputs {
+				bucket, table := c.Outputs[i].BucketAndTable()
+				all = append(all, output{c.Name, bucket, table})
+			}
+		}
+	}
+	var findings []Finding
+	for i, stage := range p.Spec.Stages {
+		for j, c := range stage.Components {
+			if !slices.ContainsFunc(c.Inputs, func(in iospec.Input) bool { return in.ReadMode() == iospec.ReadModeNew }) {
+				continue
+			}
+			for k := range c.Outputs {
+				out := &c.Outputs[k]
+				if out.WriteMode() != iospec.WriteModeAppend {
+					continue
+				}
+				bucket, table := out.BucketAndTable()
+				other, severity := "", ""
+				for _, o := range all {
+					switch {
+					case o.component == c.Name || o.bucket != bucket:
+					case o.table == "" || table == "":
+						if severity == "" {
+							other, severity = o.component, severityWarning
+						}
+					case o.table == table && severity != severityError:
+						other, severity = o.component, severityError
+					}
+				}
+				if severity == "" {
+					continue
+				}
+				writes := "also writes"
+				if severity == severityWarning {
+					writes = "may also write"
+				}
+				findings = append(findings, Finding{Path: fmt.Sprintf("stages[%d].components[%d].outputs[%d]", i, j, k), Severity: severity, Message: fmt.Sprintf(
+					"component %s: component %s %s its append output %q: a component with an input in read.mode new replaces its append outputs when it starts over (full refresh, onRewrite: rebuild), which loses the rows of any other writer; give each its own table",
+					c.Name, other, writes, cmp.Or(out.Table, out.Bucket))})
+			}
+		}
+	}
+	return findings
+}
+
+// checkUpserts warns about what the tables written with write.mode upsert mean
+// for the rest of the pipeline. An equality delete upsert leaves delete files
+// that only compaction removes, and every upsert rewrites its table, so a
+// component cannot read it in read.mode new.
+func checkUpserts(p *datupletv1.Pipeline) []Finding {
+	compacted := map[string]bool{}
+	for _, stage := range p.Spec.Stages {
+		for i := range stage.Components {
+			if c := &stage.Components[i]; c.Component == maintenanceComponent && compacts(c) {
+				for _, out := range c.Outputs {
+					compacted[out.Table] = true
+				}
+			}
+		}
+	}
+	limit := int64(iospec.DefaultMaxPendingDeleteKeys)
+	if n := p.Spec.Gateway.MaxPendingDeleteKeys; n != nil && *n > 0 {
+		limit = *n
+	}
+	var findings []Finding
+	upserted := map[string]string{} // table -> the component that upserts it
+	for i, stage := range p.Spec.Stages {
+		for j, c := range stage.Components {
+			if c.Component == maintenanceComponent {
+				continue
+			}
+			for k := range c.Outputs {
+				out := &c.Outputs[k]
+				if out.WriteMode() != iospec.WriteModeUpsert || out.IsBucket() || len(out.Key()) == 0 {
+					continue
+				}
+				upserted[out.Table] = c.Name
+				if out.Strategy() == iospec.StrategyEqualityDelete && !compacted[out.Table] {
+					findings = append(findings, Finding{Path: fmt.Sprintf("stages[%d].components[%d].outputs[%d].write.mode", i, j, k), Severity: severityWarning, Message: fmt.Sprintf(
+						"component %s: nothing in this pipeline compacts table %q: an upsert leaves equality deletes that every read loads until compaction removes them, and past %d pending ones (gateway.maxPendingDeleteKeys) upserts are refused; add an iceberg-maintenance component that lists the table, unless another pipeline compacts it",
+						c.Name, out.Table, limit)})
+				}
+			}
+		}
+	}
+	for i, stage := range p.Spec.Stages {
+		for j, c := range stage.Components {
+			for k := range c.Inputs {
+				in := &c.Inputs[k]
+				by, ok := upserted[in.Table]
+				if !ok || in.ReadMode() != iospec.ReadModeNew || in.OnRewrite() != iospec.OnRewriteFail {
+					continue
+				}
+				findings = append(findings, Finding{Path: fmt.Sprintf("stages[%d].components[%d].inputs[%d].read.mode", i, j, k), Severity: severityWarning, Message: fmt.Sprintf(
+					"component %s: read.mode new fails after component %s upserts into table %q: an upsert into a table with rows rewrites it, so its new rows cannot be told; set read.onRewrite: rebuild, or read it with all or window",
+					c.Name, by, in.Table)})
+			}
+		}
+	}
+	return findings
+}
+
+// compacts reports whether an iceberg-maintenance component compacts its
+// tables: compact.enabled is true unless the config says otherwise, and a dry
+// run changes nothing.
+func compacts(c *datupletv1.ComponentSpec) bool {
+	cfg, err := c.ConfigMap()
+	if err != nil {
+		return false
+	}
+	compact, _ := cfg["compact"].(map[string]any)
+	return compact["enabled"] != false && cfg["dry_run"] != true
+}
+
+// maintenanceComponent lists tables as outputs to maintain them.
+const maintenanceComponent = "iceberg-maintenance"
 
 // checkUniqueComponentNames flags every component instance whose name has
 // already appeared earlier in the pipeline. Iteration is stage-then-component
@@ -282,23 +411,8 @@ func checkUniqueComponentNames(p *datupletv1.Pipeline) []Finding {
 	return findings
 }
 
-// registerOutputs adds component outputs to available tables/buckets.
-func registerOutputs(out *datupletv1.OutputSpec, tables, buckets map[string]bool) {
-	if out.DefaultBucket != "" {
-		buckets[out.DefaultBucket] = true
-		return
-	}
-	for _, b := range out.Buckets {
-		buckets[b.Name] = true
-	}
-	for _, t := range out.Tables {
-		buckets[t.Bucket] = true
-		tables[t.Bucket+"."+t.Name] = true
-	}
-}
-
 // validateComponent validates a single component configuration.
-func validateComponent(c *datupletv1.ComponentSpec, stageIdx, compIdx int, availableTables, availableBuckets map[string]bool) []Finding {
+func validateComponent(c *datupletv1.ComponentSpec, stageIdx, compIdx int, availableBuckets map[string]bool) []Finding {
 	var findings []Finding
 	base := fmt.Sprintf("stages[%d].components[%d]", stageIdx, compIdx)
 
@@ -325,16 +439,14 @@ func validateComponent(c *datupletv1.ComponentSpec, stageIdx, compIdx int, avail
 		})
 	}
 
-	if c.Inputs != nil {
-		findings = append(findings, validateInputs(c.Name, c.Inputs, stageIdx, compIdx, availableTables, availableBuckets)...)
-	}
-	if c.Outputs != nil {
-		findings = append(findings, validateOutputs(c.Name, c.Outputs, stageIdx, compIdx)...)
+	findings = append(findings, ioFindings(c.Name, iospec.ValidateInputs(base+".inputs", c.Inputs))...)
+	findings = append(findings, ioFindings(c.Name, iospec.ValidateOutputs(base+".outputs", c.Outputs))...)
+	findings = append(findings, ioFindings(c.Name, iospec.ValidateComponent(base, c.Inputs, c.Outputs))...)
+	if stageIdx > 0 {
+		findings = append(findings, checkInputsAvailable(c, base+".inputs", availableBuckets)...)
 	}
 
-	hasInputs := componentHasInputs(c)
-	hasOutputs := componentHasOutputs(c)
-	if !hasInputs && !hasOutputs {
+	if len(c.Inputs) == 0 && len(c.Outputs) == 0 {
 		findings = append(findings, Finding{
 			Path:     base,
 			Message:  fmt.Sprintf("component %s: must have at least inputs or outputs defined", c.Name),
@@ -345,369 +457,48 @@ func validateComponent(c *datupletv1.ComponentSpec, stageIdx, compIdx int, avail
 	return findings
 }
 
-// componentHasInputs reports whether a component instance declares any input.
-func componentHasInputs(c *datupletv1.ComponentSpec) bool {
-	return c.Inputs != nil && (len(c.Inputs.Buckets) > 0 || len(c.Inputs.Tables) > 0)
-}
-
-// componentHasOutputs reports whether a component instance declares any output.
-func componentHasOutputs(c *datupletv1.ComponentSpec) bool {
-	return c.Outputs != nil && (c.Outputs.DefaultBucket != "" || len(c.Outputs.Buckets) > 0 || len(c.Outputs.Tables) > 0)
-}
-
-// validateInputs validates component input configuration.
-func validateInputs(compName string, in *datupletv1.InputSpec, stageIdx, compIdx int, availableTables, availableBuckets map[string]bool) []Finding {
+// ioFindings converts entry findings, naming the component in each message.
+func ioFindings(compName string, in []iospec.Finding) []Finding {
 	var findings []Finding
-	base := fmt.Sprintf("stages[%d].components[%d].inputs", stageIdx, compIdx)
-
-	// Validate bucket inputs.
-	for k, bucket := range in.Buckets {
-		if msg := bucketNameError(bucket); msg != "" {
-			findings = append(findings, Finding{
-				Path:     fmt.Sprintf("%s.buckets[%d]", base, k),
-				Message:  fmt.Sprintf("component %s, input bucket: %s", compName, msg),
-				Severity: severityError,
-			})
-		}
-		// Check bucket is available from previous stages (skip for stage 0).
-		if stageIdx > 0 && !availableBuckets[bucket] {
-			findings = append(findings, Finding{
-				Path:     fmt.Sprintf("%s.buckets[%d]", base, k),
-				Message:  fmt.Sprintf("component %s: input bucket %q not available from previous stages", compName, bucket),
-				Severity: severityError,
-			})
-		}
-	}
-
-	// Validate table inputs.
-	for k, t := range in.Tables {
-		tablePath := fmt.Sprintf("%s.tables[%d]", base, k)
-		if msg := bucketNameError(t.Bucket); msg != "" {
-			findings = append(findings, Finding{
-				Path:     tablePath + ".bucket",
-				Message:  fmt.Sprintf("component %s, input table bucket: %s", compName, msg),
-				Severity: severityError,
-			})
-		}
-		if msg := tableNameError(t.Table); msg != "" {
-			findings = append(findings, Finding{
-				Path:     tablePath + ".table",
-				Message:  fmt.Sprintf("component %s, input table: %s", compName, msg),
-				Severity: severityError,
-			})
-		}
-		// since, sinceSnapshot and sinceDays are mutually exclusive.
-		sinceCount := 0
-		if t.Since != "" {
-			sinceCount++
-		}
-		if t.SinceSnapshot != nil {
-			sinceCount++
-		}
-		if t.SinceDays != nil {
-			sinceCount++
-		}
-		if sinceCount > 1 {
-			findings = append(findings, Finding{
-				Path:     tablePath,
-				Message:  fmt.Sprintf("component %s, input table %s.%s: since, sinceSnapshot and sinceDays are mutually exclusive", compName, t.Bucket, t.Table),
-				Severity: severityError,
-			})
-		}
-		// Validate since duration parses correctly.
-		if t.Since != "" {
-			if _, err := parseSinceDuration(t.Since); err != nil {
-				findings = append(findings, Finding{
-					Path:     tablePath + ".since",
-					Message:  fmt.Sprintf("component %s, input table %s.%s: %s", compName, t.Bucket, t.Table, err.Error()),
-					Severity: severityError,
-				})
-			}
-		}
-		// Validate sinceDays is positive.
-		if t.SinceDays != nil && *t.SinceDays <= 0 {
-			findings = append(findings, Finding{
-				Path:     tablePath + ".sinceDays",
-				Message:  fmt.Sprintf("component %s, input table %s.%s: sinceDays must be positive (got %d)", compName, t.Bucket, t.Table, *t.SinceDays),
-				Severity: severityError,
-			})
-		}
-		// Cross-stage input check: an input table that no earlier stage
-		// produces is a warning, not an error — it is assumed to pre-exist in
-		// storage (an external table seeded outside this pipeline). The run
-		// fails at read time if it turns out not to exist. (skip for stage 0).
-		if stageIdx > 0 {
-			tableKey := t.Bucket + "." + t.Table
-			if !availableTables[tableKey] && !availableBuckets[t.Bucket] {
-				findings = append(findings, Finding{
-					Path:     tablePath,
-					Message:  fmt.Sprintf("component %s: input table %q not produced by an earlier stage — assumed to pre-exist in storage; the run fails at read time if it doesn't", compName, tableKey),
-					Severity: severityWarning,
-				})
-			}
-		}
-	}
-
-	return findings
-}
-
-// validateOutputs validates component output configuration.
-func validateOutputs(compName string, out *datupletv1.OutputSpec, stageIdx, compIdx int) []Finding {
-	var findings []Finding
-	base := fmt.Sprintf("stages[%d].components[%d].outputs", stageIdx, compIdx)
-
-	hasDefaultBucket := out.DefaultBucket != ""
-	hasBuckets := len(out.Buckets) > 0
-	hasTables := len(out.Tables) > 0
-
-	// DefaultBucket mode is exclusive.
-	if hasDefaultBucket && (hasBuckets || hasTables) {
+	for _, f := range in {
 		findings = append(findings, Finding{
-			Path:     base,
-			Message:  fmt.Sprintf("component %s: defaultBucket is exclusive, cannot be combined with buckets or tables", compName),
-			Severity: severityError,
+			Path:     f.Path,
+			Message:  fmt.Sprintf("component %s: %s", compName, f.Message),
+			Severity: f.Severity,
 		})
 	}
-
-	// Validate defaultBucket mode.
-	if hasDefaultBucket {
-		if msg := bucketNameError(out.DefaultBucket); msg != "" {
-			findings = append(findings, Finding{
-				Path:     base + ".defaultBucket",
-				Message:  fmt.Sprintf("component %s, defaultBucket: %s", compName, msg),
-				Severity: severityError,
-			})
-		}
-		if msg := writeModeError(out.DefaultWriteMode); msg != "" {
-			findings = append(findings, Finding{
-				Path:     base + ".defaultWriteMode",
-				Message:  fmt.Sprintf("component %s, defaultWriteMode: %s", compName, msg),
-				Severity: severityError,
-			})
-		}
-	}
-
-	// Validate bucket outputs.
-	for i, b := range out.Buckets {
-		if msg := bucketNameError(b.Name); msg != "" {
-			findings = append(findings, Finding{
-				Path:     fmt.Sprintf("%s.buckets[%d].name", base, i),
-				Message:  fmt.Sprintf("component %s, output bucket %d: %s", compName, i, msg),
-				Severity: severityError,
-			})
-		}
-		if msg := writeModeError(b.WriteMode); msg != "" {
-			findings = append(findings, Finding{
-				Path:     fmt.Sprintf("%s.buckets[%d].writeMode", base, i),
-				Message:  fmt.Sprintf("component %s, output bucket %s: %s", compName, b.Name, msg),
-				Severity: severityError,
-			})
-		}
-	}
-
-	// Validate table outputs.
-	for i, t := range out.Tables {
-		tablePath := fmt.Sprintf("%s.tables[%d]", base, i)
-		if t.Name == "" {
-			findings = append(findings, Finding{
-				Path:     tablePath + ".name",
-				Message:  fmt.Sprintf("component %s, output table %d: name is required", compName, i),
-				Severity: severityError,
-			})
-		} else if msg := tableNameError(t.Name); msg != "" {
-			findings = append(findings, Finding{
-				Path:     tablePath + ".name",
-				Message:  fmt.Sprintf("component %s, output table %d: %s", compName, i, msg),
-				Severity: severityError,
-			})
-		}
-		if msg := bucketNameError(t.Bucket); msg != "" {
-			findings = append(findings, Finding{
-				Path:     tablePath + ".bucket",
-				Message:  fmt.Sprintf("component %s, output table %s bucket: %s", compName, t.Name, msg),
-				Severity: severityError,
-			})
-		}
-		if msg := writeModeError(t.WriteMode); msg != "" {
-			findings = append(findings, Finding{
-				Path:     tablePath + ".writeMode",
-				Message:  fmt.Sprintf("component %s, output table %s: %s", compName, t.Name, msg),
-				Severity: severityError,
-			})
-		}
-		findings = append(findings, validatePartitionSpec(compName, t.Name, t.PartitionFields, tablePath)...)
-		findings = append(findings, validateColumnSpec(compName, t.Name, t.Columns, tablePath)...)
-	}
-
-	// Validate processors.
-	findings = append(findings, validateProcessors(compName, out.Processors, base)...)
-
 	return findings
 }
 
-// bucketNameError returns the validation message for a bucket name, or "" if valid.
-func bucketNameError(name string) string {
-	if name == "" {
-		return "bucket name is required"
-	}
-	if strings.Contains(name, ".") {
-		return fmt.Sprintf("bucket name %q cannot contain dots", name)
-	}
-	if !bucketNameRegex.MatchString(name) {
-		return fmt.Sprintf("bucket name %q is invalid: must be lowercase alphanumeric with hyphens, 3-63 chars", name)
-	}
-	return ""
-}
-
-// tableNameError returns the validation message for a table name, or "" if valid.
-func tableNameError(name string) string {
-	if name == "" {
-		return "table name is required"
-	}
-	if !tableNameRegex.MatchString(name) {
-		return fmt.Sprintf("table name %q is invalid: must be alphanumeric with underscores, start with letter or underscore", name)
-	}
-	return ""
-}
-
-// writeModeError returns the validation message for a write mode, or "" if valid.
-func writeModeError(mode string) string {
-	switch strings.ToUpper(mode) {
-	case writeModeAppend, writeModeFullLoad, "":
-		return ""
-	default:
-		return fmt.Sprintf("invalid writeMode %q, must be APPEND or FULL_LOAD", mode)
-	}
-}
-
-// validateProcessors validates processor configurations.
-func validateProcessors(compName string, processors []datupletv1.ProcessorSpec, base string) []Finding {
+// checkInputsAvailable checks the inputs of a component after stage 0 against
+// what earlier stages produce. A missing bucket is an error. A missing table
+// is a warning: it is assumed to pre-exist in storage (an external table
+// seeded outside this pipeline), and the run fails at read time if it does not.
+func checkInputsAvailable(c *datupletv1.ComponentSpec, base string, buckets map[string]bool) []Finding {
 	var findings []Finding
-	validTypes := map[string]bool{"drop": true}
-
-	for i, proc := range processors {
-		procPath := fmt.Sprintf("%s.processors[%d]", base, i)
-		if !validTypes[proc.Type] {
+	for k := range c.Inputs {
+		in := &c.Inputs[k]
+		path := fmt.Sprintf("%s[%d]", base, k)
+		if len(iospec.ValidateInputs(path, c.Inputs[k:k+1])) > 0 {
+			continue // already reported
+		}
+		bucket, _ := in.BucketAndTable()
+		switch {
+		case buckets[bucket]:
+		case in.IsBucket():
 			findings = append(findings, Finding{
-				Path:     procPath + ".type",
-				Message:  fmt.Sprintf("component %s, processor %d: invalid type %q (supported: drop)", compName, i, proc.Type),
+				Path:     path,
+				Message:  fmt.Sprintf("component %s: input bucket %q not available from previous stages", c.Name, bucket),
 				Severity: severityError,
 			})
-			continue
-		}
-
-		switch proc.Type {
-		case "drop":
-			if len(proc.Columns) == 0 {
-				findings = append(findings, Finding{
-					Path:     procPath + ".columns",
-					Message:  fmt.Sprintf("component %s, processor %d: drop requires columns", compName, i),
-					Severity: severityError,
-				})
-			}
-		}
-	}
-
-	return findings
-}
-
-// validatePartitionSpec validates the partition specification on an output table.
-func validatePartitionSpec(compName, tableName string, spec []datupletv1.PartitionFieldSpec, tablePath string) []Finding {
-	if len(spec) == 0 {
-		return nil
-	}
-
-	var findings []Finding
-	seen := make(map[string]bool)         // source column + transform
-	timeSource := make(map[string]string) // source column -> its time transform
-	for i, field := range spec {
-		fieldPath := fmt.Sprintf("%s.partitionFields[%d]", tablePath, i)
-		if field.SourceColumn == "" {
+		default:
 			findings = append(findings, Finding{
-				Path:     fieldPath + ".sourceColumn",
-				Message:  fmt.Sprintf("component %s, output table %s, partitionSpec[%d]: source_column is required", compName, tableName, i),
-				Severity: severityError,
-			})
-		}
-		if field.Transform == "" {
-			findings = append(findings, Finding{
-				Path:     fieldPath + ".transform",
-				Message:  fmt.Sprintf("component %s, output table %s, partitionSpec[%d]: transform is required", compName, tableName, i),
-				Severity: severityError,
-			})
-		}
-		tr, ok := parsePartitionTransform(field.Transform)
-		if field.Transform != "" && !ok {
-			findings = append(findings, Finding{
-				Path:     fieldPath + ".transform",
-				Message:  fmt.Sprintf("component %s, output table %s, partitionSpec[%d]: invalid transform %q (supported: %s; N and W integers 1-2147483647)", compName, tableName, i, field.Transform, supportedPartitionTransforms),
-				Severity: severityError,
-			})
-		}
-		if field.SourceColumn == "" || !ok {
-			continue
-		}
-		key := field.SourceColumn + "\x00" + tr.String()
-		if seen[key] {
-			findings = append(findings, Finding{
-				Path:     fieldPath,
-				Message:  fmt.Sprintf("component %s, output table %s, partitionSpec: duplicate partition field %s(%s)", compName, tableName, tr, field.SourceColumn),
-				Severity: severityError,
-			})
-		}
-		seen[key] = true
-		if isTimeTransform(tr) {
-			if prev, dup := timeSource[field.SourceColumn]; dup && prev != tr.String() {
-				findings = append(findings, Finding{
-					Path:     fieldPath + ".transform",
-					Message:  fmt.Sprintf("component %s, output table %s, partitionSpec: %s(%s) and %s(%s) are redundant; use one time transform per column", compName, tableName, prev, field.SourceColumn, tr, field.SourceColumn),
-					Severity: severityError,
-				})
-			}
-			timeSource[field.SourceColumn] = tr.String()
-		}
-	}
-
-	return findings
-}
-
-// validateColumnSpec validates the explicit column mapping on an output
-// table (outputs.tables[].columns). Absent/empty columns is valid — it means
-// the producer infers columns from the data (enforced by the component/SDK,
-// not here).
-func validateColumnSpec(compName, tableName string, cols []datupletv1.ColumnSpec, tablePath string) []Finding {
-	if len(cols) == 0 {
-		return nil
-	}
-
-	var findings []Finding
-	seen := make(map[string]bool)
-	for i, col := range cols {
-		colPath := fmt.Sprintf("%s.columns[%d]", tablePath, i)
-		if col.Name == "" {
-			findings = append(findings, Finding{
-				Path:     colPath + ".name",
-				Message:  fmt.Sprintf("component %s, output table %s, columns[%d]: name is required", compName, tableName, i),
-				Severity: severityError,
-			})
-		} else if seen[col.Name] {
-			findings = append(findings, Finding{
-				Path:     colPath + ".name",
-				Message:  fmt.Sprintf("component %s, output table %s, columns: duplicate column name %q", compName, tableName, col.Name),
-				Severity: severityError,
-			})
-		} else {
-			seen[col.Name] = true
-		}
-		if !validColumnTypes[col.Type] {
-			findings = append(findings, Finding{
-				Path:     colPath + ".type",
-				Message:  fmt.Sprintf("component %s, output table %s, columns[%d]: invalid type %q (supported: int, long, float, double, boolean, string, variant)", compName, tableName, i, col.Type),
-				Severity: severityError,
+				Path:     path,
+				Message:  fmt.Sprintf("component %s: input table %q not produced by an earlier stage — assumed to pre-exist in storage; the run fails at read time if it doesn't", c.Name, in.Table),
+				Severity: severityWarning,
 			})
 		}
 	}
-
 	return findings
 }
 
@@ -743,7 +534,7 @@ func checkIOCapability(c *datupletv1.ComponentSpec, io *datupletv1.ComponentIO, 
 
 	switch io.InputsMode() {
 	case "none":
-		if componentHasInputs(c) {
+		if len(c.Inputs) > 0 {
 			findings = append(findings, Finding{
 				Path:     base + ".inputs",
 				Message:  fmt.Sprintf("component %s takes no inputs", c.Name),
@@ -751,7 +542,7 @@ func checkIOCapability(c *datupletv1.ComponentSpec, io *datupletv1.ComponentIO, 
 			})
 		}
 	case "required":
-		if !componentHasInputs(c) {
+		if len(c.Inputs) == 0 {
 			findings = append(findings, Finding{
 				Path:     base + ".inputs",
 				Message:  fmt.Sprintf("component %s requires at least one input", c.Name),
@@ -762,7 +553,7 @@ func checkIOCapability(c *datupletv1.ComponentSpec, io *datupletv1.ComponentIO, 
 
 	switch io.OutputsMode() {
 	case "none":
-		if componentHasOutputs(c) {
+		if len(c.Outputs) > 0 {
 			findings = append(findings, Finding{
 				Path:     base + ".outputs",
 				Message:  fmt.Sprintf("component %s takes no outputs", c.Name),
@@ -770,7 +561,7 @@ func checkIOCapability(c *datupletv1.ComponentSpec, io *datupletv1.ComponentIO, 
 			})
 		}
 	case "required":
-		if !componentHasOutputs(c) {
+		if len(c.Outputs) == 0 {
 			findings = append(findings, Finding{
 				Path:     base + ".outputs",
 				Message:  fmt.Sprintf("component %s requires at least one output", c.Name),
@@ -830,39 +621,4 @@ func validateRegistry(c *datupletv1.ComponentSpec, stageIdx, compIdx int, reg Re
 	}
 	findings = append(findings, ValidateConfig(rc.ConfigSchema, rc.rawConfigSchema, cfg, base+".config")...)
 	return findings
-}
-
-// parseSinceDuration parses a "since" duration string. Ported from
-// pkg/pipeline/config to avoid an import cycle (config delegates to validate).
-// Supported formats: "Nd" (days), "Nw" (weeks), and anything
-// time.ParseDuration accepts ("30m", "12h"). N must be a positive integer for
-// d/w suffixes.
-func parseSinceDuration(s string) (time.Duration, error) {
-	if s == "" {
-		return 0, fmt.Errorf("empty duration string")
-	}
-
-	if strings.HasSuffix(s, "d") {
-		n, err := strconv.Atoi(s[:len(s)-1])
-		if err != nil || n <= 0 {
-			return 0, fmt.Errorf("invalid since duration %q: must be a positive integer followed by d", s)
-		}
-		return time.Duration(n) * 24 * time.Hour, nil
-	}
-	if strings.HasSuffix(s, "w") {
-		n, err := strconv.Atoi(s[:len(s)-1])
-		if err != nil || n <= 0 {
-			return 0, fmt.Errorf("invalid since duration %q: must be a positive integer followed by w", s)
-		}
-		return time.Duration(n) * 7 * 24 * time.Hour, nil
-	}
-
-	d, err := time.ParseDuration(s)
-	if err != nil {
-		return 0, fmt.Errorf("invalid since duration %q: %w", s, err)
-	}
-	if d <= 0 {
-		return 0, fmt.Errorf("invalid since duration %q: must be positive", s)
-	}
-	return d, nil
 }

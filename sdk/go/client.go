@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -16,7 +17,9 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 
 	pb "github.com/datuplet/datuplet/pkg/datagateway/proto/v2"
 )
@@ -25,28 +28,34 @@ import (
 // test clients. Sized so a 32-MiB IPC-encoded row group fits with headroom.
 const maxCallRecvMsgSize = 64 << 20
 
-// gatewayBootWait bounds how long New waits for the gateway sidecar to start
-// listening: Kubernetes may start the component container first.
-const gatewayBootWait = 60 * time.Second
+// gatewayBootWait bounds how long New waits for the gateway sidecar to start.
+// Kubernetes may start the component container first, and the gateway answers
+// only once no other run holds the component, for which it waits up to 5 minutes,
+// and the unfinished commit of an earlier attempt or run is carried out.
+const gatewayBootWait = 15 * time.Minute
 
 // Client connects to the Data Gateway and provides access to inputs/outputs.
 type Client struct {
-	conn       *grpc.ClientConn
-	client     pb.DataGatewayClient
-	config     *pb.ComponentConfig
-	httpClient *http.Client
-	gatewayHost  string // Hostname of gateway (for HTTP endpoint rewriting)
+	conn        *grpc.ClientConn
+	client      pb.DataGatewayClient
+	config      *pb.ComponentConfig
+	httpClient  *http.Client
+	gatewayHost string // Hostname of gateway (for HTTP endpoint rewriting)
 }
 
 // Config holds the component configuration.
 type Config struct {
 	ExecutionID   string
-	DefaultBucket string          // Default bucket for writes (if configured)
-	InputBuckets  []string        // Buckets available for reading
-	OutputBuckets []string        // Buckets available for writing
-	InputTables   []TableRef      // Specific input tables
+	DefaultBucket string           // Default bucket for writes (if configured)
+	InputBuckets  []string         // Buckets available for reading
+	OutputBuckets []string         // Buckets available for writing
+	InputTables   []TableRef       // Specific input tables
 	OutputTables  []OutputTableRef // Specific output tables (declared in CRD)
-	Raw           json.RawMessage // Component-specific configuration
+	Raw           json.RawMessage  // Component-specific configuration
+
+	// DefaultedModeOutputs names the output entries that leave write.mode to
+	// the default. SetState is refused while there is one.
+	DefaultedModeOutputs []string
 
 	// PreviewRowLimit is the per-output-table row cap of a preview run, 0
 	// outside previews. Producers that know it up front can stop early
@@ -58,28 +67,27 @@ type Config struct {
 	Outputs []string
 }
 
-// TableRef identifies a table by bucket and name. LogicalName is the
-// SDK-facing identifier (set via the `as` field in the input table CRD
-// entry); empty when the user did not override it. Components that need
-// a single name to register the input under should fall back to Table.
+// TableRef identifies a table by bucket and name. Alias is the name the
+// pipeline doc gives the input (`alias`); empty when the user did not set it.
+// Components that need a single name to register the input under should fall
+// back to Table.
 type TableRef struct {
-	Bucket      string
-	Table       string
-	LogicalName string
+	Bucket string
+	Table  string
+	Alias  string
 }
 
-// OutputTableRef identifies an output table declared in the component's
-// `outputs.tables[]` block. `Name` is the SDK-facing identifier (the CRD
-// `logicalName` when set, otherwise the physical table name); `Bucket` /
-// `Table` is the iceberg target.
+// OutputTableRef identifies a table entry of the component's `outputs`.
+// `Name` is the name the component uses (the `alias` when set, otherwise the
+// table name); `Bucket` / `Table` is the iceberg target.
 type OutputTableRef struct {
 	Name      string
 	Bucket    string
 	Table     string
-	WriteMode string
+	WriteMode string // append, replace, replace_partitions or upsert
 
 	// Columns is the table's explicit column mapping, when declared via
-	// `outputs.tables[].columns` in the pipeline doc. Empty means no explicit
+	// the entry's `columns` in the pipeline doc. Empty means no explicit
 	// mapping was declared — the producer infers columns from the data.
 	Columns []ColumnRef
 }
@@ -93,6 +101,9 @@ type ColumnRef struct {
 
 // New creates a new Datuplet client. It connects to the gateway using
 // DATUPLET_GATEWAY_ADDR environment variable (default: localhost:50051).
+//
+// It fails with ErrAlreadyCommitted when there is nothing left to do. End the
+// component with ExitStartError on any error.
 func New(ctx context.Context) (*Client, error) {
 	addr := os.Getenv("DATUPLET_GATEWAY_ADDR")
 	if addr == "" {
@@ -121,15 +132,18 @@ func New(ctx context.Context) (*Client, error) {
 	config, err := client.GetConfig(cfgCtx, &pb.GetConfigRequest{}, grpc.WaitForReady(true))
 	if err != nil {
 		conn.Close()
+		if status.Code(err) == codes.AlreadyExists {
+			return nil, fmt.Errorf("%w: %s", ErrAlreadyCommitted, status.Convert(err).Message())
+		}
 		return nil, fmt.Errorf("failed to get config: %w", err)
 	}
 
 	return &Client{
-		conn:       conn,
-		client:     client,
-		config:     config,
-		httpClient: &http.Client{},
-		gatewayHost:  gatewayHost,
+		conn:        conn,
+		client:      client,
+		config:      config,
+		httpClient:  &http.Client{},
+		gatewayHost: gatewayHost,
 	}, nil
 }
 
@@ -149,9 +163,9 @@ func (c *Client) Config() Config {
 	inputTables := make([]TableRef, 0, len(c.config.InputTables))
 	for _, t := range c.config.InputTables {
 		inputTables = append(inputTables, TableRef{
-			Bucket:      t.Bucket,
-			Table:       t.Table,
-			LogicalName: t.LogicalName,
+			Bucket: t.Bucket,
+			Table:  t.Table,
+			Alias:  t.Alias,
 		})
 	}
 
@@ -162,7 +176,7 @@ func (c *Client) Config() Config {
 		defaultBucket = c.config.OutputConfig.DefaultBucket
 		outputTables = make([]OutputTableRef, 0, len(c.config.OutputConfig.Tables))
 		for _, t := range c.config.OutputConfig.Tables {
-			sdkName := t.LogicalName
+			sdkName := t.Alias
 			if sdkName == "" {
 				sdkName = t.Name
 			}
@@ -171,7 +185,7 @@ func (c *Client) Config() Config {
 				columns = append(columns, ColumnRef{Name: col.Name, Type: col.Type})
 			}
 			outputTables = append(outputTables, OutputTableRef{
-				Name:      sdkName, // SDK identifier — LogicalName when set, otherwise physical Name
+				Name:      sdkName, // alias when set, otherwise the table name
 				Bucket:    t.Bucket,
 				Table:     t.Name, // Iceberg target table
 				WriteMode: t.WriteMode,
@@ -188,6 +202,8 @@ func (c *Client) Config() Config {
 		InputTables:   inputTables,
 		OutputTables:  outputTables,
 		Raw:           c.config.Config,
+
+		DefaultedModeOutputs: c.config.DefaultedModeOutputs,
 
 		PreviewRowLimit: c.config.PreviewRowLimit,
 		// Legacy fields
@@ -244,10 +260,9 @@ func (c *Client) fixHTTPEndpoint(endpoint string) string {
 type WriterOption func(*writerOptions)
 
 type writerOptions struct {
-	format     pb.DataFormat
-	schema     *pb.Schema
-	transforms *pb.TransformSpec
-	batchSize  int64 // 0 = use defaultBatchSize; <0 = disable batching
+	format    pb.DataFormat
+	schema    *pb.Schema
+	batchSize int64 // 0 = use defaultBatchSize; <0 = disable batching
 }
 
 // defaultBatchSize is the Write-call accumulator threshold. Sized so a
@@ -269,13 +284,6 @@ func WithFormat(f pb.DataFormat) WriterOption {
 func WithSchema(s *pb.Schema) WriterOption {
 	return func(o *writerOptions) {
 		o.schema = s
-	}
-}
-
-// WithTransforms sets write-time transforms.
-func WithTransforms(spec *pb.TransformSpec) WriterOption {
-	return func(o *writerOptions) {
-		o.transforms = spec
 	}
 }
 
@@ -364,15 +372,16 @@ func (w *Writer) Stats() WriterStats {
 	}
 }
 
-// OpenWriter opens a writer for a table.
-// If bucket is empty, uses the defaultBucket from config.
-// table is required.
+// OpenWriter opens a writer for a declared output. table is the alias of an
+// outputs entry, <bucket>.<table>, or a table name that names one output: the
+// only table entry of that name without an alias, else a table of the only
+// bucket entry.
 func (c *Client) OpenWriter(ctx context.Context, table string, opts ...WriterOption) (*Writer, error) {
 	return c.OpenWriterToBucket(ctx, "", table, opts...)
 }
 
-// OpenWriterToBucket opens a writer for a specific bucket and table.
-// Both bucket and table are required (bucket can be empty if defaultBucket is configured).
+// OpenWriterToBucket opens a writer for a table of a specific bucket. With an
+// empty bucket it is OpenWriter.
 func (c *Client) OpenWriterToBucket(ctx context.Context, bucket, table string, opts ...WriterOption) (*Writer, error) {
 	// Apply options
 	options := &writerOptions{
@@ -415,7 +424,6 @@ func (c *Client) OpenWriterToBucket(ctx context.Context, bucket, table string, o
 		Table:       table,
 		InputFormat: options.format,
 		Schema:      options.schema,
-		Transforms:  options.transforms,
 	}
 
 	resp, err := c.client.OpenWriter(ctx, req)
@@ -524,8 +532,12 @@ func (w *Writer) writeChunkHTTP(ctx context.Context, data []byte) (*WriteResult,
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("HTTP write failed: %s - %s", resp.Status, string(body))
+		body, err := io.ReadAll(resp.Body)
+		if err != nil {
+			// A cut-off answer says nothing about the data: retry.
+			return nil, fmt.Errorf("HTTP write failed: %s, reading the answer: %w", resp.Status, err)
+		}
+		return nil, fmt.Errorf("HTTP write failed: %w", &refusedChunk{status: resp.StatusCode, text: resp.Status, body: body})
 	}
 
 	// Parse JSON response
@@ -617,7 +629,7 @@ func dataFormatToContentType(f pb.DataFormat) string {
 //   - threshold cross (this method)
 //   - WriteChunk call (to preserve call order)
 //   - Flush call (explicit)
-//   - Close call (final flush before commit)
+//   - Close call (final flush)
 func (w *Writer) Write(ctx context.Context, data []byte) error {
 	w.statsWriteCalls++
 	w.statsBytesIn += int64(len(data))
@@ -668,7 +680,11 @@ type CloseResult struct {
 	FilesWritten int32
 }
 
-// Close closes the writer and finalizes the output.
+// Close flushes the writer and uploads the last of its files. It commits
+// nothing: the rows become visible with Client.Commit, which fails unless
+// every writer was closed without an error. Close every writer before Commit,
+// also one that wrote no rows (with write mode replace it empties the table).
+// The counts returned are of the files uploaded, not committed.
 func (w *Writer) Close(ctx context.Context) (*CloseResult, error) {
 	return w.CloseWithExternalFiles(ctx, nil)
 }
@@ -691,7 +707,7 @@ type ExternalFile struct {
 // This is used when components bypass the DataGateway's buffering and write files directly (e.g., DuckDB).
 func (w *Writer) CloseWithExternalFiles(ctx context.Context, externalFiles []ExternalFile) (*CloseResult, error) {
 	// Drain any pending Write-batched data before closing. Otherwise the
-	// gateway would commit without seeing the tail of the stream.
+	// gateway would finish the files without seeing the tail of the stream.
 	if err := w.flushBatchLocked(ctx); err != nil {
 		return nil, fmt.Errorf("flush pending Write batch on close: %w", err)
 	}
@@ -737,10 +753,7 @@ func (w *Writer) Schema() *pb.Schema {
 type ReaderOption func(*readerOptions)
 
 type readerOptions struct {
-	format      pb.DataFormat
-	chunkSize   int64
-	transforms  *pb.TransformSpec
-	incremental *pb.IncrementalReadSpec
+	format pb.DataFormat
 }
 
 // WithOutputFormat sets the output format for the reader.
@@ -751,45 +764,14 @@ func WithOutputFormat(f pb.DataFormat) ReaderOption {
 	}
 }
 
-// WithChunkSize sets the target chunk size in bytes.
-func WithChunkSize(bytes int64) ReaderOption {
-	return func(o *readerOptions) {
-		o.chunkSize = bytes
-	}
-}
-
-// WithReadTransforms sets read-time transforms.
-func WithReadTransforms(spec *pb.TransformSpec) ReaderOption {
-	return func(o *readerOptions) {
-		o.transforms = spec
-	}
-}
-
-// WithIncrementalSince configures the reader to only return data added
-// after the given snapshot ID (incremental/delta read).
-func WithIncrementalSince(snapshotID int64) ReaderOption {
-	return func(o *readerOptions) {
-		o.incremental = &pb.IncrementalReadSpec{
-			BaseSelector: &pb.IncrementalReadSpec_FromSnapshotId{FromSnapshotId: snapshotID},
-		}
-	}
-}
-
-// WithIncrementalSinceTime configures the reader to only return data added
-// after the given timestamp in milliseconds (incremental/delta read).
-func WithIncrementalSinceTime(timestampMs int64) ReaderOption {
-	return func(o *readerOptions) {
-		o.incremental = &pb.IncrementalReadSpec{
-			BaseSelector: &pb.IncrementalReadSpec_FromTimestampMs{FromTimestampMs: timestampMs},
-		}
-	}
-}
-
 // =============================================================================
 // Reader
 // =============================================================================
 
-// Reader provides chunked reading from an input.
+// Reader provides chunked reading from an input. Read it until io.EOF: asking for
+// more after the last chunk says that every chunk was processed, and only then
+// does an input in read.mode new count as read. Chunk.IsLast is not enough, nor
+// is Close.
 type Reader struct {
 	client       pb.DataGatewayClient
 	httpClient   *http.Client
@@ -799,12 +781,15 @@ type Reader struct {
 	table        string // Table name
 	stream       pb.DataGateway_ReadChunkClient
 	schema       *pb.Schema
-	deltaInfo    *pb.DeltaInfo // Populated for incremental reads
-	isLast       bool          // Track if last chunk received via HTTP
+	snapshots    *pb.SnapshotRange // read.mode new only
+	refresh      bool
+	isLast       bool  // Track if last chunk received via HTTP
+	rows         int64 // of the chunks received
 }
 
-// OpenReader opens a reader for a table.
-// Both bucket and table are required for reads.
+// OpenReader opens a reader for a declared input table. With an empty bucket,
+// table is resolved against the inputs the way OpenWriter resolves its table
+// against the outputs, so it can be an alias.
 func (c *Client) OpenReader(ctx context.Context, bucket, table string, opts ...ReaderOption) (*Reader, error) {
 	// Apply options
 	options := &readerOptions{
@@ -815,12 +800,9 @@ func (c *Client) OpenReader(ctx context.Context, bucket, table string, opts ...R
 	}
 
 	req := &pb.OpenReaderRequest{
-		Bucket:         bucket,
-		Table:          table,
-		OutputFormat:   options.format,
-		ChunkSizeBytes: options.chunkSize,
-		Transforms:     options.transforms,
-		Incremental:    options.incremental,
+		Bucket:       bucket,
+		Table:        table,
+		OutputFormat: options.format,
 	}
 
 	resp, err := c.client.OpenReader(ctx, req)
@@ -837,7 +819,8 @@ func (c *Client) OpenReader(ctx context.Context, bucket, table string, opts ...R
 		bucket:       resp.Bucket,
 		table:        resp.Table,
 		schema:       resp.Schema,
-		deltaInfo:    resp.DeltaInfo,
+		snapshots:    resp.Range,
+		refresh:      resp.FullRefresh,
 	}
 
 	// Only start gRPC stream if no HTTP endpoint available
@@ -862,6 +845,21 @@ func (r *Reader) Table() string {
 	return r.table
 }
 
+// Range returns which of the table's snapshots an input in read.mode new reads:
+// the rows added after from, which is 0 for the whole table, up to and with to.
+// ok is false for an input in another mode.
+func (r *Reader) Range() (from, to int64, ok bool) {
+	return r.snapshots.GetFromSnapshotId(), r.snapshots.GetToSnapshotId(), r.snapshots != nil
+}
+
+// Refresh reports that the component starts over: its inputs in read.mode new
+// are read in full again and its append outputs are replaced. Drop whatever was
+// kept from earlier runs. It is false on the first run.
+//
+// Read every reader of an input in read.mode new to io.EOF: Commit fails
+// otherwise.
+func (r *Reader) Refresh() bool { return r.refresh }
+
 // HTTPEndpoint returns the reader's HTTP read endpoint, or empty string
 // when only gRPC is available. Note: each GET to the endpoint returns
 // ONE chunk (the gateway's reader-id is server-stateful), so callers
@@ -874,11 +872,6 @@ func (r *Reader) HTTPEndpoint() string {
 // Schema returns the data schema.
 func (r *Reader) Schema() *pb.Schema {
 	return r.schema
-}
-
-// DeltaInfo returns metadata about the incremental read, or nil for non-incremental reads.
-func (r *Reader) DeltaInfo() *pb.DeltaInfo {
-	return r.deltaInfo
 }
 
 // ColumnNames returns the column names for convenience.
@@ -901,7 +894,8 @@ type Chunk struct {
 	IsLast bool
 }
 
-// NextChunk reads the next chunk of data. Returns io.EOF when done.
+// NextChunk reads the next chunk of data. Returns io.EOF when done, which also
+// tells the gateway that all chunks before were processed.
 func (r *Reader) NextChunk() (*Chunk, error) {
 	// Use HTTP if endpoint is available
 	if r.httpEndpoint != "" {
@@ -914,12 +908,55 @@ func (r *Reader) NextChunk() (*Chunk, error) {
 
 // nextChunkHTTP reads next chunk via HTTP GET.
 func (r *Reader) nextChunkHTTP() (*Chunk, error) {
-	// Check if already received last chunk
+	var data bytes.Buffer
+	chunk, err := r.fetchChunk(context.Background(), &data)
+	if err != nil {
+		return nil, err
+	}
+	chunk.Data = data.Bytes()
+	return chunk, nil
+}
+
+// NextChunkTo is NextChunk that writes the chunk's data to w, without holding it
+// in memory when the gateway serves HTTP, and returns its size. Call it again
+// only once what was written is safe: at the end that returns io.EOF and tells
+// the gateway so. An empty last chunk is io.EOF at once.
+func (r *Reader) NextChunkTo(ctx context.Context, w io.Writer) (int64, error) {
+	if r.httpEndpoint == "" {
+		chunk, err := r.nextChunkGRPC()
+		if err != nil {
+			return 0, err
+		}
+		n, err := w.Write(chunk.Data)
+		if err != nil {
+			r.rows -= chunk.Rows // lost: the read cannot be acknowledged
+		}
+		return int64(n), err
+	}
+	n := &countingWriter{w: w}
+	_, err := r.fetchChunk(ctx, n)
+	return n.n, err
+}
+
+type countingWriter struct {
+	w io.Writer
+	n int64
+}
+
+func (c *countingWriter) Write(p []byte) (int, error) {
+	n, err := c.w.Write(p)
+	c.n += int64(n)
+	return n, err
+}
+
+// fetchChunk GETs the next chunk and copies its data to w. After the last one,
+// and when that has no data, it acknowledges the read and returns io.EOF.
+func (r *Reader) fetchChunk(ctx context.Context, w io.Writer) (*Chunk, error) {
 	if r.isLast {
-		return nil, io.EOF
+		return nil, r.eof(ctx)
 	}
 
-	req, err := http.NewRequest(http.MethodGet, r.httpEndpoint, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, r.httpEndpoint, nil)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create HTTP request: %w", err)
 	}
@@ -931,47 +968,54 @@ func (r *Reader) nextChunkHTTP() (*Chunk, error) {
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		return nil, fmt.Errorf("HTTP read failed: %s - %s", resp.Status, string(body))
 	}
 
-	// Parse response headers
-	isLast := resp.Header.Get("X-Datuplet-Is-Last") == "true"
-	var rows int64
-	fmt.Sscanf(resp.Header.Get("X-Datuplet-Rows"), "%d", &rows)
+	chunk := &Chunk{IsLast: resp.Header.Get("X-Datuplet-Is-Last") == "true"}
+	fmt.Sscanf(resp.Header.Get("X-Datuplet-Rows"), "%d", &chunk.Rows)
 
-	// Read body
-	data, err := io.ReadAll(resp.Body)
+	n, err := io.Copy(w, resp.Body)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read HTTP response body: %w", err)
 	}
 
-	// Mark as last for subsequent calls
-	if isLast {
-		r.isLast = true
+	r.rows += chunk.Rows
+	r.isLast = chunk.IsLast
+	if n == 0 && chunk.IsLast {
+		return nil, r.eof(ctx)
 	}
+	return chunk, nil
+}
 
-	// If no data and isLast, return EOF
-	if len(data) == 0 && isLast {
-		return nil, io.EOF
+// ackTimeout bounds the acknowledgement of a read.
+const ackTimeout = 30 * time.Second
+
+// eof ends the read: it tells the gateway that every chunk was received and
+// processed, and returns io.EOF, or why the read does not count. Only an input in
+// read.mode new needs that.
+func (r *Reader) eof(ctx context.Context) error {
+	if r.snapshots == nil {
+		return io.EOF
 	}
-
-	return &Chunk{
-		Data:   data,
-		Rows:   rows,
-		IsLast: isLast,
-	}, nil
+	ctx, cancel := context.WithTimeout(ctx, ackTimeout)
+	defer cancel()
+	if _, err := r.client.AckReader(ctx, &pb.AckReaderRequest{ReaderId: r.readerID, Rows: r.rows}); err != nil {
+		return fmt.Errorf("acknowledge the read: %w", err)
+	}
+	return io.EOF
 }
 
 // nextChunkGRPC reads next chunk via gRPC stream.
 func (r *Reader) nextChunkGRPC() (*Chunk, error) {
 	chunk, err := r.stream.Recv()
 	if err == io.EOF {
-		return nil, io.EOF
+		return nil, r.eof(context.Background())
 	}
 	if err != nil {
 		return nil, fmt.Errorf("read error: %w", err)
 	}
+	r.rows += chunk.RowsInChunk
 
 	return &Chunk{
 		Data:   chunk.Data,
@@ -981,7 +1025,7 @@ func (r *Reader) nextChunkGRPC() (*Chunk, error) {
 	}, nil
 }
 
-// Close closes the reader.
+// Close closes the reader. It does not acknowledge the read, see Reader.
 func (r *Reader) Close(ctx context.Context) error {
 	_, err := r.client.CloseReader(ctx, &pb.CloseReaderRequest{ReaderId: r.readerID})
 	return err
@@ -1022,12 +1066,10 @@ type TableResult struct {
 // into one actionable line, so a component never has to say just "commit
 // returned failure" and leave the operator with nothing to act on.
 //
-// Why this walks all three levels: today the gateway populates ONLY the
-// per-table error (TableCommitResult.Error) — the top-level and per-bucket
-// Error fields exist in the wire type but are left empty for per-table commit
-// failures, so reading r.Error alone yields "" and the real reason (an iceberg
-// schema conflict, a 409, a credential error) is lost. Checking all three
-// keeps this honest if the gateway starts populating the outer fields.
+// Why this walks all three levels: the top-level Error names the tables that
+// failed and those already committed; the real reason (an iceberg schema
+// conflict, a 409, a credential error) is only in the per-table error. The
+// gateway leaves the per-bucket Error empty.
 //
 // Returns "" only when nothing failed and nothing was reported; callers should
 // treat an empty string as "no detail available" rather than "no failure".
@@ -1052,30 +1094,17 @@ func (r *CommitResult) FailureDetail() string {
 	return strings.Join(parts, "; ")
 }
 
-// CommitOption configures a commit operation.
-type CommitOption func(*commitOptions)
-
-type commitOptions struct {
-	bestEffort bool
-}
-
-// WithBestEffort continues commit even if individual buckets fail.
-func WithBestEffort() CommitOption {
-	return func(o *commitOptions) {
-		o.bestEffort = true
-	}
-}
-
-// Commit commits all outputs atomically (per-bucket).
-func (c *Client) Commit(ctx context.Context, opts ...CommitOption) (*CommitResult, error) {
-	options := &commitOptions{}
-	for _, opt := range opts {
-		opt(options)
-	}
-
-	resp, err := c.client.Commit(ctx, &pb.CommitRequest{
-		BestEffort: options.bestEffort,
-	})
+// Commit ends the writing and commits everything written, one snapshot per
+// table; nothing is committed before it. It returns when every table is
+// committed or has failed. Call it once, after closing every writer: a writer
+// that was not closed or that lost a chunk fails it (FailedPrecondition) and
+// nothing is committed. Afterwards the gateway takes no more writes.
+//
+// Tables are committed independently. When some fail, Success is false and
+// Buckets tells which were committed; exit non-zero then. A component that
+// fails earlier must exit without calling Commit.
+func (c *Client) Commit(ctx context.Context) (*CommitResult, error) {
+	resp, err := c.client.Commit(ctx, &pb.CommitRequest{})
 	if err != nil {
 		return nil, fmt.Errorf("commit failed: %w", err)
 	}
@@ -1214,7 +1243,8 @@ type ExpireOptions struct {
 }
 
 // ExpireResult reports one snapshot expiry. Status is EXPIRED,
-// EXPIRED_PARTIAL, NOTHING_TO_DO or DRY_RUN. FilesLeft is -1 when unknown.
+// EXPIRED_PARTIAL, NOTHING_TO_DO, DRY_RUN or "SKIPPED: <reason>". FilesLeft is
+// -1 when unknown.
 type ExpireResult struct {
 	Status           string
 	SnapshotsExpired int
@@ -1286,47 +1316,6 @@ func (c *Client) DeleteOrphanFiles(ctx context.Context, bucket, table string, op
 		OrphanBytes:  resp.OrphanBytes,
 		FilesDeleted: int(resp.FilesDeleted),
 		Duration:     time.Duration(resp.DurationMs) * time.Millisecond,
-	}, nil
-}
-
-// =============================================================================
-// Schema & Sample
-// =============================================================================
-
-// GetSchema returns the schema for a table.
-func (c *Client) GetSchema(ctx context.Context, bucket, table string) (*pb.Schema, error) {
-	resp, err := c.client.GetSchema(ctx, &pb.GetSchemaRequest{
-		Bucket: bucket,
-		Table:  table,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("get schema failed: %w", err)
-	}
-	return resp.Schema, nil
-}
-
-// SampleResult holds sample data from a table.
-type SampleResult struct {
-	Schema        *pb.Schema
-	Rows          [][]byte
-	TotalEstimate int64
-}
-
-// GetSample returns sample rows from a table.
-func (c *Client) GetSample(ctx context.Context, bucket, table string, limit int, format pb.DataFormat) (*SampleResult, error) {
-	resp, err := c.client.GetSample(ctx, &pb.GetSampleRequest{
-		Bucket: bucket,
-		Table:  table,
-		Limit:  int32(limit),
-		Format: format,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("get sample failed: %w", err)
-	}
-	return &SampleResult{
-		Schema:        resp.Schema,
-		Rows:          resp.Rows,
-		TotalEstimate: resp.TotalEstimate,
 	}, nil
 }
 
@@ -1422,14 +1411,37 @@ func NewWithDialer(t TestingT, dialer func(ctx context.Context, addr string) (ne
 // sdk/go/arrow sub-module. Always uses gRPC (ignoring any HTTP endpoint),
 // because the arrow IPC stream isn't compatible with the HTTP one-chunk-per-GET
 // shape. If OpenReader already pre-opened a stream (httpEndpoint == ""),
-// hand that one over rather than opening a redundant second stream.
+// hand that one over rather than opening a redundant second stream. The end of
+// the stream acknowledges the read, as in NextChunk: call Recv again only once
+// the chunk before is processed.
 func (r *Reader) OpenGRPCReadChunk(ctx context.Context) (pb.DataGateway_ReadChunkClient, error) {
 	if r.stream != nil {
 		s := r.stream
 		r.stream = nil
-		return s, nil
+		return &ackedStream{s, r}, nil
 	}
-	return r.client.ReadChunk(ctx, &pb.ReadChunkRequest{ReaderId: r.readerID})
+	s, err := r.client.ReadChunk(ctx, &pb.ReadChunkRequest{ReaderId: r.readerID})
+	if err != nil {
+		return nil, err
+	}
+	return &ackedStream{s, r}, nil
+}
+
+// ackedStream acknowledges the read when the stream ends.
+type ackedStream struct {
+	pb.DataGateway_ReadChunkClient
+	r *Reader
+}
+
+func (s *ackedStream) Recv() (*pb.DataChunk, error) {
+	chunk, err := s.DataGateway_ReadChunkClient.Recv()
+	if err == io.EOF {
+		return nil, s.r.eof(context.Background())
+	}
+	if err == nil {
+		s.r.rows += chunk.RowsInChunk
+	}
+	return chunk, err
 }
 
 // =============================================================================
@@ -1457,4 +1469,20 @@ func ExitUserError(message string) {
 func ExitAppError(message string) {
 	StatusMessage(message)
 	os.Exit(20)
+}
+
+// ExitStartError ends the component for an error of New: with 0 and a status
+// message when an earlier attempt of the run already committed it, so that a
+// retry does not do the work again, with ExitUserError when the user has to act
+// (IsUserError), and with ExitAppError otherwise.
+func ExitStartError(err error) {
+	switch message := "failed to connect to gateway: " + err.Error(); {
+	case errors.Is(err, ErrAlreadyCommitted):
+		StatusMessage(err.Error())
+		os.Exit(0)
+	case IsUserError(err):
+		ExitUserError(message)
+	default:
+		ExitAppError(message)
+	}
 }

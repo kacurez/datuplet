@@ -2,12 +2,14 @@ package preview
 
 import (
 	"encoding/json"
+	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/google/uuid"
 
 	"github.com/datuplet/datuplet/pkg/pipeline/config"
+	"github.com/datuplet/datuplet/pkg/pipeline/iospec"
 	"github.com/datuplet/datuplet/pkg/pipeline/validate"
 )
 
@@ -19,15 +21,12 @@ func twoStageDoc() *config.Pipeline {
 		Stages: []config.Stage{
 			{Name: "extract", Components: []config.Component{{
 				Name: "gen", Component: "data-generator",
-				Outputs: &config.OutputSpec{DefaultBucket: "raw"},
+				Outputs: []iospec.Output{{Bucket: "raw"}},
 			}}},
 			{Name: "transform", Components: []config.Component{{
 				Name: "sql", Component: "sql-transform",
-				Inputs: &config.InputSpec{
-					Buckets: []string{"raw"},
-					Tables:  []config.InputTableSpec{{Bucket: "raw", Table: "data"}, {Bucket: "ref", Table: "countries"}},
-				},
-				Outputs: &config.OutputSpec{Tables: []config.OutputTableSpec{{Name: "s", Bucket: "curated", WriteMode: "FULL_LOAD"}}},
+				Inputs:  []iospec.Input{{Bucket: "raw"}, {Table: "raw.data", Alias: "d"}, {Table: "ref.countries"}},
+				Outputs: []iospec.Output{{Table: "curated.s", Alias: "out", Write: &iospec.Write{Mode: "replace"}}},
 			}}},
 		},
 	}
@@ -58,11 +57,11 @@ func TestRewrite_ExplicitAndDynamic(t *testing.T) {
 	if d.Name != "preview-ab12cd34" {
 		t.Fatalf("name %q", d.Name)
 	}
-	if got := d.Stages[0].Components[0].Outputs.DefaultBucket; got != "pv-ab12cd34-raw" {
-		t.Fatalf("defaultBucket %q", got)
+	if got := d.Stages[0].Components[0].Outputs[0]; got.Bucket != "pv-ab12cd34-raw" || got.Table != "" {
+		t.Fatalf("bucket output %+v", got)
 	}
-	tb := d.Stages[1].Components[0].Outputs.Tables[0]
-	if tb.Bucket != "pv-ab12cd34-curated" || tb.Name != "s" {
+	tb := d.Stages[1].Components[0].Outputs[0]
+	if tb.Table != "pv-ab12cd34-curated.s" || tb.Bucket != "" || tb.Alias != "out" || !tb.ModeExplicit() || tb.WriteMode() != "replace" {
 		t.Fatalf("table %+v", tb)
 	}
 	want := []string{"pv-ab12cd34-curated", "pv-ab12cd34-raw"}
@@ -77,13 +76,14 @@ func TestRewrite_ExplicitAndDynamic(t *testing.T) {
 func TestRewrite_ExplicitBuckets(t *testing.T) {
 	doc := &config.Pipeline{Stages: []config.Stage{{Name: "a", Components: []config.Component{{
 		Name: "c", Component: "x",
-		Outputs: &config.OutputSpec{Buckets: []config.OutputBucketSpec{{Name: "b1", WriteMode: "APPEND"}}},
+		Outputs: []iospec.Output{{Bucket: "b1", Write: &iospec.Write{Mode: "append"}}, {Bucket: "b2"}},
 	}}}}}
 	res, err := Rewrite(doc, testID, "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := res.Doc.Stages[0].Components[0].Outputs.Buckets[0]; got.Name != "pv-ab12cd34-b1" || got.WriteMode != "APPEND" {
+	got := res.Doc.Stages[0].Components[0].Outputs
+	if got[0].Bucket != "pv-ab12cd34-b1" || got[0].WriteMode() != "append" || got[1].Bucket != "pv-ab12cd34-b2" || got[1].ModeExplicit() {
 		t.Fatalf("%+v", got)
 	}
 }
@@ -94,14 +94,9 @@ func TestRewrite_CrossStageInputs(t *testing.T) {
 		t.Fatal(err)
 	}
 	in := res.Doc.Stages[1].Components[0].Inputs
-	if in.Tables[0].Bucket != "pv-ab12cd34-raw" || in.Tables[0].Table != "data" {
-		t.Fatalf("%+v", in.Tables[0])
-	}
-	if in.Tables[1].Bucket != "ref" || in.Tables[1].Table != "countries" {
-		t.Fatalf("ref input must stay: %+v", in.Tables[1])
-	}
-	if len(in.Buckets) != 1 || in.Buckets[0] != "pv-ab12cd34-raw" {
-		t.Fatalf("buckets %v", in.Buckets)
+	want := []iospec.Input{{Bucket: "pv-ab12cd34-raw"}, {Table: "pv-ab12cd34-raw.data", Alias: "d"}, {Table: "ref.countries"}}
+	if !reflect.DeepEqual(in, want) {
+		t.Fatalf("inputs %+v, want %+v", in, want)
 	}
 	for _, ns := range res.Namespaces {
 		if ns == "ref" || strings.Contains(ns, "ref") {
@@ -110,10 +105,27 @@ func TestRewrite_CrossStageInputs(t *testing.T) {
 	}
 }
 
+func TestRewrite_InternalAndExternalTablesOfOneBucket(t *testing.T) {
+	doc := &config.Pipeline{Name: "orig", Stages: []config.Stage{
+		{Name: "s0", Components: []config.Component{{Name: "a", Component: "x",
+			Outputs: []iospec.Output{{Table: "raw.made"}, {Bucket: "stage"}}}}},
+		{Name: "s1", Components: []config.Component{{Name: "b", Component: "x",
+			Inputs: []iospec.Input{{Table: "raw.made"}, {Table: "raw.existing"}, {Table: "stage.any"}, {Bucket: "raw"}, {Bucket: "ref"}}}}},
+	}}
+	res, err := Rewrite(doc, testID, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []iospec.Input{{Table: "pv-ab12cd34-raw.made"}, {Table: "raw.existing"}, {Table: "pv-ab12cd34-stage.any"}, {Bucket: "pv-ab12cd34-raw"}, {Bucket: "ref"}}
+	if got := res.Doc.Stages[1].Components[0].Inputs; !reflect.DeepEqual(got, want) {
+		t.Fatalf("inputs %+v, want %+v", got, want)
+	}
+}
+
 func TestRewrite_UntilStage(t *testing.T) {
 	doc := twoStageDoc()
 	doc.Stages = append(doc.Stages, config.Stage{Name: "load", Components: []config.Component{{
-		Name: "w", Component: "x", Outputs: &config.OutputSpec{DefaultBucket: "final"},
+		Name: "w", Component: "x", Outputs: []iospec.Output{{Bucket: "final"}},
 	}}})
 	res, err := Rewrite(doc, testID, "extract")
 	if err != nil {
@@ -135,7 +147,7 @@ func TestRewrite_CollisionAfterTruncation(t *testing.T) {
 	b1, b2 := base+"1", base+"2"
 	doc := &config.Pipeline{Stages: []config.Stage{{Name: "a", Components: []config.Component{{
 		Name: "c", Component: "x",
-		Outputs: &config.OutputSpec{Buckets: []config.OutputBucketSpec{{Name: b1}, {Name: b2}}},
+		Outputs: []iospec.Output{{Bucket: b1}, {Table: b2 + ".t"}},
 	}}}}}
 	_, err := Rewrite(doc, testID, "")
 	if err == nil || !strings.Contains(err.Error(), b1) || !strings.Contains(err.Error(), b2) {
@@ -178,15 +190,15 @@ func TestRewrite_OutputValidates(t *testing.T) {
 func TestRewrite_SameStageInputs(t *testing.T) {
 	for _, stages := range [][]config.Stage{
 		{{Name: "s0", Components: []config.Component{
-			{Name: "a", Component: "x", Outputs: &config.OutputSpec{DefaultBucket: "raw"}},
-			{Name: "b", Component: "x", Inputs: &config.InputSpec{Buckets: []string{"raw"}, Tables: []config.InputTableSpec{{Bucket: "raw", Table: "t"}}},
-				Outputs: &config.OutputSpec{DefaultBucket: "out"}},
+			{Name: "a", Component: "x", Outputs: []iospec.Output{{Bucket: "raw"}}},
+			{Name: "b", Component: "x", Inputs: []iospec.Input{{Bucket: "raw"}, {Table: "raw.t"}},
+				Outputs: []iospec.Output{{Bucket: "out"}}},
 		}}},
-		{{Name: "s0", Components: []config.Component{{Name: "g", Component: "x", Outputs: &config.OutputSpec{DefaultBucket: "seed"}}}},
+		{{Name: "s0", Components: []config.Component{{Name: "g", Component: "x", Outputs: []iospec.Output{{Bucket: "seed"}}}}},
 			{Name: "s1", Components: []config.Component{
-				{Name: "a", Component: "x", Outputs: &config.OutputSpec{DefaultBucket: "raw"}},
-				{Name: "b", Component: "x", Inputs: &config.InputSpec{Buckets: []string{"raw"}, Tables: []config.InputTableSpec{{Bucket: "raw", Table: "t"}}},
-					Outputs: &config.OutputSpec{DefaultBucket: "out"}},
+				{Name: "a", Component: "x", Outputs: []iospec.Output{{Bucket: "raw"}}},
+				{Name: "b", Component: "x", Inputs: []iospec.Input{{Bucket: "raw"}, {Table: "raw.t"}},
+					Outputs: []iospec.Output{{Bucket: "out"}}},
 			}}},
 	} {
 		doc := &config.Pipeline{Name: "orig", Stages: stages}
@@ -203,7 +215,7 @@ func TestRewrite_SameStageInputs(t *testing.T) {
 		}
 		last := res.Doc.Stages[len(stages)-1]
 		in := last.Components[1].Inputs
-		if in.Buckets[0] != "pv-ab12cd34-raw" || in.Tables[0].Bucket != "pv-ab12cd34-raw" {
+		if in[0].Bucket != "pv-ab12cd34-raw" || in[1].Table != "pv-ab12cd34-raw.t" {
 			t.Errorf("%d stage(s): same-stage input not mapped: %+v", len(stages), in)
 		}
 		rewritten, _ := json.Marshal(res.Doc)
@@ -217,14 +229,14 @@ func TestRewrite_SameStageInputs(t *testing.T) {
 
 	self := &config.Pipeline{Name: "orig", Stages: []config.Stage{{Name: "s0", Components: []config.Component{{
 		Name: "a", Component: "x",
-		Inputs:  &config.InputSpec{Buckets: []string{"raw"}},
-		Outputs: &config.OutputSpec{DefaultBucket: "raw"},
+		Inputs:  []iospec.Input{{Bucket: "raw"}},
+		Outputs: []iospec.Output{{Bucket: "raw"}},
 	}}}}}
 	res, err := Rewrite(self, testID, "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := res.Doc.Stages[0].Components[0].Inputs.Buckets[0]; got != "raw" {
+	if got := res.Doc.Stages[0].Components[0].Inputs[0].Bucket; got != "raw" {
 		t.Errorf("a component's own output must not feed its input: got %q", got)
 	}
 }

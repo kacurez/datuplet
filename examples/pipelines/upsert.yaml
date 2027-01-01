@@ -1,0 +1,38 @@
+# Upsert — every run generates fresh values for orders 1 to 5 and writes them
+# into curated.orders by key: a row with a known order_id replaces the old one,
+# other rows stay. After any number of runs there is one row per order_id.
+#
+# An upsert leaves equality deletes that readers load until compaction removes
+# them, so the last stage compacts the table.
+#
+# Components: data-generator, iceberg-maintenance
+# Prerequisites: running Datuplet install (lakekeeper + pipeline-api), see docs/install.md
+#
+# Run it:
+#   CLI:   datuplet pipeline put -f examples/pipelines/upsert.yaml
+#          datuplet trigger upsert
+#   UI:    Pipelines → New → paste this YAML → Save → Trigger
+#   REST:  PUT /api/v1/projects/{pid}/pipelines/upsert (see docs/pipeline-api.md)
+name: upsert
+
+stages:
+  - name: load
+    components:
+      - name: data-generator
+        component: data-generator
+        config:
+          tables:
+            - name: orders
+              literal:
+                columns: [order_id, status]
+                rows: [[1, open], [2, open], [3, paid], [4, open], [5, shipped]]
+        outputs:
+          - table: curated.orders
+            write: {mode: upsert, key: [order_id]}
+
+  - name: maintain
+    components:
+      - name: maintain
+        component: iceberg-maintenance
+        outputs:
+          - table: curated.orders

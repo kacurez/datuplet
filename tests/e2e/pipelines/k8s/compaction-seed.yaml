@@ -15,9 +15,7 @@ stages:
                 schema: { id: long, payload: string }
                 limit: { rowsCount: 400 }
         outputs:
-          tables:
-            - name: events
-              bucket: "{{.RunPrefix}}-compact"
-              writeMode: APPEND
-              partitionSpec:
-                - { source_column: id, transform: "bucket[8]" }
+          - table: "{{.RunPrefix}}-compact.events"
+            write: {mode: append}
+            partitionBy:
+              - { column: id, transform: "bucket[8]" }

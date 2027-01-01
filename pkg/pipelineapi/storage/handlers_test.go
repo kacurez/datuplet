@@ -670,7 +670,7 @@ func TestLoadRequestedTable_RejectsSymlinkedMetadata(t *testing.T) {
 
 // TestInvalidIdentifier_Rejected asserts identifiers are rejected with 400 on
 // the schema, preview and info routes, and BEFORE the preview runner is
-// invoked. "_bad" (not "../x") is the canonical invalid-identifier probe here
+// invoked. "-bad" (not "../x") is the canonical invalid-identifier probe here
 // — Go's ServeMux strips dot segments out of the path before PathValue, so
 // "../x" never reaches the handler.
 func TestInvalidIdentifier_Rejected(t *testing.T) {
@@ -696,7 +696,7 @@ func TestInvalidIdentifier_Rejected(t *testing.T) {
 				srv = newTestServer(t, makeFixtureServiceWithLK(t), stubResolver{}, allowedFake())
 			}
 
-			url := srv.URL + "/api/v1/storage/projects/" + fixtureProjectID + "/tables/_bad/simple/" + tc.route
+			url := srv.URL + "/api/v1/storage/projects/" + fixtureProjectID + "/tables/-bad/simple/" + tc.route
 			resp, err := http.Get(url)
 			if err != nil {
 				t.Fatalf("GET: %v", err)

@@ -22,6 +22,7 @@ import (
 
 	"github.com/datuplet/datuplet/pkg/datagateway"
 	pb "github.com/datuplet/datuplet/pkg/datagateway/proto/v2"
+	"github.com/datuplet/datuplet/pkg/pipeline/iospec"
 )
 
 // TestIntegrationHTTPJSONExtractorVariant runs the real, frozen
@@ -33,7 +34,7 @@ import (
 func TestIntegrationHTTPJSONExtractorVariant(t *testing.T) {
 	fx := sharedFixture(t)
 	const runID = "0123456789abcdef-extractor-variant"
-	const ns, tbl = "gw_extractor_variant", "events"
+	const ns, tbl = "gw-extractor-variant", "events"
 
 	payloads := map[int64]map[string]any{
 		1: {"user": map[string]any{"name": "ann", "tags": []any{"a", "b"}}, "n": float64(1)},
@@ -68,25 +69,23 @@ func TestIntegrationHTTPJSONExtractorVariant(t *testing.T) {
 	httpAddr := fmt.Sprintf("127.0.0.1:%d", freePort(t))
 	grpcAddr := fmt.Sprintf("127.0.0.1:%d", freePort(t))
 	srv, err := datagateway.NewServerV2(&datagateway.Config{
-		RunID:            runID,
-		ComponentName:    "http-json-extractor",
-		DefaultBucket:    ns,
-		DefaultWriteMode: "APPEND",
-		ComponentCfg:     compCfg,
-		OutputTables: []datagateway.OutputTableConfig{{
-			Name: tbl, Bucket: ns, WriteMode: "APPEND",
-			PartitionFields: []datagateway.PartitionFieldConfig{
-				{SourceColumn: "category", Transform: "identity"},
-				{SourceColumn: "id", Transform: "bucket[4]"},
+		RunID:         runID,
+		ComponentName: "http-json-extractor",
+		ComponentCfg:  compCfg,
+		Outputs: []iospec.Output{{Bucket: ns, Write: &iospec.Write{Mode: "append"}}, {
+			Table: ns + "." + tbl, Write: &iospec.Write{Mode: "append"},
+			PartitionBy: []iospec.PartitionField{
+				{Column: "category", Transform: "identity"},
+				{Column: "id", Transform: "bucket[4]"},
 			},
-			Columns: []datagateway.ColumnConfig{
+			Columns: []iospec.Column{
 				{Name: "category", Type: "string"},
 				{Name: "id", Type: "long"},
 				{Name: "payload", Type: "variant"},
 			},
 		}},
 		LakekeeperURL:      fx.catalogURL(),
-		PipelineAPIJWKSURL: iss.jwks.URL,
+		PipelineAPIJWKSURL: iss.jwksURL,
 		RunTokenPath:       tokenPath,
 		HTTPAddr:           httpAddr,
 	}, Factory)

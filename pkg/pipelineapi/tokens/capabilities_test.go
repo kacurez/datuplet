@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/datuplet/datuplet/pkg/pipeline/config"
+	"github.com/datuplet/datuplet/pkg/pipeline/iospec"
 	"github.com/datuplet/datuplet/pkg/pipelineapi/tokens"
 )
 
@@ -27,15 +28,11 @@ func TestPipelineIntentFromPipeline(t *testing.T) {
 			want:     tokens.PipelineIntent{},
 		},
 		{
-			name: "explicit input + output → both",
+			name: "table input + output → both",
 			pipeline: &config.Pipeline{Stages: []config.Stage{{
 				Components: []config.Component{{
-					Inputs: &config.InputSpec{Tables: []config.InputTableSpec{
-						{Bucket: "raw", Table: "events"},
-					}},
-					Outputs: &config.OutputSpec{Tables: []config.OutputTableSpec{
-						{Bucket: "curated", Name: "summary", WriteMode: "FULL_LOAD"},
-					}},
+					Inputs:  []iospec.Input{{Table: "raw.events"}},
+					Outputs: []iospec.Output{{Table: "curated.summary"}},
 				}},
 			}}},
 			want: tokens.PipelineIntent{HasReads: true, HasWrites: true},
@@ -44,25 +41,16 @@ func TestPipelineIntentFromPipeline(t *testing.T) {
 			name: "bucket-only inputs count as reads",
 			pipeline: &config.Pipeline{Stages: []config.Stage{{
 				Components: []config.Component{{
-					Inputs: &config.InputSpec{Buckets: []string{"raw"}},
+					Inputs: []iospec.Input{{Bucket: "raw"}},
 				}},
 			}}},
 			want: tokens.PipelineIntent{HasReads: true},
 		},
 		{
-			name: "defaultBucket counts as a write",
+			name: "bucket-only outputs count as writes",
 			pipeline: &config.Pipeline{Stages: []config.Stage{{
 				Components: []config.Component{{
-					Outputs: &config.OutputSpec{DefaultBucket: "raw"},
-				}},
-			}}},
-			want: tokens.PipelineIntent{HasWrites: true},
-		},
-		{
-			name: "outputs.buckets[] counts as a write",
-			pipeline: &config.Pipeline{Stages: []config.Stage{{
-				Components: []config.Component{{
-					Outputs: &config.OutputSpec{Buckets: []config.OutputBucketSpec{{Name: "raw"}}},
+					Outputs: []iospec.Output{{Bucket: "raw"}},
 				}},
 			}}},
 			want: tokens.PipelineIntent{HasWrites: true},

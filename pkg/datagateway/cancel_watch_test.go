@@ -8,9 +8,9 @@ import (
 	"time"
 
 	"github.com/apache/iceberg-go/catalog"
-	icebergtable "github.com/apache/iceberg-go/table"
 
 	"github.com/datuplet/datuplet/pkg/icebergjob"
+	"github.com/datuplet/datuplet/pkg/pipeline/iospec"
 )
 
 // TestWatchCancelAnnotation_FiresOnTrue exercises the happy path:
@@ -164,7 +164,7 @@ func TestCancelAnnotation_CancelsCommitPool(t *testing.T) {
 	cfg := &Config{
 		RunID:              "cancel-pool-test-run",
 		ComponentName:      "test",
-		DefaultBucket:      "raw",
+		Outputs:            []iospec.Output{{Bucket: "raw"}},
 		PodAnnotationsPath: annotationsPath,
 		CancelPollInterval: 50 * time.Millisecond,
 	}
@@ -175,11 +175,9 @@ func TestCancelAnnotation_CancelsCommitPool(t *testing.T) {
 	// Buffered so the send never races with the test's receive.
 	commitStarted := make(chan struct{}, 1)
 	pool := NewCommitPool(CommitPoolConfig{
-		Workers:      2,
-		MaxQueueSize: 16,
-		CatalogFn:    func(context.Context) (catalog.Catalog, error) { return nil, nil },
-		CommitFn: func(ctx context.Context, _ catalog.Catalog, _ icebergtable.Identifier,
-			_ []string, _ *icebergjob.PartitionedFiles, _ icebergjob.WriteMode, _ string) (*icebergjob.CommitResult, error) {
+		Workers:   2,
+		CatalogFn: func(context.Context) (catalog.Catalog, error) { return nil, nil },
+		CommitFn: func(ctx context.Context, _ catalog.Catalog, job CommitJob) (*icebergjob.CommitResult, error) {
 			// Signal that the commit goroutine is running, then block until
 			// the pool's context is cancelled.
 			commitStarted <- struct{}{}
@@ -189,18 +187,16 @@ func TestCancelAnnotation_CancelsCommitPool(t *testing.T) {
 	})
 	server.setCommitPoolForTest(pool)
 
-	// Dispatch one job so the blocking CommitFn is in flight.
-	err := pool.Dispatch(context.Background(), CommitJob{
-		WriterID:  "w1",
-		Namespace: "ns",
-		Table:     "orders",
-		RunID:     "cancel-pool-test-run",
-		DataPaths: []string{"s3://b/f.parquet"},
-		Mode:      icebergjob.WriteModeAppend,
-	})
-	if err != nil {
-		t.Fatalf("Dispatch: %v", err)
-	}
+	// Run one job so the blocking CommitFn is in flight.
+	ran := make(chan []CommitResult, 1)
+	go func() {
+		ran <- pool.Run(context.Background(), []CommitJob{{
+			Namespace: "ns",
+			Table:     "orders",
+			DataPaths: []string{"s3://b/f.parquet"},
+			Mode:      icebergjob.WriteModeAppend,
+		}})
+	}()
 
 	// Wait until the commit goroutine is actually blocked inside CommitFn.
 	select {
@@ -215,15 +211,11 @@ func TestCancelAnnotation_CancelsCommitPool(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// pool.Wait must return once the pool is cancelled. Use a short-poll
-	// goroutine so the test can impose its own deadline.
-	waitCtx, waitCancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer waitCancel()
-
-	results := pool.Wait(waitCtx)
-
-	if waitCtx.Err() != nil {
-		t.Fatal("pool.Wait timed out — commit pool was not cancelled by the cancel watcher (wiring missing?)")
+	var results []CommitResult
+	select {
+	case results = <-ran:
+	case <-time.After(5 * time.Second):
+		t.Fatal("pool.Run did not return — commit pool was not cancelled by the cancel watcher (wiring missing?)")
 	}
 
 	if len(results) != 1 {

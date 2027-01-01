@@ -159,13 +159,33 @@ time is follow-up work.
 `pkg/datupleticeio`'s `gs://` factory with vended OAuth tokens. There is no GCS
 environment in CI; prove it on GKE before relying on it.
 
-**Gateway rejects writes to undeclared buckets.** A component that opens a writer for a bucket not in its `outputs` now gets PermissionDenied and the run fails, instead of the gateway creating that table.
+**Gateway rejects undeclared tables.** A component that reads a table its
+`inputs` do not cover, or writes one its `outputs` do not cover, gets
+PermissionDenied and the run fails. An entry covers its `table`, or every table
+of its `bucket`.
 
-**Partitioned tables: no spec evolution.** A table the gateway creates gets an
-Iceberg partition spec from the output's `partition_fields`; an existing table
-is always written with its own current spec. Changing `partition_fields` on an
-existing table only logs a warning naming both specs (FULL_LOAD replaces files,
-not the table); drop the table to change its partitioning.
+**The default write mode is `replace`.** An output without `write.mode` replaces
+the table's data on every run. Set `write: {mode: append}` to accumulate.
+
+**Only `replace` changes the partitioning or sort order of an existing table.**
+Its commit changes the table and replaces the files in one step. Under `append`
+and `replace_partitions` a `partitionBy` or `clusterBy` that differs from the
+table's fails the write with an error naming both. A removed `clusterBy` leaves
+the table's sort order, and the gateway keeps sorting by it if `clusterBy` could declare it (otherwise it writes unsorted files). An output without `partitionBy` takes the
+table's, so removing `partitionBy` does not unpartition a table; drop it, or
+declare only a `void` field. A format version 1 table keeps its old fields, so
+`replace` refuses to change it too.
+
+**`clusterBy` sorts per write buffer, not globally.** Ranges from different
+buffers and files overlap, and compaction does not sort. At most half of the
+partition buffer budget (128 MiB by default) is sorted at a time, whatever
+`gateway.bufferSize` says. `decimal`, `uuid`, `time`, `variant` and nested
+columns cannot be cluster columns.
+
+**The chart's pipeline policy does not cap `gateway.bufferSize` or
+`gateway.rowGroupSize`.** `pipelinePolicy.gateway` limits `chunkSize` and
+`targetFileSize` only; these two have the fixed bounds of
+[pipeline-api.md](pipeline-api.md#output-clustering-clusterby).
 
 **Iceberg v3 is the default for new tables.** The gateway creates every new
 table as format-version 3, and Lakekeeper warehouses default to v3. Existing v2
@@ -243,8 +263,55 @@ write with an error naming the partition field; it is never truncated.
 the audit properties in the snapshot summary. Tooling that listed them must read
 the snapshot instead.
 
-**`FULL_LOAD` with zero rows does not truncate.** A writer that closes with no
-rows writes no file and commits nothing (SKIPPED), so the table keeps its data.
+**The tables of a component do not change at the same moment.** `Commit` makes one
+snapshot per table, so a reader can see some of the tables before and others after
+the commit. But they all change in the end: the commit is recorded at pipeline-api
+first, and when a run dies or fails in the middle, its retry or the pipeline's
+next run finishes the commit before it does anything else. Until then the tables
+stay as they are; cancelling the run does not undo the recorded commit.
+
+**A recorded commit can become impossible.** When a table of it was dropped,
+recreated or got another layout or schema before the commit was finished, or a data file is
+gone, the component's runs fail with `FailedUser` until an operator drops the
+commit. Tables that were already committed keep their new data.
+
+**An unfinished commit pauses cleanup of its tables.** The gateway knows that a
+table already has a commit from the key in the snapshot's summary, and the files
+not committed yet are referenced by no snapshot. So `expire_snapshots` and
+`delete_orphan_files` skip every table of an unfinished or blocked commit until
+it is finished or abandoned. Only Datuplet's maintenance does this: expiry or
+orphan cleanup by another engine or by the catalog can make the next run commit
+the same data again, or fail for a missing file.
+
+**One commit has a size limit.** One component can commit 1 000 tables in a run.
+Over all of them it
+can write 100 000 files with 400 000 partition values (files times partition
+fields), and the record of them, mostly file names and partition values, can have
+16 MiB. The write that passes a limit on files or bytes fails with a user error
+that names it (too many tables fails the `Commit`): write fewer tables, files or
+partitions in one run.
+
+**A component that ends without `Commit` leaves orphan files.** Nothing is
+committed before `Commit`, so a failed or cancelled component changes no table's
+data (a table it was the first to write may exist, empty). The files it uploaded
+stay in storage until the `delete_orphan_files` task of `iceberg-maintenance`
+removes them.
+
+**All writers of a table need the same `write.mode`.** They share one commit. A
+second `OpenWriter` that reaches the table through an output entry with another
+mode fails with a user error.
+
+**`replace_partitions` does not empty partitions.** A partition the run writes
+no rows to keeps its data, so rows deleted upstream stay until a `replace`.
+
+**`replace_partitions` refuses a table with files under an older partition
+spec.** Only another engine leaves such files. The commit fails with
+`table has files under an older partition spec`; run a `replace` first.
+
+**Replacing a v3 table with delete files needs `commit.retry.num-retries` 0.**
+The gateway sets it on the tables it creates. On a table created by another
+engine, whose delete files `replace` must remove, the commit fails with an
+error naming the property.
 
 **Raw passthrough falls back to decode for non-canonical types.** A data file is
 served as-is only when its Parquet-derived Arrow schema equals the table's
@@ -276,6 +343,12 @@ single last chunk, with the SDK wire schema.
 ---
 
 ## JWT handling
+
+**The commit protocol accepts the same token as Lakekeeper.** pipeline-api's
+`/internal/v1` routes and Lakekeeper both take the run token
+(`aud=datuplet-catalog`); those routes have no audience of their own. Whatever
+sees the token, Lakekeeper included, can drive the commit protocol for that run,
+for example advance a checkpoint or block a commit.
 
 **pipeline-api key rotation drops in-flight run tokens.** Run tokens carry a 24 h
 `exp`. On a pipeline-api Deployment rollout, the signing key changes; any run token
@@ -354,6 +427,60 @@ longer returned.
 ---
 
 ## Pipeline config (schema-first, RFC 027)
+
+**`read.mode: new` sees appended rows only.** An update or delete in the input is
+not an increment: it is a rewrite, which fails the run or, with `onRewrite:
+rebuild`, makes it read everything again
+([incremental.md](incremental.md#only-new-rows-readmode-new)). So does the expiry
+of the snapshot the component last read. An `upsert` into the input is a rewrite
+too.
+
+**`upsert` has limits** ([incremental.md](incremental.md#upsert)):
+
+- The keys of a run are held in gateway memory (512 MiB at most), and with
+  `strategy: equality_delete` a run is
+  refused when the table's pending deletes plus its keys would pass
+  `gateway.maxPendingDeleteKeys` (2 million, the most unless the operator raises
+  it), even into an empty table. Load more than
+  that with `replace`.
+- `strategy: copy_on_write` rewrites whole files for one changed row, inside the
+  commit. A rewrite that takes longer than 30 minutes, or than
+  `DATUPLET_GATEWAY_COMMIT_TIMEOUT` if that is more, fails, and so does every
+  later run that carries the commit out, until the operator raises the timeout.
+  Rewritten files that a repeated attempt does not use stay behind until orphan
+  cleanup, as do the files with the run's keys. In a table of format version 3
+  rewritten files keep the row lineage in columns of their own, so the gateway
+  decodes them instead of passing them through.
+- With `equality_delete` and without compaction, deletes pile up: reads get
+  slower, then upserts are refused. The validator only sees the pipeline being
+  validated.
+- Row counts from snapshot metadata include rows replaced by `equality_delete`
+  until compaction.
+- A key column cannot be a float, decimal, binary or nested type.
+- Other engines must support Iceberg equality deletes to read a table upserted by
+  `equality_delete` correctly.
+
+**A component with a `read.mode: new` input must own its `append` outputs.** A
+rebuild or a full refresh replaces them, which loses rows of any other writer.
+The same goes for a full refresh of a component that keeps state, such as an
+extractor with a cursor. Validation rejects a second writer only within the
+pipeline, and only for a component with a `new` input. For the others the gateway
+refuses the replace if the output's snapshots show one, but not if
+those snapshots have expired or if the other commit lands at the same moment
+([incremental.md](incremental.md#only-new-rows-readmode-new)).
+
+**`window` with `append` writes the whole window again on every run.** A 7-day
+window that runs daily appends each row about seven times. With `replace` the
+output holds only the current window. `replace_partitions` replaces just the
+partitions a run writes, but the component must write them whole
+([pipeline-api.md](pipeline-api.md#inputs-and-outputs)).
+
+**A window never returns rows whose column is null,** and it only filters on
+top-level `date`, `timestamp` and `timestamptz` columns.
+
+**The old `inputs`/`outputs` shape is rejected, with no migration shim.** Stored
+pipelines in the old shape have to be rewritten as entry lists
+([pipeline-api.md](pipeline-api.md#inputs-and-outputs)).
 
 **PUT is last-write-wins.** There is no optimistic concurrency control (no
 ETag / version check) on `PUT /api/v1/projects/{pid}/pipelines/{name}`. Two
@@ -495,18 +622,25 @@ named future work in the design spec (§10), not oversights.
   written Parquet files unreferenced; they are kept rather than risk deleting
   committed data. The `delete_orphan_files` task of `iceberg-maintenance`
   removes them (see [Table maintenance](#table-maintenance)).
-- **Duplicate work.** A concurrent non-append commit (FULL_LOAD, delete,
-  another compaction) makes it end `SUPERSEDED`; concurrent APPENDs are
-  tolerated and the compaction re-stages on top of them. The `409 compaction_running` gate covers
+- **Duplicate work.** A concurrent commit that removes a file the compaction is
+  rewriting, or adds a delete file that could apply to one (a delete file of an
+  unpartitioned spec always counts), makes the whole run end `SUPERSEDED`: a
+  `replace`, or a `replace_partitions` of one partition it compacts. After
+  appends and changes to other partitions the compaction re-stages and commits.
+  A compaction planned before a snapshot expiry or a rollback also ends
+  `SUPERSEDED` when its snapshot is cut off from the current history; the gateway
+  log gives the reason, and the next compaction does the work. The `409 compaction_running` gate covers
   on-demand runs only; a pipeline-stage compactor is not serialised against
   other runs of the same table.
 - **Mixed row lineage.** Compacting files with mixed row lineage drops the
   `_row_id` column.
 - **v3 tables.** Compacted files materialize the lineage columns, so they are
   served decoded rather than raw: reads are correct but slower.
-- **Deletes.** Foreign position-delete files and deletion vectors are applied on read but not
-  removed in v1, so dead deletes remain. Equality deletes are not cleaned up.
-  Selection is size-only; Datuplet writes no deletes itself.
+- **Deletes.** Data files that delete files apply to are rewritten whatever their
+  size, and equality delete files that nothing needs any more are removed.
+  Position-delete files and deletion vectors, which only other engines write, are
+  applied but not removed, so dead ones remain. An upsert of rows that a running
+  compaction rewrites makes the compaction end `SUPERSEDED`.
 - **Preview.** A preview whose only stage is a compactor ends `FailedUser`
   ("table not found"), because preview redirects outputs to empty scratch
   namespaces.
@@ -551,9 +685,9 @@ deletes data permanently, so its safety rests on these assumptions.
 ## Previews
 
 - **Input reads are not capped.** `row_limit` caps what components write per
-  output table; inputs read from real tables are read in full, so a preview over
-  a large table still costs a full read.
-- **`APPEND` vs `FULL_LOAD` is not observable** in a preview: scratch tables
+  output table; inputs read from real tables are read as the pipeline declares
+  them, so a preview over a large table with `read.mode: all` costs a full read.
+- **`append` vs `replace` is not observable** in a preview: scratch tables
   start empty.
 - **Log tails are short-lived.** A failed component's `log_tail` /
   `gateway_log_tail` exist only while the stage's Job pods exist, up to 1 h after it finishes;
@@ -580,7 +714,7 @@ deletes data permanently, so its safety rests on these assumptions.
 column mapping is set (Arrow-IPC output).** Still true in both schema-typing
 modes (`schema_inference: typed`, the default, and `schema_inference:
 strings`): without an explicit `fields` projection or an
-`outputs.tables[].columns` mapping, the output schema is the sorted union of
+`columns` mapping on the output entry, the output schema is the sorted union of
 top-level keys seen across the first 8192 records, fixed for the rest of the
 run — the component never buffers the whole HTTP response. A field that
 first appears in a later record is outside that fixed schema, so its value
@@ -592,19 +726,19 @@ Mitigation: the run logs one `WARN` naming the dropped field(s) — capped at
 64 distinct names, though the affected-record count is always exact — via
 the sink's `UnknownKeys()`. If the response's shape is not uniform within its
 first 8192 records (e.g. optional fields that only start appearing later),
-set `fields` explicitly (or declare `outputs.tables[].columns`) so every
+set `fields` explicitly (or declare `columns`) so every
 column you need is guaranteed from record one, instead of relying on schema
 inference. See [docs/components.md](components.md#http-json-extractor).
 
 **A later type violation fails the run (typed inference and declared
 columns only).** Once a column's Arrow type is fixed — by first-batch
 inference under the default `schema_inference: typed`, or by an
-`outputs.tables[].columns` declaration — a later value that no longer fits
+`columns` declaration — a later value that no longer fits
 it (e.g. a numeric column followed later by a non-numeric string) fails the
 run with exit code 1, naming the offending column; it is not coerced,
 truncated, or silently dropped, and it is not the `strings` mode's escape
 hatch working — this is a distinct failure mode. Mitigation: declare
-`outputs.tables[].columns` with `string` for any column whose values are not
+`columns` with `string` for any column whose values are not
 reliably one JSON kind, or set `schema_inference: strings` so every column
 is a string unconditionally and no value can ever violate a numeric/boolean
 type. See [docs/components.md](components.md#http-json-extractor).
@@ -626,14 +760,30 @@ produced. Check with `datuplet storage schema <ns>.<table>`:
 - **Any `timestamptz`/`date` column, any `required` column, or a numeric
   column fed from JSON strings** → not reproducible. `schema_inference:
   strings` reproduces the component's old *wire* output but not the coerced
-  *table* schema, and the `outputs.tables[].columns` vocabulary has no
+  *table* schema, and the `columns` vocabulary has no
   timestamp/date type and no way to mark a column `required`. **Mitigation:
   write to a new table name, or delete the table
   (`datuplet storage delete <ns>.<table> --confirm <ns>.<table>`, or the UI's
   table page) and let the next run recreate it.**
 
-The failure surfaces as an Iceberg schema error under both `APPEND` and
-`FULL_LOAD`, in the component's status message and the gateway sidecar log.
+The failure surfaces as an Iceberg schema error under both `append` and
+`replace`, in the component's status message and the gateway sidecar log.
+
+**A cursor can miss records that tie with the stored value.** The component
+sends the largest `cursor.field` it has seen and leaves the filtering to the API.
+If the API returns only records *strictly* greater, one that appears in the source
+later with that same value is never fetched. If it returns greater *or equal*,
+nothing is missed, but the records at that value are fetched and, under `append`,
+written again on every run. A record that appears later with a smaller value, for
+example a late update stamped in the past, is missed either way. Within one run,
+`max_records` and `max_pages` never cut between records of the same value.
+
+## Component state
+
+**Keys cannot be deleted.** A component can set a key, also to `null`, but not
+remove it. `datuplet pipeline state <pipeline> --component <c> --reset` clears
+all of its state, together with its checkpoints. The commit of a full
+refresh replaces the whole stored object with what that run set.
 
 ---
 

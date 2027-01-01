@@ -40,6 +40,7 @@ import (
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/catalog"
 	icebergtable "github.com/apache/iceberg-go/table"
+	"github.com/google/uuid"
 
 	"github.com/datuplet/datuplet/pkg/catalogwriter"
 	dgschema "github.com/datuplet/datuplet/pkg/datagateway/schema"
@@ -73,6 +74,13 @@ type Resolver struct {
 	ProjectID string
 }
 
+// String redacts Token (RFC 019 §4.10).
+func (r Resolver) String() string {
+	return fmt.Sprintf("Resolver{url=%q warehouse=%q project_id=%q token=<redacted>}", r.URL, r.Warehouse, r.ProjectID)
+}
+
+func (r Resolver) GoString() string { return r.String() }
+
 // NewResolver constructs a REST-catalog Resolver. URL must be non-empty;
 // token may be empty for dev/Docker paths against an unauthenticated
 // lakekeeper. projectID may be empty for single-project deploys.
@@ -102,6 +110,9 @@ type WriterTarget struct {
 	// child URL.
 	BasePath string
 
+	// TableUUID tells the table from one recreated under its name.
+	TableUUID uuid.UUID
+
 	// VendedCreds sources the table's lakekeeper-vended storage
 	// credentials (STS for s3://, OAuth bearer for gs://) through one
 	// renewal cache. nil for file:// prefixes (local tests).
@@ -110,14 +121,18 @@ type WriterTarget struct {
 	// Spec and Schema are the table's current default partition spec and
 	// schema as the catalog returned them (field ids may be reassigned on
 	// create); FormatVersion is its format version. Writers partition by
-	// Spec (spec decisions 4-5).
+	// Spec (spec decisions 4-5). When the commit changes the table's layout,
+	// Spec is the one the table will have.
 	Spec          iceberg.PartitionSpec
 	Schema        *iceberg.Schema
 	FormatVersion int
 
-	// SpecWarning is non-empty when the configured partition fields differ
-	// from an existing table's spec (the table's spec is used).
-	SpecWarning string
+	// ClusterBy and SortOrderID are ClusterColumns of the table.
+	ClusterBy   []string
+	SortOrderID int
+
+	// Plan is the layout to write files for, or how the declared one differs.
+	Plan LayoutPlan
 }
 
 // SchemaProvider returns the gateway-side schema for a table. The
@@ -133,10 +148,11 @@ type SchemaProvider func(ctx context.Context) (*dgschema.Schema, error)
 //
 // Behaviour matrix (LoadOrCreateTable):
 //
-//   - Table exists -> LoadTable; reuse existing schema and partition spec;
-//     build WriterTarget at the loaded data path.
+//   - Table exists -> LoadTable; reuse existing schema and layout, and
+//     report how the declared one differs; build WriterTarget at the loaded
+//     data path.
 //   - Table missing + schemaProvider returns a schema -> ensure
-//     namespace, CreateTable with that schema partitioned by fields,
+//     namespace, CreateTable with that schema and the declared layout,
 //     build WriterTarget at the new table's data path.
 //   - Table missing + schemaProvider is nil OR returns nil -> return
 //     an error. Callers must defer the call until they have a schema
@@ -144,13 +160,14 @@ type SchemaProvider func(ctx context.Context) (*dgschema.Schema, error)
 //     explicit error matches the `OpenWriter` contract: schema is the
 //     load-bearing input.
 //
-// Partitioning errors wrap ErrInvalidPartition.
-func (r *Resolver) LoadOrCreateForWrite(ctx context.Context, ns, tbl string, schemaProvider SchemaProvider, fields []PartitionField) (*WriterTarget, error) {
+// Partitioning errors wrap ErrInvalidPartition, clustering errors
+// ErrInvalidClustering.
+func (r *Resolver) LoadOrCreateForWrite(ctx context.Context, ns, tbl string, schemaProvider SchemaProvider, layout Layout) (*WriterTarget, error) {
 	cli, err := r.newClient(ctx, r.Token)
 	if err != nil {
 		return nil, fmt.Errorf("lakekeeper: new client: %w", err)
 	}
-	t, warning, err := LoadOrCreateTable(ctx, cli.Catalog, ns, tbl, schemaProvider, fields)
+	t, plan, err := LoadOrCreateTable(ctx, cli.Catalog, ns, tbl, schemaProvider, layout)
 	if err != nil {
 		return nil, err
 	}
@@ -168,13 +185,17 @@ func (r *Resolver) LoadOrCreateForWrite(ctx context.Context, ns, tbl string, sch
 	if err != nil {
 		return nil, err
 	}
+	clusterBy, orderID := ClusterColumns(t)
 	return &WriterTarget{
 		BasePath:      dataPrefix,
+		TableUUID:     t.Metadata().TableUUID(),
 		VendedCreds:   vc,
 		Spec:          t.Spec(),
 		Schema:        t.Schema(),
 		FormatVersion: t.Metadata().Version(),
-		SpecWarning:   warning,
+		ClusterBy:     clusterBy,
+		SortOrderID:   orderID,
+		Plan:          plan,
 	}, nil
 }
 

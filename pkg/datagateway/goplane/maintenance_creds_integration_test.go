@@ -23,7 +23,7 @@ func TestVendedCreds_ListAndDelete(t *testing.T) {
 	defer p.Close()
 	r := resolver(t, fx)
 	sch, inputs := allTypesSchema(t)
-	const ns, tbl = "gw_it", "maint_creds"
+	const ns, tbl = "gw-it", "maint_creds"
 	target := createTable(t, r, ns, tbl, sch)
 
 	// Written but never committed: an orphan.

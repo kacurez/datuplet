@@ -2,6 +2,9 @@ package validate
 
 import (
 	"fmt"
+	"slices"
+
+	"github.com/datuplet/datuplet/pkg/pipeline/iospec"
 
 	datupletv1 "github.com/datuplet/datuplet/pkg/k8s/api/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -17,11 +20,9 @@ type Policy struct {
 
 // GatewayBounds are the per-pipeline gateway-knob ceilings. A zero value for
 // any field means "no bound on that knob". The knobs map to the int64 fields
-// on datupletv1.GatewaySpec: MaxChunkSize->ChunkSize, MaxBufferSize->BufferSize,
-// MaxTargetFileSize->TargetFileSize.
+// on datupletv1.GatewaySpec: MaxChunkSize->ChunkSize, MaxTargetFileSize->TargetFileSize.
 type GatewayBounds struct {
 	MaxChunkSize      int64
-	MaxBufferSize     int64
 	MaxTargetFileSize int64
 }
 
@@ -79,7 +80,20 @@ func checkGatewayBounds(p *datupletv1.Pipeline, pol *Policy) []Finding {
 		}
 	}
 	check(p.Spec.Gateway.ChunkSize, pol.Gateway.MaxChunkSize, "chunkSize")
-	check(p.Spec.Gateway.BufferSize, pol.Gateway.MaxBufferSize, "bufferSize")
 	check(p.Spec.Gateway.TargetFileSize, pol.Gateway.MaxTargetFileSize, "targetFileSize")
 	return out
+}
+
+// checkRowGroupSettings reports the gateway settings with fixed bounds that are
+// outside them.
+func checkRowGroupSettings(p *datupletv1.Pipeline) []Finding {
+	var findings []Finding
+	g := p.Spec.Gateway
+	for _, f := range slices.Concat(
+		iospec.ValidateRowGroupSettings("gateway.bufferSize", g.BufferSize, "gateway.rowGroupSize", g.RowGroupSize),
+		iospec.ValidateUpsertSettings("gateway.upsertMaxKeys", g.UpsertMaxKeys, "gateway.maxPendingDeleteKeys", g.MaxPendingDeleteKeys),
+	) {
+		findings = append(findings, Finding(f))
+	}
+	return findings
 }

@@ -10,20 +10,16 @@ stages:
         config:
           url: "https://jsonplaceholder.typicode.com/posts"
         outputs:
-          defaultBucket: verify
-          defaultWriteMode: FULL_LOAD
+          - bucket: verify
+            write: {mode: replace}
   - name: copy
     components:
       - name: sql-transform
         component: sql-transform
         inputs:
-          tables:
-            - bucket: verify
-              table: data
+          - table: verify.data
         outputs:
-          tables:
-            - name: data_copy
-              bucket: verify
-              writeMode: FULL_LOAD
+          - table: verify.data_copy
+            write: {mode: replace}
         config:
           sql: CREATE TABLE data_copy AS SELECT * FROM data

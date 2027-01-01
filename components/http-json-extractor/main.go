@@ -17,6 +17,9 @@ import (
 	"strconv"
 	"strings"
 
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
 	sdk "github.com/datuplet/datuplet/sdk/go"
 	dgarrow "github.com/datuplet/datuplet/sdk/go/arrow"
 )
@@ -49,9 +52,10 @@ type Config struct {
 	Headers    map[string]string `json:"headers"`
 	Pagination *PaginationConfig `json:"pagination"`
 	Fields     []FieldMapping    `json:"fields"`
+	Cursor     *CursorConfig     `json:"cursor"`
 
 	// SchemaInference selects the output column typing when no
-	// outputs.tables[].columns mapping applies (see columns.go's
+	// outputs `columns` mapping applies (see columns.go's
 	// newExtractorSink): "typed" (default, including "") infers a per-column
 	// Arrow type from the first batch; "strings" is the compatibility
 	// escape hatch restoring the pre-typed-inference all-String behavior. A
@@ -61,6 +65,9 @@ type Config struct {
 
 // columnNameRe validates author-controlled projected output-column names.
 var columnNameRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,127}$`)
+
+// tableNameRe is the table name pattern of the pipeline doc.
+var tableNameRe = regexp.MustCompile(`^[a-z_][a-z0-9_]{0,127}$`)
 
 // ParseAndValidate checks the config before any network or writer work.
 func ParseAndValidate(cfg *Config) error {
@@ -85,6 +92,25 @@ func ParseAndValidate(cfg *Config) error {
 			return fmt.Errorf("fields[%d].name %q is duplicated", i, f.Name)
 		}
 		seen[f.Name] = true
+	}
+	if c := cfg.Cursor; c != nil {
+		if c.Field == "" || c.Param == "" {
+			return fmt.Errorf("cursor.field and cursor.param are required")
+		}
+		if p := cfg.Pagination; p != nil && p.Type != "" && (c.Param == p.Param || c.Param == p.SizeParam) {
+			return fmt.Errorf("cursor.param %q is also a pagination parameter", c.Param)
+		}
+		if c.Initial != "" {
+			if _, err := parseCursorValue(c.Initial); err != nil {
+				return fmt.Errorf("cursor.initial: %w", err)
+			}
+		}
+	}
+	if table := resolveOutputTable(cfg.TableName, cfg.ArrayPath); !tableNameRe.MatchString(table) {
+		if cfg.TableName == "" {
+			return fmt.Errorf("array_path %q cannot serve as the output table name (must match %s); set table_name", table, tableNameRe)
+		}
+		return fmt.Errorf("table_name %q must match %s", table, tableNameRe)
 	}
 	return nil
 }
@@ -142,7 +168,7 @@ func main() {
 	// Connect to gateway
 	client, err := sdk.New(ctx)
 	if err != nil {
-		sdk.ExitAppError(fmt.Sprintf("failed to connect to gateway: %v", err))
+		sdk.ExitStartError(err)
 	}
 	defer client.Close()
 
@@ -163,11 +189,19 @@ func main() {
 
 	outputTable := resolveOutputTable(compCfg.TableName, compCfg.ArrayPath)
 
+	cur, err := startCursor(ctx, client, &compCfg, &cfg)
+	if err != nil {
+		if sdk.IsUserError(err) || status.Code(err) == codes.Unknown {
+			sdk.ExitUserError(err.Error())
+		}
+		sdk.ExitAppError(err.Error())
+	}
+
 	// Paginated mode - stream data incrementally, page by page.
 	if compCfg.Pagination != nil && compCfg.Pagination.Type != "" {
-		if err := runPaginatedExtraction(ctx, client, &compCfg, outputTable); err != nil {
+		if err := runPaginatedExtraction(ctx, client, &compCfg, outputTable, cur); err != nil {
 			var we *dgarrow.WriteError
-			if errors.As(err, &we) {
+			if errors.As(err, &we) && !sdk.IsUserError(err) {
 				sdk.ExitAppError(fmt.Sprintf("paginated extraction failed: %v", err))
 			}
 			sdk.ExitUserError(fmt.Sprintf("paginated extraction failed: %v", err))
@@ -176,7 +210,7 @@ func main() {
 	}
 
 	// Single-request mode.
-	client.Log(ctx, "INFO", fmt.Sprintf("Fetching JSON from: %s", compCfg.URL))
+	client.Log(ctx, "INFO", fmt.Sprintf("Fetching JSON from: %s", cur.redact(compCfg.URL)))
 
 	sink, err := newExtractorSink(ctx, client, outputTable, compCfg.Fields, &cfg, compCfg.SchemaInference)
 	if err != nil {
@@ -188,12 +222,13 @@ func main() {
 	body, err := fetchStream(ctx, compCfg.URL, compCfg.Headers)
 	if err != nil {
 		finishQuietly(sink) // sink may already own an open writer; os.Exit skips defers
-		sdk.ExitUserError(fmt.Sprintf("failed to fetch JSON: %v", err))
+		sdk.ExitUserError(fmt.Sprintf("failed to fetch JSON: %s", cur.redact(err.Error())))
 	}
 	recordCap := effectiveRecordCap(0, cfg.PreviewRowLimit)
 	added := 0
+	add := func(rec map[string]any) error { return cur.hideValue(sink.Add(rec), compCfg.Fields) }
 	_, err = decodeRecords(body, compCfg.ArrayPath, func(rec map[string]any) error {
-		if err := sink.Add(rec); err != nil {
+		if err := cur.write(rec, add); err != nil {
 			return err
 		}
 		added++
@@ -211,7 +246,7 @@ func main() {
 	if err != nil {
 		finishQuietly(sink)
 		var we *dgarrow.WriteError
-		if errors.As(err, &we) {
+		if errors.As(err, &we) && !sdk.IsUserError(err) {
 			sdk.ExitAppError(err.Error())
 		}
 		// Everything else, including a *dgarrow.TypeViolationError bubbled up
@@ -222,25 +257,27 @@ func main() {
 	client.Log(ctx, "INFO", fmt.Sprintf("Fetched %d records", n))
 
 	rows, closeResult, err := sink.Finish()
-	if err != nil {
+	if err = cur.hideValue(err, compCfg.Fields); err != nil {
 		// Finish() can replay a buffered pending batch (inference modes) and
 		// discover a *dgarrow.TypeViolationError there for the first time —
 		// that is a user data-shape problem (exit 1), not infrastructure, so
 		// it must NOT fall through to ExitAppError unconditionally. Same
 		// WriteError-first classification as the decode-path above.
 		var we *dgarrow.WriteError
-		if errors.As(err, &we) {
+		if errors.As(err, &we) && !sdk.IsUserError(err) {
 			sdk.ExitAppError(err.Error())
 		}
 		sdk.ExitUserError(fmt.Sprintf("output table %q: %v", outputTable, err))
 	}
 	if rows == 0 {
 		client.Log(ctx, "WARN", "No records found")
-		// No writer was ever opened, so there is nothing for the gateway to
-		// fail on here — but check Success anyway rather than discard the
-		// result: the contract is that a per-table failure arrives as a
-		// successful RPC with Success=false, and a future writer opened above
-		// this point would otherwise be silently dropped.
+		if err := writeEmptyOutput(ctx, client, outputTable); err != nil {
+			if sdk.IsUserError(err) {
+				sdk.ExitUserError(err.Error())
+			}
+			sdk.ExitAppError(err.Error())
+		}
+		// A per-table failure arrives as a successful RPC with Success=false.
 		result, err := client.Commit(ctx)
 		if err != nil {
 			sdk.ExitAppError(fmt.Sprintf("commit failed: %v", err))
@@ -256,10 +293,46 @@ func main() {
 		client.Log(ctx, "WARN", unknownKeysWarning(dropped, keys))
 	}
 
-	if err := commitAndStatus(ctx, client, compCfg.URL); err != nil {
+	if err := cur.save(ctx, client); err != nil {
+		if sdk.IsUserError(err) {
+			sdk.ExitUserError(err.Error())
+		}
+		sdk.ExitAppError(err.Error())
+	}
+	if err := commitAndStatus(ctx, client, cur.redact(compCfg.URL)); err != nil {
 		sdk.ExitAppError(err.Error())
 	}
 	client.Log(ctx, "INFO", "HTTP JSON extraction completed successfully")
+}
+
+// startCursor reads the state for config.cursor, nil without one, and adds the
+// cursor to the URL. It refuses a defaulted write mode before anything is
+// fetched: the default replace would leave only the newest records.
+func startCursor(ctx context.Context, client *sdk.Client, cfg *Config, sdkCfg *sdk.Config) (*cursor, error) {
+	if cfg.Cursor == nil {
+		return nil, nil
+	}
+	if len(sdkCfg.DefaultedModeOutputs) > 0 {
+		return nil, fmt.Errorf("config.cursor needs an explicit write mode, because the default replace would wipe what earlier runs wrote: set write: {mode: append} (or another mode) on %s",
+			strings.Join(sdkCfg.DefaultedModeOutputs, ", "))
+	}
+	state, err := client.State(ctx)
+	if err != nil {
+		return nil, err
+	}
+	cur, err := newCursor(*cfg.Cursor, state)
+	if err != nil {
+		return nil, err
+	}
+	if cfg.URL, err = cur.requestURL(cfg.URL); err != nil {
+		return nil, err
+	}
+	if p := cfg.Pagination; p != nil && p.Type != "" {
+		// A preview's row cap does not count: it stores nothing.
+		cur.limited = (p.MaxRecords > 0 || p.MaxPages > 0) && sdkCfg.PreviewRowLimit == 0
+	}
+	client.Log(ctx, "INFO", cur.String())
+	return cur, nil
 }
 
 // effectiveRecordCap combines pagination.max_records (0 = unlimited) with the
@@ -285,7 +358,7 @@ func sinkBatchRows(previewRowLimit int64) int {
 var errRecordCapReached = errors.New("record cap reached")
 
 // runPaginatedExtraction handles paginated API extraction with streaming writes.
-func runPaginatedExtraction(ctx context.Context, client *sdk.Client, cfg *Config, outputTable string) error {
+func runPaginatedExtraction(ctx context.Context, client *sdk.Client, cfg *Config, outputTable string, cur *cursor) error {
 	pagination := cfg.Pagination
 	// Set defaults
 	if pagination.StopWhenEmpty == false && pagination.MaxPages == 0 && pagination.MaxRecords == 0 {
@@ -327,49 +400,56 @@ func runPaginatedExtraction(ctx context.Context, client *sdk.Client, cfg *Config
 	defer finishQuietly(sink)
 
 	client.Log(ctx, "INFO", fmt.Sprintf("Starting paginated extraction from: %s (type=%s, param=%s, page_size=%d)",
-		cfg.URL, pagination.Type, pagination.Param, pagination.PageSize))
+		cur.redact(cfg.URL), pagination.Type, pagination.Param, pagination.PageSize))
 
 	recordCap := effectiveRecordCap(pagination.MaxRecords, sdkCfg.PreviewRowLimit)
 	totalRecords := 0
 	pageCount := 0
+	pageEnd := false // stopped by a limit at the end of a page, with maybe more to come
+	add := func(rec map[string]any) error { return cur.hideValue(sink.Add(rec), cfg.Fields) }
+
+	// fetchPage passes the records of the page at currentValue to fn and returns
+	// their number.
+	fetchPage := func(number int, fn func(map[string]any) error) (int, error) {
+		pageURL, err := buildPaginatedURL(cfg.URL, pagination, currentValue)
+		if err != nil {
+			return 0, fmt.Errorf("failed to build paginated URL: %w", err)
+		}
+		client.Log(ctx, "INFO", fmt.Sprintf("Fetching page %d: %s", number, cur.redact(pageURL)))
+		body, err := fetchStream(ctx, pageURL, cfg.Headers)
+		if err != nil {
+			return 0, fmt.Errorf("failed to fetch page %d: %s", number, cur.redact(err.Error()))
+		}
+		defer body.Close()
+		objects, err := decodeRecords(body, cfg.ArrayPath, fn)
+		if err != nil {
+			return 0, fmt.Errorf("failed to fetch page %d: %w", number, err)
+		}
+		return objects, nil
+	}
 
 	for {
 		// Check max pages limit
 		if pagination.MaxPages > 0 && pageCount >= pagination.MaxPages {
 			client.Log(ctx, "INFO", fmt.Sprintf("Reached max pages limit: %d", pagination.MaxPages))
+			pageEnd = true
 			break
 		}
-
-		// Build paginated URL
-		pageURL, err := buildPaginatedURL(cfg.URL, pagination, currentValue)
-		if err != nil {
-			return fmt.Errorf("failed to build paginated URL: %w", err)
-		}
-
-		client.Log(ctx, "INFO", fmt.Sprintf("Fetching page %d: %s", pageCount+1, pageURL))
 
 		// Fetch + stream-decode the page, feeding the sink. Every decoded
 		// object counts toward pageObjects (for empty/partial-page detection)
 		// but only records under the max_records cap are written.
-		body, err := fetchStream(ctx, pageURL, cfg.Headers)
-		if err != nil {
-			return fmt.Errorf("failed to fetch page %d: %w", pageCount+1, err)
-		}
 		truncated := false
-		pageObjects, err := decodeRecords(body, cfg.ArrayPath, func(rec map[string]any) error {
+		pageObjects, err := fetchPage(pageCount+1, func(rec map[string]any) error {
 			if recordCap > 0 && totalRecords >= recordCap {
 				truncated = true
-				return nil // keep counting the page; stop writing
-			}
-			if err := sink.Add(rec); err != nil {
-				return err
+				return cur.pass(rec) // keep counting the page; stop writing
 			}
 			totalRecords++
-			return nil
+			return cur.write(rec, add)
 		})
-		body.Close()
 		if err != nil {
-			return fmt.Errorf("failed to fetch page %d: %w", pageCount+1, err)
+			return err
 		}
 		if truncated {
 			client.Log(ctx, "INFO", fmt.Sprintf("Truncating to max records limit: %d", recordCap))
@@ -386,14 +466,18 @@ func runPaginatedExtraction(ctx context.Context, client *sdk.Client, cfg *Config
 		pageCount++
 		client.Log(ctx, "INFO", fmt.Sprintf("Page %d: fetched %d records (total: %d)", pageCount, pageObjects, totalRecords))
 
+		partial := pagination.PageSize > 0 && pageObjects < pagination.PageSize
+
 		// Check if we've hit max records
 		if recordCap > 0 && totalRecords >= recordCap {
 			client.Log(ctx, "INFO", fmt.Sprintf("Reached max records limit: %d", recordCap))
+			pageEnd = !truncated && !partial
+			currentValue += increment
 			break
 		}
 
 		// Stop if this page had fewer records than page_size (likely last page)
-		if pagination.PageSize > 0 && pageObjects < pagination.PageSize {
+		if partial {
 			client.Log(ctx, "INFO", "Received partial page, stopping pagination")
 			break
 		}
@@ -402,9 +486,33 @@ func runPaginatedExtraction(ctx context.Context, client *sdk.Client, cfg *Config
 		currentValue += increment
 	}
 
-	// Flush + close (no-op writer when zero records; commit still runs).
-	rows, closeResult, err := sink.Finish()
+	// Whether the cursor may advance to the last record written depends on the
+	// one that follows it, which is on the next page.
+	if pageEnd && cur != nil && cur.limited {
+		client.Log(ctx, "INFO", "Looking for the record after the limit, for the cursor")
+		cur.open = true
+		for i := 1; cur.open && i <= maxLookahead; i++ {
+			objects, err := fetchPage(pageCount+i, cur.pass)
+			if err != nil {
+				return err
+			}
+			// An empty page is the end only where the loop above stops at one.
+			cur.open = objects == 0 && !pagination.StopWhenEmpty && pagination.PageSize == 0
+			currentValue += increment
+		}
+	}
+	dropped, err := cur.finish(add)
 	if err != nil {
+		return err
+	}
+	if dropped > 0 {
+		totalRecords -= dropped
+		client.Log(ctx, "INFO", fmt.Sprintf("Left the last %d records within the limit to the next run: more follow, or may follow, with the same %s", dropped, cur.Field))
+	}
+
+	// Flush + close (no writer when zero records, see below).
+	rows, closeResult, err := sink.Finish()
+	if err = cur.hideValue(err, cfg.Fields); err != nil {
 		// Returned unwrapped: main's pagination-branch classifier (in main())
 		// does the same errors.As(*dgarrow.WriteError) check as the
 		// single-request tail, so a *dgarrow.WriteError still exits
@@ -416,16 +524,19 @@ func runPaginatedExtraction(ctx context.Context, client *sdk.Client, cfg *Config
 	if rows > 0 {
 		client.Log(ctx, "INFO", fmt.Sprintf("Completed output %s.%s: %d rows", sink.Writer().Bucket(), sink.Writer().Table(), closeResult.TotalRows))
 	} else {
-		// Lazy open means zero rows never opened a writer, so there is no
-		// bucket.table to name; log completion against the configured
-		// output table instead of fabricating a bucket.
+		if err := writeEmptyOutput(ctx, client, outputTable); err != nil {
+			return err
+		}
 		client.Log(ctx, "INFO", fmt.Sprintf("Completed output %s: 0 rows", outputTable))
 	}
 	if keys, dropped := sink.UnknownKeys(); dropped > 0 {
 		client.Log(ctx, "WARN", unknownKeysWarning(dropped, keys))
 	}
 
-	if err := commitAndStatus(ctx, client, cfg.URL); err != nil {
+	if err := cur.save(ctx, client); err != nil {
+		return err
+	}
+	if err := commitAndStatus(ctx, client, cur.redact(cfg.URL)); err != nil {
 		return &dgarrow.WriteError{Err: err}
 	}
 	client.Log(ctx, "INFO", fmt.Sprintf("Paginated extraction completed: %d pages, %d total records", pageCount, totalRecords))
@@ -450,13 +561,20 @@ func buildPaginatedURL(baseURL string, pagination *PaginationConfig, value int) 
 		q.Set(pagination.SizeParam, strconv.Itoa(pagination.PageSize))
 	}
 
-	// Encode and then unescape brackets (some APIs like Treasury expect raw brackets)
-	encoded := q.Encode()
-	encoded = strings.ReplaceAll(encoded, "%5B", "[")
-	encoded = strings.ReplaceAll(encoded, "%5D", "]")
-	u.RawQuery = encoded
+	u.RawQuery = encodeQuery(q)
 
 	return u.String(), nil
+}
+
+// encodeQuery encodes and then unescapes brackets (some APIs like Treasury
+// expect raw brackets).
+func encodeQuery(q url.Values) string {
+	return unescapeBrackets(q.Encode())
+}
+
+func unescapeBrackets(encoded string) string {
+	encoded = strings.ReplaceAll(encoded, "%5B", "[")
+	return strings.ReplaceAll(encoded, "%5D", "]")
 }
 
 // fetchJSON fetches and parses JSON from the given URL.

@@ -56,7 +56,7 @@ type Scenario struct {
 	Name        string
 	Description string
 	K8sPipeline string // relative path to K8s pipeline YAML template (empty = skip)
-	RunTwice    bool   // for APPEND/FULL_LOAD tests
+	RunTwice    bool   // for write-mode tests
 	ExpectError bool
 	Assertions  []Assertion
 

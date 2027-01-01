@@ -129,7 +129,7 @@ Read the result document: `phase`, per-stage `message` and (for failed
 components) `log_tail` / `gateway_log_tail` tell you what broke; `outputs[]`
 gives `rows`, `at_cap` (true = truncated by `--rows`, default 1000, so counts
 are partial), `schema` and a `sample`. Copy `outputs[].columns_hint` into
-`outputs.tables[].columns` to pin the output types. Iterate stage by stage with
+the output entry's `columns` to pin the output types. Iterate stage by stage with
 `--until-stage <stage>`. Dig deeper with SQL on the scratch table:
 
 ```bash
@@ -138,7 +138,7 @@ datuplet query --sql 'SELECT count(*) FROM "<scratch namespace>"."<table>"'   # 
 
 Exit codes: `0` Succeeded, `1` your doc/data (FailedUser, Cancelled, Expired,
 timed out, validation, over the preview cap), `20` platform. Caveats:
-`APPEND` vs `FULL_LOAD` is not observable; inputs from real tables are read in
+`append` vs `replace` is not observable; inputs from real tables are read in
 full (not capped); an input reading a bucket produced by an earlier stage reads
 the scratch copy. When done, tear down:
 
@@ -163,14 +163,18 @@ replace (last write wins).
 datuplet trigger --wait --json --timeout 15m <pipeline-name>
 ```
 
-Flags MUST come before the positional pipeline name — the CLI's flag parser
-stops at the first non-flag argument, so `trigger <name> --wait` would silently
-ignore `--wait` and return before the run finishes. `--wait` blocks until the
+`--wait` blocks until the
 run is terminal and exits non-zero if it didn't
 succeed; `--json` gives you `{"id","phase","message",...}`. Terminal phases:
 `Succeeded`, `FailedUser` (your config/data — e.g. a missing secret, bad SQL),
 `FailedApplication` (platform/infra), `Cancelled`, `Expired`. On `FailedUser`,
 the `message` usually tells you what to fix; go back to step 2.
+
+`--full-refresh` reads every `read.mode: new` input in full again and replaces
+the `append` outputs of those components. It replaces data: use it only when the
+user asks. Components also start without their state, and the `append`
+outputs of those that had some are replaced too: an `http-json-extractor` with a
+`cursor` fetches everything again.
 
 ### 6. Observe the run
 
@@ -196,6 +200,15 @@ datuplet query --sql 'SELECT count(*) FROM "<bucket>"."<table>"'   # ad-hoc SQL 
 
 Check row counts and shape against the goal. If the numbers are wrong, the fix
 is almost always in the transform SQL or the input selection — back to step 2.
+
+### Stuck on an earlier commit
+
+A component failing with "an earlier commit cannot be carried out" has a blocked
+commit. Inspect it with `datuplet pipeline state <name>`. `--component <c>
+--abandon` drops it without rolling back committed tables (an `append` table can
+get duplicate rows), and `--reset` makes the next run reprocess everything: both
+are the user's call, so show what `state` reports and ask first. Details:
+`docs/incremental.md`, "State and recovery".
 
 ## When no existing component fits
 

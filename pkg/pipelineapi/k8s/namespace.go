@@ -10,6 +10,8 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	datupletv1 "github.com/datuplet/datuplet/pkg/k8s/api/v1"
 )
 
 // ProjectNamespaceLabel is the label on a Namespace that identifies the
@@ -22,7 +24,7 @@ const ProjectNamespaceLabel = "datuplet.io/project-id"
 // hand-rolling the prefix — the convention is enforced by the DB CHECK
 // constraint on projects.k8s_namespace.
 func NamespaceForProject(projectID uuid.UUID) string {
-	return "datuplet-" + projectID.String()
+	return datupletv1.ProjectNamespacePrefix + projectID.String()
 }
 
 // EnsureProjectNamespace creates the Namespace for projectID if it does not

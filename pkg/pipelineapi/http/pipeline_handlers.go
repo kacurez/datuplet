@@ -19,6 +19,7 @@ import (
 	"github.com/datuplet/datuplet/pkg/pipeline/validate"
 	"github.com/datuplet/datuplet/pkg/pipelineapi/auth"
 	"github.com/datuplet/datuplet/pkg/pipelineapi/authz"
+	"github.com/datuplet/datuplet/pkg/pipelineapi/store"
 )
 
 // mustHaveRelation is the project-scoped authz guard. Reads the {pid}
@@ -311,6 +312,10 @@ func (s *Server) handlePutPipeline(w http.ResponseWriter, r *http.Request) {
 	// PUT is upsert — pgx adapter tries UPDATE first and falls back to
 	// INSERT. No conflict path today.
 	if err := s.pipelines.Put(r.Context(), projectID, name, canonical, doc.Description); err != nil {
+		if errors.Is(err, store.ErrIntentUnresolved) || errors.Is(err, store.ErrComponentHeld) {
+			writeError(w, http.StatusConflict, err.Error())
+			return
+		}
 		writeError(w, http.StatusInternalServerError, "put pipeline")
 		return
 	}
@@ -559,6 +564,10 @@ func (s *Server) handleDeletePipeline(w http.ResponseWriter, r *http.Request) {
 		}
 		if errors.Is(err, errSystemPipeline) {
 			writeError(w, http.StatusConflict, "system_pipeline")
+			return
+		}
+		if errors.Is(err, store.ErrIntentUnresolved) {
+			writeError(w, http.StatusConflict, err.Error())
 			return
 		}
 		if errors.Is(err, errPipelineInUse) {

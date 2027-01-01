@@ -17,6 +17,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/datuplet/datuplet/pkg/pipeline/config"
+	"github.com/datuplet/datuplet/pkg/pipeline/iospec"
 	"github.com/datuplet/datuplet/pkg/pipeline/validate"
 	"github.com/datuplet/datuplet/pkg/pipelineapi/auth"
 	"github.com/datuplet/datuplet/pkg/pipelineapi/runbackend"
@@ -112,7 +113,7 @@ func (h *HTTPHandlers) CompactTable(w http.ResponseWriter, r *http.Request) {
 	comp := config.Component{
 		Name:      "compact",
 		Component: compactorComponent,
-		Outputs:   &config.OutputSpec{Tables: []config.OutputTableSpec{{Bucket: ns, Name: name}}},
+		Outputs:   []iospec.Output{{Table: ns + "." + name}},
 	}
 	if req.TargetFileSizeMB != nil {
 		comp.Config = map[string]any{"compact": map[string]any{

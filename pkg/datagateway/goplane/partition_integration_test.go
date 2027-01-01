@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -19,6 +20,8 @@ import (
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/memory"
+	"github.com/apache/arrow-go/v18/parquet/file"
+	"github.com/apache/arrow-go/v18/parquet/schema"
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/catalog"
 	"github.com/apache/iceberg-go/table"
@@ -27,6 +30,7 @@ import (
 
 	"github.com/datuplet/datuplet/pkg/datagateway"
 	pb "github.com/datuplet/datuplet/pkg/datagateway/proto/v2"
+	"github.com/datuplet/datuplet/pkg/pipeline/iospec"
 )
 
 // partitionEvent is one row of eventSchema for the server: name "" is null.
@@ -54,26 +58,30 @@ func partitionBatch(rows []partitionEvent) arrow.RecordBatch {
 
 // startPartitionServer boots a real ServerV2 on the Go plane whose output
 // table ns.tbl is configured with partition fields.
-func startPartitionServer(t *testing.T, fx *fixture, runID, ns, tbl string, fields []datagateway.PartitionFieldConfig) *datagateway.ServerV2 {
+func startPartitionServer(t *testing.T, fx *fixture, runID, ns, tbl string, fields []iospec.PartitionField, cols ...iospec.Column) *datagateway.ServerV2 {
+	t.Helper()
+	return startConfiguredServer(t, fx, datagateway.Config{
+		RunID:   runID,
+		Inputs:  []iospec.Input{{Bucket: ns}},
+		Outputs: []iospec.Output{{Bucket: ns, Write: &iospec.Write{Mode: "append"}}, {Table: ns + "." + tbl, Write: &iospec.Write{Mode: "append"}, PartitionBy: fields, Columns: cols}},
+	})
+}
+
+// startConfiguredServer boots a real ServerV2 on the Go plane with cfg, which
+// has the run id and what the test is about.
+func startConfiguredServer(t *testing.T, fx *fixture, cfg datagateway.Config) *datagateway.ServerV2 {
 	t.Helper()
 	iss := newRunTokenIssuer(t)
 	tokenPath := filepath.Join(t.TempDir(), "token")
-	if err := os.WriteFile(tokenPath, []byte(iss.mint(t, runID, fx.projectID, fx.warehouseName)), 0o600); err != nil {
+	if err := os.WriteFile(tokenPath, []byte(iss.mint(t, cfg.RunID, fx.projectID, fx.warehouseName)), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("RUN_ID", runID)
+	t.Setenv("RUN_ID", cfg.RunID)
 	httpAddr := fmt.Sprintf("127.0.0.1:%d", freePort(t))
-	srv, err := datagateway.NewServerV2(&datagateway.Config{
-		RunID:              runID,
-		ComponentName:      "gw-it",
-		DefaultBucket:      ns,
-		DefaultWriteMode:   "APPEND",
-		OutputTables:       []datagateway.OutputTableConfig{{Name: tbl, Bucket: ns, WriteMode: "APPEND", PartitionFields: fields}},
-		LakekeeperURL:      fx.catalogURL(),
-		PipelineAPIJWKSURL: iss.jwks.URL,
-		RunTokenPath:       tokenPath,
-		HTTPAddr:           httpAddr,
-	}, Factory)
+	cfg.ComponentName = "gw-it"
+	cfg.LakekeeperURL, cfg.PipelineAPIJWKSURL = fx.catalogURL(), iss.jwksURL
+	cfg.RunTokenPath, cfg.HTTPAddr = tokenPath, httpAddr
+	srv, err := datagateway.NewServerV2(&cfg, Factory)
 	if err != nil {
 		t.Fatalf("NewServerV2: %v", err)
 	}
@@ -155,11 +163,12 @@ func lkScan(t *testing.T, tb *table.Table, filter iceberg.BooleanExpression) (in
 // read returns every row.
 func TestIntegrationServerPartitionedWrite(t *testing.T) {
 	fx := sharedFixture(t)
-	const ns, tbl = "gw_part", "events"
-	srv := startPartitionServer(t, fx, "0123456789abcdef-server-part", ns, tbl, []datagateway.PartitionFieldConfig{
-		{SourceColumn: "name", Transform: "identity"},
-		{SourceColumn: "ts", Transform: "day"},
-	})
+	const ns, tbl = "gw-part", "events"
+	fields := []iospec.PartitionField{
+		{Column: "name", Transform: "identity"},
+		{Column: "ts", Transform: "day"},
+	}
+	srv := startPartitionServer(t, fx, "0123456789abcdef-server-part", ns, tbl, fields)
 
 	first := [][]partitionEvent{
 		{{0, "a", 0}, {1, "b", 0}, {2, "a", 1}, {3, "", 0}},
@@ -169,6 +178,7 @@ func TestIntegrationServerPartitionedWrite(t *testing.T) {
 	if files != 6 { // (a,0) (b,0) (a,1) (null,0) (b,1) (c,2)
 		t.Fatalf("first run wrote %d files, want 6 (one per tuple)", files)
 	}
+	srv = startPartitionServer(t, fx, "1123456789abcdef-server-part", ns, tbl, fields) // a server commits once
 	serverAppend(t, srv, ns, tbl, []partitionEvent{{7, "a", 0}, {8, "", 2}})
 
 	cat, err := resolver(t, fx).Catalog(context.Background())
@@ -223,6 +233,13 @@ func TestIntegrationServerPartitionedWrite(t *testing.T) {
 // how often each id was read.
 func serverReadIDs(t *testing.T, srv *datagateway.ServerV2, ns, tbl string) map[int64]int {
 	t.Helper()
+	read, _ := serverRead(t, srv, ns, tbl)
+	return read
+}
+
+// serverRead is serverReadIDs that also returns what OpenReader answered.
+func serverRead(t *testing.T, srv *datagateway.ServerV2, ns, tbl string) (map[int64]int, *pb.OpenReaderResponse) {
+	t.Helper()
 	ctx := context.Background()
 	open, err := srv.OpenReader(ctx, &pb.OpenReaderRequest{Bucket: ns, Table: tbl, OutputFormat: pb.DataFormat_FORMAT_PARQUET})
 	if err != nil {
@@ -232,6 +249,7 @@ func serverReadIDs(t *testing.T, srv *datagateway.ServerV2, ns, tbl string) map[
 	hc := &http.Client{Timeout: 2 * time.Minute}
 	dir := t.TempDir()
 	read := map[int64]int{}
+	var rows int64
 	for i := 0; ; i++ {
 		if i > 100 {
 			t.Fatal("no last chunk after 100 GETs")
@@ -252,11 +270,19 @@ func serverReadIDs(t *testing.T, srv *datagateway.ServerV2, ns, tbl string) map[
 			}
 			readStagedChunk(t, path, read)
 		}
+		n, err := strconv.ParseInt(resp.Header.Get("X-Datuplet-Rows"), 10, 64)
+		if err != nil {
+			t.Fatalf("GET chunk %d: X-Datuplet-Rows: %v", i, err)
+		}
+		rows += n
 		if resp.Header.Get("X-Datuplet-Is-Last") == "true" {
 			break
 		}
 	}
-	return read
+	if _, err := srv.AckReader(ctx, &pb.AckReaderRequest{ReaderId: open.ReaderId, Rows: rows}); err != nil {
+		t.Fatalf("AckReader: %v", err)
+	}
+	return read, open
 }
 
 // TestIntegrationServerPartitionTypePairError: an existing long column
@@ -265,7 +291,7 @@ func serverReadIDs(t *testing.T, srv *datagateway.ServerV2, ns, tbl string) map[
 // committed.
 func TestIntegrationServerPartitionTypePairError(t *testing.T) {
 	fx := sharedFixture(t)
-	const ns, tbl = "gw_part", "typed"
+	const ns, tbl = "gw-part", "typed"
 	ctx := context.Background()
 	cat, err := resolver(t, fx).Catalog(ctx)
 	if err != nil {
@@ -308,5 +334,122 @@ func TestIntegrationServerPartitionTypePairError(t *testing.T) {
 	tb, err := cat.LoadTable(ctx, catalog.ToIdentifier(ns, tbl))
 	if err != nil || tb.CurrentSnapshot() != nil {
 		t.Fatalf("table after the rejected writes: snapshot %v, err %v; want none", tb.CurrentSnapshot(), err)
+	}
+}
+
+// TestIntegrationServerTemporalColumns: declared date, timestamp and
+// timestamptz columns written as CSV text create those Iceberg types, a
+// day(timestamptz) partition spec and UTC values; a second writer appends to
+// the same table and the gateway reads every row.
+func TestIntegrationServerTemporalColumns(t *testing.T) {
+	fx := sharedFixture(t)
+	const ns, tbl = "gw-part", "temporal"
+	ctx := context.Background()
+	var srv *datagateway.ServerV2
+	for i, csv := range []string{
+		"id,d,local,at\n0,2026-01-02,2026-01-02T12:00:00,2026-01-02T01:00:00+02:00\n" +
+			"2,2026-01-01,2026-01-01T12:00:00,2026-01-01T23:30:00-02:00\n",
+		"id,d,local,at\n1,2026-01-03,2026-01-03T12:00:00+01:00,2026-01-03T12:00:00\n",
+	} {
+		srv = startPartitionServer(t, fx, fmt.Sprintf("%08d-server-temporal", i), ns, tbl,
+			[]iospec.PartitionField{{Column: "at", Transform: "day"}},
+			iospec.Column{Name: "id", Type: "long"},
+			iospec.Column{Name: "d", Type: "date"},
+			iospec.Column{Name: "local", Type: "timestamp"},
+			iospec.Column{Name: "at", Type: "timestamptz"})
+		open, err := srv.OpenWriter(ctx, &pb.OpenWriterRequest{Bucket: ns, Table: tbl, InputFormat: pb.DataFormat_FORMAT_CSV})
+		if err != nil {
+			t.Fatalf("OpenWriter: %v", err)
+		}
+		if _, err := srv.WriteChunk(ctx, &pb.WriteChunkRequest{WriterId: open.WriterId, Data: []byte(csv)}); err != nil {
+			t.Fatalf("WriteChunk: %v", err)
+		}
+		if _, err := srv.CloseWriter(ctx, &pb.CloseWriterRequest{WriterId: open.WriterId}); err != nil {
+			t.Fatalf("CloseWriter: %v", err)
+		}
+		if commit, err := srv.Commit(ctx, &pb.CommitRequest{}); err != nil || !commit.Success {
+			t.Fatalf("Commit = %+v, %v", commit, err)
+		}
+	}
+
+	cat, err := resolver(t, fx).Catalog(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tb, err := cat.LoadTable(ctx, catalog.ToIdentifier(ns, tbl))
+	if err != nil {
+		t.Fatalf("LoadTable: %v", err)
+	}
+	var types []string
+	for _, f := range tb.Schema().Fields() {
+		types = append(types, f.Name+":"+f.Type.String())
+	}
+	if got := strings.Join(types, " "); got != "id:long d:date local:timestamp at:timestamptz" {
+		t.Errorf("schema = %s", got)
+	}
+	spec := tb.Spec()
+	if spec.NumFields() != 1 || spec.Field(0).Name != "at_day" || spec.Field(0).Transform.String() != "day" {
+		t.Errorf("table spec = %v, want day(at)", spec)
+	}
+
+	rows, err := tb.Scan().ToArrowTable(ctx)
+	if err != nil {
+		t.Fatalf("scan: %v", err)
+	}
+	defer rows.Release()
+	got := map[int64]string{}
+	tr := array.NewTableReader(rows, -1)
+	defer tr.Release()
+	for tr.Next() {
+		rec := tr.RecordBatch()
+		for i := range int(rec.NumRows()) {
+			got[rec.Column(0).(*array.Int64).Value(i)] = rec.Column(1).ValueStr(i) + " " +
+				rec.Column(2).(*array.Timestamp).Value(i).ToTime(arrow.Microsecond).Format(time.RFC3339) + " " +
+				rec.Column(3).(*array.Timestamp).Value(i).ToTime(arrow.Microsecond).Format(time.RFC3339)
+		}
+	}
+	want := map[int64]string{
+		0: "2026-01-02 2026-01-02T12:00:00Z 2026-01-01T23:00:00Z",
+		1: "2026-01-03 2026-01-03T11:00:00Z 2026-01-03T12:00:00Z",
+		2: "2026-01-01 2026-01-01T12:00:00Z 2026-01-02T01:30:00Z",
+	}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Errorf("rows = %v, want %v", got, want)
+	}
+
+	// Each committed file holds the rows of its UTC day, with microsecond
+	// timestamp annotations.
+	tasks, err := tb.Scan().PlanFiles(ctx)
+	if err != nil {
+		t.Fatalf("PlanFiles: %v", err)
+	}
+	days := map[string][]int64{}
+	for _, task := range tasks {
+		day := task.File.Partition()[spec.Field(0).FieldID].(iceberg.Date)
+		path := filepath.Join(t.TempDir(), "f.parquet")
+		if err := os.WriteFile(path, objectBytes(t, fx, task.File.FilePath()), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		key := day.ToTime().Format(time.DateOnly)
+		days[key] = append(days[key], readIDs(t, path)...)
+
+		f, err := file.OpenParquetFile(path, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sc := f.MetaData().Schema
+		for name, utc := range map[string]bool{"local": false, "at": true} {
+			lt, ok := sc.Column(sc.ColumnIndexByName(name)).LogicalType().(schema.TimestampLogicalType)
+			if !ok || lt.TimeUnit() != schema.TimeUnitMicros || lt.IsAdjustedToUTC() != utc {
+				t.Errorf("column %s: parquet type %s, want microseconds, adjusted to UTC %v", name, sc.Column(sc.ColumnIndexByName(name)).LogicalType(), utc)
+			}
+		}
+		f.Close()
+	}
+	if got, want := fmt.Sprint(days), "map[2026-01-01:[0] 2026-01-02:[2] 2026-01-03:[1]]"; got != want {
+		t.Errorf("rows by partition day = %s, want %s", got, want)
+	}
+	if read := serverReadIDs(t, srv, ns, tbl); read[0] != 1 || read[1] != 1 || read[2] != 1 {
+		t.Errorf("gateway read = %v", read)
 	}
 }

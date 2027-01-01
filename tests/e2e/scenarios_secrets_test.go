@@ -46,8 +46,8 @@ stages:
           url: "http://e2e-http-fixture.datuplet-e2e.svc.cluster.local/posts"
           api_token: "$[api_token]"
         outputs:
-          defaultBucket: secrets-ladder-bucket
-          defaultWriteMode: FULL_LOAD
+          - bucket: secrets-ladder-bucket
+            write: {mode: replace}
 `
 
 // TestSecretsLadder exercises RFC 026 P1.5's secrets lifecycle over the RFC 027

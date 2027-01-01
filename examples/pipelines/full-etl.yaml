@@ -11,8 +11,6 @@
 name: full-pipeline
 gateway:
   chunkSize: 33554432       # 32MB
-  bufferSize: 67108864      # 64MB
-  rowGroupSize: 67108864    # 64MB
   targetFileSize: 134217728 # 128MB
 
 stages:
@@ -23,24 +21,18 @@ stages:
         config:
           url: "https://jsonplaceholder.typicode.com/posts"
         outputs:
-          tables:
-            - name: data
-              bucket: staging
-              writeMode: APPEND
+          - table: staging.data
+            write: {mode: append}
 
   - name: transform
     components:
       - name: transformer
         component: sql-transform
         inputs:
-          tables:
-            - bucket: staging
-              table: data
+          - table: staging.data
         outputs:
-          tables:
-            - name: enriched_posts
-              bucket: curated
-              writeMode: APPEND
+          - table: curated.enriched_posts
+            write: {mode: append}
         config:
           sql: |
             CREATE TABLE enriched_posts AS

@@ -1,0 +1,54 @@
+# Drop columns — data-generator seeds a table, a SQL transform writes a copy
+# without two of its columns; inspect curated.products_slim in the storage
+# browser or `datuplet storage`
+#
+# Components: data-generator, sql-transform
+# Prerequisites: running Datuplet install (lakekeeper + pipeline-api), see docs/install.md
+#
+# Run it:
+#   CLI:   datuplet pipeline put -f examples/pipelines/drop-columns.yaml
+#          datuplet trigger drop-columns
+#   UI:    Pipelines → New → paste this YAML → Save → Trigger
+#   REST:  PUT /api/v1/projects/{pid}/pipelines/drop-columns (see docs/pipeline-api.md)
+name: drop-columns
+gateway:
+  chunkSize: 33554432       # 32MB
+  targetFileSize: 134217728 # 128MB
+
+stages:
+  # Stage 1: Generate rows
+  - name: extract
+    components:
+      - name: data-generator
+        component: data-generator
+        config:
+          tables:
+            - name: products
+              random:
+                schema:
+                  id: int
+                  name: string
+                  category: string
+                  price: double
+                  quantity: int
+                limit:
+                  rowsCount: 10
+        outputs:
+          - bucket: raw
+            write: {mode: replace}
+
+  # Stage 2: Keep every column except price and quantity
+  - name: transform
+    components:
+      - name: drop-columns
+        component: sql-transform
+        inputs:
+          - table: raw.products
+        outputs:
+          - table: curated.products_slim
+            write: {mode: replace}
+        config:
+          sql: |
+            CREATE TABLE products_slim AS
+            SELECT * EXCLUDE (price, quantity)
+            FROM products;

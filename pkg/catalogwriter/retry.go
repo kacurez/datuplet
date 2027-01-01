@@ -22,6 +22,12 @@ const DefaultMaxRetries = 5
 // cap. ±10% jitter is applied per attempt.
 const DefaultBaseBackoff = 100 * time.Millisecond
 
+// IsCommitStateUnknown returns true if err is iceberg-go's REST 5xx answer to
+// a commit: the catalog may have made it.
+func IsCommitStateUnknown(err error) bool {
+	return errors.Is(err, rest.ErrCommitStateUnknown)
+}
+
 // IsCommitConflict returns true if err is iceberg-go's REST 409
 // ErrCommitFailed (or wraps it). Use this to gate retry logic in
 // callers that need finer control than RetryOnConflict provides.
@@ -37,6 +43,9 @@ type RetryOpts struct {
 
 	// BaseBackoff is the starting sleep between attempts.
 	BaseBackoff time.Duration
+
+	// Retryable tells which errors are retried. Nil means IsCommitConflict.
+	Retryable func(error) bool
 
 	// Now is the time source. Tests inject; production leaves nil.
 	// (Currently only used for jitter seeding so tests can produce
@@ -58,9 +67,9 @@ type RetryOpts struct {
 // error wrapped with the attempt count so operator logs surface the
 // retry burn.
 //
-// Non-409 errors short-circuit immediately — we don't retry e.g.
-// "table not found" or "auth failed", because those won't go away
-// with a retry.
+// Other errors, unless opts.Retryable adds them, short-circuit
+// immediately — we don't retry e.g. "table not found" or "auth failed",
+// because those won't go away with a retry.
 //
 // ctx cancellation is honoured between attempts.
 func RetryOnConflict(ctx context.Context, opts RetryOpts, fn func(ctx context.Context) error) error {
@@ -80,6 +89,10 @@ func RetryOnConflict(ctx context.Context, opts RetryOpts, fn func(ctx context.Co
 	if now == nil {
 		now = time.Now
 	}
+	retryable := opts.Retryable
+	if retryable == nil {
+		retryable = IsCommitConflict
+	}
 	// Mix PID into the seed so two pods that boot within the same
 	// nanosecond don't end up replaying identical jitter schedules.
 	rng := rand.New(rand.NewSource(now().UnixNano() ^ int64(os.Getpid()))) //nolint:gosec // jitter, not crypto
@@ -94,7 +107,7 @@ func RetryOnConflict(ctx context.Context, opts RetryOpts, fn func(ctx context.Co
 			return nil
 		}
 		lastErr = err
-		if !IsCommitConflict(err) {
+		if !retryable(err) {
 			return err
 		}
 		if attempt == max {

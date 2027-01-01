@@ -101,6 +101,9 @@ Then, in order:
   model: no S3/GCS/Lakekeeper creds ever touch it. Only hold a credential when
   the *external* system requires one (e.g. an API key) — and take it as a
   `x-datuplet-secret` config field resolved from `$[key]`, never bake it in.
+- **State between runs** (a cursor, a watermark): see
+  [Keeping state between runs](#keeping-state-between-runs). Never keep it in an
+  output table or a file.
 - **Pod hardening is automatic** — the platform runs every component with dropped
   Linux capabilities, `seccompProfile: RuntimeDefault`, and no service-account
   token. Your Dockerfile should still run as a **non-root** user (see the
@@ -111,6 +114,57 @@ Then, in order:
 - **Versions are semver.** A registered stable version must be `vMAJOR.MINOR.PATCH`
   (the controller marks the definition Invalid otherwise); use `prerelease: true`
   + a mutable tag like `dev` only for iteration.
+
+## Keeping state between runs
+
+State is a small JSON object kept per pipeline and component.
+
+```go
+client, err := sdk.New(ctx)
+if err != nil {
+	sdk.ExitStartError(err) // exits 0 if an earlier attempt of this run committed
+}
+defer client.Close()
+
+state, err := client.State(ctx) // at start: map[string]json.RawMessage
+if err != nil {
+	sdk.ExitAppError(err.Error())
+}
+var since string
+if raw, ok := state["since"]; ok {
+	if err := json.Unmarshal(raw, &since); err != nil {
+		sdk.ExitUserError("stored state: " + err.Error())
+	}
+}
+
+// ... fetch what is newer than since, write it, close every writer ...
+
+if err := client.SetState(ctx, "since", newest); err != nil { // before Commit
+	if sdk.IsUserError(err) {
+		sdk.ExitUserError(err.Error())
+	}
+	sdk.ExitAppError(err.Error())
+}
+result, err := client.Commit(ctx) // then check err and result.Success
+```
+
+- **Atomic with the outputs.** The state is stored only together with what
+  `Commit` commits (also when nothing was written). A run that fails before
+  its commit is recorded keeps the old state; a recorded commit is completed by
+  the next attempt or run, and the state advances with it.
+- **Every output needs an explicit `write.mode`.** `SetState` is refused
+  otherwise, and then `Commit` fails too. Check
+  `client.Config().DefaultedModeOutputs` at start to fail before doing the work.
+- **64 KiB** for the whole object. Keys can be overwritten, not deleted.
+- **Empty** on the first run and in a full refresh. In a full
+  refresh of a component that had state, the `append` outputs it writes are
+  replaced, so write everything again, and the state becomes what the run sets.
+- **A preview** reads the stored state of the saved pipeline of the same name and
+  stores nothing.
+- **A retried Pod** of a run that already committed gets `sdk.ErrAlreadyCommitted`
+  from `New`; `ExitStartError` ends it with exit 0, so the work is not repeated.
+- Locally, `cmd/mock-datagateway` keeps state in `-state-file` and needs
+  `-write-mode`.
 
 ## References
 

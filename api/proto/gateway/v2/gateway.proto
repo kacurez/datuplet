@@ -4,7 +4,7 @@ package datuplet.gateway.v2;
 option go_package = "github.com/datuplet/datuplet/pkg/datagateway/proto/v2;gatewaypb";
 
 // DataGateway is the v2 gRPC service that components use to access the data lake.
-// This version supports bucket-based access, format conversion, transformations, and optimized Parquet output.
+// This version supports bucket-based access, format conversion, and optimized Parquet output.
 //
 // Key concepts:
 // - Tables are identified as bucket.table (e.g., "raw.orders")
@@ -27,7 +27,17 @@ service DataGateway {
   // Always explicit: OpenReader with bucket + table
   rpc OpenReader(OpenReaderRequest) returns (OpenReaderResponse);
   rpc ReadChunk(ReadChunkRequest) returns (stream DataChunk);
+  // AckReader says that the component has processed everything the reader has.
+  // Without it an input in read.mode new does not count as read.
+  rpc AckReader(AckReaderRequest) returns (AckReaderResponse);
   rpc CloseReader(CloseReaderRequest) returns (CloseReaderResponse);
+
+  // Component state: a small JSON object the component keeps between runs, such
+  // as a cursor. It is stored together with what Commit commits.
+  rpc GetState(GetStateRequest) returns (GetStateResponse);
+  // SetState sets one key before Commit; the latest set of a key wins. It needs
+  // every output of the component to set write.mode.
+  rpc SetState(SetStateRequest) returns (SetStateResponse);
 
   // Commit
   rpc Commit(CommitRequest) returns (CommitResponse);
@@ -40,10 +50,6 @@ service DataGateway {
   rpc RewriteManifests(RewriteManifestsRequest) returns (RewriteManifestsResponse);
   rpc ExpireSnapshots(ExpireSnapshotsRequest) returns (ExpireSnapshotsResponse);
   rpc DeleteOrphanFiles(DeleteOrphanFilesRequest) returns (DeleteOrphanFilesResponse);
-
-  // Schema/Sampling (for discovery)
-  rpc GetSchema(GetSchemaRequest) returns (SchemaResponse);
-  rpc GetSample(GetSampleRequest) returns (SampleResponse);
 
   // Logging
   rpc Log(LogRequest) returns (LogResponse);
@@ -75,7 +81,7 @@ message Schema {
 // ColumnDef defines a single column.
 message ColumnDef {
   string name = 1;
-  string type = 2;      // int64, float64, string, bool, timestamp, date, binary
+  string type = 2;      // int64, float64, string, bool, timestamp, timestamptz, date, binary
   bool nullable = 3;
   int32 field_id = 4;   // Iceberg field ID (required for Parquet compatibility)
 }
@@ -109,20 +115,25 @@ message ComponentConfig {
   map<string, string> outputs = 11;       // name -> table_path (deprecated)
 
   int64 preview_row_limit = 16;           // >0 in a preview run: rows per output table the gateway keeps
+
+  // The output entries (bucket or <bucket>.<table>) that leave write.mode to
+  // the default. A component that keeps state must not have any.
+  repeated string defaulted_mode_outputs = 17;
 }
 
 // InputTableConfig defines a specific table input.
 message InputTableConfig {
   string bucket = 1;
   string table = 2;
-  string logical_name = 3;  // SDK-facing identifier (defaults to table name when empty)
+  string alias = 3;  // Name the component uses for the table (defaults to table name when empty)
 }
 
 // OutputConfig defines the output configuration for the component.
 message OutputConfig {
-  // DefaultBucket mode (exclusive): all writes go to this bucket
+  // The only bucket in buckets, empty if there is none or several. A table
+  // written without a bucket goes there.
   string default_bucket = 1;
-  string default_write_mode = 2;          // APPEND or FULL_LOAD
+  reserved 2;
 
   // Explicit bucket outputs (for dynamic table creation)
   repeated BucketOutputConfig buckets = 3;
@@ -130,29 +141,22 @@ message OutputConfig {
   // Explicit table outputs (for fixed table names)
   repeated TableOutputConfig tables = 4;
 
-  // Processors apply transformations to all outputs
-  repeated ProcessorConfig processors = 5;
+  reserved 5;
 }
 
 // BucketOutputConfig defines a bucket output with dynamic table creation.
 message BucketOutputConfig {
   string name = 1;                        // Bucket name
-  string write_mode = 2;                  // APPEND or FULL_LOAD
+  string write_mode = 2;                  // append, replace or replace_partitions
 }
 
 // TableOutputConfig defines a fixed table output.
 message TableOutputConfig {
   string name = 1;                        // Iceberg target table name
   string bucket = 2;                      // Bucket name
-  string write_mode = 3;                  // APPEND or FULL_LOAD
-  string logical_name = 4;                // SDK-facing identifier (defaults to name when empty)
+  string write_mode = 3;                  // append, replace or replace_partitions
+  string alias = 4;                       // Name the component uses for the table (defaults to name when empty)
   repeated ColumnConfig columns = 5;       // Optional explicit column mapping; empty = producer infers
-}
-
-// ProcessorConfig defines a data processor operation.
-message ProcessorConfig {
-  string type = 1;                        // Processor type: "drop"
-  repeated string columns = 2;            // For drop: columns to remove
 }
 
 // ============================================================================
@@ -164,14 +168,12 @@ message ProcessorConfig {
 // 1. DefaultBucket mode: specify only table (bucket from config)
 // 2. Explicit mode: specify bucket + table
 message OpenWriterRequest {
-  string table = 1;                       // Table name (required)
-  string bucket = 2;                      // Bucket name (optional - uses defaultBucket if not set)
+  string table = 1;                       // Alias, table name, or <bucket>.<table> (required)
+  string bucket = 2;                      // Bucket name (optional)
   DataFormat input_format = 3;            // Format of chunks component will send
   Schema schema = 4;                      // Optional - inferred from first chunk if not provided
-  TransformSpec transforms = 5;           // Optional write-time transforms
 
-  // Legacy field (deprecated)
-  string output_name = 10;                // References config.outputs key (deprecated)
+  reserved 5, 10;
 }
 
 message OpenWriterResponse {
@@ -223,31 +225,11 @@ message ExternalDataFile {
 // OpenReaderRequest opens a reader for a table.
 // Always requires bucket + table (no defaultBucket for reads).
 message OpenReaderRequest {
-  string bucket = 1;                      // Bucket name (required)
-  string table = 2;                       // Table name (required)
+  string bucket = 1;                      // Bucket name (optional)
+  string table = 2;                       // Alias, table name, or <bucket>.<table> (required)
   DataFormat output_format = 3;           // Format component wants to receive
-  int64 chunk_size_bytes = 4;             // Target chunk size (0 = default)
-  TransformSpec transforms = 5;           // Optional read-time transforms
-  IncrementalReadSpec incremental = 6;    // Optional incremental read
 
-  // Legacy field (deprecated)
-  string input_name = 10;                 // References config.inputs key (deprecated)
-}
-
-// IncrementalReadSpec specifies the base snapshot for incremental (delta) reads.
-message IncrementalReadSpec {
-  oneof base_selector {
-    int64 from_snapshot_id = 1;           // Read data added after this snapshot
-    int64 from_timestamp_ms = 2;          // Read data added after this point in time (epoch ms)
-  }
-}
-
-// DeltaInfo contains metadata about a delta read response.
-message DeltaInfo {
-  int64 base_snapshot_id = 1;             // Base snapshot ID
-  int64 target_snapshot_id = 2;           // Target snapshot ID
-  string kind = 3;                        // "APPEND_ONLY" or "REQUIRES_FULL_REFRESH"
-  int32 snapshots_in_range = 4;           // Number of snapshots in delta range
+  reserved 4, 5, 6, 10;
 }
 
 message OpenReaderResponse {
@@ -258,7 +240,22 @@ message OpenReaderResponse {
   string http_endpoint = 5;               // HTTP endpoint for data transfer
   string bucket = 6;                      // Bucket name
   string table = 7;                       // Table name
-  DeltaInfo delta_info = 8;               // Populated when incremental read
+
+  reserved 8;
+
+  // Set for an input in read.mode new only.
+  SnapshotRange range = 9;                // What of the table is read
+  // The component starts over: every input in read.mode new is read in full,
+  // because the new rows of one of them cannot be told or a full refresh was
+  // asked for, and append outputs are committed as replace. A component that
+  // keeps something from earlier runs has to drop it. false on the first run.
+  bool full_refresh = 10;
+}
+
+// SnapshotRange is a range of a table's Iceberg snapshots.
+message SnapshotRange {
+  int64 from_snapshot_id = 1;             // Exclusive; 0 = the whole table
+  int64 to_snapshot_id = 2;               // Inclusive; 0 = the table has no snapshot yet
 }
 
 message ReadChunkRequest {
@@ -273,6 +270,15 @@ message DataChunk {
   map<string, string> metadata = 5;
 }
 
+// AckReaderRequest is sent before CloseReader, after the last chunk was received
+// and processed. POST <http_endpoint>/ack with {"rows": N} is the same.
+message AckReaderRequest {
+  string reader_id = 1;
+  int64 rows = 2;                         // Sum of rows_in_chunk over the chunks received
+}
+
+message AckReaderResponse {}
+
 message CloseReaderRequest {
   string reader_id = 1;
 }
@@ -280,64 +286,30 @@ message CloseReaderRequest {
 message CloseReaderResponse {}
 
 // ============================================================================
-// Transforms
+// Component state
 // ============================================================================
 
-// TransformSpec defines a sequence of transformations to apply.
-message TransformSpec {
-  repeated TransformOp operations = 1;
+message GetStateRequest {}
+
+message GetStateResponse {
+  // A JSON object: what the last commit stored, with what SetState changed in
+  // this attempt. It is {} on the first run and in a full refresh.
+  bytes state = 1;
 }
 
-// TransformOp defines a single transformation operation.
-message TransformOp {
-  oneof op {
-    FilterOp filter = 1;
-    SelectOp select = 2;
-    DropOp drop = 3;
-    RenameOp rename = 4;
-    ComputeOp compute = 5;
-    CastOp cast = 6;
-    ReorderOp reorder = 7;
-  }
+message SetStateRequest {
+  string key = 1;                         // Required
+  bytes value = 2;                        // A JSON value
 }
 
-message FilterOp {
-  string condition = 1;                   // SQL-like expression: "price > 100 AND status = 'active'"
-}
-
-message SelectOp {
-  repeated string columns = 1;            // Columns to keep
-}
-
-message DropOp {
-  repeated string columns = 1;            // Columns to remove
-}
-
-message RenameOp {
-  map<string, string> mapping = 1;        // old_name -> new_name
-}
-
-message ComputeOp {
-  string column = 1;                      // New column name
-  string expression = 2;                  // SQL-like expression: "price * quantity"
-  bool replace = 3;                       // Replace existing column if true
-}
-
-message CastOp {
-  string column = 1;
-  string target_type = 2;                 // int64, float64, string, bool, timestamp, date
-}
-
-message ReorderOp {
-  repeated string columns = 1;            // Column order (first columns listed, rest appended)
-}
+message SetStateResponse {}
 
 // ============================================================================
 // Commit
 // ============================================================================
 
 message CommitRequest {
-  bool best_effort = 1;                   // Continue on individual bucket failures
+  reserved 1;
 }
 
 message CommitResponse {
@@ -485,38 +457,6 @@ message DeleteOrphanFilesResponse {
 }
 
 // ============================================================================
-// Schema/Sampling
-// ============================================================================
-
-message GetSchemaRequest {
-  string bucket = 1;                      // Bucket name
-  string table = 2;                       // Table name
-
-  // Legacy field (deprecated)
-  string input_name = 10;
-}
-
-message SchemaResponse {
-  Schema schema = 1;
-}
-
-message GetSampleRequest {
-  string bucket = 1;                      // Bucket name
-  string table = 2;                       // Table name
-  int32 limit = 3;
-  DataFormat format = 4;                  // Format for sample rows (default: JSON)
-
-  // Legacy field (deprecated)
-  string input_name = 10;
-}
-
-message SampleResponse {
-  Schema schema = 1;
-  repeated bytes rows = 2;                // Rows in requested format
-  int64 total_estimate = 3;
-}
-
-// ============================================================================
 // Logging
 // ============================================================================
 
@@ -559,7 +499,7 @@ message ResolvedInput {
   string table = 2;                       // Logical table name
   repeated string file_paths = 3;         // Explicit Parquet file paths (snapshot-consistent)
   string format = 4;                      // Data format (typically "parquet")
-  string logical_name = 5;                // SQL identifier for this input (defaults to table name if not specified)
+  string alias = 5;                       // SQL identifier for this input (defaults to table name if not specified)
 }
 
 // ResolvedOutput provides the pre-allocated location for an output table.

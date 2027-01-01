@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	datupletv1 "github.com/datuplet/datuplet/pkg/k8s/api/v1"
+	"github.com/datuplet/datuplet/pkg/pipeline/iospec"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 )
 
@@ -178,7 +179,7 @@ func pipelineWithComponent(name string, rawConfig []byte) *datupletv1.Pipeline {
 	c := datupletv1.ComponentSpec{
 		Name:      name,
 		Component: name,
-		Outputs:   &datupletv1.OutputSpec{DefaultBucket: "raw"},
+		Outputs:   []iospec.Output{{Bucket: "raw"}},
 	}
 	if rawConfig != nil {
 		c.Config = apiextensionsv1.JSON{Raw: rawConfig}
@@ -226,10 +227,10 @@ func TestValidateTyped_ConfigSchemaViolation_FullPath(t *testing.T) {
 func pipelineWithComponentIO(name string, withInputs, withOutputs bool) *datupletv1.Pipeline {
 	c := datupletv1.ComponentSpec{Name: name, Component: name}
 	if withInputs {
-		c.Inputs = &datupletv1.InputSpec{Buckets: []string{"raw"}}
+		c.Inputs = []iospec.Input{{Bucket: "raw"}}
 	}
 	if withOutputs {
-		c.Outputs = &datupletv1.OutputSpec{DefaultBucket: "processed"}
+		c.Outputs = []iospec.Output{{Bucket: "processed"}}
 	}
 	p := &datupletv1.Pipeline{
 		Spec: datupletv1.PipelineSpec{

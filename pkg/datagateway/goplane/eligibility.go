@@ -3,22 +3,25 @@ package goplane
 import (
 	"context"
 	"fmt"
-	"strconv"
 
 	"github.com/apache/arrow-go/v18/arrow"
-	"github.com/apache/arrow-go/v18/parquet/file"
-	"github.com/apache/arrow-go/v18/parquet/pqarrow"
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/table"
+
+	"github.com/datuplet/datuplet/pkg/icebergjob"
 )
 
 // rawEligible reports whether task may be served as the data file's bytes
 // (spec, Read path 2): a whole-file Parquet task without delete files whose
 // footer schema equals the table's current schema in names, Arrow types and
-// field identity. The footer is read through IO built from current
+// field identity. A read with a window also needs every row of the file to be
+// in it. The footer is read through IO built from current
 // credentials.
 func (r *reader) rawEligible(ctx context.Context, task table.FileScanTask) (bool, error) {
 	if !wholeFileTask(task) || hasDeletes(task) || task.File.FileFormat() != iceberg.ParquetFile {
+		return false, nil
+	}
+	if r.window != nil && !r.window.coversFile(task) {
 		return false, nil
 	}
 	fileSchema, err := r.footerSchema(ctx, task.File.FilePath())
@@ -43,20 +46,9 @@ func (r *reader) footerSchema(ctx context.Context, path string) (*arrow.Schema, 
 	if err != nil {
 		return nil, err
 	}
-	f, err := fsys.Open(path)
+	sch, err := icebergjob.ParquetSchema(fsys, path)
 	if err != nil {
-		return nil, fmt.Errorf("goplane: open %s: %w", path, err)
-	}
-	pr, err := file.NewParquetReader(f)
-	if err != nil {
-		_ = f.Close()
-		return nil, fmt.Errorf("goplane: footer of %s: %w", path, err)
-	}
-	defer pr.Close() // closes f
-	md := pr.MetaData()
-	sch, err := pqarrow.FromParquet(md.Schema, &pqarrow.ArrowReadProperties{}, md.KeyValueMetadata())
-	if err != nil {
-		return nil, fmt.Errorf("goplane: arrow schema of %s: %w", path, err)
+		return nil, fmt.Errorf("goplane: %w", err)
 	}
 	return sch, nil
 }
@@ -72,13 +64,13 @@ func fileMatchesTable(fileSchema, tableArrow *arrow.Schema, tableSchema *iceberg
 		return false
 	}
 	opts := table.ArrowToIcebergOptions{}
-	if !allFieldIDs(fileSchema.Fields()) {
+	if !icebergjob.AllFieldIDs(fileSchema.Fields()) {
 		if nm == nil || !mappingUsable(nm) {
 			return false
 		}
 		opts.NameMapping = nm
 	}
-	resolved, ok := resolveIDs(fileSchema, opts)
+	resolved, ok := icebergjob.ResolveFieldIDs(fileSchema, opts)
 	return ok && sameFieldIDs(resolved.Fields(), tableSchema.Fields())
 }
 
@@ -93,55 +85,6 @@ func sameNamesAndTypes(a, b *arrow.Schema) bool {
 		}
 	}
 	return true
-}
-
-// allFieldIDs reports whether every field, nested ones included, carries a
-// positive Parquet field id — the condition under which iceberg-go's reader
-// uses the file's ids instead of the name mapping (pqarrow reports a missing
-// id as -1).
-func allFieldIDs(fields []arrow.Field) bool {
-	for _, f := range fields {
-		if !hasFieldID(f) {
-			return false
-		}
-		switch t := f.Type.(type) {
-		case *arrow.StructType:
-			if !allFieldIDs(t.Fields()) {
-				return false
-			}
-		case *arrow.MapType:
-			if !allFieldIDs([]arrow.Field{t.KeyField(), t.ItemField()}) {
-				return false
-			}
-		case arrow.ListLikeType:
-			if !allFieldIDs([]arrow.Field{t.ElemField()}) {
-				return false
-			}
-		}
-	}
-	return true
-}
-
-func hasFieldID(f arrow.Field) bool {
-	v, ok := f.Metadata.GetValue("PARQUET:field_id")
-	if !ok {
-		return false
-	}
-	id, err := strconv.Atoi(v)
-	return err == nil && id > 0
-}
-
-// resolveIDs converts the file schema to Iceberg the way iceberg-go's reader
-// does; any failure (a column missing from the mapping, a partial set of
-// field ids) means "not raw".
-func resolveIDs(s *arrow.Schema, opts table.ArrowToIcebergOptions) (out *iceberg.Schema, ok bool) {
-	defer func() {
-		if recover() != nil {
-			out, ok = nil, false
-		}
-	}()
-	sc, err := table.ArrowSchemaToIcebergWithOptions(s, opts)
-	return sc, err == nil && sc != nil
 }
 
 // mappingUsable rejects a name mapping with an entry without a field id or
@@ -195,4 +138,35 @@ func sameNestedIDs(a, b iceberg.Type) bool {
 		return false
 	}
 	return true
+}
+
+// checkEqualityKeys fails a task whose equality deletes cannot be matched with
+// its rows: the stored forms of the key values are compared, so a file with ints, from before the column became a long or written by an append of ints,
+// would keep the rows that a delete of longs replaced.
+func (r *reader) checkEqualityKeys(ctx context.Context, task table.FileScanTask) error {
+	for _, d := range task.EqualityDeleteFiles {
+		ids := d.EqualityFieldIDs()
+		for _, path := range []string{task.File.FilePath(), d.FilePath()} {
+			checked := fmt.Sprint(path, ids)
+			if _, ok := r.keyFiles.Load(checked); ok {
+				continue
+			}
+			if err := r.checkKeyTypes(ctx, path, ids); err != nil {
+				return err
+			}
+			r.keyFiles.Store(checked, nil)
+		}
+	}
+	return nil
+}
+
+func (r *reader) checkKeyTypes(ctx context.Context, path string, ids []int) error {
+	fileSchema, err := r.footerSchema(ctx, path)
+	if err != nil {
+		return err
+	}
+	if err := icebergjob.CheckKeyTypes(fileSchema, ids, r.tableSchema, r.nameMapping); err != nil {
+		return fmt.Errorf("goplane: read %s: %w", path, err)
+	}
+	return nil
 }

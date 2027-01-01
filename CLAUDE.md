@@ -47,7 +47,7 @@ Test gates — `go test ./...` must stay green on a bare machine:
   unless `TEST_DATABASE_URL` points at a Postgres, e.g.
   `postgres://postgres:test@localhost:55432/test?sslmode=disable`.
 - `//go:build integration` tests need Docker (testcontainers). CI runs
-  `go test -tags=integration ./pkg/datagateway/goplane/... ./pkg/datupleticeio/... ./pkg/pipelineapi/authz/... ./pkg/pipelineapi/preview/...`
+  `go test -tags=integration ./pkg/datagateway/goplane/... ./pkg/icebergjob/... ./pkg/datupleticeio/... ./pkg/pipelineapi/authz/... ./pkg/pipelineapi/preview/...`
   (Postgres + Lakekeeper + silo fixtures, fake-gcs-server, OpenFGA).
 - The e2e suite (`tests/e2e/`, its own module) gates on `E2E_K8S=1`; without
   it every scenario SKIPs. `E2E_REQUIRE=1` turns a bootstrap failure into a
@@ -156,7 +156,8 @@ on the same triggers; `release*.yml` is maintainer territory.
   [docs/troubleshooting.md](docs/troubleshooting.md).
 - Feature docs: [docs/secrets.md](docs/secrets.md),
   [docs/user-apps.md](docs/user-apps.md) (RFC 028),
-  [docs/ad-hoc-query.md](docs/ad-hoc-query.md).
+  [docs/ad-hoc-query.md](docs/ad-hoc-query.md),
+  [docs/incremental.md](docs/incremental.md) (window reads, write modes).
 - Project skills (committed in `.claude/skills/`): `datuplet-operator` for
   building, running and debugging pipelines from the CLI, and
   `datuplet-component-author` for adding a new component — use the skill
@@ -218,19 +219,30 @@ These are conventions a new contributor wouldn't infer from the code:
   for tests + local-mode-without-lakekeeper.
 - **Commits are inline in the Data Gateway; there is no files.json.** The
   per-table `files.json` breadcrumb and `_schema-*`/`_manifest-*` files were
-  removed with the Go data plane. `CloseWriter` closes the goplane writer
-  and dispatches the writer's parquet paths to the commit pool
-  (`pkg/datagateway/commit_pool.go`), which calls
-  `icebergjob.CommitTableFiles` — `txn.AddFiles` (APPEND) or
-  `txn.ReplaceDataFiles` (FULL_LOAD), 409-conflict retry, idempotency key
-  in the snapshot summary. Partitioned tables (spec from
-  `partition_fields` on create; an existing table's spec wins) get one
-  file per partition tuple and commit with explicit tuples via
-  `txn.AddDataFiles` / `txn.ReplaceDataFilesWithDataFiles`. The session Commit RPC is the barrier that
-  drains the pool and reconciles per-writer results. Zero paths =
-  success-zero.
+  removed with the Go data plane. Nothing is committed before the session
+  `Commit` RPC. `CloseWriter` only closes the goplane writer and records its
+  files; `Commit` ends the session for writes, fails without committing anything
+  unless every writer was closed and lost no chunk, has pipeline-api store the
+  intent (`pkg/commitproto`: begin at boot, prepare, commits, complete), and then
+  makes one commit per physical table, with the files of all its writers, from the
+  intent alone. A prepared intent is final: a later gateway that gets it from
+  begin carries it out first (`recoverIntent`), a commit that can never be made is
+  blocked for an operator, and a run commits a component at most once
+  (`sdk.ErrAlreadyCommitted`, exit 0). The commit pool
+  (`pkg/datagateway/commit_pool.go`) runs them through
+  `icebergjob.CommitTableFiles`: 409-conflict retry, the intent's commit key in
+  the snapshot summary. `append` uses `txn.AddFiles`; `replace` (the default)
+  `txn.ReplaceDataFiles`, or `txn.ReplaceFiles` when the table has delete
+  files; `replace_partitions` `txn.ReplaceFiles` on the partitions of the new
+  files. Partitioned tables (spec from `partitionBy` on create; `replace` changes
+  an existing table's in its commit, `icebergjob.Layout`; other modes refuse a
+  mismatch) get one file per partition tuple and commit with explicit
+  tuples via `txn.AddDataFiles` / `txn.ReplaceFiles`. Zero rows: `replace`
+  empties the table, the other modes commit nothing. There is no atomicity
+  across tables.
 - **Per-run JWT**: pipeline-api mints **one RS256 JWT per run** via
   `tokens.MintRunToken`. Audience is `datuplet-catalog` (lakekeeper). The
+  gateway also authenticates to pipeline-api's commit protocol with it. The
   K8s run-token Secret carries a single `token` key.
 - **Cancellation is OpenFGA tuple deletion** (not a denylist). Cancel revokes
   the run's recorded grants and sweeps every tuple it holds first
@@ -257,6 +269,11 @@ These are conventions a new contributor wouldn't infer from the code:
   `Pipeline`/`PipelineRun` CRDs and operator contract are unchanged — only the
   user-facing authoring format changed. `docs/pipeline-api.md` documents the
   format and the `PUT`/`GET`/`validate` API contracts.
+- **One I/O model.** `inputs` and `outputs` are flat lists of entries
+  (`table: <bucket>.<table>` or `bucket:`), defined once in
+  `pkg/pipeline/iospec` and used by the document, the CRD and the gateway
+  config. All three parse strictly. The Data Gateway refuses tables no entry
+  covers, and the default write mode is `replace`.
 - **Component config schemas are authored files, not chart blobs
   (RFC 027).** Each component's config shape lives at
   `components/<name>/schema.json` (JSON Schema draft 2020-12), next to the
@@ -358,12 +375,14 @@ These are conventions a new contributor wouldn't infer from the code:
 | Directory | Purpose |
 |-----------|---------|
 | `pkg/pipeline/config/` | Envelope-free PipelineDoc parser (shared by operator + pipeline-api; RFC 027). |
+| `pkg/pipeline/iospec/` | Input/output entry types, validation and name resolution (document, CRD, gateway config). |
 | `pkg/pipeline/schemalint/` | Form-Subset linter for `components/*/schema.json` (RFC 027). |
-| `pkg/datagateway/` | Data Gateway service (format conversion, processors, commit pool, `DataPlane` interface). |
+| `pkg/datagateway/` | Data Gateway service (format conversion, commit pool, `DataPlane` interface). |
 | `pkg/datagateway/goplane/` | Pure-Go data plane: pqarrow writer with streamed upload, iceberg-go read planning (raw / decoded). |
 | `pkg/datagateway/lakekeeper/` | Data Gateway's lakekeeper resolver. |
 | `pkg/datupleticeio/` | iceberg-go `gs://` IO factory override (vended OAuth tokens). |
 | `pkg/icebergjob/` | Shared iceberg-commit library (`CommitTableFiles` / `CommitTable`); used by the DG commit pool. |
+| `pkg/commitproto/` | Commit protocol between the Data Gateway and pipeline-api (begin / prepare / complete / block): JSON shapes, strict decoding, commit keys. |
 | `pkg/catalogwriter/` | Shared lakekeeper REST client + VendedCreds. |
 | `pkg/k8s/api/v1/` | CRD types (Pipeline, PipelineRun). |
 | `pkg/k8s/controllers/` | PipelineRun controller; builds per-stage component Jobs. |

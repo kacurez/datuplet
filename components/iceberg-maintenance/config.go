@@ -134,6 +134,9 @@ func (c Config) tasks() []task {
 			if err != nil {
 				return "", err
 			}
+			if skipped(res.Status) {
+				return res.Status, nil
+			}
 			out := fmt.Sprintf("%s snapshots %d, files %d (%d bytes)", res.Status, res.SnapshotsExpired, res.FilesDeleted, res.BytesDeleted)
 			switch {
 			case res.FilesLeft < 0:
@@ -150,11 +153,18 @@ func (c Config) tasks() []task {
 			if err != nil {
 				return "", err
 			}
+			if skipped(res.Status) {
+				return res.Status, nil
+			}
 			return fmt.Sprintf("%s orphans %d (%d bytes), deleted %d", res.Status, res.OrphanFiles, res.OrphanBytes, res.FilesDeleted), nil
 		}})
 	}
 	return ts
 }
+
+// skipped reports whether the gateway left the table alone; the status then
+// says why, and there are no counts to show.
+func skipped(status string) bool { return strings.HasPrefix(status, "SKIPPED") }
 
 // exitCodeFor maps a maintenance task error (from any of the four tasks) to the
 // exit-code contract: user-fixable gRPC codes exit 1, everything else 20.
@@ -175,9 +185,9 @@ func exitCodeFor(err error) int {
 // exit code (>=20 beats 1 beats 0) plus the single status message.
 func run(ctx context.Context, m maintainer, cfg Config, defaultBucket string, tables []sdk.OutputTableRef) (int, string) {
 	if len(tables) == 0 {
-		hint := "declare outputs.tables explicitly"
+		hint := "list each table in outputs as `- table: <bucket>.<table>`"
 		if defaultBucket != "" {
-			hint = "defaultBucket outputs are not supported; " + hint
+			hint = "a bucket entry does not name one; " + hint
 		}
 		return exitUser, "iceberg-maintenance needs explicit output tables: " + hint
 	}

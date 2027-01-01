@@ -26,34 +26,53 @@ tables, write output tables, log, and signal status.
 - `client.ParseConfig(&myStruct)` — decode the pipeline's `config` block into a
   typed struct (this is what your `schema.json` validates). A decode failure is a
   user error.
+- **Declared tables only.** The gateway refuses a table that the pipeline's
+  `inputs` / `outputs` do not cover. Pass an alias, `<bucket>.<table>`, or an
+  unambiguous table name (not the bare table name of an aliased entry).
+  `cfg.InputTables` entries are `{Bucket, Table,
+  Alias}`; `cfg.OutputTables` entries have `Name` (alias, else table), `Bucket`,
+  `Table`, `WriteMode` (`replace`, `append` or `replace_partitions`) and `Columns`. Bucket entries
+  appear in neither; `cfg.DefaultBucket` is set when `outputs` has exactly one.
+  The write mode is applied by the gateway.
 - **Write an output table:**
   `w, err := client.OpenWriter(ctx, "<table>")` (or
   `OpenWriterToBucket(ctx, bucket, table, opts...)`); `w.Write(ctx, chunkBytes)`
-  in a loop; `w.Close(ctx)`. Options: `sdk.WithFormat(...)`, `sdk.WithSchema(...)`,
+  in a loop; `w.Close(ctx)`. Nothing is visible before `client.Commit(ctx)`:
+  close every writer, then call it once. It commits each table (not atomically
+  across tables) and fails if a writer is still open; on failure exit without
+  it. A `replace` table is emptied by a writer that wrote no rows, and left
+  alone if no writer was opened. Options: `sdk.WithFormat(...)`, `sdk.WithSchema(...)`,
   `sdk.WithBatchSize(n)`.
 - **Read an input table:**
   `r, err := client.OpenReader(ctx, bucket, table, opts...)`; loop
   `chunk, err := r.NextChunk()` until EOF; `r.Schema()` / `r.ColumnNames()`
-  describe it. `sdk.WithIncrementalSince(snapshotID)` supports delta reads.
+  describe it. Read an input in `read.mode: new` until `io.EOF` once opened, or
+  `Commit` fails: do not stop at `chunk.IsLast`, and ask for the next chunk only
+  when the one before is processed. `r.Range()` tells its snapshots; when `r.Refresh()` is true drop
+  whatever the component kept from earlier runs.
 - `client.Log(ctx, "INFO", "...")` — structured logs.
 - **Status / exit (critical):**
   - success → return normally / `os.Exit(0)`.
+  - `sdk.New` failed → `sdk.ExitStartError(err)`. It exits 0 with `already
+    committed` when an earlier attempt of the run already committed the component
+    (the gateway refuses to do it twice), else 1 or ≥20.
   - `sdk.ExitUserError("config.url is required")` → exit **1** (FailedUser).
-  - `sdk.ExitAppError("failed to connect to gateway: ...")` → exit **≥20**
+  - `sdk.ExitAppError("commit failed: ...")` → exit **≥20**
     (FailedApplication).
   These print the `DUPLET_STATUS_MESSAGE:` prefix and exit with the contract code
   so the run surfaces the right phase + message.
 
 ## Minimal skeletons
 
-**Source** (no inputs → one output table), modeled on `http-json-extractor`:
+**Source** (no inputs → one output table, here `data`, which the pipeline's
+`outputs` must cover), modeled on `http-json-extractor`:
 
 ```go
 func main() {
 	ctx := context.Background()
 	client, err := sdk.New(ctx)
 	if err != nil {
-		sdk.ExitAppError(fmt.Sprintf("connect gateway: %v", err))
+		sdk.ExitStartError(err)
 	}
 	defer client.Close()
 
@@ -82,6 +101,13 @@ func main() {
 	}
 	if _, err := w.Close(ctx); err != nil { // Close returns (*CloseResult, error)
 		sdk.ExitAppError(fmt.Sprintf("close writer: %v", err))
+	}
+	result, err := client.Commit(ctx) // nothing is in the table before
+	if err != nil {
+		sdk.ExitAppError(fmt.Sprintf("commit: %v", err))
+	}
+	if !result.Success {
+		sdk.ExitAppError(result.FailureDetail())
 	}
 }
 ```

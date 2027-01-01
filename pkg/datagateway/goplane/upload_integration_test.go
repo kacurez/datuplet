@@ -34,14 +34,14 @@ func TestIntegrationPartitionedUploadSmallParts(t *testing.T) {
 		{Name: "k", Type: arrow.BinaryTypes.String, Nullable: true},
 		{Name: "blob", Type: arrow.BinaryTypes.Binary, Nullable: true},
 	}, nil)
-	const ns, tbl = "gw_it", "small_parts"
+	const ns, tbl = "gw-it", "small_parts"
 	gw, err := dgschema.NewSchemaFromArrow(sch)
 	if err != nil {
 		t.Fatal(err)
 	}
 	target, err := r.LoadOrCreateForWrite(context.Background(), ns, tbl,
 		func(context.Context) (*dgschema.Schema, error) { return gw, nil },
-		[]lakekeeper.PartitionField{{SourceColumn: "k", Transform: "identity"}})
+		lakekeeper.Layout{PartitionBy: []lakekeeper.PartitionField{{SourceColumn: "k", Transform: "identity"}}})
 	if err != nil {
 		t.Fatalf("LoadOrCreateForWrite: %v", err)
 	}

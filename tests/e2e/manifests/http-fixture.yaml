@@ -8,7 +8,8 @@
 # (e2e-http-fixture-data, keys posts.json + users.json + variant-events.json) is created
 # separately from file by `make e2e-k8s-deploy` to keep this manifest small.
 # variant-events.json (nested JSON payloads for the v3 + VARIANT scenario) is
-# served the same way at /variant-events.
+# served the same way at /variant-events. /cursor-events is answered by nginx
+# itself and filters on ?since.
 #
 # Reached by component pods (running in per-project namespaces) via the
 # cross-namespace Service DNS FQDN:
@@ -32,6 +33,18 @@ data:
       location /variant-events {
         default_type application/json;
         alias /data/variant-events.json;
+      }
+      # The API of the cursor scenario: ids 1-5 without ?since, the newer ids
+      # 6-8 with since=5, nothing newer with any other value.
+      location = /cursor-events {
+        default_type application/json;
+        if ($arg_since = "") {
+          return 200 '[{"id":1},{"id":2},{"id":3},{"id":4},{"id":5}]';
+        }
+        if ($arg_since = "5") {
+          return 200 '[{"id":6},{"id":7},{"id":8}]';
+        }
+        return 200 '[]';
       }
     }
 ---

@@ -13,6 +13,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/datuplet/datuplet/pkg/catalogwriter"
+	"github.com/datuplet/datuplet/pkg/commitproto"
 	pb "github.com/datuplet/datuplet/pkg/datagateway/proto/v2"
 	"github.com/datuplet/datuplet/pkg/icebergjob"
 )
@@ -53,6 +54,32 @@ func (s *ServerV2) maintenancePreflight(bucket, table string) error {
 		return cancelledStatus(errRunCancelled)
 	}
 	return nil
+}
+
+// maintenanceSkipped is the status prefix of a task that left a table alone.
+// iceberg-maintenance relies on it.
+const maintenanceSkipped = "SKIPPED"
+
+// skipForUnresolvedCommit returns the SKIPPED status of a task that deletes,
+// or "" if it may run. Recovery of an unresolved commit needs the snapshot that
+// carries its key and the files it has not committed yet, so neither may be
+// deleted. It fails closed: without an answer the table is skipped.
+func (s *ServerV2) skipForUnresolvedCommit(task, bucket, table string) string {
+	var reason string
+	resp, err := s.protocol.Unresolved(s.maintenanceLifetime(), commitproto.UnresolvedRequest{Namespace: bucket, Table: table})
+	switch {
+	case err != nil:
+		reason = "cannot check for unresolved commit intents: " + err.Error()
+	case resp.Clear && resp.State == "":
+		return ""
+	case !resp.Clear && (resp.State == commitproto.TablePrepared || resp.State == commitproto.TableBlocked):
+		reason = "unresolved commit intent (" + resp.State + ")"
+	default:
+		reason = fmt.Sprintf("invalid answer about unresolved commit intents (clear=%v, state=%.100q)", resp.Clear, resp.State)
+	}
+	maintenanceRuns.WithLabelValues(task, maintenanceSkipped).Inc()
+	log.Printf("maintenance %s %s.%s (component=%s): skipped: %s", task, bucket, table, s.config.ComponentName, reason)
+	return maintenanceSkipped + ": " + reason
 }
 
 // maintenanceLifetime is the context maintenance work runs on: the server's
@@ -139,6 +166,9 @@ func (s *ServerV2) ExpireSnapshots(_ context.Context, req *pb.ExpireSnapshotsReq
 		return nil, status.Errorf(codes.Unimplemented, "%s %s.%s: not implemented", task, bucket, table)
 	}
 	opts := icebergjob.ExpireOpts{OlderThan: time.Duration(hours) * time.Hour, RetainLast: int(retain), DryRun: req.GetDryRun()}
+	if skip := s.skipForUnresolvedCommit(task, bucket, table); skip != "" {
+		return &pb.ExpireSnapshotsResponse{Status: skip}, nil
+	}
 	start := time.Now()
 	res, err := s.expireFn(s.maintenanceLifetime(), icebergtable.Identifier{bucket, table}, opts)
 	elapsed := time.Since(start)
@@ -180,6 +210,9 @@ func (s *ServerV2) DeleteOrphanFiles(_ context.Context, req *pb.DeleteOrphanFile
 		return nil, status.Errorf(codes.Unimplemented, "%s %s.%s: not implemented", task, bucket, table)
 	}
 	opts := icebergjob.OrphanOpts{OlderThan: time.Duration(hours) * time.Hour, MaxFiles: int(maxFiles), DryRun: req.GetDryRun()}
+	if skip := s.skipForUnresolvedCommit(task, bucket, table); skip != "" {
+		return &pb.DeleteOrphanFilesResponse{Status: skip}, nil
+	}
 	start := time.Now()
 	res, err := s.orphansFn(s.maintenanceLifetime(), icebergtable.Identifier{bucket, table}, opts)
 	elapsed := time.Since(start)

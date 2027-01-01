@@ -39,8 +39,13 @@ type Config struct {
 	MaxOpenPartitions int
 	// PartitionBufferBytes is the row-group byte budget shared by the open
 	// files of one partitioned table writer (spec decision 9); <=0 means
-	// defaultPartitionBufferBytes.
+	// defaultPartitionBufferBytes. A clustered table's writer, partitioned or
+	// not, buffers rows up to half of it: the other half is for the copies a
+	// sort makes.
 	PartitionBufferBytes int64
+	// DeletedKeyBytes is the memory that the equality deletes of one read can
+	// take; <=0 means datagateway.DefaultDeletedKeyBytes.
+	DeletedKeyBytes int64
 }
 
 // Open partition files per table writer: default and the bounds of
@@ -133,6 +138,9 @@ func New(cfg Config) *Plane {
 	if cfg.PartitionBufferBytes <= 0 {
 		cfg.PartitionBufferBytes = defaultPartitionBufferBytes
 	}
+	if cfg.DeletedKeyBytes <= 0 {
+		cfg.DeletedKeyBytes = datagateway.DefaultDeletedKeyBytes
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Plane{cfg: cfg, ctx: ctx, cancel: cancel, openSink: openIOSink, loadIO: iceio.LoadFS, readers: map[*reader]struct{}{}, closeWait: defaultCloseWait}
 }
@@ -140,7 +148,7 @@ func New(cfg Config) *Plane {
 // Factory builds the plane once boot validation has passed. With a
 // Lakekeeper URL, reads load tables through a lakekeeper.Resolver.
 func Factory(_ context.Context, boot datagateway.BootInfo) (datagateway.DataPlane, error) {
-	cfg := Config{MaxOpenPartitions: maxOpenPartitionsFromEnv(), PartitionBufferBytes: partitionBufferBytesFromEnv()}
+	cfg := Config{MaxOpenPartitions: maxOpenPartitionsFromEnv(), PartitionBufferBytes: partitionBufferBytesFromEnv(), DeletedKeyBytes: datagateway.DeletedKeyBudget()}
 	if boot.LakekeeperURL != "" {
 		r, err := lakekeeper.NewResolver(boot.LakekeeperURL, boot.Warehouse, boot.Token, boot.ProjectID)
 		if err != nil {
@@ -185,11 +193,36 @@ func (p *Plane) OpenTableWriter(_ context.Context, spec datagateway.WriterSpec) 
 	if spec.RowGroupRows <= 0 {
 		spec.RowGroupRows = defaultRowGroupRows
 	}
+	columns := spec.Schema // as they are written
+	var keys *keyColumns
+	if spec.Keys != nil {
+		var err error
+		if keys, columns, err = newKeyColumns(spec.Keys.(*keySet), spec.Schema); err != nil {
+			return nil, fmt.Errorf("goplane: %w", err)
+		}
+	}
+	writeSchema, err := fileSchema(spec, columns)
+	if err != nil {
+		return nil, err
+	}
 	var part *partitioner
 	if spec.PartitionSpec != nil && spec.PartitionSpec.NumFields() > 0 {
-		var err error
-		if part, err = newPartitioner(*spec.PartitionSpec, spec.TableSchema, spec.Schema); err != nil {
+		if part, err = newPartitioner(*spec.PartitionSpec, spec.TableSchema, columns); err != nil {
 			return nil, fmt.Errorf("goplane: table %s: %w", spec.Table, err)
+		}
+	}
+	sort, err := newSorter(spec, columns)
+	if err != nil {
+		return nil, fmt.Errorf("goplane: table %s: %w", spec.Table, err)
+	}
+	if sort != nil {
+		if spec.BufferBytes <= 0 {
+			spec.BufferBytes = defaultSortBufferBytes
+		}
+		if most := p.cfg.PartitionBufferBytes / 2; spec.BufferBytes > most {
+			log.Printf("goplane: warning: table %s: sorting %d bytes at a time instead of %d (gateway.bufferSize): a sort buffer is at most half of %s",
+				spec.Table, most, spec.BufferBytes, partitionBufferBytesEnv)
+			spec.BufferBytes = most
 		}
 	}
 	p.mu.Lock()
@@ -200,7 +233,7 @@ func (p *Plane) OpenTableWriter(_ context.Context, spec datagateway.WriterSpec) 
 	if err := p.ctx.Err(); err != nil {
 		return nil, fmt.Errorf("goplane: plane closed: %w", err)
 	}
-	w := newWriter(p.ctx, spec, local, p.openSink, part, p.cfg.MaxOpenPartitions, p.cfg.PartitionBufferBytes, p.budgetHook)
+	w := newWriter(p.ctx, spec, writeSchema, local, p.openSink, part, sort, keys, p.cfg.MaxOpenPartitions, p.cfg.PartitionBufferBytes, p.budgetHook)
 	p.writers.Add(1)
 	go func() {
 		<-w.done
@@ -216,7 +249,7 @@ func (p *Plane) OpenTableWriter(_ context.Context, spec datagateway.WriterSpec) 
 // scan once. The reader's lifetime context derives from the plane's, never
 // from ctx; Close, Interrupt and plane Close stop its in-flight reads.
 func (p *Plane) OpenTableReader(ctx context.Context, spec datagateway.ReaderSpec) (datagateway.TableReader, error) {
-	return p.openReader(ctx, spec)
+	return p.openReader(ctx, spec, nil)
 }
 
 // Interrupt aborts every in-flight writer and read and returns at once;

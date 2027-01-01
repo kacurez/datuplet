@@ -12,7 +12,7 @@ All three assume auth is set (see SKILL.md → Prerequisites). Save each doc as
 ```bash
 datuplet pipeline validate -f pipeline.yaml --json    # fix findings until exit 0
 datuplet pipeline put -f pipeline.yaml
-datuplet trigger --wait --json --timeout 15m <name>   # flags BEFORE the name; expect phase Succeeded
+datuplet trigger --wait --json --timeout 15m <name>   # expect phase Succeeded
 ```
 
 (Flags must precede the positional pipeline name — the parser stops at the first
@@ -38,11 +38,11 @@ stages:
           url: "https://api.example.com/posts"
           table_name: posts
         outputs:
-          tables:
-            - name: posts
-              bucket: raw
-              writeMode: FULL_LOAD    # rebuild the table each run; use APPEND to accumulate
+          - table: raw.posts
+            write: {mode: replace}
 ```
+
+`replace` rebuilds the table each run (the default); use `append` to accumulate.
 
 **Verify:**
 
@@ -60,8 +60,8 @@ Expect a non-zero row count matching what the API returned.
 **Goal:** "From those posts, produce a per-user post-count summary."
 
 Two stages: extract (as above), then a `sql-transform` that reads `raw.posts`
-and writes a `reporting.user_summary` table. The transform's `inputs.tables`
-name what it reads; the `CREATE TABLE` name matches its `outputs.tables[].name`.
+and writes a `reporting.user_summary` table. The transform's `inputs`
+name what it reads; the `CREATE TABLE` name matches its output table.
 
 ```yaml
 name: user-summary
@@ -74,21 +74,17 @@ stages:
           url: "https://api.example.com/posts"
           table_name: posts
         outputs:
-          defaultBucket: raw
-          defaultWriteMode: FULL_LOAD
+          - bucket: raw
+            write: {mode: replace}
   - name: transform
     components:
       - name: summarize
         component: sql-transform
         inputs:
-          tables:
-            - bucket: raw
-              table: posts
+          - table: raw.posts
         outputs:
-          tables:
-            - name: user_summary
-              bucket: reporting
-              writeMode: FULL_LOAD
+          - table: reporting.user_summary
+            write: {mode: replace}
         config:
           sql: |
             CREATE TABLE user_summary AS
@@ -118,7 +114,7 @@ author's name and email."
 
 Extract stage runs **two** extractors in parallel (posts + users) into the same
 `raw` bucket; a transform stage joins them. Note both input tables listed under
-the transform's `inputs.tables`.
+the transform's `inputs`.
 
 ```yaml
 name: enrich-posts
@@ -131,35 +127,26 @@ stages:
           url: "https://api.example.com/posts"
           table_name: posts
         outputs:
-          tables:
-            - name: posts
-              bucket: raw
-              writeMode: FULL_LOAD
+          - table: raw.posts
+            write: {mode: replace}
       - name: users-extractor
         component: http-json-extractor
         config:
           url: "https://api.example.com/users"
           table_name: users
         outputs:
-          tables:
-            - name: users
-              bucket: raw
-              writeMode: FULL_LOAD
+          - table: raw.users
+            write: {mode: replace}
   - name: transform
     components:
       - name: join
         component: sql-transform
         inputs:
-          tables:
-            - bucket: raw
-              table: posts
-            - bucket: raw
-              table: users
+          - table: raw.posts
+          - table: raw.users
         outputs:
-          tables:
-            - name: post_details
-              bucket: joined
-              writeMode: FULL_LOAD
+          - table: joined.post_details
+            write: {mode: replace}
         config:
           sql: |
             CREATE TABLE post_details AS
@@ -189,8 +176,8 @@ that `author_name`/`author_email` are populated.
 
 - **Different source:** change the extractor `config` (its schema via
   `components get`).
-- **Incremental vs full:** `writeMode: APPEND` accumulates across runs;
-  `FULL_LOAD` rebuilds. Match the business need.
+- **Accumulate vs rebuild:** `write: {mode: append}` accumulates across runs;
+  `replace` (the default) rebuilds. Match the business need.
 - **More transforms:** add stages; each new stage's `inputs` can read any table
   an earlier stage wrote.
 - **Secrets:** if any config field is `x-datuplet-secret`, write `$[key]` and

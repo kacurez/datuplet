@@ -22,6 +22,7 @@ func main() {
 	triggerWait := triggerCmd.Bool("wait", false, "Block until the run reaches a terminal phase")
 	triggerTimeout := triggerCmd.Duration("timeout", time.Hour, "Hard cap on --wait; cancels the run cluster-side on expiry")
 	triggerJSON := triggerCmd.Bool("json", false, "Structured JSON output")
+	triggerFullRefresh := triggerCmd.Bool("full-refresh", false, "Read every read.mode new input in full again, ignore component state, and replace the append outputs of the components that had either")
 
 	storageCmd := flag.NewFlagSet("storage", flag.ExitOnError)
 	storageRemote := storageCmd.String("remote", "", "pipeline-api URL (required)")
@@ -70,17 +71,17 @@ func main() {
 		}
 
 	case "trigger":
-		triggerCmd.Parse(os.Args[2:])
+		names := parseInterspersed(triggerCmd, os.Args[2:])
 		if *triggerRemote == "" && os.Getenv(envRemote) == "" {
 			fmt.Fprintln(os.Stderr, "Error: --remote is required (or set $DATUPLET_REMOTE)")
-			fmt.Fprintln(os.Stderr, "Usage: datuplet trigger --remote <pipeline-api-url> [--wait --timeout 1h --json --project <name>] <pipeline-name>")
+			fmt.Fprintln(os.Stderr, "Usage: datuplet trigger --remote <pipeline-api-url> [--full-refresh --wait --timeout 1h --json --project <name>] <pipeline-name>")
 			os.Exit(1)
 		}
-		if triggerCmd.NArg() < 1 {
-			fmt.Fprintln(os.Stderr, "Error: pipeline name is required (positional, after flags)")
+		if len(names) != 1 {
+			fmt.Fprintln(os.Stderr, "Error: exactly one pipeline name is required")
 			os.Exit(1)
 		}
-		if err := runTrigger(*triggerRemote, *triggerTokenFile, *triggerProject, triggerCmd.Arg(0), *triggerWait, *triggerTimeout, *triggerJSON); err != nil {
+		if err := runTrigger(*triggerRemote, *triggerTokenFile, *triggerProject, names[0], *triggerFullRefresh, *triggerWait, *triggerTimeout, *triggerJSON); err != nil {
 			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 			os.Exit(1)
 		}
@@ -213,6 +214,21 @@ func main() {
 	}
 }
 
+// parseInterspersed parses fs from args, in which flags may also follow the
+// positional arguments, and returns the latter. After -- all are positional. fs
+// must exit on an error.
+func parseInterspersed(fs *flag.FlagSet, args []string) []string {
+	var positional []string
+	for {
+		_ = fs.Parse(args)
+		if parsed := len(args) - fs.NArg(); fs.NArg() == 0 || parsed > 0 && args[parsed-1] == "--" {
+			return append(positional, fs.Args()...)
+		}
+		positional = append(positional, fs.Arg(0))
+		args = fs.Args()[1:]
+	}
+}
+
 func printUsage() {
 	fmt.Println(`datuplet - Data pipeline orchestrator
 
@@ -244,7 +260,9 @@ Options for 'trigger':
   -wait                  Block until the run reaches a terminal phase
   -timeout duration      Hard cap on --wait; cancels the run cluster-side on expiry (default 1h)
   -json                  Structured JSON output
-  <pipeline-name>        Pipeline name (positional, AFTER flags - flag package stops at first non-flag)
+  -full-refresh          Read every input in read.mode new in full again and start components from no state.
+                         The append outputs of components with such an input or with stored state are replaced
+  <pipeline-name>        Pipeline name (positional; flags may come before or after it)
 
 Options for 'storage':
   -remote string         pipeline-api URL (required; falls back to $DATUPLET_REMOTE, then ~/.datuplet/cluster.json)

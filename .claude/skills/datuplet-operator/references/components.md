@@ -34,17 +34,17 @@ component can sit in a pipeline:
   reading the raw table(s), writing a summary table. Express the logic as
   `CREATE TABLE <name> AS SELECT …`.
 - **"Combine two datasets"** → extract both (parallel components in the extract
-  stage), then one `sql-transform` with both as `inputs.tables` doing a JOIN.
+  stage), then one `sql-transform` with both in `inputs` doing a JOIN.
 - **"Just test the plumbing without a real source"** → `data-generator`.
 - **"See the rows while debugging"** → `datuplet storage sample <ns>.<table>` or the UI
   storage browser on the table a stage wrote.
 
 ## SQL notes for `sql-transform`
 
-- Reference each input table by its `table` name (the DuckDB table is named
-  after the input's `table`).
-- The output table name in `CREATE TABLE <name> AS …` should match the `name`
-  in that component's `outputs.tables[]`.
+- Reference each input by its `alias`, else its table name (the DuckDB view has
+  that name).
+- The name in `CREATE TABLE <name> AS …` must match the `alias` or table name of
+  an `outputs` table entry.
 - JSON/extractor columns are often camelCase and need quoting in SQL:
   `"userId"`, `"createdAt"`.
 

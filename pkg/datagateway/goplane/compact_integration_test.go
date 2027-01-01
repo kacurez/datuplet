@@ -28,7 +28,7 @@ func TestCompactTable_OutputSchemaMatchesTable(t *testing.T) {
 	defer p.Close()
 	r := resolver(t, fx)
 	sch, inputs := allTypesSchema(t)
-	const ns, tbl = "gw_it", "compact_raw"
+	const ns, tbl = "gw-it", "compact_raw"
 	target := createTable(t, r, ns, tbl, sch)
 	for i := 1; i <= 6; i++ {
 		files := writeRun(t, p, target, fmt.Sprintf("part-run%05d-w1", i), sch, inputs, 1, target.VendedCreds, 0)

@@ -89,8 +89,7 @@ func escapeSQL(s string) string {
 
 // sanitizeIdent validates that `name` matches DuckDB's permissive identifier
 // regex (`^[A-Za-z_][A-Za-z0-9_]*$`) and returns it unquoted. The pattern
-// matches what InputTableSpec.LogicalName + InputTableSpec.Table already
-// enforce in the CRD, so this is a defensive belt-and-braces check rather
+// covers what the pipeline doc allows for an alias or a table name, so this is a defensive belt-and-braces check rather
 // than a parser. On a non-matching name we return an error so the user gets
 // "invalid identifier %q" rather than a SQL injection.
 func sanitizeIdent(name string) (string, error) {

@@ -1,15 +1,21 @@
 package http
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/google/uuid"
 
+	"github.com/datuplet/datuplet/pkg/commitproto"
 	"github.com/datuplet/datuplet/pkg/pipeline/config"
+	"github.com/datuplet/datuplet/pkg/pipeline/iospec"
 	"github.com/datuplet/datuplet/pkg/pipeline/validate"
 	"github.com/datuplet/datuplet/pkg/pipelineapi/auth"
 	"github.com/datuplet/datuplet/pkg/pipelineapi/runbackend"
@@ -25,6 +31,7 @@ type runJSON struct {
 	Phase        string `json:"phase"`
 	CurrentStage string `json:"current_stage,omitempty"`
 	Message      string `json:"message,omitempty"`
+	FullRefresh  bool   `json:"full_refresh,omitempty"`
 	CreatedAt    string `json:"created_at"`
 	StartedAt    string `json:"started_at,omitempty"`
 	CompletedAt  string `json:"completed_at,omitempty"`
@@ -32,11 +39,12 @@ type runJSON struct {
 
 func runToJSON(v store.RunView) runJSON {
 	j := runJSON{
-		ID: v.ID.String(),
+		ID:    v.ID.String(),
 		Phase: v.Phase, CurrentStage: v.CurrentStage, Message: v.Message,
 		CreatedAt:    v.CreatedAt.Format("2006-01-02T15:04:05Z07:00"),
 		PipelineName: v.PipelineName,
 		PipelineDesc: v.PipelineDescription,
+		FullRefresh:  v.FullRefresh,
 	}
 	if v.PipelineID != uuid.Nil {
 		j.PipelineID = v.PipelineID.String()
@@ -71,6 +79,11 @@ func (s *Server) handleTriggerRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	pipelineName := r.PathValue("name")
+	req, err := readTriggerRequest(w, r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body: "+err.Error())
+		return
+	}
 
 	pipe, err := s.pipelines.Get(r.Context(), projectID, pipelineName)
 	if errors.Is(err, errStoreNotFound) {
@@ -122,23 +135,84 @@ func (s *Server) handleTriggerRun(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "invalid stored pipeline id")
 		return
 	}
+	doc := config.CRToDoc(crd)
 	resp, err := s.backend.TriggerRun(r.Context(), runbackend.TriggerRequest{
 		ProjectID:    projectID,
 		UserID:       user.ID,
 		PipelineName: pipelineName,
 		PipelineID:   pipelineID,
-		Doc:          config.CRToDoc(crd),
+		Doc:          doc,
+		FullRefresh:  req.FullRefresh,
 	})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 
-	writeJSON(w, http.StatusCreated, map[string]string{
+	out := map[string]string{
 		"id":     resp.RunID.String(),
 		"status": "Pending",
 		"k8s_ns": resp.Namespace,
+	}
+	if req.FullRefresh && !readsNew(doc) && !s.hasState(r.Context(), pipelineID) {
+		out["warning"] = "no input of the pipeline has read.mode new and no component keeps state: the full refresh changes nothing"
+	}
+	writeJSON(w, http.StatusCreated, out)
+}
+
+type triggerRunRequest struct {
+	FullRefresh bool `json:"fullRefresh"`
+}
+
+// readTriggerRequest decodes the trigger body, which may be empty.
+func readTriggerRequest(w http.ResponseWriter, r *http.Request) (triggerRunRequest, error) {
+	var req triggerRunRequest
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<10))
+	dec.DisallowUnknownFields()
+	switch err := dec.Decode(&req); {
+	case errors.Is(err, io.EOF):
+		return req, nil
+	case err != nil:
+		return req, err
+	}
+	if dec.Decode(&struct{}{}) != io.EOF {
+		return req, errors.New("unexpected data after the JSON value")
+	}
+	return req, nil
+}
+
+func readsNew(p *config.Pipeline) bool {
+	for _, st := range p.Stages {
+		for _, c := range st.Components {
+			for i := range c.Inputs {
+				if c.Inputs[i].ReadMode() == iospec.ReadModeNew {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// hasState reports whether a component of the pipeline has stored state, which a
+// full refresh ignores. It answers false when the state cannot be read: it only
+// decides about a warning.
+func (s *Server) hasState(ctx context.Context, pipelineID uuid.UUID) bool {
+	states, err := store.PipelineState(ctx, s.db, pipelineID)
+	return err == nil && slices.ContainsFunc(states, func(c *store.ComponentState) bool {
+		return string(c.State) != "{}"
 	})
+}
+
+// setFullRefresh tells the gateway that begins whether its run was triggered
+// with a full refresh. A preview never is.
+func (s *Server) setFullRefresh(ctx context.Context, runID uuid.UUID, resp *commitproto.BeginResponse) error {
+	if resp.Preview {
+		return nil
+	}
+	full, err := store.RunFullRefresh(ctx, s.db, runID)
+	resp.FullRefresh = full
+	return err
 }
 
 // knownPhases bounds the ?phase= filter to the run phases the system emits.

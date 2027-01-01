@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"slices"
 	"testing"
 
 	"github.com/apache/arrow-go/v18/arrow"
@@ -68,10 +69,57 @@ func TestArrowReader_FromGRPCStream(t *testing.T) {
 	}
 }
 
+// Next past the last record acknowledges an input in read.mode new; a reader
+// released before, or that could not decode a chunk, does not.
+func TestArrowReader_Acknowledges(t *testing.T) {
+	sch := arrow.NewSchema([]arrow.Field{{Name: "id", Type: arrow.PrimitiveTypes.Int64}}, nil)
+	ten := []int64{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}
+	chunks := buildFakeIPCChunks(t, memory.NewGoAllocator(), sch, [][]int64{ten, ten})
+	corrupt := [][]byte{chunks[0], chunks[1][:len(chunks[1])/2]}
+	for name, tc := range map[string]struct {
+		chunks [][]byte
+		nexts  int
+		want   []int64
+		fails  bool
+	}{
+		"all":     {chunks, 3, []int64{20}, false},
+		"early":   {chunks, 2, nil, false},
+		"corrupt": {corrupt, 3, nil, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			gw := &fakeGW{schema: sch, chunks: tc.chunks, increment: true}
+			lis := bufconn.Listen(1024 * 1024)
+			srv := grpc.NewServer()
+			pb.RegisterDataGatewayServer(srv, gw)
+			go srv.Serve(lis) //nolint:errcheck
+			defer srv.Stop()
+			c := sdk.NewWithDialer(t, func(ctx context.Context, _ string) (net.Conn, error) { return lis.DialContext(ctx) })
+			defer c.Close()
+			r, err := c.OpenReader(context.Background(), "b", "t", sdk.WithOutputFormat(pb.DataFormat_FORMAT_ARROW_IPC))
+			if err != nil {
+				t.Fatal(err)
+			}
+			rr, err := NewReader(context.Background(), r)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for range tc.nexts {
+				rr.Next()
+			}
+			rr.Release()
+			if !slices.Equal(gw.acks, tc.want) || (rr.Err() != nil) != tc.fails {
+				t.Errorf("acknowledged %v, %v; want %v", gw.acks, rr.Err(), tc.want)
+			}
+		})
+	}
+}
+
 type fakeGW struct {
 	pb.UnimplementedDataGatewayServer
-	schema *arrow.Schema
-	chunks [][]byte
+	increment bool
+	acks      []int64
+	schema    *arrow.Schema
+	chunks    [][]byte
 }
 
 func (g *fakeGW) GetConfig(ctx context.Context, req *pb.GetConfigRequest) (*pb.ComponentConfig, error) {
@@ -79,11 +127,20 @@ func (g *fakeGW) GetConfig(ctx context.Context, req *pb.GetConfigRequest) (*pb.C
 }
 
 func (g *fakeGW) OpenReader(ctx context.Context, req *pb.OpenReaderRequest) (*pb.OpenReaderResponse, error) {
-	return &pb.OpenReaderResponse{
+	resp := &pb.OpenReaderResponse{
 		ReaderId: "r1",
 		Schema:   arrowSchemaToProto(g.schema),
 		// Empty HttpEndpoint forces gRPC-only mode in OpenReader.
-	}, nil
+	}
+	if g.increment {
+		resp.Range = &pb.SnapshotRange{ToSnapshotId: 5}
+	}
+	return resp, nil
+}
+
+func (g *fakeGW) AckReader(_ context.Context, req *pb.AckReaderRequest) (*pb.AckReaderResponse, error) {
+	g.acks = append(g.acks, req.Rows)
+	return &pb.AckReaderResponse{}, nil
 }
 
 func (g *fakeGW) ReadChunk(req *pb.ReadChunkRequest, stream pb.DataGateway_ReadChunkServer) error {

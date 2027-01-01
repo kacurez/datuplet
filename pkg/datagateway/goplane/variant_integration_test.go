@@ -28,6 +28,7 @@ import (
 
 	"github.com/datuplet/datuplet/pkg/datagateway"
 	pb "github.com/datuplet/datuplet/pkg/datagateway/proto/v2"
+	"github.com/datuplet/datuplet/pkg/pipeline/iospec"
 )
 
 // variantRows are the JSON texts a frozen-SDK component sends for a
@@ -43,7 +44,7 @@ var variantRows = []string{`{"a":1,"b":[true,"x"]}`, `"hello"`, `-92233720368547
 func TestIntegrationWriteVariantCommitAndRead(t *testing.T) {
 	fx := sharedFixture(t)
 	const runID = "0123456789abcdef-server-variant"
-	const ns, tbl = "gw_variant", "events"
+	const ns, tbl = "gw-variant", "events"
 	iss := newRunTokenIssuer(t)
 	tokenPath := filepath.Join(t.TempDir(), "token")
 	if err := os.WriteFile(tokenPath, []byte(iss.mint(t, runID, fx.projectID, fx.warehouseName)), 0o600); err != nil {
@@ -52,14 +53,12 @@ func TestIntegrationWriteVariantCommitAndRead(t *testing.T) {
 	t.Setenv("RUN_ID", runID)
 	httpAddr := fmt.Sprintf("127.0.0.1:%d", freePort(t))
 	srv, err := datagateway.NewServerV2(&datagateway.Config{
-		RunID:            runID,
-		ComponentName:    "gw-it",
-		DefaultBucket:    ns,
-		DefaultWriteMode: "APPEND",
-		OutputTables: []datagateway.OutputTableConfig{{Name: tbl, Bucket: ns, WriteMode: "APPEND",
-			Columns: []datagateway.ColumnConfig{{Name: "id", Type: "long"}, {Name: "v", Type: "variant"}}}},
+		RunID:         runID,
+		ComponentName: "gw-it",
+		Outputs: []iospec.Output{{Bucket: ns, Write: &iospec.Write{Mode: "append"}}, {Table: ns + "." + tbl, Write: &iospec.Write{Mode: "append"},
+			Columns: []iospec.Column{{Name: "id", Type: "long"}, {Name: "v", Type: "variant"}}}},
 		LakekeeperURL:      fx.catalogURL(),
-		PipelineAPIJWKSURL: iss.jwks.URL,
+		PipelineAPIJWKSURL: iss.jwksURL,
 		RunTokenPath:       tokenPath,
 		HTTPAddr:           httpAddr,
 	}, Factory)

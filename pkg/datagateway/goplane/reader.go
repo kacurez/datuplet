@@ -16,6 +16,7 @@ import (
 	"github.com/apache/iceberg-go/table"
 
 	"github.com/datuplet/datuplet/pkg/datagateway"
+	"github.com/datuplet/datuplet/pkg/icebergjob"
 )
 
 var (
@@ -36,10 +37,13 @@ type reader struct {
 	ctx    context.Context // lifetime: plane ctx child; cancelled by Close, Interrupt, plane Close
 	cancel context.CancelFunc
 
-	scan        *table.Scan
+	scan        *table.Scan   // reads tasks; never carries the window as its filter
 	schema      *arrow.Schema // current schema, SchemaToArrowSchema(sc, nil, false, false)
 	tableSchema *iceberg.Schema
 	nameMapping iceberg.NameMapping
+	deletes     *icebergjob.DeletedKeys
+	keyFiles    sync.Map   // files that checkEqualityKeys accepted, by path and key
+	window      *rowWindow // nil reads every row
 
 	// Owned by the NextPart caller (parts are requested sequentially).
 	tasks []table.FileScanTask // coalesced, in planning order
@@ -57,7 +61,8 @@ type reader struct {
 	bodies  map[*rawBody]struct{} // raw bodies opened and not yet closed
 }
 
-func (p *Plane) openReader(ctx context.Context, spec datagateway.ReaderSpec) (*reader, error) {
+// openReader opens a reader of t, which it loads if it is nil.
+func (p *Plane) openReader(ctx context.Context, spec datagateway.ReaderSpec, t *pinnedTable) (*reader, error) {
 	if p.cfg.Tables == nil {
 		return nil, errors.New("goplane: no table loader configured for reads")
 	}
@@ -76,7 +81,7 @@ func (p *Plane) openReader(ctx context.Context, spec datagateway.ReaderSpec) (*r
 	// *os.File ignores cancellation) are closed here too. Plane Close and
 	// reader Close also close them synchronously.
 	context.AfterFunc(lctx, func() { r.closeBodies(true) })
-	if err := r.init(ctx, p.cfg.Tables); err != nil {
+	if err := r.init(ctx, p.cfg.Tables, t); err != nil {
 		p.forget(r)
 		cancel()
 		if r.scan != nil {
@@ -87,13 +92,17 @@ func (p *Plane) openReader(ctx context.Context, spec datagateway.ReaderSpec) (*r
 	return r, nil
 }
 
-// init loads the table, rebuilds it on the reader's own IO factory, plans
-// once and coalesces split tasks.
-func (r *reader) init(ctx context.Context, loader TableLoader) error {
+// init rebuilds the table, loaded unless pinned, on the reader's own IO
+// factory, plans once and coalesces split tasks.
+func (r *reader) init(ctx context.Context, loader TableLoader, pinned *pinnedTable) error {
 	cctx, stop := callContext(ctx, r.ctx)
 	defer stop()
-	t, creds, err := loader.LoadTable(cctx, r.spec.Namespace, r.spec.Table)
-	if err != nil {
+	var t *table.Table
+	var creds datagateway.CredsSource
+	var err error
+	if pinned != nil {
+		t, creds = pinned.t, pinned.creds
+	} else if t, creds, err = loader.LoadTable(cctx, r.spec.Namespace, r.spec.Table); err != nil {
 		return fmt.Errorf("goplane: load %s.%s: %w", r.spec.Namespace, r.spec.Table, err)
 	}
 	r.creds, r.location = creds, t.Location()
@@ -110,11 +119,29 @@ func (r *reader) init(ctx context.Context, loader TableLoader) error {
 		func(ctx context.Context) (iceio.IO, error) { return r.openIO(ctx, r.location) }, nil)
 	r.tableSchema = tbl.Schema()
 	r.nameMapping = tbl.NameMapping()
+	r.deletes = icebergjob.NewDeletedKeys(tbl, r.plane.cfg.DeletedKeyBytes)
 	if r.schema, err = table.SchemaToArrowSchema(r.tableSchema, nil, false, false); err != nil {
 		return fmt.Errorf("goplane: arrow schema of %s.%s: %w", r.spec.Namespace, r.spec.Table, err)
 	}
 	r.scan = tbl.Scan(table.WithMaxConcurrency(1))
-	planned, err := r.scan.PlanFiles(cctx)
+	plan := r.scan
+	if r.spec.Window != nil {
+		if r.window, err = newRowWindow(r.tableSchema, *r.spec.Window); err != nil {
+			return err
+		}
+		plan = tbl.Scan(table.WithMaxConcurrency(1), table.WithRowFilter(r.window.filter()))
+		defer plan.Close()
+	}
+	var planned []table.FileScanTask
+	switch from := r.spec.FromSnapshotID; {
+	case from == 0:
+		planned, err = plan.PlanFiles(cctx)
+	case pinned == nil || r.window != nil:
+		err = errors.New("an increment is read of a pinned table, without a window")
+	case from != pinned.SnapshotID(): // the scan refuses equal ends, which add nothing
+		planned, err = tbl.NewIncrementalAppendScan(table.WithMaxConcurrency(1)).
+			FromSnapshotExclusive(from).ToSnapshot(pinned.SnapshotID()).PlanFiles(cctx)
+	}
 	if err != nil {
 		return fmt.Errorf("goplane: plan %s.%s: %w", r.spec.Namespace, r.spec.Table, err)
 	}
@@ -126,9 +153,13 @@ func (r *reader) init(ctx context.Context, loader TableLoader) error {
 // openIO builds an IO for location with credentials current now. The props
 // carry secrets and never reach a log or an error.
 func (r *reader) openIO(ctx context.Context, location string) (iceio.IO, error) {
+	return openIO(ctx, r.loadIO, r.creds, location)
+}
+
+func openIO(ctx context.Context, load ioLoader, creds datagateway.CredsSource, location string) (iceio.IO, error) {
 	props := map[string]string{}
-	if r.creds != nil {
-		c, err := currentCreds(ctx, r.creds)
+	if creds != nil {
+		c, err := currentCreds(ctx, creds)
 		if err != nil {
 			return nil, err
 		}
@@ -136,7 +167,7 @@ func (r *reader) openIO(ctx context.Context, location string) (iceio.IO, error) 
 			return nil, err
 		}
 	}
-	fsys, err := r.loadIO(ctx, props, location)
+	fsys, err := load(ctx, props, location)
 	if err != nil {
 		return nil, fmt.Errorf("goplane: load IO for %s: %w", location, err)
 	}
@@ -361,7 +392,7 @@ func (r *reader) Close() error {
 
 func (r *reader) newStream(tasks []table.FileScanTask) (*taskStream, error) {
 	ctx, cancel := context.WithCancel(r.ctx)
-	s := &taskStream{r: r, tasks: tasks, ctx: ctx, cancel: cancel}
+	s := &taskStream{r: r, scan: r.scan, schema: r.schema, tasks: tasks, ctx: ctx, cancel: cancel}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.closed {
@@ -376,19 +407,22 @@ func (r *reader) newStream(tasks []table.FileScanTask) (*taskStream, error) {
 // so every task's IO carries the credentials current at its start.
 type taskStream struct {
 	r      *reader
+	scan   *table.Scan
+	schema *arrow.Schema // of scan; starts with the columns of the table
 	tasks  []table.FileScanTask
 	ctx    context.Context
 	cancel context.CancelFunc
 
 	mu      sync.Mutex
-	i       int          // next task to start
-	started atomic.Int64 // tasks started (mirrors i; readable without mu)
+	i       int                   // next task to start
+	started atomic.Int64          // tasks started (mirrors i; readable without mu)
+	filter  *icebergjob.RowFilter // of the task that is read
 	pull    func() (arrow.RecordBatch, error, bool)
 	stop    func()
 	err     error // sticky: io.EOF, a failure, or errStreamClosed
 }
 
-func (s *taskStream) Schema() *arrow.Schema { return s.r.schema }
+func (s *taskStream) Schema() *arrow.Schema { return s.schema }
 
 // tasksStarted reports how many tasks have begun decoding.
 func (s *taskStream) tasksStarted() int { return int(s.started.Load()) }
@@ -415,9 +449,17 @@ func (s *taskStream) Next(ctx context.Context) (arrow.RecordBatch, error) {
 				return nil, s.fail(nil, ctx)
 			}
 			task := s.tasks[s.i]
+			task.Residual = nil // a row filter; the window is applied below
 			s.i++
 			s.started.Add(1)
-			_, seq, err := s.r.scan.ReadTasks(s.ctx, []table.FileScanTask{task})
+			if err := s.r.checkEqualityKeys(s.ctx, task); err != nil {
+				return nil, s.fail(err, ctx)
+			}
+			var err error
+			if s.filter, err = s.r.deletes.Take(s.ctx, &task); err != nil {
+				return nil, s.fail(fmt.Errorf("goplane: read %s.%s: %w", s.r.spec.Namespace, s.r.spec.Table, err), ctx)
+			}
+			_, seq, err := s.scan.ReadTasks(s.ctx, []table.FileScanTask{task})
 			if err != nil {
 				return nil, s.fail(fmt.Errorf("goplane: read %s: %w", task.File.FilePath(), err), ctx)
 			}
@@ -434,9 +476,23 @@ func (s *taskStream) Next(ctx context.Context) (arrow.RecordBatch, error) {
 			}
 			return nil, s.fail(fmt.Errorf("goplane: read %s: %w", s.tasks[s.i-1].File.FilePath(), err), ctx)
 		}
-		out, err := conform(rec, s.r.schema)
+		out, err := conform(rec, s.schema)
 		if err != nil {
 			return nil, s.fail(err, ctx)
+		}
+		if s.filter != nil {
+			if out, err = s.filter.Apply(s.ctx, out); err != nil {
+				return nil, s.fail(err, ctx)
+			}
+		}
+		if s.r.window != nil {
+			if out, err = s.r.window.apply(s.ctx, out); err != nil {
+				return nil, s.fail(err, ctx)
+			}
+		}
+		if (s.filter != nil || s.r.window != nil) && out.NumRows() == 0 {
+			out.Release()
+			continue
 		}
 		return out, nil
 	}

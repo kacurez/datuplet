@@ -11,6 +11,8 @@
 // next tick.
 
 import { api, esc } from '/ui/api.js';
+import { newRender, oneAtATime } from '/ui/lib/render-guard.js';
+import { summarizeRunCommits } from '/ui/lib/run-commits.js';
 import { timeTag, phaseToPillClass, formatDuration, durationFrom } from '/ui/format.js';
 
 const TERMINAL = new Set([
@@ -39,6 +41,29 @@ function renderStage(stage) {
     </li>`;
 }
 
+// renderCommits lists, per component, how the run read each input and what it
+// committed. The mode is the one the pipeline declares now.
+function renderCommits(resp) {
+  const components = summarizeRunCommits(resp);
+  if (!components.length) return '';
+  const none = '<span class="muted">—</span>';
+  const rows = components.map((c) => {
+    const inputs = c.inputs.map((i) =>
+      `<div><code class="mono">${esc(i.label)}</code> <span class="muted">${esc(i.mode)}</span> ${esc(i.read)}</div>`
+    ).join('') || none;
+    const tables = !c.tables ? none : c.tables.map((t) =>
+      `<div><code class="mono">${esc(t.table)}</code> ${t.snapshot ? `<span class="muted">@</span> <code class="mono">${esc(t.snapshot)}</code>` : '<span class="muted">no snapshot</span>'} <span class="muted">${esc(t.rows)} rows</span></div>`
+    ).join('') || '<span class="muted">no tables</span>';
+    return `<tr><td><code class="mono">${esc(c.component)}</code></td><td>${inputs}</td><td>${tables}</td></tr>`;
+  }).join('');
+  return `
+    <h2>Inputs and commits</h2>
+    <table class="table">
+      <thead><tr><th>Component</th><th>Inputs</th><th>Committed</th></tr></thead>
+      <tbody>${rows}</tbody>
+    </table>`;
+}
+
 function clearExistingPoller() {
   if (window.__datupletPoller) {
     clearInterval(window.__datupletPoller);
@@ -61,6 +86,7 @@ function announceTerminal(shortID, phase) {
 
 export async function renderRunDetail(ctx) {
   clearExistingPoller();
+  const stale = newRender();
   announceTerminal._last = null;
   const app = document.getElementById('app');
   const head = document.getElementById('page-head');
@@ -75,9 +101,16 @@ export async function renderRunDetail(ctx) {
 
   async function paint() {
     let run;
+    let commits;
+    const url = `/api/v1/projects/${encodeURIComponent(pid)}/runs/${encodeURIComponent(id)}`;
     try {
-      run = await api(`/api/v1/projects/${encodeURIComponent(pid)}/runs/${encodeURIComponent(id)}`);
+      run = await api(url);
+      // Best-effort: the run shows without it.
+      commits = await api(`${url}/commits`).then(renderCommits).catch((err) =>
+        `<p><small>Couldn't load what the run committed: ${esc(err.message)}</small></p>`);
+      if (stale()) return true;
     } catch (err) {
+      if (stale()) return true;
       if (String(err.message) === 'not authenticated') return true;
       if (head) head.innerHTML = '';
       app.innerHTML = `<article><h3>Error</h3><pre class="code">${esc(err.message)}</pre></article>`;
@@ -91,6 +124,7 @@ export async function renderRunDetail(ctx) {
         <h1>Run <code class="mono">${esc(shortID)}</code></h1>
         <div class="actions">
           <span class="pill ${pill}">${esc(run.phase)}</span>
+          ${run.full_refresh ? '<span class="chip">full refresh</span>' : ''}
           ${terminal ? '' : `<button type="button" id="cancel-btn" class="btn btn--secondary">Cancel</button>`}
         </div>
       `;
@@ -114,6 +148,7 @@ export async function renderRunDetail(ctx) {
       ${Array.isArray(run.timeline) && run.timeline.length
         ? `<ol class="timeline">${run.timeline.map(renderStage).join('')}</ol>`
         : '<p class="muted">No stage timeline recorded.</p>'}
+      ${commits}
     `;
 
     if (!terminal) {
@@ -146,9 +181,9 @@ export async function renderRunDetail(ctx) {
   }
 
   const terminal = await paint();
-  if (terminal) return;
-  window.__datupletPoller = setInterval(async () => {
+  if (terminal || stale()) return;
+  window.__datupletPoller = setInterval(oneAtATime(async () => {
     const done = await paint();
-    if (done) clearExistingPoller();
-  }, 2000);
+    if (done && !stale()) clearExistingPoller();
+  }), 2000);
 }

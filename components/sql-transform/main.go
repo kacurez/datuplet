@@ -3,21 +3,22 @@
 // Package main is the sql-transform component.
 //
 // The component:
-//   1. Opens each declared input via the DataGateway SDK with
-//      FORMAT_PARQUET and takes the gateway's HTTP read endpoint from the reply
-//      (gRPC's 64 MiB message cap rules it out for large source files).
-//   2. GETs the stream chunk by chunk, streaming each response body to its own
-//      parquet file on local ephemeral disk (one HTTP read buffer resident), and
-//      exposes the chunk set to user SQL as a DuckDB view over
-//      `read_parquet(...)`. An input with no data files gets a zero-row
-//      placeholder view. The disk-stage replaces an earlier in-memory
-//      `CREATE TABLE AS SELECT * FROM <arrow_view>` that OOM'd on multi-GB
-//      inputs and needed a multi-scan workaround for duckdb/duckdb#19040.
-//   3. Executes the user-supplied SQL inside DuckDB.
-//   4. Streams each declared output back through the SDK's OpenWriter +
-//      WriteChunk path so DG owns parquet emission to the iceberg target
-//      prefix. DG commits the iceberg transaction inline (RFC 021); the
-//      snapshot summary is the audit record (no files.json breadcrumb).
+//  1. Opens each declared input via the DataGateway SDK with
+//     FORMAT_PARQUET and takes the gateway's HTTP read endpoint from the reply
+//     (gRPC's 64 MiB message cap rules it out for large source files).
+//  2. GETs the stream chunk by chunk, streaming each response body to its own
+//     parquet file on local ephemeral disk (one HTTP read buffer resident), and
+//     exposes the chunk set to user SQL as a DuckDB view over
+//     `read_parquet(...)`. An input with no rows is a view with its columns.
+//     What the run reads is in the getvariable() variables of
+//     setInputVariables. The disk-stage replaces an earlier in-memory
+//     `CREATE TABLE AS SELECT * FROM <arrow_view>` that OOM'd on multi-GB
+//     inputs and needed a multi-scan workaround for duckdb/duckdb#19040.
+//  3. Executes the user-supplied SQL inside DuckDB.
+//  4. Streams each declared output back through the SDK's OpenWriter +
+//     WriteChunk path so DG owns parquet emission to the iceberg target
+//     prefix. DG commits the iceberg transaction inline (RFC 021); the
+//     snapshot summary is the audit record (no files.json breadcrumb).
 //
 // The component never touches S3 — DG mediates both sides (read + write).
 package main
@@ -51,7 +52,7 @@ func main() {
 	if err := run(ctx); err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 		var ue *userErr
-		if errors.As(err, &ue) {
+		if errors.As(err, &ue) || sdk.IsUserError(err) {
 			sdk.ExitUserError(err.Error())
 		}
 		sdk.ExitAppError(err.Error())
@@ -72,7 +73,7 @@ func run(ctx context.Context) error {
 
 	client, err := sdk.New(ctx)
 	if err != nil {
-		return fmt.Errorf("connect DataGateway: %w", err)
+		sdk.ExitStartError(err)
 	}
 	defer client.Close()
 
@@ -130,12 +131,17 @@ func run(ctx context.Context) error {
 		db.Close()   //nolint:errcheck
 	}()
 
+	inputs := make([]inputInfo, 0, len(cfg.InputTables))
 	for _, in := range cfg.InputTables {
-		rel, err := registerInput(ctx, conn, client, workdir, in)
+		info, rel, err := registerInput(ctx, conn, client, workdir, in)
 		if err != nil {
 			return fmt.Errorf("register input %s.%s: %w", in.Bucket, in.Table, err)
 		}
 		releases = append(releases, rel)
+		inputs = append(inputs, info)
+	}
+	if err := setInputVariables(ctx, conn, inputs); err != nil {
+		return err
 	}
 
 	// Run the user's SQL on the held conn. DuckDB resolves `FROM <logical>`

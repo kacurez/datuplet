@@ -5,10 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"time"
 
 	datupletv1 "github.com/datuplet/datuplet/pkg/k8s/api/v1"
-	pipelineconfig "github.com/datuplet/datuplet/pkg/pipeline/config"
 	"github.com/datuplet/datuplet/pkg/pipeline/validate"
 	"gopkg.in/yaml.v3"
 
@@ -516,23 +514,12 @@ func (r *PipelineRunReconciler) generateGatewayConfig(pr *datupletv1.PipelineRun
 	if err != nil {
 		return "", err
 	}
-	if config == nil {
-		config = map[string]any{}
-	}
 
 	// Build gateway settings
 	gw := pipeline.Spec.Gateway
 	chunkSize := gw.ChunkSize
 	if chunkSize == 0 {
 		chunkSize = 32 * 1024 * 1024
-	}
-	bufferSize := gw.BufferSize
-	if bufferSize == 0 {
-		bufferSize = 64 * 1024 * 1024
-	}
-	rowGroupSize := gw.RowGroupSize
-	if rowGroupSize == 0 {
-		rowGroupSize = bufferSize
 	}
 	targetFileSize := gw.TargetFileSize
 	if targetFileSize == 0 {
@@ -541,207 +528,59 @@ func (r *PipelineRunReconciler) generateGatewayConfig(pr *datupletv1.PipelineRun
 
 	// Build config structure as a map for proper YAML marshaling
 	configMap := make(map[string]any)
-	configMap["mode"] = "minio"
 	configMap["run_id"] = pr.Status.RunID
-	configMap["component_name"] = comp.Name
+	configMap["component"] = comp.Name
+	// Absent for a PipelineRun created by hand outside a project namespace.
+	if id, ok := datupletv1.ProjectIDFromNamespace(pr.Namespace); ok {
+		configMap["project_id"] = id.String()
+	}
+	if pr.Spec.PipelineRef.Name != "" { // a preview runs an inline spec
+		configMap["pipeline"] = pr.Spec.PipelineRef.Name
+	}
+	// The run's trigger time, not now: every stage and pod retry sees the same.
+	if !pr.CreationTimestamp.IsZero() {
+		configMap["run_time_ms"] = pr.CreationTimestamp.UnixMilli()
+	}
 	if comp.Component == "iceberg-maintenance" {
 		configMap["table_maintenance"] = true
 	}
 	if pr.Spec.Preview != nil {
 		configMap["preview"] = map[string]any{"id": pr.Spec.Preview.ID, "row_limit": pr.Spec.Preview.RowLimit}
 	}
-
-	// Add bucket-based fields
-	inputBuckets := make([]string, 0)
-	outputBuckets := make([]string, 0)
-	inputBucketMap := make(map[string]bool)
-	outputBucketMap := make(map[string]bool)
-
-	// Extract input buckets and tables
-	if comp.Inputs != nil {
-		// Add bucket-level access grants
-		for _, bucket := range comp.Inputs.Buckets {
-			if bucket != "" && !inputBucketMap[bucket] {
-				inputBuckets = append(inputBuckets, bucket)
-				inputBucketMap[bucket] = true
-			}
-		}
-
-		// Add buckets from explicit table inputs
-		for _, tableSpec := range comp.Inputs.Tables {
-			if tableSpec.Bucket != "" && !inputBucketMap[tableSpec.Bucket] {
-				inputBuckets = append(inputBuckets, tableSpec.Bucket)
-				inputBucketMap[tableSpec.Bucket] = true
-			}
-		}
+	if len(comp.Inputs) > 0 {
+		configMap["inputs"] = comp.Inputs
 	}
-
-	// Extract output buckets from Outputs
-	if comp.Outputs != nil {
-		// DefaultBucket mode
-		if comp.Outputs.DefaultBucket != "" && !outputBucketMap[comp.Outputs.DefaultBucket] {
-			outputBuckets = append(outputBuckets, comp.Outputs.DefaultBucket)
-			outputBucketMap[comp.Outputs.DefaultBucket] = true
-		}
-
-		// Explicit bucket outputs
-		for _, bucketSpec := range comp.Outputs.Buckets {
-			if bucketSpec.Name != "" && !outputBucketMap[bucketSpec.Name] {
-				outputBuckets = append(outputBuckets, bucketSpec.Name)
-				outputBucketMap[bucketSpec.Name] = true
-			}
-		}
-
-		// Buckets from explicit table outputs
-		for _, tableSpec := range comp.Outputs.Tables {
-			if tableSpec.Bucket != "" && !outputBucketMap[tableSpec.Bucket] {
-				outputBuckets = append(outputBuckets, tableSpec.Bucket)
-				outputBucketMap[tableSpec.Bucket] = true
-			}
-		}
-	}
-
-	if len(inputBuckets) > 0 {
-		configMap["input_buckets"] = inputBuckets
-	}
-	if len(outputBuckets) > 0 {
-		configMap["output_buckets"] = outputBuckets
-	}
-
-	// Build input_tables array
-	if comp.Inputs != nil && len(comp.Inputs.Tables) > 0 {
-		inputTables := make([]map[string]any, 0, len(comp.Inputs.Tables))
-		for _, tableSpec := range comp.Inputs.Tables {
-			if tableSpec.Bucket != "" && tableSpec.Table != "" {
-				entry := map[string]any{
-					"bucket": tableSpec.Bucket,
-					"table":  tableSpec.Table,
-				}
-				if tableSpec.LogicalName != "" {
-					entry["as"] = tableSpec.LogicalName
-				}
-				// Resolve incremental read config (mutually exclusive: SinceDays > Since > SinceSnapshot)
-				switch {
-				case tableSpec.SinceDays != nil && *tableSpec.SinceDays > 0:
-					cutoff := time.Now().UTC().Add(-time.Duration(*tableSpec.SinceDays) * 24 * time.Hour)
-					entry["since_timestamp_ms"] = cutoff.UnixMilli()
-					if tableSpec.TimestampColumn != "" {
-						entry["timestamp_column"] = tableSpec.TimestampColumn
-					}
-				case tableSpec.Since != "":
-					d, err := pipelineconfig.ParseSinceDuration(tableSpec.Since)
-					if err != nil {
-						fmt.Printf("WARNING: component %s, input table %s.%s: invalid since %q: %v (ignoring incremental config)\n",
-							comp.Name, tableSpec.Bucket, tableSpec.Table, tableSpec.Since, err)
-					} else {
-						entry["since_timestamp_ms"] = time.Now().Add(-d).UnixMilli()
-						if tableSpec.TimestampColumn != "" {
-							entry["timestamp_column"] = tableSpec.TimestampColumn
-						}
-					}
-				case tableSpec.SinceSnapshot != nil:
-					entry["since_snapshot"] = *tableSpec.SinceSnapshot
-				}
-				inputTables = append(inputTables, entry)
-			}
-		}
-		if len(inputTables) > 0 {
-			configMap["input_tables"] = inputTables
-		}
-	}
-
-	// Build output_tables array
-	if comp.Outputs != nil && len(comp.Outputs.Tables) > 0 {
-		outputTables := make([]map[string]any, 0, len(comp.Outputs.Tables))
-		for _, tableSpec := range comp.Outputs.Tables {
-			if tableSpec.Bucket != "" && tableSpec.Name != "" {
-				writeMode := tableSpec.WriteMode
-				if writeMode == "" {
-					writeMode = "APPEND"
-				}
-				entry := map[string]any{
-					"name":       tableSpec.Name,
-					"bucket":     tableSpec.Bucket,
-					"write_mode": writeMode,
-				}
-				if tableSpec.LogicalName != "" {
-					entry["logical_name"] = tableSpec.LogicalName
-				}
-				if len(tableSpec.PartitionFields) > 0 {
-					pfs := make([]map[string]string, len(tableSpec.PartitionFields))
-					for i, pf := range tableSpec.PartitionFields {
-						pfs[i] = map[string]string{
-							"source_column": pf.SourceColumn,
-							"transform":     pf.Transform,
-						}
-					}
-					entry["partition_fields"] = pfs
-				}
-				if len(tableSpec.Columns) > 0 {
-					cols := make([]map[string]string, len(tableSpec.Columns))
-					for i, cs := range tableSpec.Columns {
-						cols[i] = map[string]string{
-							"name": cs.Name,
-							"type": cs.Type,
-						}
-					}
-					entry["columns"] = cols
-				}
-				outputTables = append(outputTables, entry)
-			}
-		}
-		if len(outputTables) > 0 {
-			configMap["output_tables"] = outputTables
-		}
-	}
-
-	// Add default bucket if specified
-	if comp.Outputs != nil && comp.Outputs.DefaultBucket != "" {
-		configMap["default_bucket"] = comp.Outputs.DefaultBucket
-		writeMode := comp.Outputs.DefaultWriteMode
-		if writeMode == "" {
-			writeMode = "FULL_LOAD" // Default for DefaultBucket mode
-		}
-		configMap["default_write_mode"] = writeMode
+	if len(comp.Outputs) > 0 {
+		configMap["outputs"] = comp.Outputs
 	}
 
 	// Add gateway settings
-	configMap["gateway"] = map[string]int64{
+	settings := map[string]int64{
 		"chunk_size":       chunkSize,
-		"buffer_size":      bufferSize,
-		"row_group_size":   rowGroupSize,
 		"target_file_size": targetFileSize,
 	}
+	// Unset: the gateway's default, which depends on the output.
+	if gw.BufferSize != 0 {
+		settings["buffer_size"] = gw.BufferSize
+	}
+	if gw.RowGroupSize != 0 {
+		settings["row_group_size"] = gw.RowGroupSize
+	}
+	if gw.UpsertMaxKeys != nil {
+		settings["upsert_max_keys"] = *gw.UpsertMaxKeys
+	}
+	if gw.MaxPendingDeleteKeys != nil {
+		settings["max_pending_delete_keys"] = *gw.MaxPendingDeleteKeys
+	}
+	configMap["gateway"] = settings
 
 	// Long-lived S3 credentials (s3_endpoint, s3_access_key,
 	// s3_secret_key, s3_bucket_name) are not injected into the DG
 	// sidecar config. The gateway uses lakekeeper-vended STS credentials
 	// for all storage access.
 
-	// Component config section
-	componentMap := make(map[string]any)
-
-	// Component config
 	if len(config) > 0 {
-		componentMap["config"] = config
-	}
-
-	// Build component.outputs with processors (matches Docker orchestrator format)
-	if comp.Outputs != nil && len(comp.Outputs.Processors) > 0 {
-		processors := make([]map[string]any, len(comp.Outputs.Processors))
-		for i, p := range comp.Outputs.Processors {
-			proc := map[string]any{"type": p.Type}
-			if len(p.Columns) > 0 {
-				proc["columns"] = p.Columns
-			}
-			processors[i] = proc
-		}
-		outputsMap := map[string]any{"processors": processors}
-		componentMap["outputs"] = outputsMap
-	}
-
-	if len(componentMap) > 0 {
-		configMap["component"] = componentMap
+		configMap["config"] = config
 	}
 
 	// Tell the gateway where the per-run snapshot Secret is mounted so its
@@ -764,21 +603,7 @@ func (r *PipelineRunReconciler) generateGatewayConfig(pr *datupletv1.PipelineRun
 	// Marshal to YAML
 	yamlBytes, err := yaml.Marshal(configMap)
 	if err != nil {
-		return fmt.Sprintf(`mode: minio
-run_id: %s
-lakekeeper_url: %s
-gateway:
-  chunk_size: %d
-  buffer_size: %d
-  row_group_size: %d
-  target_file_size: %d
-`,
-			pr.Status.RunID,
-			r.LakekeeperURL,
-			chunkSize,
-			bufferSize,
-			rowGroupSize,
-			targetFileSize), nil
+		return "", fmt.Errorf("marshal gateway config: %w", err)
 	}
 
 	return string(yamlBytes), nil

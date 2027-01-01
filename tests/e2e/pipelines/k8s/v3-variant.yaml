@@ -14,17 +14,15 @@ stages:
           url: "http://e2e-http-fixture.datuplet-e2e.svc.cluster.local/variant-events"
           table_name: events
         outputs:
-          tables:
-            - name: events
-              bucket: "{{.RunPrefix}}-v3raw"
-              writeMode: FULL_LOAD
-              partitionSpec:
-                - { source_column: category, transform: identity }
-                - { source_column: id, transform: "bucket[4]" }
-              columns:
-                - { name: category, type: string }
-                - { name: id, type: long }
-                - { name: payload, type: variant }
+          - table: "{{.RunPrefix}}-v3raw.events"
+            write: {mode: replace}
+            partitionBy:
+              - { column: category, transform: identity }
+              - { column: id, transform: "bucket[4]" }
+            columns:
+              - { name: category, type: string }
+              - { name: id, type: long }
+              - { name: payload, type: variant }
 
   - name: transform
     components:
@@ -32,14 +30,10 @@ stages:
         component: sql-transform
         version: dev
         inputs:
-          tables:
-            - bucket: "{{.RunPrefix}}-v3raw"
-              table: events
+          - table: "{{.RunPrefix}}-v3raw.events"
         outputs:
-          tables:
-            - name: events_out
-              bucket: "{{.RunPrefix}}-v3out"
-              writeMode: FULL_LOAD
+          - table: "{{.RunPrefix}}-v3out.events_out"
+            write: {mode: replace}
         config:
           sql: |
             CREATE TABLE events_out AS

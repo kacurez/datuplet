@@ -22,7 +22,8 @@ hoisted to the top level. The validated example from the RFC 027 design spec, §
 ```yaml
 name: events-etl          # optional in body; must equal the URL/CLI name when present
 description: Generate demo events and aggregate revenue per country.  # optional
-gateway:                  # optional, GatewayConfig unchanged (chunkSize, bufferSize, …)
+gateway:                  # optional: chunkSize, targetFileSize, bufferSize (bytes), rowGroupSize (rows),
+                          # upsertMaxKeys, maxPendingDeleteKeys (keys, see incremental.md)
   chunkSize: 33554432
 stages:                   # sequential; components within a stage run in parallel
   - name: generate
@@ -38,27 +39,24 @@ stages:                   # sequential; components within a stage run in paralle
                 schema: { id: uuid, created: timestamp, amount: double, country: string }
                 limit: { rowsCount: 100000 }
         outputs:
-          defaultBucket: raw          # dynamic mode: component names tables at runtime
-          defaultWriteMode: APPEND
+          - bucket: raw               # any table in this bucket; the component names it
   - name: transform
     components:
       - name: daily-summary
         component: sql-transform
         inputs:
-          tables:
-            - { bucket: raw, table: events }
+          - table: raw.events
         config:
           sql: |
             CREATE TABLE daily_summary AS
             SELECT country, count(*) AS events, sum(amount) AS revenue
             FROM events GROUP BY country;
         outputs:
-          tables:                     # explicit mode: one mapping per table
-            - { name: daily_summary, bucket: curated, writeMode: FULL_LOAD }
+          - table: curated.daily_summary
+            write: {mode: replace}    # the default
 ```
 
-`stages`, `inputs`, `outputs`, and `resources` (superadmin diff-gate, RFC 026 §4.4)
-keep their existing shapes and semantics. Parsing is **strict**: unknown fields
+`resources` changes are gated to superadmins (RFC 026 §4.4). Parsing is **strict**: unknown fields
 are findings (error), and a top-level `apiVersion`, `kind`, or `metadata` key
 yields a single pointed finding — **the legacy Kubernetes CR envelope is
 rejected outright, with no conversion shim.** The CRD types (`Pipeline`,
@@ -66,28 +64,211 @@ rejected outright, with no conversion shim.** The CRD types (`Pipeline`,
 being a user-facing format — `kubectl apply` is no longer how you author a
 pipeline (see the [PUT example](#upload-a-pipeline) below).
 
-### Output column mapping (`outputs.tables[].columns`)
+### Inputs and outputs
 
-An explicit output table entry (`outputs.tables[]`, as opposed to
-`defaultBucket` dynamic mode) can optionally declare its column set up
-front instead of leaving the producing component to infer one:
+`inputs` and `outputs` are flat lists. Each entry names one table or one whole
+bucket.
+
+```yaml
+name: io-example
+stages:
+  - name: transform
+    components:
+      - name: join
+        component: sql-transform
+        inputs:
+          - table: raw.orders         # <bucket>.<table>
+          - table: raw.products
+            alias: prod               # the name the component sees
+          - bucket: reference         # may read any table in this bucket
+        outputs:
+          - table: curated.order_details
+            alias: details
+          - table: curated.order_log
+            write: {mode: append}
+            partitionBy:
+              - {column: order_ts, transform: day}
+          - bucket: scratch           # may write any table in this bucket
+        config:
+          sql: |
+            CREATE TABLE details AS
+              SELECT o.*, prod.name AS product_name
+              FROM orders o JOIN prod ON o.product_id = prod.id;
+            CREATE TABLE order_log AS SELECT * FROM orders;
+```
+
+| Field | In | Entry | Meaning |
+|---|---|---|---|
+| `table` | inputs, outputs | table | `<bucket>.<table>`. |
+| `bucket` | inputs, outputs | bucket | Any table in the bucket. Set `table` or `bucket`, not both. |
+| `alias` | inputs, outputs | table | Name the component sees. Default: the table name. |
+| `read.mode` | inputs | table | `all` (the default) reads the whole table; `window` reads the rows of a time window; `new` reads the rows added since the component's last successful run. |
+| `read.column`, `read.last` | inputs | table | The window, see below. Required with `window`, not allowed otherwise. |
+| `read.onRewrite` | inputs | table | With `new` only: `fail` (the default) or `rebuild`, see below. |
+| `write.mode` | outputs | both | `replace` (the default), `append`, `replace_partitions` or `upsert` (the last two: table entries only). |
+| `write.key` | outputs | table | With `upsert` only, and required there: the columns that identify a row, see [incremental.md](incremental.md#upsert). |
+| `write.strategy` | outputs | table | With `upsert` only: `equality_delete` (the default) or `copy_on_write`, which rewrites the files with replaced rows. |
+| `partitionBy` | outputs | table | Partition spec, see [Output partitioning](#output-partitioning-partitionby). |
+| `clusterBy` | outputs | table | Sort order, see [Output clustering](#output-clustering-clusterby). |
+| `columns` | outputs | table | Column mapping, see [Output column mapping](#output-column-mapping-columns). |
+
+**Write modes.** `replace` replaces the table's data with what this run writes.
+`append` adds to it. **Appending is an explicit choice:** an entry without
+`write.mode` replaces. A `replace` with no rows empties the table. A declared
+table the component did not write is untouched.
+
+`upsert` replaces the rows that have the same `key` values and adds the others:
 
 ```yaml
 outputs:
-  tables:
-    - name: nyc_311_requests
-      bucket: raw
-      writeMode: FULL_LOAD
-      columns:                        # optional; omit to let the producer infer columns from the data
-        - { name: request_id, type: string }
-        - { name: latitude, type: double }
-        - { name: longitude, type: double }
+  - table: curated.orders
+    write: {mode: upsert, key: [order_id]}
 ```
 
-`columns` is `[]{name, type}` (`pkg/pipeline/config.ColumnSpec`, carried
+The key columns are top-level, non-null, of an integer, string, boolean, date or
+timestamp type, unique within a run, and include the `partitionBy` source columns.
+An upserted table needs compaction. Rules and limits:
+[incremental.md](incremental.md#upsert).
+
+`replace_partitions` replaces, in a partitioned table, every partition this run
+writes at least one row to. Other partitions keep their data. It replaces
+**whole partitions, so the component must write every row of each partition it
+touches**; rows it leaves out are lost, and Datuplet cannot check that. With a
+`window` input this holds when the window column is the column the output is
+partitioned on, the partitions are days (or hours), and the SQL drops no row it
+should keep:
+
+```yaml
+inputs:
+  - table: staging.orders
+    read: {mode: window, column: order_ts, last: 7d}
+outputs:
+  - table: marts.orders
+    write: {mode: replace_partitions}
+    partitionBy:
+      - {column: order_ts, transform: day}
+```
+
+Each run recomputes the last seven days and today, and replaces those days; a
+rerun over the same input gives the same table. A window on another column is
+wrong: with `updated_at` as the window column, every day with one updated order
+would lose its orders that were not updated.
+
+- The entry needs `partitionBy` with at least one field that is not `void`. An
+  existing table must be partitioned by exactly these fields, in this order, or
+  the write fails.
+- With a `window` input, `partitionBy` must contain a `day` or `hour` field, or
+  an `hour` field when the window is in hours; other fields, such as
+  `bucket[N]`, are fine in addition. Without one, or with a coarser time field
+  (`month`, `year`, or `day` with a window in hours), the pipeline is rejected:
+  such a partition can hold rows older than the window. When that field's column
+  is not named like the window column, validation warns; make sure it is derived
+  from the window column.
+- A partition the run writes no rows to is not emptied, and a run without rows
+  changes nothing.
+
+**Read modes.** `window` reads only the rows whose `column` is at or after a
+cutoff:
+
+```yaml
+inputs:
+  - table: staging.orders
+    read: {mode: window, column: order_ts, last: 7d}
+```
+
+- `last` is a whole number of days or hours, 1 to 99999: `7d`, `36h`.
+- The cutoff is the run's trigger time, rounded down to the start of the UTC day
+  (`d`) or UTC hour (`h`), minus `last`. A run triggered on January 10 at 15:04
+  UTC with `last: 7d` reads from January 3, 00:00 UTC. Every stage and every
+  retry of a run uses the same cutoff.
+- `column` is a top-level `date`, `timestamp` or `timestamptz` column. Any other
+  column fails the read. A `date` is compared with the UTC day of the cutoff.
+- Rows with a null in `column` are not read. There is no upper bound, so rows
+  dated after the trigger time are.
+- With `write.mode: append` each run appends its whole window again. Use
+  `replace_partitions` to replace the days it covers.
+
+A worked example is in [incremental.md](incremental.md).
+
+`new` reads only the rows added since the component's last successful run, and the
+whole table the first time:
+
+```yaml
+inputs:
+  - table: raw.orders
+    read: {mode: new, onRewrite: rebuild}
+outputs:
+  - table: curated.orders_enriched
+    write: {mode: append}
+```
+
+- A component with a `new` input must set `read.mode` on every table it reads and
+  `write.mode` on every output. `replace_partitions` is rejected if all its inputs
+  are `new`.
+- When rows that were already read may have changed (the table was replaced,
+  updated, recreated, or its history expired; not compaction), `onRewrite: fail`
+  fails the run and `rebuild` reads everything again and replaces the `append`
+  outputs in that run.
+- A table that a component of the same pipeline writes with `replace` or
+  `replace_partitions` needs `onRewrite: rebuild`. An `upsert` into a table with
+  rows is a rewrite too; validation warns about it.
+- The component must be the only writer of its `append` outputs, because starting
+  over replaces them. An output of another component for the same table is an
+  error; one for the bucket is a warning.
+
+What advances the position, and how to go back:
+[incremental.md](incremental.md#only-new-rows-readmode-new).
+
+**Names.** Table names and aliases match `^[a-z_][a-z0-9_]{0,127}$`. Bucket
+names are 3-63 lowercase letters, digits or hyphens, starting and ending with a
+letter or digit. A bucket is listed at most once per list, and an alias must
+not be the name of another listed table.
+
+- **Inputs:** each table entry's name (its alias, else its table name) must be
+  unique. `raw.orders` and `mart.orders` need an alias on at least one; one
+  table may be listed twice under different aliases.
+- **Outputs:** each `<bucket>.<table>` is listed only once, and aliases are
+  unique. `raw.orders` and `mart.orders` without aliases are valid; the bare
+  name `orders` is then ambiguous, so the component must use the qualified
+  name.
+
+**Name resolution.** A component opens a reader by a name checked against
+`inputs`, and a writer by a name checked against `outputs`.
+
+A qualified name (`<bucket>.<table>`) names the table entry of that table, else
+a table of that bucket's entry. A table listed under several aliases is
+ambiguous, unless one of those entries has no alias.
+
+A bare name resolves in this order:
+
+1. An alias names its entry.
+2. A table name names the table entry of that name that has no alias. An entry
+   with an alias never matches by its bare table name. Several such entries
+   are ambiguous.
+3. Otherwise it is a table of the only bucket entry.
+
+The Data Gateway refuses a table that no entry covers (PermissionDenied), and
+an ambiguous or invalid name (InvalidArgument). The run fails.
+
+### Output column mapping (`columns`)
+
+A table entry under `outputs` can optionally declare its column set up front
+instead of leaving the producing component to infer one:
+
+```yaml
+outputs:
+  - table: raw.nyc_311_requests
+    columns:                          # optional; omit to let the producer infer columns from the data
+      - { name: request_id, type: string }
+      - { name: latitude, type: double }
+      - { name: longitude, type: double }
+```
+
+`columns` is `[]{name, type}` (`pkg/pipeline/iospec.Column`, carried
 through the CRD and the Data Gateway's `ComponentConfig.OutputConfig` to the
 SDK as `sdk.OutputTableRef.Columns`); `type` is one of `int`, `long`,
-`float`, `double`, `boolean`, `string`, `variant` — the vocabulary
+`float`, `double`, `boolean`, `string`, `variant`, `date`, `timestamp`,
+`timestamptz` — the vocabulary
 `sdk/go/arrow.ArrowTypeFor` resolves as follows (all nullable):
 
 | declared | Arrow / Iceberg | notes |
@@ -97,7 +278,31 @@ SDK as `sdk.OutputTableRef.Columns`); `type` is one of `int`, `long`,
 | `float`, `double` | Float64 | |
 | `boolean` | Boolean | |
 | `string` | String (utf8) | keeps the value's exact source text |
+| `date` | Date32 / date | `YYYY-MM-DD` strings |
+| `timestamp` | Timestamp (µs, no zone) / timestamp | RFC 3339 strings |
+| `timestamptz` | Timestamp (µs, UTC) / timestamptz | RFC 3339 strings |
 | `variant` | Iceberg v3 VARIANT | the gateway stores the column as VARIANT (the table is created as format v3). The component is told the column is `string` and sends JSON text, which the gateway parses; invalid JSON fails the write naming the row and column. Scalar caveat for components told `string`: see [Raw JSON into VARIANT](#raw-json-into-variant) |
+
+**Date and timestamp parsing.** Text for these columns is strict: `date` is
+`YYYY-MM-DD`; `timestamp` and `timestamptz` are
+`YYYY-MM-DDTHH:MM:SS[.fraction][Z|±HH:MM]`: RFC 3339 with an uppercase `T` and
+`Z` only (no space separator), offset hours `00`–`23` and minutes `00`–`59`,
+and at most 9 fraction digits, truncated to microseconds. A value without a
+zone is taken as UTC; a value with an offset is converted to UTC, and `timestamp` then drops
+the zone. Null stays null. Numbers (epoch seconds) are not accepted, and any
+other value fails the run naming the column, row and value. Arrow or Parquet
+dates and timestamps in another unit are converted to the declared type. The
+same strictness applies to text written into a column that the writer's schema
+or the existing table types as date or timestamp.
+
+A declared column type, of any kind, that differs from the existing table's
+column type fails the write. Exceptions: `int` into a `long` column, `float`
+into a `double` column, and a column the table has as `variant`. An undeclared DuckDB `DATE`, `TIMESTAMP` or `TIMESTAMPTZ` column from
+`sql-transform` creates `date`, `timestamp` or `timestamptz`.
+
+A partition source column that is declared here must have a type its transform
+applies to (`year`/`month`/`day` need a date or timestamp type, `hour` a
+timestamp type).
 
 Narrowing to 32-bit is only offered for a **declared** `int` because the
 declaration is your assertion about the range; type *inference* never chooses
@@ -112,8 +317,8 @@ component's docs, e.g.
 [http-json-extractor](components.md#http-json-extractor).
 
 `columns`' **shape** is validated at `PUT`/`validate` time by the pipeline-doc
-layer (`validateColumnSpec` in `pkg/pipeline/validate/validate.go`): an empty
-or duplicate `name`, or a `type` outside the seven-value vocabulary, is a
+layer (`pkg/pipeline/iospec/validate.go`): an empty
+or duplicate `name`, or a `type` outside this vocabulary, is a
 `severity: "error"` finding — the same 400-blocks-the-save contract as any
 other PUT-time validation failure (see [API contract](#api-contract) above).
 The CRD's own OpenAPI schema carries the identical `type` enum as a second
@@ -137,17 +342,15 @@ written.
 
 ```yaml
 outputs:
-  tables:
-    - name: events
-      bucket: raw
-      writeMode: APPEND
-      partitionSpec:
-        - { source_column: category, transform: identity }
-        - { source_column: id, transform: "bucket[4]" }
-      columns:
-        - { name: category, type: string }
-        - { name: id, type: long }
-        - { name: payload, type: variant }   # nested objects/arrays stored as VARIANT
+  - table: raw.events
+    write: {mode: append}
+    partitionBy:
+      - { column: category }                 # transform defaults to identity
+      - { column: id, transform: "bucket[4]" }
+    columns:
+      - { name: category, type: string }
+      - { name: id, type: long }
+      - { name: payload, type: variant }     # nested objects/arrays stored as VARIANT
 ```
 
 **Scalar payloads.** A component that is told the column is `string` (for
@@ -164,10 +367,10 @@ affected.
 CRDs are hand-maintained: on a running cluster, `make k8s-reload-crds` is
 needed for the CRD's `variant` enum value.
 
-### Output partitioning (`outputs.tables[].partitionSpec`)
+### Output partitioning (`partitionBy`)
 
-An explicit output table can declare an Iceberg partition spec: a list of
-`{source_column, transform}` entries. `transform` is one of `identity`,
+A table entry under `outputs` can declare an Iceberg partition spec: a list of
+`{column, transform}` entries. `transform` (default `identity`) is one of `identity`,
 `year`, `month`, `day`, `hour`, `void`, `bucket[N]` or `truncate[W]` (N and W
 integers 1-2147483647, written exactly so). One column may appear in several
 entries (e.g. `bucket[16]` and `truncate[4]`), but not twice with the same
@@ -175,19 +378,69 @@ transform, and with at most one of `year`/`month`/`day`/`hour`. These rules are
 checked at `PUT`/`validate` time; the CRD carries the same transform pattern.
 The Data Gateway creates a new table with this spec and writes one file per
 partition tuple. Whether the column exists and the transform suits its type is
-checked when the table is created (an InvalidArgument from the writer). An
-existing table keeps its own spec; see
+checked when the writer opens (an InvalidArgument from the writer). When an
+existing table is partitioned differently, `replace` changes its partitioning
+together with its data, and the other modes fail. An entry without
+`partitionBy` takes the table's; see
 [known-limitations.md](known-limitations.md).
+
+### Output clustering (`clusterBy`)
+
+`clusterBy: [customer_id, order_ts]` on a table entry sets the table's Iceberg
+sort order (ascending, nulls first) and sorts what the gateway writes, so that
+row group statistics can skip data. `partitionBy` can be set too.
+
+- **Columns** are top-level columns of type `int`, `long`, `float`, `double`,
+  `boolean`, `string`, `binary`, `date`, `timestamp` or `timestamptz`. Any other
+  type (`variant`, `decimal`, nested types, …) fails the write. Validation
+  rejects an empty or repeated name, a name with a dot and a column declared
+  `variant`; whether a
+  column exists and can be sorted is checked when the writer opens.
+- **Sorting is per write buffer, not per file or table.** The gateway collects
+  `gateway.bufferSize` bytes of rows for a file, sorts them and writes them as
+  row groups. Ranges from different buffers overlap. A file is marked with the
+  sort order only when all its rows came from one buffer.
+- **An existing table** with a different sort order: as for `partitionBy`,
+  `replace` changes it in the same commit as the data, and `append` and
+  `replace_partitions` fail. An entry without `clusterBy` keeps the table's
+  order, and the gateway sorts by it if `clusterBy` can express it (ascending,
+  nulls first, no transforms, types above); otherwise it writes unsorted files.
+
+The two settings are under the pipeline's top-level `gateway`:
+
+| Setting | Unit | Bounds | Default |
+|---|---|---|---|
+| `bufferSize` | uncompressed bytes | 1048576 - 1073741824 (1 MiB - 1 GiB) | 67108864 (64 MiB) when the writer sorts; otherwise unset, and row groups end by rows only |
+| `rowGroupSize` | rows | 1024 - 1048576 | 229376 |
+| `upsertMaxKeys` | keys per run and table | 1 - 100000000, and the operator's ceiling | `maxPendingDeleteKeys` |
+| `maxPendingDeleteKeys` | delete records per table | 1 - 100000000, and the operator's ceiling | the ceiling (2000000) |
+
+The last two can only lower the ceilings of the gateway
+(`DATUPLET_GATEWAY_UPSERT_MAX_KEYS`, `DATUPLET_GATEWAY_MAX_PENDING_DELETE_KEYS`,
+default 2000000, see [incremental.md](incremental.md)). Validation does not know
+them: a larger value fails the run when the gateway starts.
+
+Both also cut the row groups of outputs without `clusterBy`.
+
+**Memory.** The sort buffers of one table writer together hold at most half of
+the partition buffer budget (`DATUPLET_GATEWAY_PARTITION_BUFFER_BYTES`, default
+256 MiB); the other half is for a sort: a copy of the buffer, 16 bytes per row
+and 9 more per row and `float` or `double` cluster column. A larger `bufferSize`
+is lowered to that with a warning in the gateway log, so with the default budget
+at most 128 MiB is sorted at a time. A buffer of very short rows ends before
+`bufferSize`, when its sort would need more than the other half. The chart has
+no value for the budget.
 
 ### API contract
 
 | Endpoint | Behavior |
 |---|---|
-| `PUT /api/v1/projects/{pid}/pipelines/{name}` | Body is the doc, as `application/json` or YAML (any other Content-Type, or none, parsed as YAML). 1 MiB cap. `204` clean save / `200` + warning findings / `400` + error findings. |
+| `PUT /api/v1/projects/{pid}/pipelines/{name}` | Body is the doc, as `application/json` or YAML (any other Content-Type, or none, parsed as YAML). 1 MiB cap. `204` clean save / `200` + warning findings / `400` + error findings / `409` when it removes or renames a component whose commit is unresolved, or one that has run before while a run of the pipeline is unfinished. The checkpoints and state of a removed component are deleted. |
 | `GET /api/v1/projects/{pid}/pipelines/{name}` | Returns `{"id", "name", "doc", "created_at", "updated_at"}` — `doc` is the canonical-JSON PipelineDoc. `?format=yaml` returns `text/yaml` instead, deterministically rendered (struct field order; sorted map keys). |
 | `GET /api/v1/projects/{pid}/pipelines` | List items are `{"name", "description", "created_at", "updated_at"}` (timestamps omitted when zero). |
 | `POST /api/v1/projects/{pid}/pipelines/validate` | **New.** Body = doc (JSON or YAML); `?name=` optional — when given, diffs against the stored doc for the resources/gateway gate (mirrors PUT's update semantics); when absent, validates with create semantics. Runs the full PUT-time validation (structure, registry resolution, configSchema, secret refs, IO capability, resource gate) without persisting. |
-| `DELETE`, admin endpoints | Unchanged. |
+| `DELETE /api/v1/projects/{pid}/pipelines/{name}` | `204`, or `409` for a system pipeline and while a commit of the pipeline is unresolved. |
+| Admin endpoints | Unchanged. |
 
 **System pipelines.** On-demand table compaction (see [Compact table](#compact-table)) runs through a hidden saved pipeline named `sys-compact-<hex16>` (`system = true`). The `sys-` prefix is reserved: system pipelines are omitted from `GET …/pipelines` but readable via `GET …/pipelines/{name}`; `PUT …/pipelines/sys-…` returns `400 reserved_name`; `DELETE` and `POST …/pipelines/{sys-name}/runs` return `409 system_pipeline`. Run JSON carries `pipeline_description`.
 
@@ -291,9 +544,9 @@ earlier in the doc is read from scratch in a preview. Inputs that read
 buckets no earlier stage produces read the real tables, and those reads are not
 capped. Table names are never rewritten. The synthesized pipeline name is
 `preview-<id8>`. Because every preview starts from empty scratch tables,
-`APPEND` and `FULL_LOAD` write modes are indistinguishable in a preview.
-Separately from previews, the gateway now fails a component that writes a
-bucket not declared in its `outputs`.
+`append` and `replace` write modes are indistinguishable in a preview.
+Separately from previews, the gateway fails a component that reads a table
+its `inputs` do not cover, or writes one its `outputs` do not cover.
 
 ## Run locally
 
@@ -372,7 +625,8 @@ or `200 {"authz":"disabled"}`. It reports that the model has been resolved; it d
 OpenFGA afterwards.
 
 Until ready, every route that needs authorization (projects, pipelines, runs, previews,
-secrets, storage, component admin, apps, both query surfaces, `/internal/v1/*`,
+secrets, storage, component admin, apps, both query surfaces, `/internal/v1/*`
+except `/internal/v1/runs/*`,
 `/api/v1/auth/me` and `/api/v1/query/token`) answers 503:
 
 ```json
@@ -483,6 +737,17 @@ curl -sS -b /tmp/cookies -X POST \
 # → 201 {"id":"…","status":"Pending","k8s_ns":"…"}
 ```
 
+The body may be empty. Its only field is `fullRefresh` (boolean, default
+`false`); an unknown field or anything after the object is a `400`. With
+`{"fullRefresh": true}` every component reads its `read.mode: new` inputs in
+full again and its `append` outputs are replaced
+([incremental.md](incremental.md#full-refresh)). Every component also starts
+from no [state](incremental.md#cursors-and-component-state), and the `append`
+outputs of one that had state are replaced too. If no input of the
+pipeline has `read.mode: new` and no component has stored state, the run starts
+all the same and the answer has a `warning`.
+Run objects of such a run have `"full_refresh": true`.
+
 What happens behind the scenes (see `K8sBackend.TriggerRun`):
 
 1. FGA check: `mustHaveRelation("data_admin")` on the project.
@@ -551,6 +816,30 @@ Pages are ordered newest-first. `next_cursor` is `null` (JSON) once there are no
 
 `imported`/`exported` entries describe tables or buckets declared in the pipeline YAML for that stage; `kind` is `"table"` or `"bucket"`. `timeline` is `null` when no stage-status snapshot has been recorded yet for the run.
 
+`GET /api/v1/projects/{pid}/runs/{id}/commits` returns, per component, how that run read each input and what it committed:
+
+```json
+{
+  "full_refresh": false,
+  "components": [
+    {
+      "component": "load",
+      "inputs": [
+        { "name": "orders", "table": "raw.orders", "mode": "new", "from_snapshot_id": "41", "to_snapshot_id": "57" },
+        { "name": "events", "table": "raw.events", "mode": "window", "last": "7d" },
+        { "bucket": "lake", "mode": "all" }
+      ],
+      "commit": {
+        "intent_id": "…", "completed_at": "2026-07-05T12:01:09Z",
+        "tables": [{ "table": "mart.orders", "snapshot_id": "912", "files": 1, "rows": 250 }]
+      }
+    }
+  ]
+}
+```
+
+`commit` is absent when the component committed nothing in that run. Snapshot ids are strings. Only inputs of mode `new` have a range: without `from_snapshot_id` the run read the whole table (a full refresh). The other inputs come from the pipeline document as it is now, since a run does not store its own. Same permission as the run itself.
+
 ### Cancel a run
 
 ```bash
@@ -559,6 +848,22 @@ curl -sS -b /tmp/cookies -X POST \
 ```
 
 Cancel order: the run's FGA tuples deleted first → pod annotated `datuplet.io/cancel=true` → PipelineRun CR deleted → Postgres phase set to Cancelled. DG's next lakekeeper call is refused within ≤15 s.
+
+## Component state
+
+What a pipeline's components keep between runs. See
+[incremental.md](incremental.md#state-and-recovery) for the terms. All routes are
+under `/api/v1/projects/{pid}/pipelines/{name}`.
+
+| Endpoint | Needs | Behavior |
+|---|---|---|
+| `GET …/state` | `describe_effective` | `{"pipeline", "components": [...]}`, every component of the saved document in order: `component`, `epoch`, `version`, `checkpoints` (by input: `table`, `table_uuid`, `snapshot_id` as a string), `state`, `updated_at`, `active_run_id` (the unfinished run that holds it), `last_commit` (`run_id`, `completed_at`, `tables` with `table`, `snapshot_id`, `files`, `rows`; `inputs`) and `unresolved` (`intent_id`, `state` `prepared` or `blocked`, `reason`, `run_id`, `tables`, `prepared_at`). |
+| `POST …/state/reset` | `data_admin` | Body `{"component": "<name>"}` or `{"all": true}`; anything else is `400`. Clears checkpoints and state. `200 {"reset": n}`, with a `warning` when a run is in progress. `404` unknown component, `409` while a commit is unresolved. |
+| `POST …/state/abandon` | `data_admin` | Body `{"component": "<name>"}`. Drops the unresolved commit without advancing anything. `200` with `component`, `intent_id`, `run_id`, `state`, `reason`, `tables` (`table`, `mode`, `status` `committed` / `not_committed` / `unknown`, `snapshot_id`) and `warning`. `404` no unresolved commit. `409` while the run holding the component is unfinished, while a finished run that had begun the component may still be committing (its pods must be gone and its access revoked, see [incremental.md](incremental.md#state-and-recovery)), and when a run resolved the commit meanwhile. |
+
+Reset and abandon need `Content-Type: application/json` (`415` otherwise), and
+refuse a request with the session cookie that a browser marks as coming from
+another origin (`403`). They are logged with the user's id.
 
 ## Config additions (K8s cluster mode)
 
@@ -620,18 +925,14 @@ The catalog and the pipeline builder are driven by the component registry
   write-only secrets API (`GET /api/v1/projects/{pid}/secrets`); a **manage
   secrets** link points to `/ui/settings/secrets`. A plaintext secret cannot be
   entered.
-- **Inputs section** (hidden entirely when the component declares `io.inputs:
-  none`, e.g. extractors) — current inputs show as chips; "+ Add input
-  table…" opens a modal picker with two groups: tables **produced upstream**
-  (earlier stages' `outputs.tables`, plus names resolved via the
+- **Inputs and Outputs sections** (each hidden when the component declares
+  `io.inputs` / `io.outputs: none`) — list editors over the entries: table or
+  bucket, alias, write mode, `partitionBy` and `columns`. **+ Add input
+  table…** opens a modal picker with two groups: tables **produced upstream**
+  (earlier stages' `outputs` entries, plus names resolved via the
   `x-datuplet-produces` schema-root annotation) and tables **in storage**
   (`GET /api/v1/storage/projects/{pid}/tables`), searchable and multi-select.
-- **Outputs section** (hidden when `io.outputs: none`) —
-  a segmented toggle between **Dynamic** (`defaultBucket` +
-  `defaultWriteMode` — the component names tables at runtime) and
-  **Explicit** (`tables[]` mapping rows: bucket + table name + per-table
-  write mode, with "+ New table" / "Select existing…"). Switching modes
-  carries the bucket over.
+  Validation findings are shown on the row they are about.
 - The **`resources` field is YAML-only** — the builder never renders a control
   for it and never emits a change to it via the form. Changing any component's
   `resources` requires superadmin: on save, the diff-gate rejects (403) a
@@ -751,7 +1052,7 @@ Browse Iceberg tables produced by pipeline runs. When `DATUPLET_LAKEKEEPER_URL` 
 
 The read routes sit behind `auth.WithUser` (session-cookie auth, cluster mode) + `resolveProject()` (project membership check, see `docs/auth-flow.md`) before forwarding. The one **destructive** route (`DELETE .../tables/{ns}/{t}`) requires FGA **`data_admin`** instead — see [Delete table](#delete-table).
 
-Identifier rules: `{ns}` and `{t}` must match `^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`; `{pid}` must be a UUID. The resolved table path must not escape the warehouse root (symlink rejection, canonical containment check).
+Identifier rules: `{ns}` and `{t}` must match `^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$`; `{pid}` must be a UUID. The resolved table path must not escape the warehouse root (symlink rejection, canonical containment check).
 
 ### List tables
 

@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -21,18 +22,21 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/ipc"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/apache/iceberg-go/catalog"
-	icebergtable "github.com/apache/iceberg-go/table"
+	"github.com/google/uuid"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/datuplet/datuplet/pkg/commitproto/memproto"
 	dglakekeeper "github.com/datuplet/datuplet/pkg/datagateway/lakekeeper"
 	pb "github.com/datuplet/datuplet/pkg/datagateway/proto/v2"
 	"github.com/datuplet/datuplet/pkg/datagateway/schema"
 	"github.com/datuplet/datuplet/pkg/icebergjob"
+	"github.com/datuplet/datuplet/pkg/pipeline/iospec"
 )
 
 // newWriteTestServer builds a ServerV2 on a fresh fake data plane. Without a
-// LakekeeperURL, writers get local data prefixes under LocalDataDir.
+// LakekeeperURL, writers get local data prefixes under LocalDataDir. A config
+// that declares no inputs or outputs may read and append to bucket raw.
 func newWriteTestServer(t *testing.T, cfg *Config) (*ServerV2, *fakeDataPlane) {
 	t.Helper()
 	if cfg.RunID == "" {
@@ -40,6 +44,12 @@ func newWriteTestServer(t *testing.T, cfg *Config) (*ServerV2, *fakeDataPlane) {
 	}
 	if cfg.LakekeeperURL == "" && cfg.LocalDataDir == "" {
 		cfg.LocalDataDir = t.TempDir()
+	}
+	if cfg.Inputs == nil {
+		cfg.Inputs = []iospec.Input{{Bucket: "raw"}}
+	}
+	if cfg.Outputs == nil {
+		cfg.Outputs = []iospec.Output{{Bucket: "raw", Write: &iospec.Write{Mode: "append"}}}
 	}
 	p := newFakeDataPlane()
 	s, err := NewServerV2(cfg, fakeFactory(p))
@@ -61,7 +71,7 @@ type fakeResolver struct {
 	entered, release chan struct{}
 }
 
-func (r *fakeResolver) LoadOrCreateForWrite(ctx context.Context, ns, tbl string, sp dglakekeeper.SchemaProvider, _ []dglakekeeper.PartitionField) (*dglakekeeper.WriterTarget, error) {
+func (r *fakeResolver) LoadOrCreateForWrite(ctx context.Context, ns, tbl string, sp dglakekeeper.SchemaProvider, _ dglakekeeper.Layout) (*dglakekeeper.WriterTarget, error) {
 	r.mu.Lock()
 	r.calls++
 	r.mu.Unlock()
@@ -79,7 +89,7 @@ func (r *fakeResolver) LoadOrCreateForWrite(ctx context.Context, ns, tbl string,
 	r.mu.Lock()
 	r.creates = append(r.creates, sch)
 	r.mu.Unlock()
-	return &dglakekeeper.WriterTarget{BasePath: "s3://warehouse/" + ns + "/" + tbl + "/data/"}, nil
+	return &dglakekeeper.WriterTarget{BasePath: "s3://warehouse/" + ns + "/" + tbl + "/data/", TableUUID: uuid.NewSHA1(uuid.NameSpaceURL, []byte(ns+"."+tbl))}, nil
 }
 
 func (r *fakeResolver) Catalog(context.Context) (catalog.Catalog, error) { return nil, nil }
@@ -134,27 +144,6 @@ func decodeHTTPError(t *testing.T, rec *httptest.ResponseRecorder) httpErrorResp
 	return e
 }
 
-// twoColumnBatch builds id:int64 plus a second column of the given type.
-func twoColumnBatch(t *testing.T, second arrow.DataType, secondJSON string) arrow.RecordBatch {
-	t.Helper()
-	mem := memory.NewGoAllocator()
-	ids, _, err := array.FromJSON(mem, arrow.PrimitiveTypes.Int64, strings.NewReader(`[1, 2, 3]`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ids.Release()
-	other, _, err := array.FromJSON(mem, second, strings.NewReader(secondJSON))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer other.Release()
-	sch := arrow.NewSchema([]arrow.Field{
-		{Name: "id", Type: arrow.PrimitiveTypes.Int64, Nullable: true},
-		{Name: "discard", Type: second, Nullable: true},
-	}, nil)
-	return array.NewRecordBatch(sch, []arrow.Array{ids, other}, 3)
-}
-
 func openIPCWriter(t *testing.T, s *ServerV2, table string) string {
 	t.Helper()
 	resp, err := s.OpenWriter(context.Background(), &pb.OpenWriterRequest{
@@ -166,64 +155,11 @@ func openIPCWriter(t *testing.T, s *ServerV2, table string) string {
 	return resp.WriterId
 }
 
-// A type the plane would refuse (int8 is not the canonical gateway type of
-// its column once a drop pipeline rebuilds the schema) in a DROPPED column is
-// accepted, and the plane receives only the retained column. The same type in
-// a retained column is rejected with today's BufferManager error text, before
-// the plane sees the record.
-func TestNonCanonicalTypeInDroppedColumnAccepted(t *testing.T) {
+// The deferred table create (no component schema) uses the inferred schema.
+func TestWritePathUsesInferredSchemaForCreate(t *testing.T) {
 	s, p := newWriteTestServer(t, &Config{
-		DefaultBucket: "raw",
-		Processors:    []ProcessorConfig{{Type: "drop", Columns: []string{"discard"}}},
-	})
-	rec := twoColumnBatch(t, arrow.PrimitiveTypes.Int8, `[1, 2, 3]`)
-	defer rec.Release()
-
-	id := openIPCWriter(t, s, "t")
-	if resp := httpWrite(s, id, ipcPayload(t, rec)); resp.Code != http.StatusOK {
-		t.Fatalf("write = %d %s, want 200", resp.Code, resp.Body.String())
-	}
-	got := p.writers[0].recorded()
-	if len(got) != 1 {
-		t.Fatalf("plane received %d batches, want 1", len(got))
-	}
-	if names := columnNames(got[0].Schema()); len(names) != 1 || names[0] != "id" {
-		t.Errorf("plane batch columns = %v, want [id]", names)
-	}
-	if !arrow.TypeEqual(got[0].Schema().Field(0).Type, arrow.PrimitiveTypes.Int64) || got[0].NumRows() != 3 {
-		t.Errorf("plane batch = %s rows=%d", got[0].Schema(), got[0].NumRows())
-	}
-	if names := columnNames(p.writers[0].spec.Schema); len(names) != 1 || names[0] != "id" {
-		t.Errorf("writer schema columns = %v, want [id]", names)
-	}
-
-	// Retained int8 next to a drop: the post-drop schema is canonical (int32),
-	// so the record is rejected as today and the plane gets nothing.
-	s2, p2 := newWriteTestServer(t, &Config{
-		DefaultBucket: "raw",
-		Processors:    []ProcessorConfig{{Type: "drop", Columns: []string{"id"}}},
-	})
-	id2 := openIPCWriter(t, s2, "t")
-	resp := httpWrite(s2, id2, ipcPayload(t, rec))
-	if resp.Code != http.StatusInternalServerError {
-		t.Fatalf("retained int8 write = %d, want 500", resp.Code)
-	}
-	if e := decodeHTTPError(t, resp); !strings.Contains(e.Error, "buffer error: record schema does not match buffer manager schema") {
-		t.Errorf("error = %q, want today's schema-mismatch text", e.Error)
-	}
-	for _, w := range p2.writers {
-		if n := len(w.recorded()); n != 0 {
-			t.Errorf("plane received %d batches for a rejected record", n)
-		}
-	}
-}
-
-// The deferred table create (no component schema) uses the post-drop schema.
-func TestWritePathUsesPostDropSchemaForCreate(t *testing.T) {
-	s, p := newWriteTestServer(t, &Config{
-		DefaultBucket: "raw",
-		Processors:    []ProcessorConfig{{Type: "drop", Columns: []string{"secret"}}},
-		LocalDataDir:  "unused-with-resolver",
+		Outputs:      []iospec.Output{{Bucket: "raw"}},
+		LocalDataDir: "unused-with-resolver",
 	})
 	fr := &fakeResolver{}
 	s.lakekeeperResolver = fr
@@ -238,26 +174,26 @@ func TestWritePathUsesPostDropSchemaForCreate(t *testing.T) {
 		t.Fatalf("table created before the first chunk: %v", got)
 	}
 	if _, err := s.WriteChunk(context.Background(), &pb.WriteChunkRequest{
-		WriterId: resp.WriterId, Data: []byte("id,secret\n1,x\n2,y\n"),
+		WriterId: resp.WriterId, Data: []byte("id,name\n1,x\n2,y\n"),
 	}); err != nil {
 		t.Fatalf("WriteChunk: %v", err)
 	}
 	created := fr.createdColumns()
-	if len(created) != 1 || strings.Join(created[0], ",") != "id" {
-		t.Fatalf("created table columns = %v, want [[id]]", created)
+	if len(created) != 1 || strings.Join(created[0], ",") != "id,name" {
+		t.Fatalf("created table columns = %v, want [[id name]]", created)
 	}
 	w := p.writers[0]
 	if w.spec.DataPrefix != "s3://warehouse/raw/orders/data/" {
 		t.Errorf("DataPrefix = %q", w.spec.DataPrefix)
 	}
-	if names := columnNames(w.spec.Schema); strings.Join(names, ",") != "id" {
-		t.Errorf("writer schema = %v, want [id]", names)
+	if names := columnNames(w.spec.Schema); strings.Join(names, ",") != "id,name" {
+		t.Errorf("writer schema = %v, want [id name]", names)
 	}
 }
 
 // A component-supplied schema no longer suppresses the data.
 func TestSuppliedSchemaStillWritesData(t *testing.T) {
-	s, p := newWriteTestServer(t, &Config{DefaultBucket: "raw"})
+	s, p := newWriteTestServer(t, &Config{Outputs: []iospec.Output{{Bucket: "raw"}}})
 	ctx := context.Background()
 	open, err := s.OpenWriter(ctx, &pb.OpenWriterRequest{
 		Bucket: "raw", Table: "orders", InputFormat: pb.DataFormat_FORMAT_CSV,
@@ -295,13 +231,9 @@ func TestSuppliedSchemaStillWritesData(t *testing.T) {
 	}
 }
 
-// Supplied schema + drop: the eager create at OpenWriter gets the post-drop
-// schema, and the batches the plane receives lack the dropped column too.
-func TestSuppliedSchemaWithDropCreatesPostDropTable(t *testing.T) {
-	s, p := newWriteTestServer(t, &Config{
-		DefaultBucket: "raw",
-		Processors:    []ProcessorConfig{{Type: "drop", Columns: []string{"secret"}}},
-	})
+// A supplied schema creates the table eagerly at OpenWriter, once.
+func TestSuppliedSchemaCreatesTableEagerly(t *testing.T) {
+	s, p := newWriteTestServer(t, &Config{Outputs: []iospec.Output{{Bucket: "raw"}}})
 	fr := &fakeResolver{}
 	s.lakekeeperResolver = fr
 	ctx := context.Background()
@@ -310,25 +242,25 @@ func TestSuppliedSchemaWithDropCreatesPostDropTable(t *testing.T) {
 		Bucket: "raw", Table: "orders", InputFormat: pb.DataFormat_FORMAT_CSV,
 		Schema: &pb.Schema{Columns: []*pb.ColumnDef{
 			{Name: "id", Type: "int64", Nullable: true},
-			{Name: "secret", Type: "string", Nullable: true},
+			{Name: "name", Type: "string", Nullable: true},
 		}},
 	})
 	if err != nil {
 		t.Fatalf("OpenWriter: %v", err)
 	}
 	created := fr.createdColumns()
-	if len(created) != 1 || strings.Join(created[0], ",") != "id" {
-		t.Fatalf("eager create columns = %v, want [[id]]", created)
+	if len(created) != 1 || strings.Join(created[0], ",") != "id,name" {
+		t.Fatalf("eager create columns = %v, want [[id name]]", created)
 	}
-	if _, err := s.WriteChunk(ctx, &pb.WriteChunkRequest{WriterId: open.WriterId, Data: []byte("id,secret\n1,x\n")}); err != nil {
+	if _, err := s.WriteChunk(ctx, &pb.WriteChunkRequest{WriterId: open.WriterId, Data: []byte("id,name\n1,x\n")}); err != nil {
 		t.Fatalf("WriteChunk: %v", err)
 	}
 	if fr.calls != 1 {
 		t.Errorf("resolver calls = %d, want 1 (no second create on the first chunk)", fr.calls)
 	}
 	got := p.writers[0].recorded()
-	if len(got) != 1 || strings.Join(columnNames(got[0].Schema()), ",") != "id" {
-		t.Fatalf("plane batches = %v, want one batch with [id]", got)
+	if len(got) != 1 || strings.Join(columnNames(got[0].Schema()), ",") != "id,name" {
+		t.Fatalf("plane batches = %v, want one batch with [id name]", got)
 	}
 	if p.writers[0].spec.DataPrefix != "s3://warehouse/raw/orders/data/" {
 		t.Errorf("DataPrefix = %q", p.writers[0].spec.DataPrefix)
@@ -336,16 +268,13 @@ func TestSuppliedSchemaWithDropCreatesPostDropTable(t *testing.T) {
 }
 
 // The factory is called once, after run-token validation, with the
-// validated claims and the raw token.
+// validated claims and the raw token. The claims' project is Lakekeeper's;
+// the config's Datuplet project is another identifier and stays apart.
 func TestFactoryReceivesValidatedClaims(t *testing.T) {
-	const kid, runID, warehouse, projectID = "k1", "run-claims-1", "wh-claims", "proj-claims"
+	const kid, runID, warehouse, projectID = "k1", "run-claims-1", "wh-claims", "0a1b2c3d-1111-4222-8333-444455556666"
+	const datupletProjectID = "7d9f3a52-1111-4222-8333-444455556666"
 	priv := rfc017GenKey(t)
-	jwksBody := rfc017MakeJWKS(kid, &priv.PublicKey)
-	jwksSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		w.Write(jwksBody) //nolint:errcheck
-	}))
-	defer jwksSrv.Close()
+	jwksURL := pipelineAPI(t, rfc017MakeJWKS(kid, &priv.PublicKey), memproto.New())
 	token := rfc017MintToken(t, priv, kid, runID, warehouse, projectID)
 	tokenFile := filepath.Join(t.TempDir(), "token")
 	if err := os.WriteFile(tokenFile, []byte(token+"\n"), 0o600); err != nil {
@@ -355,12 +284,17 @@ func TestFactoryReceivesValidatedClaims(t *testing.T) {
 
 	s, p := newWriteTestServer(t, &Config{
 		RunID:              runID,
+		ComponentName:      "loader",
+		ProjectID:          datupletProjectID,
 		LakekeeperURL:      "http://lakekeeper.invalid/catalog",
 		RunTokenPath:       tokenFile,
-		PipelineAPIJWKSURL: jwksSrv.URL,
+		PipelineAPIJWKSURL: jwksURL,
 	})
 	if s.commitPool == nil {
 		t.Error("commit pool not built with a LakekeeperURL")
+	}
+	if s.begun == nil || s.begun.Epoch != 1 {
+		t.Errorf("begun = %+v, want epoch 1 from pipeline-api", s.begun)
 	}
 	p.mu.Lock()
 	calls := p.factoryCalls
@@ -371,6 +305,9 @@ func TestFactoryReceivesValidatedClaims(t *testing.T) {
 	want := BootInfo{RunID: runID, LakekeeperURL: "http://lakekeeper.invalid/catalog", ProjectID: projectID, Warehouse: warehouse, Token: token}
 	if got := p.lastBoot(); got != want {
 		t.Errorf("BootInfo = %v (token match %v), want %v", got, got.Token == token, want)
+	}
+	if s.config.ProjectID != datupletProjectID {
+		t.Errorf("config ProjectID = %q, want %q", s.config.ProjectID, datupletProjectID)
 	}
 }
 
@@ -454,7 +391,7 @@ func TestFactoryFailureStartsNoWatcher(t *testing.T) {
 }
 
 func TestExternalFilesRejected(t *testing.T) {
-	s, _ := newWriteTestServer(t, &Config{DefaultBucket: "raw"})
+	s, _ := newWriteTestServer(t, &Config{Outputs: []iospec.Output{{Bucket: "raw"}}})
 	ctx := context.Background()
 	open, err := s.OpenWriter(ctx, &pb.OpenWriterRequest{Table: "orders", InputFormat: pb.DataFormat_FORMAT_CSV})
 	if err != nil {
@@ -476,7 +413,7 @@ func TestCancelInterruptsPlaneAndAbortsWriters(t *testing.T) {
 		t.Fatal(err)
 	}
 	s, p := newWriteTestServer(t, &Config{
-		DefaultBucket: "raw", PodAnnotationsPath: annotations, CancelPollInterval: 10 * time.Millisecond,
+		Outputs: []iospec.Output{{Bucket: "raw"}}, PodAnnotationsPath: annotations, CancelPollInterval: 10 * time.Millisecond,
 	})
 	ctx := context.Background()
 	open, err := s.OpenWriter(ctx, &pb.OpenWriterRequest{Table: "orders", InputFormat: pb.DataFormat_FORMAT_CSV})
@@ -508,23 +445,23 @@ func TestCancelInterruptsPlaneAndAbortsWriters(t *testing.T) {
 }
 
 // CloseWriter closes the plane writer, reports totals from its files and
-// dispatches exactly those paths; a writer with no data dispatches nothing.
-func TestCloseWriterDispatchesWrittenFiles(t *testing.T) {
+// commits nothing; Commit commits exactly those paths, and an empty commit for
+// a replace writer with no data.
+func TestCloseWriterRecordsWrittenFiles(t *testing.T) {
 	dir := t.TempDir()
 	s, p := newWriteTestServer(t, &Config{
-		RunID: "0123456789abcdef", DefaultBucket: "raw", LocalDataDir: dir,
+		RunID: "0123456789abcdef", Outputs: []iospec.Output{{Bucket: "raw"}}, LocalDataDir: dir,
 	})
 	var mu sync.Mutex
 	var dispatched [][]string
 	s.setCommitPoolForTest(NewCommitPool(CommitPoolConfig{
-		Workers: 1, MaxQueueSize: 8,
+		Workers:   1,
 		CatalogFn: func(context.Context) (catalog.Catalog, error) { return nil, nil },
-		CommitFn: func(_ context.Context, _ catalog.Catalog, _ icebergtable.Identifier,
-			paths []string, _ *icebergjob.PartitionedFiles, _ icebergjob.WriteMode, _ string) (*icebergjob.CommitResult, error) {
+		CommitFn: func(_ context.Context, _ catalog.Catalog, job CommitJob) (*icebergjob.CommitResult, error) {
 			mu.Lock()
-			dispatched = append(dispatched, paths)
+			dispatched = append(dispatched, job.DataPaths)
 			mu.Unlock()
-			return &icebergjob.CommitResult{DataFilesAdded: len(paths), SnapshotIDAfter: "1"}, nil
+			return &icebergjob.CommitResult{DataFilesAdded: len(job.DataPaths), SnapshotIDAfter: "1"}, nil
 		},
 	}))
 	ctx := context.Background()
@@ -545,9 +482,9 @@ func TestCloseWriterDispatchesWrittenFiles(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CloseWriter: %v", err)
 	}
-	wantPath := dir + "/raw/orders/data/part-01234567-" + open.WriterId + "-00000.parquet"
+	wantPath := dir + "/raw/orders/data/part-01234567-" + s.attempt + "-" + open.WriterId + "-00000.parquet"
 	w := p.writers[0]
-	if w.spec.FilePrefix != "part-01234567-"+open.WriterId || w.spec.DataPrefix != dir+"/raw/orders/data/" {
+	if w.spec.FilePrefix != "part-01234567-"+s.attempt+"-"+open.WriterId || w.spec.DataPrefix != dir+"/raw/orders/data/" {
 		t.Errorf("spec prefixes = %q / %q", w.spec.DataPrefix, w.spec.FilePrefix)
 	}
 	w.mu.Lock()
@@ -562,6 +499,11 @@ func TestCloseWriterDispatchesWrittenFiles(t *testing.T) {
 	if _, err := s.CloseWriter(ctx, &pb.CloseWriterRequest{WriterId: empty.WriterId}); err != nil {
 		t.Fatalf("CloseWriter (no data): %v", err)
 	}
+	mu.Lock()
+	if len(dispatched) != 0 {
+		t.Errorf("CloseWriter committed %v; a failed component would replace the table", dispatched)
+	}
+	mu.Unlock()
 
 	resp, err := s.Commit(ctx, &pb.CommitRequest{})
 	if err != nil || !resp.Success {
@@ -569,8 +511,10 @@ func TestCloseWriterDispatchesWrittenFiles(t *testing.T) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if len(dispatched) != 1 || len(dispatched[0]) != 1 || dispatched[0][0] != wantPath {
-		t.Errorf("dispatched = %v, want [[%s]]", dispatched, wantPath)
+	// The pool runs jobs in any order.
+	slices.SortFunc(dispatched, func(a, b []string) int { return len(b) - len(a) })
+	if len(dispatched) != 2 || len(dispatched[0]) != 1 || dispatched[0][0] != wantPath || len(dispatched[1]) != 0 {
+		t.Errorf("dispatched = %v, want [[%s] []]", dispatched, wantPath)
 	}
 	statuses := map[string]pb.TableCommitResult_Status{}
 	for _, b := range resp.Buckets {
@@ -578,13 +522,13 @@ func TestCloseWriterDispatchesWrittenFiles(t *testing.T) {
 			statuses[tbl.Table] = tbl.Status
 		}
 	}
-	if statuses["orders"] != pb.TableCommitResult_STATUS_COMMITTED || statuses["nothing"] != pb.TableCommitResult_STATUS_SKIPPED {
-		t.Errorf("statuses = %v, want orders COMMITTED, nothing SKIPPED", statuses)
+	if statuses["orders"] != pb.TableCommitResult_STATUS_COMMITTED || statuses["nothing"] != pb.TableCommitResult_STATUS_COMMITTED {
+		t.Errorf("statuses = %v, want both COMMITTED", statuses)
 	}
 }
 
 func TestWriteErrorFromPlaneIs500(t *testing.T) {
-	s, p := newWriteTestServer(t, &Config{DefaultBucket: "raw"})
+	s, p := newWriteTestServer(t, &Config{Outputs: []iospec.Output{{Bucket: "raw"}}})
 	p.failWrites(errors.New("copy failed"))
 	open, err := s.OpenWriter(context.Background(), &pb.OpenWriterRequest{Table: "orders", InputFormat: pb.DataFormat_FORMAT_CSV})
 	if err != nil {
@@ -608,7 +552,7 @@ func TestWriteErrorFromPlaneIs500(t *testing.T) {
 func TestFirstChunkTypeRejectedBeforeWriterOpen(t *testing.T) {
 	for _, dt := range []arrow.DataType{arrow.BinaryTypes.LargeString, arrow.BinaryTypes.LargeBinary} {
 		t.Run(dt.String(), func(t *testing.T) {
-			s, p := newWriteTestServer(t, &Config{DefaultBucket: "raw"})
+			s, p := newWriteTestServer(t, &Config{Outputs: []iospec.Output{{Bucket: "raw"}}})
 			p.rejectLargeTypes = true
 			fr := &fakeResolver{}
 			s.lakekeeperResolver = fr
@@ -628,8 +572,8 @@ func TestFirstChunkTypeRejectedBeforeWriterOpen(t *testing.T) {
 
 			id := openIPCWriter(t, s, "t")
 			resp := httpWrite(s, id, ipcPayload(t, rec))
-			if resp.Code != http.StatusInternalServerError {
-				t.Fatalf("status = %d, want 500", resp.Code)
+			if resp.Code != http.StatusBadRequest {
+				t.Fatalf("status = %d, want 400", resp.Code)
 			}
 			if e := decodeHTTPError(t, resp); errorClass(e.Error) != "buffer error" || !strings.Contains(e.Error, "unsupported Arrow type") {
 				t.Errorf("error = %q, want the buffer error class naming the unsupported type", e.Error)
@@ -654,7 +598,7 @@ func TestCancelDuringDeferredCreateOpensNoLiveWriter(t *testing.T) {
 		t.Fatal(err)
 	}
 	s, p := newWriteTestServer(t, &Config{
-		DefaultBucket: "raw", PodAnnotationsPath: annotations, CancelPollInterval: 5 * time.Millisecond,
+		Outputs: []iospec.Output{{Bucket: "raw"}}, PodAnnotationsPath: annotations, CancelPollInterval: 5 * time.Millisecond,
 	})
 	p.openAfterInterrupt = true
 	fr := &fakeResolver{entered: make(chan struct{}), release: make(chan struct{})}
@@ -701,18 +645,18 @@ func TestCancelDuringDeferredCreateOpensNoLiveWriter(t *testing.T) {
 }
 
 func TestOpenWriter_UndeclaredBucket_Denied(t *testing.T) {
-	s, _ := newWriteTestServer(t, &Config{DefaultBucket: "pv-ab12cd34-raw"})
+	s, _ := newWriteTestServer(t, &Config{Outputs: []iospec.Output{{Bucket: "pv-ab12cd34-raw"}}})
 	_, err := s.OpenWriter(context.Background(), &pb.OpenWriterRequest{Bucket: "raw", Table: "t"})
 	if status.Code(err) != codes.PermissionDenied {
 		t.Fatalf("code = %v (err %v), want PermissionDenied", status.Code(err), err)
 	}
-	if msg := err.Error(); !strings.Contains(msg, `"raw"`) || !strings.Contains(msg, "pv-ab12cd34-raw") {
-		t.Fatalf("message %q should name the bucket and the declared set", msg)
+	if msg := err.Error(); !strings.Contains(msg, `"raw.t"`) || !strings.Contains(msg, "pv-ab12cd34-raw") {
+		t.Fatalf("message %q should name the table and the declared set", msg)
 	}
 }
 
 func TestOpenWriter_UndeclaredBucket_NoCatalogCall(t *testing.T) {
-	s, _ := newWriteTestServer(t, &Config{DefaultBucket: "pv-ab12cd34-raw"})
+	s, _ := newWriteTestServer(t, &Config{Outputs: []iospec.Output{{Bucket: "pv-ab12cd34-raw"}}})
 	fr := &fakeResolver{}
 	s.lakekeeperResolver = fr
 	_, err := s.OpenWriter(context.Background(), &pb.OpenWriterRequest{Bucket: "raw", Table: "t"})
@@ -730,10 +674,10 @@ func TestOpenWriter_DeclaredBuckets_Allowed(t *testing.T) {
 		cfg    Config
 		bucket string
 	}{
-		{"default bucket", Config{DefaultBucket: "b0"}, "b0"},
-		{"output bucket", Config{OutputBuckets: []string{"b1"}}, "b1"},
-		{"table bucket, empty request", Config{OutputTables: []OutputTableConfig{{Name: "t", Bucket: "b2"}}}, ""},
-		{"table bucket, explicit", Config{OutputTables: []OutputTableConfig{{Name: "t", Bucket: "b2"}}}, "b2"},
+		{"default bucket", Config{Outputs: []iospec.Output{{Bucket: "b0"}}}, "b0"},
+		{"output bucket", Config{Outputs: []iospec.Output{{Bucket: "b1"}}}, "b1"},
+		{"table bucket, empty request", Config{Outputs: []iospec.Output{{Table: "b2.t"}}}, ""},
+		{"table bucket, explicit", Config{Outputs: []iospec.Output{{Table: "b2.t"}}}, "b2"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -746,16 +690,16 @@ func TestOpenWriter_DeclaredBuckets_Allowed(t *testing.T) {
 	}
 }
 
-func TestOpenWriter_NoDeclaredOutputs_FenceInactive(t *testing.T) {
-	s, _ := newWriteTestServer(t, &Config{})
+func TestOpenWriter_NoDeclaredOutputs_Denied(t *testing.T) {
+	s, _ := newWriteTestServer(t, &Config{Outputs: []iospec.Output{}})
 	_, err := s.OpenWriter(context.Background(), &pb.OpenWriterRequest{Bucket: "x", Table: "t"})
-	if status.Code(err) == codes.PermissionDenied {
-		t.Fatalf("fence must be inactive with no declared outputs: %v", err)
+	if status.Code(err) != codes.PermissionDenied {
+		t.Fatalf("code = %v (err %v), want PermissionDenied", status.Code(err), err)
 	}
 }
 
 func TestOpenWriter_Preview_NoDeclaredOutputs_Denied(t *testing.T) {
-	s, _ := newWriteTestServer(t, &Config{Preview: &PreviewConfig{ID: "p", RowLimit: 10}})
+	s, _ := newWriteTestServer(t, &Config{Outputs: []iospec.Output{}, Preview: &PreviewConfig{ID: "p", RowLimit: 10}})
 	fr := &fakeResolver{}
 	s.lakekeeperResolver = fr
 	_, err := s.OpenWriter(context.Background(), &pb.OpenWriterRequest{Bucket: "raw", Table: "data"})
@@ -781,7 +725,7 @@ func rowCapBatch(t *testing.T, n int) arrow.RecordBatch {
 }
 
 func previewCfg(limit int64) *Config {
-	return &Config{DefaultBucket: "raw", Preview: &PreviewConfig{ID: "p", RowLimit: limit}}
+	return &Config{Outputs: []iospec.Output{{Bucket: "raw"}}, Preview: &PreviewConfig{ID: "p", RowLimit: limit}}
 }
 
 func TestRowCap_SlicesCrossingChunk(t *testing.T) {
@@ -806,7 +750,9 @@ func TestRowCap_SlicesCrossingChunk(t *testing.T) {
 }
 
 func TestRowCap_SharedAcrossWriters(t *testing.T) {
-	s, _ := newWriteTestServer(t, previewCfg(5))
+	cfg := previewCfg(5)
+	cfg.Outputs[0].Write = &iospec.Write{Mode: "append"}
+	s, _ := newWriteTestServer(t, cfg)
 	ctx := context.Background()
 	w1 := openIPCWriter(t, s, "t")
 	w2 := openIPCWriter(t, s, "t")
@@ -850,7 +796,7 @@ func TestRowCap_HTTPLimitReachedField(t *testing.T) {
 }
 
 func TestRowCap_NoPreviewNoCap(t *testing.T) {
-	s, _ := newWriteTestServer(t, &Config{DefaultBucket: "raw"})
+	s, _ := newWriteTestServer(t, &Config{Outputs: []iospec.Output{{Bucket: "raw"}}})
 	w := openIPCWriter(t, s, "t")
 	r, err := s.WriteChunk(context.Background(), &pb.WriteChunkRequest{WriterId: w, Data: ipcPayload(t, rowCapBatch(t, 1000))})
 	if err != nil || r.RowsAccepted != 1000 || r.LimitReached {
@@ -864,7 +810,7 @@ func TestGetConfig_PreviewRowLimit(t *testing.T) {
 	if err != nil || cc.PreviewRowLimit != 7 {
 		t.Fatalf("GetConfig = %+v, %v", cc, err)
 	}
-	s2, _ := newWriteTestServer(t, &Config{DefaultBucket: "raw"})
+	s2, _ := newWriteTestServer(t, &Config{Outputs: []iospec.Output{{Bucket: "raw"}}})
 	cc, _ = s2.GetConfig(context.Background(), &pb.GetConfigRequest{})
 	if cc.PreviewRowLimit != 0 {
 		t.Fatalf("PreviewRowLimit = %d, want 0", cc.PreviewRowLimit)

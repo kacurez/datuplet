@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"os"
 	"testing"
+
+	"github.com/datuplet/datuplet/pkg/pipeline/iospec"
 )
 
 // exampleDoc builds the validated example PipelineDoc from spec §3.
@@ -41,10 +43,7 @@ func exampleDoc() *Pipeline {
 								},
 							},
 						},
-						Outputs: &OutputSpec{
-							DefaultBucket:    "raw",
-							DefaultWriteMode: "APPEND",
-						},
+						Outputs: []iospec.Output{{Bucket: "raw", Write: &iospec.Write{Mode: "append"}}},
 					},
 				},
 			},
@@ -54,19 +53,11 @@ func exampleDoc() *Pipeline {
 					{
 						Name:      "daily-summary",
 						Component: "sql-transform",
-						Inputs: &InputSpec{
-							Tables: []InputTableSpec{
-								{Bucket: "raw", Table: "events"},
-							},
-						},
+						Inputs:    []iospec.Input{{Table: "raw.events"}},
 						Config: map[string]any{
 							"sql": "CREATE TABLE daily_summary AS\nSELECT country, count(*) AS events, sum(amount) AS revenue\nFROM events GROUP BY country;\n",
 						},
-						Outputs: &OutputSpec{
-							Tables: []OutputTableSpec{
-								{Name: "daily_summary", Bucket: "curated", WriteMode: "FULL_LOAD"},
-							},
-						},
+						Outputs: []iospec.Output{{Table: "curated.daily_summary", Write: &iospec.Write{Mode: "replace"}}},
 					},
 				},
 			},

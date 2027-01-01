@@ -16,9 +16,7 @@ import (
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/memory"
-	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
-	"google.golang.org/grpc/status"
 
 	pb "github.com/datuplet/datuplet/pkg/datagateway/proto/v2"
 )
@@ -353,18 +351,6 @@ func TestReadPlaneErrorSurfaces(t *testing.T) {
 	}
 	if err := s.ReadChunk(&pb.ReadChunkRequest{ReaderId: "r-404"}, stream); err == nil {
 		t.Error("ReadChunk of an unknown reader: want error")
-	}
-}
-
-func TestGetSchemaUnimplemented(t *testing.T) {
-	s, _ := newWriteTestServer(t, &Config{Inputs: map[string]string{"input": "raw/orders"}})
-	_, err := s.GetSchema(context.Background(), &pb.GetSchemaRequest{InputName: "input"})
-	if status.Code(err) != codes.Unimplemented {
-		t.Errorf("GetSchema = %v, want codes.Unimplemented", err)
-	}
-	_, err = s.GetSample(context.Background(), &pb.GetSampleRequest{InputName: "input", Limit: 5})
-	if status.Code(err) != codes.Unimplemented {
-		t.Errorf("GetSample = %v, want codes.Unimplemented", err)
 	}
 }
 

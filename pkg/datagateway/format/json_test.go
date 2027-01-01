@@ -86,9 +86,7 @@ func TestJSONAdapters_ParseRejects(t *testing.T) {
 		adapter FormatAdapter
 		input   string
 	}{
-		{"json: empty array", NewJSONAdapter(nil, nil), "[]"},
 		{"json: invalid JSON", NewJSONAdapter(nil, nil), "not valid json"},
-		{"jsonl: empty data", NewJSONLAdapter(nil, nil), ""},
 		{"jsonl: invalid line", NewJSONLAdapter(nil, nil), `{"id": 1, "name": "Widget"}
 not valid json
 {"id": 2, "name": "Gadget"}`},

@@ -185,8 +185,8 @@ func TestAgentLoop_SchemaToVerify(t *testing.T) {
 		"        version: " + framework.DataGeneratorStableVersion + "\n" +
 		"        config: {}\n" +
 		"        outputs:\n" +
-		"          defaultBucket: " + bucket + "\n" +
-		"          defaultWriteMode: FULL_LOAD\n"
+		"          - bucket: " + bucket + "\n" +
+		"            write: {mode: replace}\n"
 	badPath := filepath.Join(dir, "bad.yaml")
 	if err := os.WriteFile(badPath, []byte(badYAML), 0o600); err != nil {
 		t.Fatalf("write bad.yaml: %v", err)
@@ -245,8 +245,8 @@ func TestAgentLoop_SchemaToVerify(t *testing.T) {
 		"                  - [\"2026-07-02\", 20]\n" +
 		"                  - [\"2026-07-03\", 30]\n" +
 		"        outputs:\n" +
-		"          defaultBucket: " + bucket + "\n" +
-		"          defaultWriteMode: FULL_LOAD\n"
+		"          - bucket: " + bucket + "\n" +
+		"            write: {mode: replace}\n"
 	goodPath := filepath.Join(dir, "good.yaml")
 	if err := os.WriteFile(goodPath, []byte(goodYAML), 0o600); err != nil {
 		t.Fatalf("write good.yaml: %v", err)

@@ -1,0 +1,48 @@
+# Seed of TestIncremental_WindowReplacePartitionsIsIdempotent, run once so the
+# windowed runs that follow read unchanging data.
+#
+# events holds one row per day, at noon UTC, id = days before today: 1-5 are
+# inside the 8d window, 11-15 outside, with room for a midnight UTC crossing on
+# either side. events_daily starts with a stale row in a window partition (902)
+# and a row in a partition the window never writes (915).
+name: "{{.RunPrefix}}-window-seed"
+stages:
+  - name: seed
+    components:
+      - name: data-generator
+        component: data-generator
+        version: dev
+        config:
+          tables:
+            - name: seed
+              literal:
+                columns: ["n"]
+                rows: [[1]]
+        outputs:
+          - table: "{{.RunPrefix}}-window.seed"
+            write: {mode: replace}
+  - name: derive
+    components:
+      - name: events
+        component: sql-transform
+        version: dev
+        inputs:
+          - table: "{{.RunPrefix}}-window.seed"
+        outputs:
+          - table: "{{.RunPrefix}}-window.events"
+            write: {mode: replace}
+            partitionBy:
+              - {column: ts, transform: day}
+          - table: "{{.RunPrefix}}-window.events_daily"
+            write: {mode: replace}
+            partitionBy:
+              - {column: ts, transform: day}
+        config:
+          sql: |
+            CREATE TABLE events AS
+            SELECT r.k::BIGINT AS id,
+                   to_timestamp((floor(epoch(now()) / 86400) - r.k) * 86400 + 43200) AS ts
+            FROM seed, range(1, 16) r(k)
+            WHERE r.k <= 5 OR r.k >= 11;
+            CREATE TABLE events_daily AS
+            SELECT id + 900 AS id, ts FROM events WHERE id IN (2, 15);

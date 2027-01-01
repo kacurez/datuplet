@@ -19,7 +19,5 @@ stages:
           delete_orphan_files:
             enabled: true
         outputs:
-          tables:
-            - name: events
-              bucket: "{{.RunPrefix}}-maint"
-              writeMode: APPEND
+          - table: "{{.RunPrefix}}-maint.events"
+            write: {mode: append}

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	datupletv1 "github.com/datuplet/datuplet/pkg/k8s/api/v1"
+	"github.com/datuplet/datuplet/pkg/pipeline/iospec"
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -178,9 +179,9 @@ func TestPipelineRunReconcile_InvalidPipeline_FailsUser_NoJobs(t *testing.T) {
 				Components: []datupletv1.ComponentSpec{{
 					Name:      "c1",
 					Component: "comp-a",
-					Outputs: &datupletv1.OutputSpec{
-						DefaultBucket: "Bad_Bucket",
-					},
+					Outputs: []iospec.Output{{
+						Bucket: "Bad_Bucket",
+					}},
 				}},
 			}},
 		},

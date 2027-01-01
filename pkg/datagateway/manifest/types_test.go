@@ -61,14 +61,16 @@ func TestSchemaToIceberg(t *testing.T) {
 			columns: []schema.ColumnDef{
 				{Name: "created_at", Type: schema.TypeTimestamp, Nullable: true},
 				{Name: "birth_date", Type: schema.TypeDate, Nullable: true},
+				{Name: "seen_at", Type: schema.TypeTimestampTz, Nullable: true},
 			},
 			expected: []struct {
 				name     string
 				typ      string
 				required bool
 			}{
-				{"created_at", "timestamptz", false},
+				{"created_at", "timestamp", false},
 				{"birth_date", "date", false},
+				{"seen_at", "timestamptz", false},
 			},
 		},
 	}

@@ -36,8 +36,10 @@ type Server struct {
 	authzReady <-chan struct{}
 	projects   ProjectReader
 	pipelines  PipelineStore
-	runs       RunReader
-	storage    *storage.Service
+	// commitProbe may be nil: abandoned tables are then reported as unknown.
+	commitProbe CommitProbe
+	runs        RunReader
+	storage     *storage.Service
 	// projectGate is the shared project-authz + warehouse prologue (RFC 025
 	// §4.6 amendment) consumed by the storage handlers' resolveProject /
 	// resolveWarehouse — the same instance the query proxy uses. Wired via
@@ -215,6 +217,12 @@ func (s *Server) WithProjectReader(p ProjectReader) *Server {
 // WithProjectReader.
 func (s *Server) WithPipelineStore(p PipelineStore) *Server {
 	s.pipelines = p
+	return s
+}
+
+// WithCommitProbe lets POST …/state/abandon say which tables were committed.
+func (s *Server) WithCommitProbe(p CommitProbe) *Server {
+	s.commitProbe = p
 	return s
 }
 
@@ -445,6 +453,14 @@ func (s *Server) Handler() http.Handler {
 		mux.Handle("DELETE /api/v1/projects/{pid}/pipelines/{name}", s.withUserAuthz(http.HandlerFunc(s.handleDeletePipeline)))
 	}
 
+	// Component checkpoints and unresolved commits. Read needs what reading the
+	// pipeline needs, a change what saving it needs.
+	if s.resolver != nil && s.authzr != nil && s.projects != nil && s.db != nil {
+		mux.Handle("GET /api/v1/projects/{pid}/pipelines/{name}/state", s.withUserAuthz(http.HandlerFunc(s.handleGetPipelineState)))
+		mux.Handle("POST /api/v1/projects/{pid}/pipelines/{name}/state/reset", s.withUserAuthz(http.HandlerFunc(s.handleResetPipelineState)))
+		mux.Handle("POST /api/v1/projects/{pid}/pipelines/{name}/state/abandon", s.withUserAuthz(http.HandlerFunc(s.handleAbandonPipelineState)))
+	}
+
 	// User-apps author routes (RFC 028 §5.1). Same gate shape as the
 	// pipeline block above plus the two apps-specific deps; the handler set
 	// owns its own route list (apps.Handlers.Register) and runs the same
@@ -494,6 +510,10 @@ func (s *Server) Handler() http.Handler {
 			s.withUserAuthz(http.HandlerFunc(s.handleListRuns)))
 		mux.Handle("GET /api/v1/projects/{pid}/runs/{id}",
 			s.withUserAuthz(http.HandlerFunc(s.handleGetRun)))
+		if s.db != nil && s.pipelines != nil {
+			mux.Handle("GET /api/v1/projects/{pid}/runs/{id}/commits",
+				s.withUserAuthz(http.HandlerFunc(s.handleGetRunCommits)))
+		}
 	}
 
 	if s.resolver != nil && s.authzr != nil && s.backend != nil {
@@ -556,6 +576,10 @@ func (s *Server) Handler() http.Handler {
 	// route runs, so an app can reach nothing beyond its viewer grant.
 	if s.queryCore != nil {
 		mux.Handle("POST /internal/v1/projects/{pid}/query", s.requireAuthz(s.queryCore.AppHTTPHandler()))
+	}
+
+	if s.signer != nil && s.db != nil {
+		s.registerCommitRoutes(mux)
 	}
 
 	// Local query-JWT mint route (RFC 022 §5.3). Registered whenever the

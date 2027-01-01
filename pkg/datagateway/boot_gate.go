@@ -23,7 +23,9 @@ import (
 // still booting. The component container starts with the sidecar process and
 // its SDK makes a single GetConfig call, so the gateway listens first and
 // holds every request until boot ends: on Ready requests reach the ServerV2,
-// on Fail they get the boot error (gRPC Unavailable, HTTP 503).
+// on Fail they get the boot error (gRPC Unavailable, FailedPrecondition when the
+// user has to fix it, AlreadyExists when the run already committed the
+// component; HTTP 503).
 type BootGate struct {
 	done chan struct{}
 	once sync.Once
@@ -83,7 +85,7 @@ func isHealthMethod(fullMethod string) bool {
 }
 
 // wait blocks until boot ends or ctx is done; it returns ctx.Err() on
-// cancellation, the Unavailable status of a failed boot, or nil once ready.
+// cancellation, the status of a failed boot, or nil once ready.
 func (g *BootGate) wait(ctx context.Context) error {
 	select {
 	case <-g.done:
@@ -95,7 +97,10 @@ func (g *BootGate) wait(ctx context.Context) error {
 		}
 	}
 	if g.err != nil {
-		return status.Error(codes.Unavailable, "gateway boot failed: "+g.err.Error())
+		if IsAlreadyCommitted(g.err) {
+			return status.Error(codes.AlreadyExists, g.err.Error())
+		}
+		return status.Error(bootCode(g.err), "gateway boot failed: "+g.err.Error())
 	}
 	return nil
 }
@@ -217,7 +222,7 @@ func SanitizeBootError(err error, runTokenPath string) error {
 	if redacted == msg {
 		return err
 	}
-	return errors.New(redacted)
+	return bootError{errors.New(redacted), bootCode(err)}
 }
 
 // redactToken removes token, and each of its dot-separated JWT segments long

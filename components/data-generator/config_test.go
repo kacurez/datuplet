@@ -41,7 +41,17 @@ func TestParseAndValidate(t *testing.T) {
 			name:       "invalid identifier",
 			cfg:        Config{Tables: []Table{{Name: "123bad", Random: &RandomSpec{Schema: intSchema, Limit: &Limit{RowsCount: 1}}}}},
 			wantErr:    true,
-			wantSubstr: []string{"valid identifier"},
+			wantSubstr: []string{`"123bad" is not a valid table name`},
+		},
+		{
+			name: "names a table reference cannot hold",
+			cfg: Config{Tables: []Table{
+				{Name: "Orders", Random: &RandomSpec{Schema: intSchema, Limit: &Limit{RowsCount: 1}}},
+				{Name: "a.b", Random: &RandomSpec{Schema: intSchema, Limit: &Limit{RowsCount: 1}}},
+				{Name: "a-b", Random: &RandomSpec{Schema: intSchema, Limit: &Limit{RowsCount: 1}}},
+			}},
+			wantErr:    true,
+			wantSubstr: []string{`"Orders" is not`, `"a.b" is not`, `"a-b" is not`},
 		},
 		{
 			name:       "both modes set",

@@ -414,12 +414,11 @@ func runServeCluster(ctx context.Context, cfg pipelineapi.Config) error {
 	pol := &validate.Policy{
 		Gateway: validate.GatewayBounds{
 			MaxChunkSize:      envInt64Or("PIPELINE_POLICY_GATEWAY_MAX_CHUNK_SIZE", 0),
-			MaxBufferSize:     envInt64Or("PIPELINE_POLICY_GATEWAY_MAX_BUFFER_SIZE", 0),
 			MaxTargetFileSize: envInt64Or("PIPELINE_POLICY_GATEWAY_MAX_TARGET_FILE_SIZE", 0),
 		},
 	}
-	fmt.Printf("  Pipeline policy: gateway bounds chunkSize=%d bufferSize=%d targetFileSize=%d (0 = no bound)\n",
-		pol.Gateway.MaxChunkSize, pol.Gateway.MaxBufferSize, pol.Gateway.MaxTargetFileSize)
+	fmt.Printf("  Pipeline policy: gateway bounds chunkSize=%d targetFileSize=%d (0 = no bound)\n",
+		pol.Gateway.MaxChunkSize, pol.Gateway.MaxTargetFileSize)
 
 	// Pipeline previews: wired only alongside the run backend (K8s + DB +
 	// signer) and the lakekeeper-backed storage service, whose impersonation
@@ -460,6 +459,19 @@ func runServeCluster(ctx context.Context, cfg pipelineapi.Config) error {
 		log.Printf("previews not wired: need K8s, DB, signer and DATUPLET_LAKEKEEPER_URL (preview routes return 404)")
 	}
 
+	// Lets `pipeline state --abandon` say which tables were committed.
+	var commitProbe apihttp.CommitProbe
+	if lakekeeperURL != "" && storageSvc != nil && storageSvc.Minter != nil && storageSvc.WarehouseResolver != nil {
+		minter := storageSvc.Minter
+		commitProbe = apihttp.NewCatalogCommitProbe(lakekeeperURL, func(ctx context.Context) (string, error) {
+			tok, err := minter(ctx)
+			if err != nil {
+				return "", err
+			}
+			return tok.Reveal(), nil
+		}, storageSvc.WarehouseResolver)
+	}
+
 	srv := apihttp.NewServer(pool).
 		WithCookieSecure(cfg.CookieSecure).
 		WithSigner(signer).
@@ -468,6 +480,7 @@ func runServeCluster(ctx context.Context, cfg pipelineapi.Config) error {
 		WithStaticDir(cfg.UIDir).
 		WithRunBackend(backend).
 		WithPreviews(previewSvc).
+		WithCommitProbe(commitProbe).
 		WithStorage(storageSvc).
 		// projGate is nil when lakekeeper wiring didn't complete (e.g. no
 		// signer) — resolveProject soft-degrades to 503 in that case.

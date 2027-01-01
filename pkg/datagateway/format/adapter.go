@@ -14,12 +14,12 @@ import (
 type DataFormat int
 
 const (
-	FormatUnknown DataFormat = iota
-	FormatCSV                // Comma-separated values
-	FormatJSON               // JSON array: [{...}, {...}]
-	FormatJSONL              // JSON Lines: {...}\n{...}\n
-	FormatParquet            // Apache Parquet (read-only in adapters)
-	FormatArrowIPC           // Arrow IPC format (future)
+	FormatUnknown  DataFormat = iota
+	FormatCSV                 // Comma-separated values
+	FormatJSON                // JSON array: [{...}, {...}]
+	FormatJSONL               // JSON Lines: {...}\n{...}\n
+	FormatParquet             // Apache Parquet (read-only in adapters)
+	FormatArrowIPC            // Arrow IPC format (future)
 )
 
 // String returns the string representation of the format.
@@ -99,6 +99,12 @@ type FormatAdapter interface {
 	// Parse converts input bytes to an Arrow RecordBatch.
 	// If schema is nil, the schema will be inferred from the data.
 	// Returns the record, the schema used (may be inferred), and any error.
+	// Data without rows is valid: its record has every column of the schema.
+	// JSON without rows tells no schema: with s nil, a nil schema is returned.
+	// With a schema, columns are matched to it by name; ErrColumns is returned
+	// when they are not the same (JSON: absent ones are null, others ignored).
+	// A column name twice is schema.ErrDuplicateColumn or ErrColumns. Every
+	// error is the fault of the data.
 	// The caller is responsible for calling Release() on the returned record.
 	Parse(data []byte, s *schema.Schema) (arrow.Record, *schema.Schema, error)
 

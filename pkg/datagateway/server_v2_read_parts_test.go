@@ -273,7 +273,8 @@ func TestSDKWireSchemaMatchesSDK(t *testing.T) {
 		{"boolean", arrow.FixedWidthTypes.Boolean},
 		{"bool", arrow.FixedWidthTypes.Boolean},
 		{"binary", arrow.BinaryTypes.Binary},
-		{"timestamp", arrow.FixedWidthTypes.Timestamp_us},
+		{"timestamp", &arrow.TimestampType{Unit: arrow.Microsecond}},
+		{"timestamptz", arrow.FixedWidthTypes.Timestamp_us},
 		{"date", arrow.FixedWidthTypes.Date32},
 	}
 	for _, nullable := range []bool{true, false} {

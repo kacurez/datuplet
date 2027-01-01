@@ -31,9 +31,11 @@ func ScratchBucket(previewID uuid.UUID, bucket string) string {
 }
 
 // Rewrite deep-copies doc, drops stages after untilStage (when set) and maps
-// every output bucket, plus inputs that read a bucket produced by an earlier
-// component (of an earlier stage or, as the validator allows, of the same
-// stage), onto scratch namespaces. Table names are never touched.
+// every output bucket, plus inputs that read what an earlier component (of an
+// earlier stage or, as the validator allows, of the same stage) produced, onto
+// scratch namespaces. A table input is produced when an earlier output names
+// that table or its whole bucket; a bucket input, when an earlier output is in
+// the bucket. Table names are never touched.
 func Rewrite(doc *config.Pipeline, previewID uuid.UUID, untilStage string) (*RewriteResult, error) {
 	raw, err := json.Marshal(doc)
 	if err != nil {
@@ -60,66 +62,55 @@ func Rewrite(doc *config.Pipeline, previewID uuid.UUID, untilStage string) (*Rew
 	out.Name = "preview-" + previewID.String()[:8]
 
 	logicalOf := map[string]string{} // scratch -> logical
-	scratchOf := func(bucket string) (string, error) {
-		s := ScratchBucket(previewID, bucket)
-		if prev, ok := logicalOf[s]; ok && prev != bucket {
-			return "", fmt.Errorf("buckets %q and %q both map to %q", prev, bucket, s)
+	// toScratch rewrites the bucket an entry names, in its bucket or its
+	// <bucket>.<table> field.
+	toScratch := func(bucket, table *string) error {
+		logical, name, isTable := *bucket, "", false
+		if logical == "" {
+			logical, name, isTable = strings.Cut(*table, ".")
 		}
-		logicalOf[s] = bucket
-		return s, nil
+		s := ScratchBucket(previewID, logical)
+		if prev, ok := logicalOf[s]; ok && prev != logical {
+			return fmt.Errorf("buckets %q and %q both map to %q", prev, logical, s)
+		}
+		logicalOf[s] = logical
+		if isTable {
+			*table = s + "." + name
+		} else {
+			*bucket = s
+		}
+		return nil
 	}
 
-	produced := map[string]bool{} // logical buckets produced by earlier components
+	// What earlier components produce, by logical name.
+	producedTables := map[string]bool{}  // <bucket>.<table> of the table outputs
+	producedBuckets := map[string]bool{} // whole-bucket outputs
+	tableBuckets := map[string]bool{}    // buckets of the table outputs
 	for i := range out.Stages {
 		for j := range out.Stages[i].Components {
 			c := &out.Stages[i].Components[j]
-			if in := c.Inputs; in != nil {
-				for k, b := range in.Buckets {
-					if produced[b] {
-						s, err := scratchOf(b)
-						if err != nil {
-							return nil, err
-						}
-						in.Buckets[k] = s
-					}
+			for k := range c.Inputs {
+				in := &c.Inputs[k]
+				b, _ := in.BucketAndTable()
+				if !producedBuckets[b] && !producedTables[in.Table] && !(in.IsBucket() && tableBuckets[b]) {
+					continue
 				}
-				for k := range in.Tables {
-					if b := in.Tables[k].Bucket; produced[b] {
-						s, err := scratchOf(b)
-						if err != nil {
-							return nil, err
-						}
-						in.Tables[k].Bucket = s
-					}
-				}
-			}
-			o := c.Outputs
-			if o == nil {
-				continue
-			}
-			if o.DefaultBucket != "" {
-				produced[o.DefaultBucket] = true
-				s, err := scratchOf(o.DefaultBucket)
-				if err != nil {
+				if err := toScratch(&in.Bucket, &in.Table); err != nil {
 					return nil, err
 				}
-				o.DefaultBucket = s
 			}
-			for k := range o.Buckets {
-				produced[o.Buckets[k].Name] = true
-				s, err := scratchOf(o.Buckets[k].Name)
-				if err != nil {
+			for k := range c.Outputs {
+				o := &c.Outputs[k]
+				if o.IsBucket() {
+					producedBuckets[o.Bucket] = true
+				} else {
+					b, _ := o.BucketAndTable()
+					producedTables[o.Table] = true
+					tableBuckets[b] = true
+				}
+				if err := toScratch(&o.Bucket, &o.Table); err != nil {
 					return nil, err
 				}
-				o.Buckets[k].Name = s
-			}
-			for k := range o.Tables {
-				produced[o.Tables[k].Bucket] = true
-				s, err := scratchOf(o.Tables[k].Bucket)
-				if err != nil {
-					return nil, err
-				}
-				o.Tables[k].Bucket = s
 			}
 		}
 	}

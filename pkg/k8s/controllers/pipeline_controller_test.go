@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	datupletv1 "github.com/datuplet/datuplet/pkg/k8s/api/v1"
+	"github.com/datuplet/datuplet/pkg/pipeline/iospec"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -35,11 +36,11 @@ func TestPipelineReconcile_InvalidBucketName_SetsInvalidPhase(t *testing.T) {
 				Components: []datupletv1.ComponentSpec{{
 					Name:      "c1",
 					Component: "comp-a",
-					Outputs: &datupletv1.OutputSpec{
+					Outputs: []iospec.Output{{
 						// Uppercase + underscore: fails validate's
 						// bucketNameRegex (lowercase alnum + hyphens only).
-						DefaultBucket: "Bad_Bucket",
-					},
+						Bucket: "Bad_Bucket",
+					}},
 				}},
 			}},
 		},

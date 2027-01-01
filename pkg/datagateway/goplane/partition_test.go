@@ -47,14 +47,15 @@ var eventSchema = arrow.NewSchema([]arrow.Field{
 }, nil)
 
 type ptab struct {
-	t     *testing.T
-	cat   *hadoop.Catalog
-	ident table.Identifier
-	sch   *arrow.Schema
-	p     *Plane
-	tbl   *table.Table
-	warn  string
-	n     int
+	t         *testing.T
+	cat       *hadoop.Catalog
+	ident     table.Identifier
+	sch       *arrow.Schema
+	p         *Plane
+	tbl       *table.Table
+	plan      lakekeeper.LayoutPlan
+	clusterBy []string // of the next resolve
+	n         int
 }
 
 func newPartTable(t *testing.T, sch *arrow.Schema, fields ...lakekeeper.PartitionField) *ptab {
@@ -77,8 +78,8 @@ func (pt *ptab) resolve(fields ...lakekeeper.PartitionField) {
 	if err != nil {
 		pt.t.Fatal(err)
 	}
-	pt.tbl, pt.warn, err = lakekeeper.LoadOrCreateTable(context.Background(), pt.cat, "ns", "tbl",
-		func(context.Context) (*dgschema.Schema, error) { return gw, nil }, fields)
+	pt.tbl, pt.plan, err = lakekeeper.LoadOrCreateTable(context.Background(), pt.cat, "ns", "tbl",
+		func(context.Context) (*dgschema.Schema, error) { return gw, nil }, lakekeeper.Layout{PartitionBy: fields, ClusterBy: pt.clusterBy})
 	if err != nil {
 		pt.t.Fatalf("LoadOrCreateTable: %v", err)
 	}
@@ -96,7 +97,10 @@ func (pt *ptab) reload() *table.Table {
 func (pt *ptab) spec() datagateway.WriterSpec {
 	spec := pt.tbl.Spec()
 	pt.n++
+	clusterBy, orderID := lakekeeper.ClusterColumns(pt.tbl)
 	return datagateway.WriterSpec{
+		ClusterBy:     clusterBy,
+		SortOrderID:   orderID,
 		DataPrefix:    strings.TrimRight(pt.tbl.Location(), "/") + "/data/",
 		FilePrefix:    fmt.Sprintf("part-unit-w%d", pt.n),
 		Schema:        pt.sch,
@@ -586,8 +590,8 @@ func TestExistingTableSpecWins(t *testing.T) {
 	t.Cleanup(func() { _ = pt.p.Close() })
 	pt.resolve(lakekeeper.PartitionField{SourceColumn: "id", Transform: "bucket[4]"})
 
-	if !strings.Contains(pt.warn, "[bucket[4](id)]") || !strings.Contains(pt.warn, "[identity(name)]") {
-		t.Fatalf("warning = %q, want both the configured and the table spec", pt.warn)
+	if !strings.Contains(pt.plan.Mismatch, "[bucket[4](id)]") || !strings.Contains(pt.plan.Mismatch, "[identity(name)]") || pt.plan.Layout != nil {
+		t.Fatalf("diff = %+v, want both the configured and the table spec", pt.plan)
 	}
 	tspec := pt.tbl.Spec()
 	if tspec.NumFields() != 1 {
@@ -608,10 +612,10 @@ func TestExistingTableSpecWins(t *testing.T) {
 		t.Fatalf("scan name=row-1-x ids %v", ids)
 	}
 
-	// Configured fields equal to the table's: no warning.
+	// Configured fields equal to the table's: no difference.
 	pt.resolve(lakekeeper.PartitionField{SourceColumn: "name", Transform: "identity"})
-	if pt.warn != "" {
-		t.Fatalf("warning for matching fields: %q", pt.warn)
+	if pt.plan.Mismatch != "" {
+		t.Fatalf("diff for matching fields: %+v", pt.plan)
 	}
 }
 

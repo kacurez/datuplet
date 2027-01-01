@@ -27,7 +27,7 @@ func main() {
 	// Connect to gateway.
 	client, err := sdk.New(ctx)
 	if err != nil {
-		sdk.ExitAppError(fmt.Sprintf("failed to connect to gateway: %v", err))
+		sdk.ExitStartError(err)
 	}
 	defer client.Close()
 
@@ -39,7 +39,7 @@ func main() {
 	// single most valuable line for "did the image get rebuilt against
 	// the new SDK?" diagnostics. On by default — minimal overhead, big
 	// debug payoff.
-	client.Log(ctx, "INFO", sdk.BuildInfo().String()) //nolint:errcheck
+	client.Log(ctx, "INFO", sdk.BuildInfo().String())                                             //nolint:errcheck
 	client.Log(ctx, "INFO", fmt.Sprintf("data-generator started: execution=%s", cfg.ExecutionID)) //nolint:errcheck
 
 	// Parse component config.
@@ -87,8 +87,8 @@ func main() {
 
 			results[idx] = tableResult{name: t.Name, rows: rows, err: err}
 			if err != nil {
-				cancel()        // Signal other goroutines to stop.
-				errCh <- err    // Report error.
+				cancel()     // Signal other goroutines to stop.
+				errCh <- err // Report error.
 			}
 		}(i)
 	}
@@ -98,6 +98,9 @@ func main() {
 
 	// Check for errors.
 	for e := range errCh {
+		if sdk.IsUserError(e) {
+			sdk.ExitUserError(fmt.Sprintf("table write failed: %v", e))
+		}
 		sdk.ExitAppError(fmt.Sprintf("table write failed: %v", e))
 	}
 

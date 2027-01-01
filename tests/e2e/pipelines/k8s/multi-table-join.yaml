@@ -10,10 +10,8 @@ stages:
           url: "http://e2e-http-fixture.datuplet-e2e.svc.cluster.local/posts"
           table_name: "posts"
         outputs:
-          tables:
-            - name: posts
-              bucket: "{{.RunPrefix}}-raw"
-              writeMode: FULL_LOAD
+          - table: "{{.RunPrefix}}-raw.posts"
+            write: {mode: replace}
       - name: users-extractor
         component: http-json-extractor
         version: dev
@@ -21,10 +19,8 @@ stages:
           url: "http://e2e-http-fixture.datuplet-e2e.svc.cluster.local/users"
           table_name: "users"
         outputs:
-          tables:
-            - name: users
-              bucket: "{{.RunPrefix}}-raw"
-              writeMode: FULL_LOAD
+          - table: "{{.RunPrefix}}-raw.users"
+            write: {mode: replace}
 
   # Stage 2: SQL join posts with users
   - name: transform
@@ -33,16 +29,11 @@ stages:
         component: sql-transform
         version: dev
         inputs:
-          tables:
-            - bucket: "{{.RunPrefix}}-raw"
-              table: posts
-            - bucket: "{{.RunPrefix}}-raw"
-              table: users
+          - table: "{{.RunPrefix}}-raw.posts"
+          - table: "{{.RunPrefix}}-raw.users"
         outputs:
-          tables:
-            - name: post_details
-              bucket: "{{.RunPrefix}}-joined"
-              writeMode: FULL_LOAD
+          - table: "{{.RunPrefix}}-joined.post_details"
+            write: {mode: replace}
         config:
           sql: |
             CREATE TABLE post_details AS

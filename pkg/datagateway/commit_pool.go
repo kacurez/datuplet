@@ -1,159 +1,252 @@
-// Package datagateway — inline iceberg-commit worker pool (RFC 021).
+// Package datagateway — iceberg-commit worker pool (RFC 021).
 //
-// Concurrency model: a buffered semaphore caps simultaneous commits at
-// Workers; a WaitGroup is the session barrier; an int counter under mu
-// bounds queued+in-flight work at MaxQueueSize. There is NO shared
-// channel closed as a barrier (that pattern panics on concurrent
-// Dispatch / double Wait). CONTRACT: Dispatch must not run concurrently
-// with Wait — the SDK calls all CloseWriters before the session Commit.
+// The session Commit runs its jobs, one per table, with Run. At most Workers
+// commits run at a time; the others wait for a free worker and never start
+// once the Commit's ctx or the pool is cancelled. A commit in flight cannot be
+// recalled: it runs on the pool's context, and Run waits for it.
 package datagateway
 
 import (
+	"cmp"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"log"
-	"sort"
+	"os"
 	"strings"
-	"sync"
 	"time"
 
+	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/catalog"
 	icebergtable "github.com/apache/iceberg-go/table"
+	"github.com/google/uuid"
 
+	"github.com/datuplet/datuplet/pkg/catalogwriter"
 	"github.com/datuplet/datuplet/pkg/icebergjob"
+	"github.com/datuplet/datuplet/pkg/pipeline/iospec"
 )
 
-// ErrCommitQueueFull is returned by Dispatch when queued+in-flight work
-// is at MaxQueueSize. CloseWriter must surface this to the SDK.
-var ErrCommitQueueFull = errors.New("commit pool: queue full")
+// commitGrace is how long a cancelled Commit, and Close, wait for the commits
+// in flight.
+const commitGrace = 30 * time.Second
 
+// Time one commit may take, all its catalog and storage requests and conflict
+// retries together: default and the bounds of DATUPLET_GATEWAY_COMMIT_TIMEOUT.
+const (
+	defaultCommitTimeout = 5 * time.Minute
+	minCommitTimeout     = 10 * time.Second
+	maxCommitTimeout     = time.Hour
+	commitTimeoutEnv     = "DATUPLET_GATEWAY_COMMIT_TIMEOUT"
+	// rewriteTimeout is the least time a copy-on-write upsert gets: its commit
+	// rewrites data files, and one that never ends in time could never be made.
+	rewriteTimeout = 30 * time.Minute
+)
+
+// commitTimeoutFromEnv reads DATUPLET_GATEWAY_COMMIT_TIMEOUT: a Go duration in
+// 10s-1h; unset means the default, anything else the default and a warning.
+func commitTimeoutFromEnv() time.Duration {
+	v := strings.TrimSpace(os.Getenv(commitTimeoutEnv))
+	if v == "" {
+		return defaultCommitTimeout
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil || d < minCommitTimeout || d > maxCommitTimeout {
+		log.Printf("warning: %s=%q is not a duration in %s-%s; using %s", commitTimeoutEnv, v, minCommitTimeout, maxCommitTimeout, defaultCommitTimeout)
+		return defaultCommitTimeout
+	}
+	return d
+}
+
+// errCommitUnknown is the result of a commit that was cancelled in flight,
+// outlived the grace or its timeout, or that the catalog answered with a 5xx
+// without the table showing it afterwards: the catalog may have made it.
+var errCommitUnknown = errors.New("the outcome of the commit is unknown")
+
+// CommitJob is the one commit of a physical table. It is made from the table's
+// intent alone (see commitJobs).
 type CommitJob struct {
-	WriterID, Namespace, Table, RunID string
-	DataPaths                         []string
-	// Partition carries the files' spec id and per-file tuples (parallel
-	// to DataPaths) for a partitioned table; nil for an unpartitioned one.
-	// The idempotency key stays computed from the paths only.
+	Namespace, Table string
+	TableUUID        uuid.UUID
+	SchemaID         int // the table's schema the files were written for
+	Mode             icebergjob.WriteMode
+	Strategy         string   // of an upsert
+	DataPaths        []string // with the key files of an upsert
+	Rows             int64    // of the data files
+	// Partition carries the files' spec id, per-file tuples (parallel to
+	// DataPaths) for a partitioned table, the files' sort order ids, the
+	// equality ids of key files and the
+	// layout an output declares; nil without files and a declared layout.
 	Partition *icebergjob.PartitionedFiles
-	Mode      icebergjob.WriteMode
+	// Key is the commit key: a snapshot of the table that carries it is this
+	// commit.
+	Key string
+	// Props are added to the snapshot summary.
+	Props iceberg.Properties
+	// Before, if set, is asked right before every attempt's commit; an error
+	// keeps it from being made.
+	Before func(context.Context) error
 }
 
 type CommitResult struct {
-	WriterID, Namespace, Table        string
+	Namespace, Table                  string
 	Err                               error
 	SnapshotIDBefore, SnapshotIDAfter string
 	DataFilesAdded                    int
-	IdempotencyKey                    string
+	LayoutChanged                     bool
 	IdempotencyHit                    bool
 	Duration                          time.Duration
 }
 
 // CommitFunc is the test seam (prod adapter calls icebergjob.CommitTableFiles).
-type CommitFunc func(ctx context.Context, cat catalog.Catalog,
-	ident icebergtable.Identifier, paths []string, part *icebergjob.PartitionedFiles,
-	mode icebergjob.WriteMode, idempotencyKey string) (*icebergjob.CommitResult, error)
+type CommitFunc func(ctx context.Context, cat catalog.Catalog, job CommitJob) (*icebergjob.CommitResult, error)
 
 type CommitPoolConfig struct {
-	Workers      int
-	MaxQueueSize int
-	CatalogFn    func(ctx context.Context) (catalog.Catalog, error)
-	CommitFn     CommitFunc
+	Workers   int           // <=0 → 4
+	Grace     time.Duration // <=0 → commitGrace
+	Timeout   time.Duration // of one commit; <=0 → defaultCommitTimeout
+	CatalogFn func(ctx context.Context) (catalog.Catalog, error)
+	CommitFn  CommitFunc
 }
 
 type CommitPool struct {
-	cfg       CommitPoolConfig
-	parentCtx context.Context
-	cancel    context.CancelFunc
-	sem       chan struct{}
-	wg        sync.WaitGroup
-	mu        sync.Mutex
-	inflight  int
-	closed    bool
-	resultsMu sync.Mutex
-	results   []CommitResult
-	sessionID uint64
+	cfg    CommitPoolConfig
+	ctx    context.Context
+	cancel context.CancelFunc
+	// workers holds one element per commit in flight.
+	workers chan struct{}
 }
 
 func NewCommitPool(cfg CommitPoolConfig) *CommitPool {
 	if cfg.Workers <= 0 {
 		cfg.Workers = 4
 	}
-	if cfg.MaxQueueSize <= 0 {
-		cfg.MaxQueueSize = 256
+	if cfg.Grace <= 0 {
+		cfg.Grace = commitGrace
+	}
+	if cfg.Timeout <= 0 {
+		cfg.Timeout = defaultCommitTimeout
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	return &CommitPool{
-		cfg: cfg, parentCtx: ctx, cancel: cancel,
-		sem: make(chan struct{}, cfg.Workers),
-	}
+	return &CommitPool{cfg: cfg, ctx: ctx, cancel: cancel, workers: make(chan struct{}, cfg.Workers)}
 }
 
-// Dispatch enqueues a job. Non-blocking; returns ErrCommitQueueFull at
-// capacity, or the parent ctx error after Cancel.
-func (p *CommitPool) Dispatch(_ context.Context, j CommitJob) error {
-	p.mu.Lock()
-	if p.closed {
-		p.mu.Unlock()
-		return fmt.Errorf("commit pool: closed: %w", p.parentCtx.Err())
+// Run commits jobs and returns one result per job, in order. It blocks until
+// every commit has ended. Cancelling ctx or the pool keeps the jobs that wait
+// for a worker from starting, and bounds the wait for those in flight to the
+// grace; one that takes longer fails with errCommitUnknown.
+func (p *CommitPool) Run(ctx context.Context, jobs []CommitJob) []CommitResult {
+	commitQueueDepth.Add(float64(len(jobs)))
+	type outcome struct {
+		job    int
+		result CommitResult
 	}
-	if p.inflight >= p.cfg.MaxQueueSize {
-		p.mu.Unlock()
-		return fmt.Errorf("%w (max %d)", ErrCommitQueueFull, p.cfg.MaxQueueSize)
-	}
-	p.inflight++
-	commitQueueDepth.Set(float64(p.inflight))
-	p.wg.Add(1)
-	p.mu.Unlock()
-
-	p.resultsMu.Lock()
-	sid := p.sessionID
-	p.resultsMu.Unlock()
-
-	go func() {
-		defer func() {
-			p.mu.Lock()
-			p.inflight--
-			commitQueueDepth.Set(float64(p.inflight))
-			p.mu.Unlock()
-			p.wg.Done()
-		}()
-		select {
-		case p.sem <- struct{}{}:
-			defer func() { <-p.sem }()
-		case <-p.parentCtx.Done():
-			p.record(sid, CommitResult{WriterID: j.WriterID, Namespace: j.Namespace, Table: j.Table, Err: p.parentCtx.Err()})
-			return
+	ended := make(chan outcome, len(jobs)) // never blocks a commit that outlives Run
+	results := make([]CommitResult, len(jobs))
+	inFlight := 0
+	for i, j := range jobs {
+		results[i] = CommitResult{Namespace: j.Namespace, Table: j.Table, Err: errCommitUnknown}
+		if err := p.acquireWorker(ctx); err != nil {
+			results[i].Err = fmt.Errorf("the commit was not started: %w", err)
+			commitQueueDepth.Dec()
+			continue
 		}
-		p.run(sid, j)
-	}()
+		inFlight++
+		go func() {
+			r := p.commit(ctx, j)
+			<-p.workers
+			commitQueueDepth.Dec()
+			ended <- outcome{i, r}
+		}()
+	}
+
+	ctxDone, poolDone := ctx.Done(), p.ctx.Done()
+	var expired <-chan time.Time
+	for inFlight > 0 {
+		select {
+		case o := <-ended:
+			results[o.job] = o.result
+			inFlight--
+			continue
+		case <-expired:
+			return results
+		case <-ctxDone:
+		case <-poolDone:
+		}
+		ctxDone, poolDone = nil, nil
+		expired = time.After(p.cfg.Grace)
+	}
+	return results
+}
+
+// acquireWorker blocks until a worker is free, or no commit may start any more.
+func (p *CommitPool) acquireWorker(ctx context.Context) error {
+	select {
+	case p.workers <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-p.ctx.Done():
+		return p.ctx.Err()
+	}
+	// A worker can become free together with a cancel.
+	if err := p.stopped(ctx); err != nil {
+		<-p.workers
+		return err
+	}
 	return nil
 }
 
-func (p *CommitPool) run(sid uint64, j CommitJob) {
-	start := time.Now()
-	key := ComputeIdempotencyKey(j.RunID, j.Namespace, j.Table, j.DataPaths)
-	cr := CommitResult{WriterID: j.WriterID, Namespace: j.Namespace, Table: j.Table, IdempotencyKey: key}
+// stopped returns why a job of a Run with ctx must not start its commit.
+func (p *CommitPool) stopped(ctx context.Context) error {
+	return cmp.Or(ctx.Err(), p.ctx.Err())
+}
 
-	cat, err := p.cfg.CatalogFn(p.parentCtx)
-	if err != nil {
-		cr.Err = err
-		cr.Duration = time.Since(start)
-		commitErrors.WithLabelValues(classifyCommitError(cr.Err)).Inc()
-		commitDuration.WithLabelValues(string(j.Mode), "err").Observe(cr.Duration.Seconds())
-		p.record(sid, cr)
-		return
+func (p *CommitPool) commit(ctx context.Context, j CommitJob) CommitResult {
+	start := time.Now()
+	cr := CommitResult{Namespace: j.Namespace, Table: j.Table}
+
+	// Not derived from ctx: a cancelled Commit waits for the commits in flight.
+	timeout := p.cfg.Timeout
+	if j.Strategy == iospec.StrategyCopyOnWrite {
+		timeout = max(timeout, rewriteTimeout)
 	}
-	res, err := p.cfg.CommitFn(p.parentCtx, cat, icebergtable.Identifier{j.Namespace, j.Table}, j.DataPaths, j.Partition, j.Mode, key)
+	jobCtx, cancel := context.WithTimeout(p.ctx, timeout)
+	defer cancel()
+	cat, err := p.cfg.CatalogFn(jobCtx)
+	if err == nil {
+		err = cmp.Or(p.stopped(ctx), jobCtx.Err()) // CatalogFn may have blocked
+	}
+	if err != nil {
+		err = fmt.Errorf("the commit was not started: %w", err)
+	}
+	var res *icebergjob.CommitResult
+	if err == nil {
+		res, err = p.cfg.CommitFn(jobCtx, cat, j)
+		if err != nil {
+			// Its last request may have reached the catalog.
+			switch {
+			case errors.Is(jobCtx.Err(), context.DeadlineExceeded):
+				err = fmt.Errorf("%w: it did not end within %s (%s): %w", errCommitUnknown, timeout, commitTimeoutEnv, err)
+			case jobCtx.Err() != nil:
+				err = fmt.Errorf("%w: it was cancelled: %w", errCommitUnknown, err)
+			case catalogwriter.IsCommitStateUnknown(err):
+				err = fmt.Errorf("%w: %w", errCommitUnknown, err)
+			default:
+				// The outcome is known, whatever becomes of this lookup. It
+				// must not hold up a cancelled Commit.
+				stop := context.AfterFunc(ctx, cancel)
+				logCatalogSchemaOnMismatch(jobCtx, cat, j.Namespace, j.Table, err)
+				stop()
+			}
+		}
+	}
 	cr.Duration = time.Since(start)
 	if err != nil {
 		cr.Err = err
-		logCatalogSchemaOnMismatch(p.parentCtx, cat, j.Namespace, j.Table, err)
 	} else if res != nil {
 		cr.SnapshotIDBefore = res.SnapshotIDBefore
 		cr.SnapshotIDAfter = res.SnapshotIDAfter
 		cr.DataFilesAdded = res.DataFilesAdded
+		cr.LayoutChanged = res.LayoutChanged
 		cr.IdempotencyHit = res.IdempotencyHit
 	}
 	mode := string(j.Mode)
@@ -167,7 +260,7 @@ func (p *CommitPool) run(sid uint64, j CommitJob) {
 	default:
 		commitDuration.WithLabelValues(mode, "ok").Observe(cr.Duration.Seconds())
 	}
-	p.record(sid, cr)
+	return cr
 }
 
 // looksLikeSchemaMismatch reports whether a commit error is plausibly an
@@ -237,60 +330,20 @@ func logCatalogSchemaOnMismatch(ctx context.Context, cat catalog.Catalog, ns, ta
 		ns, table, len(fields), strings.Join(parts, ", "), truncated)
 }
 
-func (p *CommitPool) record(sid uint64, cr CommitResult) {
-	p.resultsMu.Lock()
-	if p.sessionID == sid {
-		p.results = append(p.results, cr)
-	}
-	p.resultsMu.Unlock()
-}
+// Cancel keeps further commits from starting and cancels the context of those
+// in flight. Terminal: used at shutdown and on the cancel annotation.
+func (p *CommitPool) Cancel() { p.cancel() }
 
-// Wait blocks until all dispatched jobs finish OR ctx is cancelled, then
-// returns and clears the result list. Reusable across sessions. Safe to
-// call twice. Must not run concurrently with Dispatch. On ctx timeout it
-// returns the results recorded so far (in-flight jobs keep running in the
-// background but no longer block the caller) — used by the bounded
-// shutdown drain in ServerV2.Close().
-func (p *CommitPool) Wait(ctx context.Context) []CommitResult {
-	done := make(chan struct{})
-	go func() { p.wg.Wait(); close(done) }()
-	select {
-	case <-done:
-	case <-ctx.Done():
+// Drain waits until no commit is in flight, at most the grace. Call it after
+// Cancel, which keeps new ones from starting.
+func (p *CommitPool) Drain() {
+	expired := time.After(p.cfg.Grace)
+	for range p.cfg.Workers {
+		select {
+		case p.workers <- struct{}{}:
+			defer func() { <-p.workers }()
+		case <-expired:
+			return
+		}
 	}
-	p.resultsMu.Lock()
-	out := p.results
-	p.results = nil
-	p.sessionID++
-	p.resultsMu.Unlock()
-	return out
-}
-
-// Cancel terminates the pool: in-flight jobs see ctx cancellation, new
-// Dispatch errors. Terminal — used at shutdown and on cancel-annotation.
-func (p *CommitPool) Cancel() {
-	p.mu.Lock()
-	p.closed = true
-	p.mu.Unlock()
-	p.cancel()
-}
-
-// ComputeIdempotencyKey: hex-sha256 of (runID, ns.table, sorted-paths),
-// NUL-separated so distinct path sets cannot collide via separator
-// ambiguity.
-func ComputeIdempotencyKey(runID, namespace, table string, paths []string) string {
-	sorted := append([]string(nil), paths...)
-	sort.Strings(sorted)
-	h := sha256.New()
-	h.Write([]byte(runID))
-	h.Write([]byte{0})
-	h.Write([]byte(namespace))
-	h.Write([]byte{0})
-	h.Write([]byte(table))
-	h.Write([]byte{0})
-	for _, p := range sorted {
-		h.Write([]byte(p))
-		h.Write([]byte{0})
-	}
-	return hex.EncodeToString(h.Sum(nil))
 }

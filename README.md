@@ -107,8 +107,8 @@ A user triggers a pipeline via the UI or REST API. `pipeline-api` mints a
 per-run RS256 JWT and creates a PipelineRun CRD. `pipeline-operator` schedules
 component Pods, each with a Data Gateway sidecar. The sidecar fetches
 STS credentials from Lakekeeper, writes parquet to S3/GCS, and commits the
-files to the Iceberg table inline via its commit pool (iceberg-go against
-Lakekeeper). OpenFGA enforces authorization at every step.
+files to the Iceberg tables when the component finishes writing (iceberg-go
+against Lakekeeper). OpenFGA enforces authorization at every step.
 
 Full diagram and component descriptions: [docs/architecture.md](docs/architecture.md)
 
@@ -125,6 +125,7 @@ Full diagram and component descriptions: [docs/architecture.md](docs/architectur
 | [docs/components.md](docs/components.md) | Built-in component catalog + config-schema authoring guide |
 | [docs/warehouse-setup.md](docs/warehouse-setup.md) | S3 / GCS / MinIO warehouse prep |
 | [docs/pipeline-api.md](docs/pipeline-api.md) | pipeline-api REST reference + PipelineDoc format |
+| [docs/incremental.md](docs/incremental.md) | Incremental pipelines: time windows and partition replacement |
 | [docs/agent-quickstart.md](docs/agent-quickstart.md) | CLI loop for agents/scripts: components → validate → put → trigger → storage sample |
 | [docs/ad-hoc-query.md](docs/ad-hoc-query.md) | Ad-hoc SQL query (browser console, REST, CLI) |
 | [docs/user-apps.md](docs/user-apps.md) | User apps: sandboxed dashboards, CLI build-test-ship loop, viewer tokens |

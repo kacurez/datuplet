@@ -3,8 +3,11 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"flag"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -111,12 +114,77 @@ func TestTriggerRunDecodesCreateResponseShape(t *testing.T) {
 		},
 	})
 	defer srv.Close()
-	id, err := triggerRun(context.Background(), srv.URL, "proj-1", "gen-big-pipeline", "tok")
+	created, err := triggerRun(context.Background(), srv.URL, "proj-1", "gen-big-pipeline", "tok", false)
 	if err != nil {
 		t.Fatalf("triggerRun: %v", err)
 	}
-	if id != "00000000-0000-0000-0000-00000000abcd" {
-		t.Errorf("id = %q, want fixture", id)
+	if created.ID != "00000000-0000-0000-0000-00000000abcd" {
+		t.Errorf("id = %q, want fixture", created.ID)
+	}
+}
+
+func TestTriggerRunBody(t *testing.T) {
+	for want, full := range map[string]bool{`{}`: false, `{"fullRefresh":true}`: true} {
+		var got string
+		srv := newFakeServer(t, fakeBehaviour{
+			onTrigger: func(w http.ResponseWriter, r *http.Request) {
+				b, _ := io.ReadAll(r.Body)
+				got = string(b)
+				w.WriteHeader(http.StatusCreated)
+				_, _ = io.WriteString(w, `{"id":"r1","warning":"changes nothing"}`)
+			},
+		})
+		created, err := triggerRun(context.Background(), srv.URL, "proj-1", "p", "tok", full)
+		srv.Close()
+		if err != nil || got != want || created.Warning != "changes nothing" {
+			t.Errorf("full=%v: body %q, want %q; resp %+v, %v", full, got, want, created, err)
+		}
+	}
+}
+
+func TestParseInterspersed(t *testing.T) {
+	for _, args := range [][]string{{"--full-refresh", "p", "--wait"}, {"p", "--full-refresh", "--wait"}} {
+		fs := flag.NewFlagSet("trigger", flag.ContinueOnError)
+		full, wait := fs.Bool("full-refresh", false, ""), fs.Bool("wait", false, "")
+		got := parseInterspersed(fs, args)
+		if !*full || !*wait || len(got) != 1 || got[0] != "p" {
+			t.Errorf("%v: full=%v wait=%v positional=%v", args, *full, *wait, got)
+		}
+	}
+}
+
+// Everything after -- is positional, also what looks like a flag.
+func TestParseInterspersedTerminator(t *testing.T) {
+	for _, tc := range []struct{ args, want []string }{
+		{[]string{"--", "p", "--full-refresh"}, []string{"p", "--full-refresh"}},
+		{[]string{"p", "--", "--full-refresh"}, []string{"p", "--full-refresh"}},
+		{[]string{"--wait", "--", "p", "--", "--full-refresh"}, []string{"p", "--", "--full-refresh"}},
+		{[]string{"--wait", "--", "p"}, []string{"p"}},
+	} {
+		fs := flag.NewFlagSet("trigger", flag.ContinueOnError)
+		full, _ := fs.Bool("full-refresh", false, ""), fs.Bool("wait", false, "")
+		if got := parseInterspersed(fs, tc.args); *full || !slices.Equal(got, tc.want) {
+			t.Errorf("%q: full=%v positional=%q, want %q", tc.args, *full, got, tc.want)
+		}
+	}
+}
+
+// A run that is not the full refresh asked for is an error that names it.
+func TestTriggerRefreshMismatch(t *testing.T) {
+	srv := newFakeServer(t, fakeBehaviour{
+		onTrigger: func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusCreated)
+			_, _ = io.WriteString(w, `{"id":"run-7"}`)
+		},
+		onGet: func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = io.WriteString(w, `{"id":"run-7","phase":"Succeeded","created_at":"2026-05-20T22:01:00Z"}`)
+		},
+	})
+	defer srv.Close()
+	t.Setenv(envAPIToken, "tok")
+	err := runTrigger(srv.URL, "", "proj-1", "p", true, false, time.Minute, true)
+	if err == nil || !strings.Contains(err.Error(), "run-7") {
+		t.Errorf("runTrigger = %v, want an error naming run-7", err)
 	}
 }
 

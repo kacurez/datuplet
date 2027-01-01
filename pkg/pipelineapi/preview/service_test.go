@@ -27,7 +27,7 @@ import (
 
 	"github.com/datuplet/datuplet/pkg/catalogwriter"
 	datupletv1 "github.com/datuplet/datuplet/pkg/k8s/api/v1"
-	"github.com/datuplet/datuplet/pkg/pipeline/config"
+	"github.com/datuplet/datuplet/pkg/pipeline/iospec"
 	"github.com/datuplet/datuplet/pkg/pipelineapi/auth"
 	"github.com/datuplet/datuplet/pkg/pipelineapi/authz"
 	pipelineapidb "github.com/datuplet/datuplet/pkg/pipelineapi/db"
@@ -471,7 +471,7 @@ func TestCreate_HappyPath(t *testing.T) {
 		t.Errorf("preview spec = %+v", pr.Spec.Preview)
 	}
 	if pr.Spec.PipelineSpec == nil || len(pr.Spec.PipelineSpec.Stages) != 2 ||
-		pr.Spec.PipelineSpec.Stages[0].Components[0].Outputs.DefaultBucket != wantNS[1] {
+		pr.Spec.PipelineSpec.Stages[0].Components[0].Outputs[0].Bucket != wantNS[1] {
 		t.Errorf("inline spec not rewritten: %+v", pr.Spec.PipelineSpec)
 	}
 	sec := &corev1.Secret{}
@@ -681,7 +681,7 @@ func TestCreate_ReadOnlyDocGetsSelect(t *testing.T) {
 	doc := twoStageDoc()
 	doc.Stages = doc.Stages[:1]
 	doc.Stages[0].Components[0].Outputs = nil
-	doc.Stages[0].Components[0].Inputs = &config.InputSpec{Buckets: []string{"raw"}}
+	doc.Stages[0].Components[0].Inputs = []iospec.Input{{Bucket: "raw"}}
 	resp, err := e.svc.Create(e.ctx, CreateRequest{ProjectID: e.pid, UserID: e.uid, Doc: doc})
 	if err != nil {
 		t.Fatalf("Create: %v", err)

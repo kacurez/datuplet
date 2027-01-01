@@ -21,16 +21,24 @@ import (
 
 	"github.com/datuplet/datuplet/pkg/datagateway"
 	pb "github.com/datuplet/datuplet/pkg/datagateway/proto/v2"
+	"github.com/datuplet/datuplet/pkg/icebergjob"
 )
 
 // nopPlane is a data plane that only records Close.
 type nopPlane struct{ closed atomic.Bool }
 
+func (p *nopPlane) OpenKeySet(datagateway.KeySetSpec) (datagateway.KeySet, error) {
+	return nil, errors.New("nopPlane")
+}
+func (p *nopPlane) OpenRewriter(string, string) icebergjob.Rewriter { return nil }
 func (p *nopPlane) OpenTableWriter(context.Context, datagateway.WriterSpec) (datagateway.TableWriter, error) {
 	return nil, errors.New("nopPlane")
 }
 
 func (p *nopPlane) OpenTableReader(context.Context, datagateway.ReaderSpec) (datagateway.TableReader, error) {
+	return nil, errors.New("nopPlane")
+}
+func (p *nopPlane) PinTable(context.Context, string, string) (datagateway.PinnedTable, error) {
 	return nil, errors.New("nopPlane")
 }
 func (p *nopPlane) Interrupt()   {}
@@ -45,10 +53,17 @@ type gatewayRun struct {
 
 func startGateway(t *testing.T, configPath string, newPlane datagateway.DataPlaneFactory, hold time.Duration) *gatewayRun {
 	t.Helper()
+	return startGatewayWith(t, configPath, newPlane, hold, nil)
+}
+
+func startGatewayWith(t *testing.T, configPath string, newPlane datagateway.DataPlaneFactory, hold time.Duration,
+	newServer func(*datagateway.Config, datagateway.DataPlaneFactory) (*datagateway.ServerV2, error)) *gatewayRun {
+	t.Helper()
 	r := &gatewayRun{signals: make(chan os.Signal, 1), exit: make(chan int, 1)}
 	addrCh := make(chan net.Addr, 1)
 	hooks := gatewayHooks{
 		newPlane:        newPlane,
+		newServer:       newServer,
 		signals:         r.signals,
 		bootFailureHold: hold,
 		httpAddr:        "127.0.0.1:0",
@@ -281,11 +296,11 @@ func TestGatewayBootErrorOmitsRunToken(t *testing.T) {
 	}
 }
 
-// Boot keeps the component_name from the gateway YAML and falls back to
+// Boot keeps the component name from the gateway YAML and falls back to
 // <mode>-component only when it is empty.
 func TestBootGateway_ComponentInstanceName(t *testing.T) {
 	for _, tc := range []struct{ yaml, want string }{
-		{yaml: "run_id: r\ncomponent_name: compact-a\n", want: "compact-a"},
+		{yaml: "run_id: r\ncomponent: compact-a\n", want: "compact-a"},
 		{yaml: "run_id: r\n", want: "gateway-component"},
 	} {
 		p := filepath.Join(t.TempDir(), "gateway.yaml")

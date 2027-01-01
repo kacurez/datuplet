@@ -2,11 +2,14 @@ package datagateway
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"log"
 	"sync"
+	"time"
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/memory"
@@ -16,6 +19,7 @@ import (
 	"github.com/datuplet/datuplet/pkg/datagateway/format"
 	pb "github.com/datuplet/datuplet/pkg/datagateway/proto/v2"
 	"github.com/datuplet/datuplet/pkg/datagateway/schema"
+	"github.com/datuplet/datuplet/pkg/pipeline/iospec"
 )
 
 // defaultReadChunkBytes is the chunk boundary (uncompressed Arrow bytes) when
@@ -30,6 +34,7 @@ var errReaderClosed = errors.New("reader is closed")
 // of about chunk_size uncompressed bytes. A chunk never spans two parts.
 type readerState struct {
 	inputName string
+	increment bool // the input is in read.mode new, so Commit checks acked
 	reader    TableReader
 	schema    *arrow.Schema // the table's current schema
 	wire      *arrow.Schema // SDK wire schema (FORMAT_ARROW_IPC only)
@@ -43,10 +48,18 @@ type readerState struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	// serveMu serializes whole chunk deliveries (including streaming a raw
-	// body after nextChunk returned), so chunks reach the client in order.
-	// close does not take it.
-	serveMu sync.Mutex
+	// serving, held by lockServe, serializes whole chunk deliveries (including
+	// streaming a raw body after nextChunk returned), so chunks reach the client
+	// in order. close does not take it. An acknowledgement does, so it waits for
+	// the delivery in progress. It is taken before ServerV2.mu, and that before
+	// mu. A client that stops receiving holds it until its connection is closed.
+	serving chan struct{}
+	waiting func() // tests: called before lockServe waits
+
+	// acked is set, under ServerV2.mu, when the component said that it processed
+	// every row the reader has. That a chunk was sent does not say that it was
+	// received.
+	acked bool
 
 	// mu guards the fields below.
 	mu      sync.Mutex
@@ -63,9 +76,10 @@ type readerState struct {
 	// err is the reader's first failure (a Next while filling a chunk, a raw
 	// open or stream, an encode, or pendingErr once returned); every later
 	// chunk returns it, so a retried read never skips the failed chunk's rows.
-	err    error
-	done   bool // the last chunk was served
-	closed bool
+	err       error
+	done      bool // the last chunk was produced
+	delivered bool // and sent whole, without an error
+	closed    bool
 
 	closeOnce sync.Once
 }
@@ -80,22 +94,12 @@ type readChunk struct {
 }
 
 func (s *ServerV2) OpenReader(ctx context.Context, req *pb.OpenReaderRequest) (*pb.OpenReaderResponse, error) {
-	bucket := req.Bucket
-	table := req.Table
-	if bucket == "" {
-		return nil, fmt.Errorf("bucket is required for reads")
+	if req.Table == "" {
+		return nil, status.Error(codes.InvalidArgument, "table is required for reads")
 	}
-	if table == "" {
-		return nil, fmt.Errorf("table is required for reads")
-	}
-
-	// Incremental reads are not supported: a CRD `sinceDays` setting
-	// degrades to a full-snapshot read with a warning instead of failing.
-	if req.Incremental == nil {
-		req.Incremental = s.getIncrementalSpecForTable(bucket, table)
-	}
-	if req.Incremental != nil {
-		log.Printf("warning: incremental reads not supported (table %s.%s); falling back to full snapshot", bucket, table)
+	in, bucket, table, err := iospec.ResolveInput(s.config.Inputs, req.Bucket, req.Table)
+	if err != nil {
+		return nil, resolveStatus(err)
 	}
 
 	outputFormat := protoToDataFormat(req.OutputFormat)
@@ -106,24 +110,46 @@ func (s *ServerV2) OpenReader(ctx context.Context, req *pb.OpenReaderRequest) (*
 	switch outputFormat {
 	case format.FormatArrowIPC, format.FormatParquet:
 	default:
-		var err error
 		if adapter, err = s.registry.Get(outputFormat); err != nil {
 			return nil, fmt.Errorf("unsupported output format: %s", outputFormat)
 		}
 	}
 
+	window, err := readWindow(in, s.config.RunTime)
+	if err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+
 	if s.isCancelled() {
 		return nil, errRunCancelled
 	}
-	tr, err := s.plane.OpenTableReader(ctx, ReaderSpec{
+	spec := ReaderSpec{
 		Namespace:  bucket,
 		Table:      table,
 		RawParquet: outputFormat == format.FormatParquet,
-	})
+		Window:     window,
+	}
+	var tr TableReader
+	var inc *increment
+	var plan *incrementPlan
+	if s.readsIncrement(bucket, table) {
+		tr, inc, plan, err = s.openPinned(ctx, in, spec)
+	} else {
+		tr, err = s.plane.OpenTableReader(ctx, spec)
+	}
+	if status.Code(err) == codes.FailedPrecondition {
+		return nil, err
+	}
+	if errors.Is(err, ErrInvalidWindow) {
+		return nil, status.Errorf(codes.InvalidArgument, "table %s.%s: %v", bucket, table, err)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("failed to open reader for %s.%s: %w", bucket, table, err)
 	}
 	sch := tr.Schema()
+	if window != nil {
+		log.Printf("Reading %s.%s where %s", bucket, table, windowCondition(window, sch))
+	}
 	protoSchema := arrowSchemaToProto(sch)
 
 	var wire *arrow.Schema
@@ -143,6 +169,7 @@ func (s *ServerV2) OpenReader(ctx context.Context, req *pb.OpenReaderRequest) (*
 	rctx, cancel := context.WithCancel(context.Background())
 	rs := &readerState{
 		inputName: bucket + "." + table,
+		increment: inc != nil,
 		reader:    tr,
 		schema:    sch,
 		wire:      wire,
@@ -151,29 +178,90 @@ func (s *ServerV2) OpenReader(ctx context.Context, req *pb.OpenReaderRequest) (*
 		stats:     newReadStats(bucket, table, outputFormat.String()),
 		ctx:       rctx,
 		cancel:    cancel,
+		serving:   make(chan struct{}, 1),
 	}
 
 	// Publish under s.mu, the lock the cancel watcher sets s.cancelled and
 	// snapshots open readers under: either the watcher sees this reader and
-	// closes it, or this sees the cancel and closes it here.
+	// closes it, or this sees the cancel and closes it here. Commit checks the
+	// readers of increments under it too, so none is added after that.
 	s.mu.Lock()
 	if s.cancelled {
 		s.mu.Unlock()
 		rs.close()
 		return nil, errRunCancelled
 	}
-	s.readerCounter++
-	readerID := fmt.Sprintf("r-%d", s.readerCounter)
+	if inc != nil {
+		if err := s.readRefusal(rs.inputName); err != nil {
+			s.mu.Unlock()
+			rs.close()
+			return nil, err
+		}
+	}
+	readerID := newReaderID()
 	s.readers[readerID] = rs
+	if inc != nil {
+		inc.readers = append(inc.readers, rs)
+	}
 	s.mu.Unlock()
 
-	return &pb.OpenReaderResponse{
+	resp := &pb.OpenReaderResponse{
 		ReaderId:     readerID,
 		Schema:       protoSchema,
 		HttpEndpoint: s.getHTTPEndpoint(fmt.Sprintf("/data/read/%s", readerID)),
 		Bucket:       bucket,
 		Table:        table,
-	}, nil
+	}
+	if inc != nil {
+		resp.Range = &pb.SnapshotRange{FromSnapshotId: inc.from, ToSnapshotId: inc.pin.SnapshotID()}
+		resp.FullRefresh = plan.refresh
+	}
+	return resp, nil
+}
+
+// newReaderID returns a random id: one that a client got from another gateway,
+// or guessed, names no reader of this one.
+func newReaderID() string {
+	var id [16]byte
+	_, _ = rand.Read(id[:]) // never fails
+	return hex.EncodeToString(id[:])
+}
+
+// readRefusal returns why the session takes no more reader of an increment and
+// no acknowledgement, nil while it is open: Commit has checked them. The caller
+// holds s.mu.
+func (s *ServerV2) readRefusal(input string) error {
+	if s.session == sessionOpen {
+		return nil
+	}
+	return status.Errorf(codes.FailedPrecondition, "Commit was already called; read %s to the end before it", input)
+}
+
+// readWindow returns the window of an input entry, or nil if it reads every
+// row. The cutoff depends only on the run's trigger time, so every stage and
+// every retry of a run reads the same window.
+func readWindow(in *iospec.Input, runTime time.Time) (*ReadWindow, error) {
+	if in.ReadMode() != iospec.ReadModeWindow {
+		return nil, nil
+	}
+	if runTime.IsZero() {
+		return nil, errors.New("read.mode window needs the run's trigger time (run_time_ms), which the gateway config does not have")
+	}
+	from, err := in.Read.Cutoff(runTime)
+	if err != nil {
+		return nil, err
+	}
+	return &ReadWindow{Column: in.Read.Column, From: from}, nil
+}
+
+// windowCondition renders w as it is compared with its column of sch: a day
+// for a date column.
+func windowCondition(w *ReadWindow, sch *arrow.Schema) string {
+	layout := time.RFC3339Nano
+	if f, ok := sch.FieldsByName(w.Column); ok && f[0].Type.ID() == arrow.DATE32 {
+		layout = time.DateOnly
+	}
+	return w.Column + " >= " + w.From.UTC().Format(layout)
 }
 
 // arrowSchemaToProto describes a plane reader's schema; a column whose Arrow
@@ -197,30 +285,6 @@ func arrowSchemaToProto(sch *arrow.Schema) *pb.Schema {
 	return out
 }
 
-// getIncrementalSpecForTable checks the gateway config for incremental read settings
-// on the given bucket.table and returns an IncrementalReadSpec if found, or nil.
-func (s *ServerV2) getIncrementalSpecForTable(bucket, table string) *pb.IncrementalReadSpec {
-	for _, t := range s.config.InputTables {
-		if t.Bucket == bucket && t.Table == table {
-			if t.SinceTimestampMs > 0 {
-				return &pb.IncrementalReadSpec{
-					BaseSelector: &pb.IncrementalReadSpec_FromTimestampMs{
-						FromTimestampMs: t.SinceTimestampMs,
-					},
-				}
-			}
-			if t.SinceSnapshot > 0 {
-				return &pb.IncrementalReadSpec{
-					BaseSelector: &pb.IncrementalReadSpec_FromSnapshotId{
-						FromSnapshotId: t.SinceSnapshot,
-					},
-				}
-			}
-		}
-	}
-	return nil
-}
-
 // readChunkSize is the chunk boundary in uncompressed Arrow bytes.
 func (s *ServerV2) readChunkSize() int64 {
 	if s.config.ChunkSize > 0 {
@@ -228,6 +292,29 @@ func (s *ServerV2) readChunkSize() int64 {
 	}
 	return defaultReadChunkBytes
 }
+
+// lockServe takes rs.serving. It waits for the delivery in progress, but not
+// longer than ctx or the reader lasts.
+func (rs *readerState) lockServe(ctx context.Context) error {
+	select {
+	case rs.serving <- struct{}{}:
+		return nil
+	default:
+	}
+	if rs.waiting != nil {
+		rs.waiting()
+	}
+	select {
+	case rs.serving <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-rs.ctx.Done():
+		return errReaderClosed
+	}
+}
+
+func (rs *readerState) unlockServe() { <-rs.serving }
 
 // nextChunk produces the next chunk. A raw part is one chunk whose body is
 // opened here (the receiver streams and closes it); a decoded part yields
@@ -394,7 +481,7 @@ func (rs *readerState) closeCur() {
 // fail records err as the reader's sticky failure and drops the lookahead;
 // the caller holds rs.mu.
 func (rs *readerState) fail(err error) error {
-	rs.err = err
+	rs.err, rs.delivered = err, false
 	rs.stats.finishLocked(rs.failOutcome())
 	if rs.pending != nil {
 		rs.pending.Release()
@@ -414,11 +501,31 @@ func (rs *readerState) failOutcome() string {
 	return "error"
 }
 
-// finishOK ends the summary after the last chunk was delivered whole.
+// finishOK ends the read after the last chunk was delivered whole. The caller
+// holds rs.serving.
 func (rs *readerState) finishOK() {
 	rs.mu.Lock()
 	defer rs.mu.Unlock()
+	rs.delivered = rs.err == nil
 	rs.stats.finishLocked("ok")
+}
+
+// acknowledge records that the component processed the whole read, in which it
+// counted rows rows. The caller holds rs.serving and ServerV2.mu. The error does
+// not tell the right count, which would only help to send it without the rows.
+func (rs *readerState) acknowledge(rows int64) error {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	switch {
+	case rs.err != nil:
+		return fmt.Errorf("the read of %s failed: %w", rs.inputName, rs.err)
+	case !rs.delivered:
+		return fmt.Errorf("%s was not read to the end", rs.inputName)
+	case rows != rs.stats.rows:
+		return fmt.Errorf("the component received %d rows of %s, which is not what was sent", rows, rs.inputName)
+	}
+	rs.acked = true
+	return nil
 }
 
 // failServed records a failure met while delivering an already produced
@@ -492,8 +599,10 @@ func (s *ServerV2) ReadChunk(req *pb.ReadChunkRequest, stream pb.DataGateway_Rea
 // sendNextChunk sends one chunk over gRPC; last is true when there is
 // nothing more to send.
 func (s *ServerV2) sendNextChunk(rs *readerState, stream pb.DataGateway_ReadChunkServer) (bool, error) {
-	rs.serveMu.Lock()
-	defer rs.serveMu.Unlock()
+	if err := rs.lockServe(stream.Context()); err != nil {
+		return true, fmt.Errorf("read error: %w", err)
+	}
+	defer rs.unlockServe()
 	chunk, err := rs.nextChunk(s.readChunkSize(), s.allocator)
 	if err != nil {
 		return true, fmt.Errorf("read error: %w", err)
@@ -523,6 +632,44 @@ func (s *ServerV2) sendNextChunk(rs *readerState, stream pb.DataGateway_ReadChun
 	return chunk.last, nil
 }
 
+// AckReader records that the component processed everything a reader has. It
+// waits for a chunk that is being delivered: the client may have all of it
+// before the gateway knows. The wait ends with the call or the reader, and then
+// nothing is recorded. For an input in read.mode new it is admitted only until
+// Commit, like a write call.
+func (s *ServerV2) AckReader(ctx context.Context, req *pb.AckReaderRequest) (*pb.AckReaderResponse, error) {
+	rs, ok := s.lookupReader(req.ReaderId)
+	if !ok {
+		return nil, status.Errorf(codes.NotFound, "unknown reader: %s", req.ReaderId)
+	}
+	switch err := rs.lockServe(ctx); {
+	case err == nil:
+		defer rs.unlockServe()
+	case !errors.Is(err, errReaderClosed): // that is told below
+		return nil, status.FromContextError(err).Err()
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, status.FromContextError(err).Err()
+	}
+	if s.cancelled {
+		return nil, status.Error(codes.Canceled, errRunCancelled.Error())
+	}
+	if s.readers[req.ReaderId] != rs || rs.ctx.Err() != nil {
+		return nil, status.Errorf(codes.NotFound, "reader %s was closed", req.ReaderId)
+	}
+	if rs.increment {
+		if err := s.readRefusal(rs.inputName); err != nil {
+			return nil, err
+		}
+	}
+	if err := rs.acknowledge(req.Rows); err != nil {
+		return nil, status.Error(codes.FailedPrecondition, err.Error())
+	}
+	return &pb.AckReaderResponse{}, nil
+}
+
 func (s *ServerV2) CloseReader(ctx context.Context, req *pb.CloseReaderRequest) (*pb.CloseReaderResponse, error) {
 	s.mu.Lock()
 	rs, ok := s.readers[req.ReaderId]
@@ -535,14 +682,4 @@ func (s *ServerV2) CloseReader(ctx context.Context, req *pb.CloseReaderRequest) 
 		rs.close()
 	}
 	return &pb.CloseReaderResponse{}, nil
-}
-
-// GetSchema is not supported: OpenReader returns the table schema.
-func (s *ServerV2) GetSchema(ctx context.Context, req *pb.GetSchemaRequest) (*pb.SchemaResponse, error) {
-	return nil, status.Error(codes.Unimplemented, "GetSchema is not supported; OpenReader returns the table schema")
-}
-
-// GetSample is not supported: read the table with OpenReader.
-func (s *ServerV2) GetSample(ctx context.Context, req *pb.GetSampleRequest) (*pb.SampleResponse, error) {
-	return nil, status.Error(codes.Unimplemented, "GetSample is not supported; read the table with OpenReader")
 }

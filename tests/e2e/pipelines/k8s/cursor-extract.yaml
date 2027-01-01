@@ -1,0 +1,18 @@
+# Run three times by TestIncremental_ExtractorCursorRequestsOnlyNewer: each run
+# asks the fixture for the ids after the largest one appended so far.
+name: "{{.RunPrefix}}-cursor-extract"
+stages:
+  - name: extract
+    components:
+      - name: events
+        component: http-json-extractor
+        version: dev
+        config:
+          url: "http://e2e-http-fixture.datuplet-e2e.svc.cluster.local/cursor-events"
+          table_name: cursor_events
+          cursor:
+            field: id
+            param: since
+        outputs:
+          - table: "{{.RunPrefix}}-cursor.cursor_events"
+            write: {mode: append}

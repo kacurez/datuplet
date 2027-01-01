@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	datupletv1 "github.com/datuplet/datuplet/pkg/k8s/api/v1"
+	"github.com/datuplet/datuplet/pkg/pipeline/iospec"
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -59,7 +60,7 @@ func singleStagePipeline(component, version string) *datupletv1.Pipeline {
 					Name:      "c1",
 					Component: component,
 					Version:   version,
-					Outputs:   &datupletv1.OutputSpec{DefaultBucket: "raw"},
+					Outputs:   []iospec.Output{{Bucket: "raw"}},
 				}},
 			}},
 		},
@@ -78,7 +79,7 @@ func twoStagePipeline() *datupletv1.Pipeline {
 						Name:      "c1",
 						Component: "comp-a",
 						Version:   "v1.0.0",
-						Outputs:   &datupletv1.OutputSpec{DefaultBucket: "raw"},
+						Outputs:   []iospec.Output{{Bucket: "raw"}},
 					}},
 				},
 				{
@@ -87,8 +88,8 @@ func twoStagePipeline() *datupletv1.Pipeline {
 						Name:      "c2",
 						Component: "comp-b",
 						Version:   "v1.0.0",
-						Inputs:    &datupletv1.InputSpec{Buckets: []string{"raw"}},
-						Outputs:   &datupletv1.OutputSpec{DefaultBucket: "curated"},
+						Inputs:    []iospec.Input{{Bucket: "raw"}},
+						Outputs:   []iospec.Output{{Bucket: "curated"}},
 					}},
 				},
 			},

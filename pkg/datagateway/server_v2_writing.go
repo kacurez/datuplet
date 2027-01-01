@@ -1,24 +1,27 @@
 package datagateway
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"log"
-	"sort"
+	"slices"
 	"strings"
 
 	"github.com/apache/arrow-go/v18/arrow"
+	"github.com/apache/iceberg-go"
+	"github.com/google/uuid"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
 	"github.com/datuplet/datuplet/pkg/catalogwriter"
 	"github.com/datuplet/datuplet/pkg/datagateway/format"
 	dglakekeeper "github.com/datuplet/datuplet/pkg/datagateway/lakekeeper"
-	"github.com/datuplet/datuplet/pkg/datagateway/processor"
 	pb "github.com/datuplet/datuplet/pkg/datagateway/proto/v2"
 	"github.com/datuplet/datuplet/pkg/datagateway/schema"
 	"github.com/datuplet/datuplet/pkg/icebergjob"
+	"github.com/datuplet/datuplet/pkg/pipeline/iospec"
 )
 
 // isSchemaDeferred reports whether a lakekeeper resolve failure is the
@@ -66,10 +69,17 @@ func logWriterSchema(ws *writerState, source string) {
 		ws.writerID, ws.bucket, ws.table, source, len(cols), strings.Join(parts, ", "), truncated)
 }
 
-// isInvalidArgument reports whether err is a partitioning or variant
-// failure the caller must fix (gRPC InvalidArgument, HTTP 400).
+// invalidInput marks an error the data of a chunk caused: it does not parse, or
+// has other columns or types than the writer.
+type invalidInput struct{ error }
+
+func (e invalidInput) Unwrap() error { return e.error }
+
+// isInvalidArgument reports whether err is a layout, input data, column name or
+// type failure the caller must fix (gRPC InvalidArgument, HTTP 400).
 func isInvalidArgument(err error) bool {
-	return errors.Is(err, ErrInvalidPartition) || errors.Is(err, ErrInvalidVariant)
+	var in invalidInput
+	return errors.As(err, &in) || errors.Is(err, ErrInvalidPartition) || errors.Is(err, ErrInvalidClustering) || errors.Is(err, ErrInvalidKey) || errors.Is(err, ErrInvalidVariant) || errors.Is(err, ErrInvalidTemporal) || errors.Is(err, format.ErrColumns)
 }
 
 // partitionStatus returns a partitioning or variant failure as gRPC
@@ -81,68 +91,62 @@ func partitionStatus(err error) error {
 	return err
 }
 
-// partitionFieldsFor returns the configured partition_fields of (bucket,
-// table), matching both exactly as writeModeForTable does.
-func (s *ServerV2) partitionFieldsFor(bucket, table string) []dglakekeeper.PartitionField {
-	for _, t := range s.config.OutputTables {
-		if t.Name == table && t.Bucket == bucket {
-			out := make([]dglakekeeper.PartitionField, len(t.PartitionFields))
-			for i, f := range t.PartitionFields {
-				out[i] = dglakekeeper.PartitionField{SourceColumn: f.SourceColumn, Transform: f.Transform}
-			}
-			return out
-		}
+// partitionFields returns the configured partitionBy of an output entry.
+func partitionFields(out *iospec.Output) []dglakekeeper.PartitionField {
+	fields := make([]dglakekeeper.PartitionField, len(out.PartitionBy))
+	for i, f := range out.PartitionBy {
+		fields[i] = dglakekeeper.PartitionField{SourceColumn: f.Column, Transform: f.EffectiveTransform()}
 	}
-	return nil
+	return fields
 }
 
-// adoptTarget records a resolved write target on ws and logs, once per
-// writer, a configured partitioning the existing table does not have.
+func declaredLayout(out *iospec.Output) dglakekeeper.Layout {
+	return dglakekeeper.Layout{PartitionBy: partitionFields(out), ClusterBy: out.ClusterBy, Replace: out.WriteMode() == iospec.WriteModeReplace}
+}
+
+// adoptTarget records a resolved write target on ws.
 func adoptTarget(ws *writerState, target *dglakekeeper.WriterTarget) {
 	ws.basePath = target.BasePath
+	ws.tableUUID = target.TableUUID
 	ws.creds = credsSource(target.VendedCreds)
 	spec := target.Spec
 	ws.partSpec = &spec
 	ws.tableSchema = target.Schema
 	ws.formatVersion = target.FormatVersion
-	if target.SpecWarning != "" {
-		log.Printf("warning: writer=%s table=%s.%s: %s", ws.writerID, ws.bucket, ws.table, target.SpecWarning)
-	}
+	ws.layout = target.Plan.Layout
+	ws.clusterBy, ws.sortOrderID = target.ClusterBy, target.SortOrderID
 }
 
-// declaredOutputBuckets returns the sorted, de-duplicated set of buckets the
-// component declared as outputs (default bucket, buckets, table buckets).
-func (s *ServerV2) declaredOutputBuckets() []string {
-	set := map[string]struct{}{}
-	if s.config.DefaultBucket != "" {
-		set[s.config.DefaultBucket] = struct{}{}
-	}
-	for _, b := range s.config.OutputBuckets {
-		set[b] = struct{}{}
-	}
-	for _, t := range s.config.OutputTables {
-		if t.Bucket != "" {
-			set[t.Bucket] = struct{}{}
+// checkLayout fails an output whose layout its table does not have and its
+// write mode cannot change: only replace rewrites every file. Files under
+// another spec than the declared one would be misplaced, and with days declared
+// over months replace_partitions would replace whole months. An output without a
+// declared layout takes the table's, but replace_partitions needs a partitioned
+// table. target is nil while the table does not exist and waits for the first
+// chunk's schema: it will get the declared layout.
+func checkLayout(out *iospec.Output, bucket, table string, target *dglakekeeper.WriterTarget) error {
+	mode := out.WriteMode()
+	if mode == iospec.WriteModeReplacePartitions {
+		partitioned := out.DeclaresPartitions()
+		if target != nil {
+			partitioned = !target.Spec.IsUnpartitioned()
+		}
+		if !partitioned {
+			return fmt.Errorf("%w: table %s.%s is not partitioned, and write.mode replace_partitions needs a partitioned table; use write.mode replace, or write to a new table with partitionBy", ErrInvalidPartition, bucket, table)
 		}
 	}
-	out := make([]string, 0, len(set))
-	for b := range set {
-		out = append(out, b)
+	if target != nil && target.Plan.Mismatch != "" {
+		return status.Errorf(codes.FailedPrecondition, "table %s.%s: %s; write.mode %s cannot change a table's layout: declare the one it has, or change it with write.mode replace", bucket, table, target.Plan.Mismatch, mode)
 	}
-	sort.Strings(out)
-	return out
+	return checkUpsertTarget(out, bucket, table, target)
 }
 
-// declaredOutputBucket reports whether the component may write to bucket.
-// With no outputs declared at all (hand-built test servers, dev mode) the
-// fence is inactive, except in a preview, where it denies every write.
-func (s *ServerV2) declaredOutputBucket(bucket string) bool {
-	declared := s.declaredOutputBuckets()
-	if len(declared) == 0 {
-		return s.config.Preview == nil
+// resolveStatus maps a name resolution failure to its gRPC status.
+func resolveStatus(err error) error {
+	if errors.Is(err, iospec.ErrNotDeclared) {
+		return status.Error(codes.PermissionDenied, err.Error())
 	}
-	i := sort.SearchStrings(declared, bucket)
-	return i < len(declared) && declared[i] == bucket
+	return status.Error(codes.InvalidArgument, err.Error())
 }
 
 func (s *ServerV2) OpenWriter(ctx context.Context, req *pb.OpenWriterRequest) (*pb.OpenWriterResponse, error) {
@@ -151,49 +155,20 @@ func (s *ServerV2) OpenWriter(ctx context.Context, req *pb.OpenWriterRequest) (*
 }
 
 func (s *ServerV2) openWriter(ctx context.Context, req *pb.OpenWriterRequest) (*pb.OpenWriterResponse, error) {
-	// Determine bucket and table from request
-	bucket := req.Bucket
-	table := req.Table
-	if table == "" {
-		return nil, fmt.Errorf("table is required")
+	// Checked again when the writer is registered: this keeps a call after
+	// Commit from creating the table.
+	s.mu.RLock()
+	err := s.refusal()
+	s.mu.RUnlock()
+	if err != nil {
+		return nil, err
 	}
-
-	// If bucket is not specified in request, try to find it from output_tables config
-	if bucket == "" {
-		// Look up table in output_tables configuration
-		for _, t := range s.config.OutputTables {
-			if t.Name == table {
-				bucket = t.Bucket
-				break
-			}
-		}
-		// If still no bucket, use defaultBucket from config
-		if bucket == "" {
-			bucket = s.config.DefaultBucket
-		}
+	if req.Table == "" {
+		return nil, status.Error(codes.InvalidArgument, "table is required")
 	}
-	if bucket == "" {
-		// Distinguish the two ways to land here. The common one by far is a
-		// component writing a table name that isn't declared in
-		// outputs.tables — typically because the pipeline's component
-		// config and its outputs.tables list drifted apart. Naming the
-		// declared tables turns a confusing "bucket is required" into an
-		// obvious diff.
-		if len(s.config.OutputTables) > 0 {
-			declared := make([]string, 0, len(s.config.OutputTables))
-			for _, t := range s.config.OutputTables {
-				declared = append(declared, t.Name)
-			}
-			return nil, fmt.Errorf("table '%s' is not declared in outputs.tables (declared: %s) and no defaultBucket is configured; "+
-				"either add '%s' to outputs.tables, set outputs.defaultBucket, or make the component write one of the declared tables",
-				table, strings.Join(declared, ", "), table)
-		}
-		return nil, fmt.Errorf("cannot determine a bucket for table '%s': no bucket in the request, no outputs.tables entries, and no outputs.defaultBucket configured", table)
-	}
-
-	if !s.declaredOutputBucket(bucket) {
-		return nil, status.Errorf(codes.PermissionDenied, "bucket %q is not a declared output of this component (declared: %s)",
-			bucket, strings.Join(s.declaredOutputBuckets(), ", "))
+	out, bucket, table, err := iospec.ResolveOutput(s.config.Outputs, req.Bucket, req.Table)
+	if err != nil {
+		return nil, resolveStatus(err)
 	}
 
 	// Get format adapter
@@ -207,50 +182,47 @@ func (s *ServerV2) openWriter(ctx context.Context, req *pb.OpenWriterRequest) (*
 		return nil, fmt.Errorf("unsupported input format: %s", inputFormat)
 	}
 
-	// Build transform pipeline from config processors (if any configured globally)
-	pipeline := buildPipelineFromProcessors(s.config.Processors)
-
-	// Convert proto schema if provided. Records are parsed with it; the
-	// table is created with its post-drop form.
+	// Convert proto schema if provided. Records are parsed with it, and the
+	// table is created with it.
 	var sch *schema.Schema
 	if req.Schema != nil && len(req.Schema.Columns) > 0 {
 		sch, err = protoToSchema(req.Schema)
 		if err != nil {
-			return nil, fmt.Errorf("invalid schema: %w", err)
+			return nil, status.Errorf(codes.InvalidArgument, "invalid schema: %v", err)
 		}
+	}
+
+	if err := checkUpsert(out, bucket, table, sch); err != nil {
+		return nil, err
 	}
 
 	// Resolve the per-table write target. Two paths only:
 	//
 	//   1. Lakekeeper resolver (production): ask lakekeeper for the
 	//      writable target. The resolver creates the table now when the
-	//      component supplied a schema (with the drop processors applied),
-	//      otherwise on the first chunk from the inferred schema.
+	//      component supplied a schema, otherwise on the first chunk from the
+	//      inferred schema.
 	//   2. LocalDataDir (tests): <LocalDataDir>/<bucket>/<table>/data/.
 	//
 	// Declared variant columns (spec C3a, C3c) are in the created table's
 	// schema; an existing table's types win (C3b).
-	variantCols := s.configuredVariantColumns(bucket, table)
-	var outSchema *schema.Schema
-	if sch != nil {
-		if outSchema, err = outputSchemaFor(sch, pipeline); err != nil {
-			return nil, fmt.Errorf("failed to compute output schema: %w", err)
-		}
-	}
+	variantCols := configuredVariantColumns(out)
+	temporalCols := configuredTemporalColumns(out)
 	var target *dglakekeeper.WriterTarget
 	var localBase string
+	var localUUID uuid.UUID
 	switch {
 	case s.lakekeeperResolver != nil:
 		var sp dglakekeeper.SchemaProvider
-		if outSchema != nil {
-			createSchema, schErr := variantDestination(outSchema, variantCols, nil, 0)
+		if sch != nil {
+			createSchema, schErr := destinationSchema(sch, variantCols, temporalCols, nil, 0)
 			if schErr != nil {
 				return nil, schErr
 			}
 			sp = func(context.Context) (*schema.Schema, error) { return createSchema, nil }
 		}
 		var lkErr error
-		target, lkErr = s.lakekeeperResolver.LoadOrCreateForWrite(ctx, bucket, table, sp, s.partitionFieldsFor(bucket, table))
+		target, lkErr = s.lakekeeperResolver.LoadOrCreateForWrite(ctx, bucket, table, sp, declaredLayout(out))
 		if lkErr != nil {
 			if sp != nil || !isSchemaDeferred(lkErr) {
 				return nil, fmt.Errorf("lakekeeper open writer: %w", lkErr)
@@ -261,15 +233,25 @@ func (s *ServerV2) openWriter(ctx context.Context, req *pb.OpenWriterRequest) (*
 		}
 	case s.config.LocalDataDir != "":
 		localBase = joinStoragePath(s.config.LocalDataDir, bucket+"/"+table+"/data/")
+		localUUID = uuid.NewSHA1(uuid.NameSpaceURL, []byte(localBase))
 	default:
 		return nil, fmt.Errorf("no storage backend configured (need lakekeeper resolver or local data dir)")
 	}
 
+	if err := checkLayout(out, bucket, table, target); err != nil {
+		return nil, err
+	}
+
+	var tableSchema *iceberg.Schema
 	if target != nil {
+		tableSchema = target.Schema
+		if err := checkDeclaredTarget(out.Columns, target.Schema); err != nil {
+			return nil, err
+		}
 		// Writer resolution fails before any upload on a variant column the
 		// table cannot take (spec C2, C3b).
-		if outSchema != nil {
-			if _, err := variantDestination(outSchema, variantCols, target.Schema, target.FormatVersion); err != nil {
+		if sch != nil {
+			if _, err := destinationSchema(sch, variantCols, temporalCols, target.Schema, target.FormatVersion); err != nil {
 				return nil, err
 			}
 		} else if err := checkVariantTarget(sortedNames(variantCols), target.Schema, target.FormatVersion); err != nil {
@@ -279,172 +261,237 @@ func (s *ServerV2) openWriter(ctx context.Context, req *pb.OpenWriterRequest) (*
 	}
 	// Text formats parse declared variant columns as variant, so JSON keeps
 	// its JSON-native values (spec C4).
+	// Date and timestamp columns are parsed as strings and converted by the
+	// gateway's strict parser; sch keeps their types for the destination.
+	parseCols := textTemporalColumns(temporalCols, sch, tableSchema)
+	var parseSchema *schema.Schema
 	if sch != nil && isTextFormat(inputFormat) {
-		if sch, _, err = overlayVariant(sch, variantCols); err != nil {
+		if sch, _, err = overlayColumns(sch, variantCols, nil); err != nil {
+			return nil, fmt.Errorf("invalid schema: %w", err)
+		}
+		if parseSchema, _, err = overlayColumns(sch, variantCols, parseCols); err != nil {
 			return nil, fmt.Errorf("invalid schema: %w", err)
 		}
 	}
 
-	// Generate writer ID and store state
-	s.mu.Lock()
-	s.writerCounter++
-	writerID := fmt.Sprintf("w%d", s.writerCounter)
-	s.writers[writerID] = &writerState{
-		writerID:       writerID,
+	ws := &writerState{
 		outputName:     table, // Use table name as output name
 		bucket:         bucket,
 		table:          table,
+		output:         out,
 		basePath:       localBase,
+		tableUUID:      localUUID,
 		inputFormat:    inputFormat,
 		adapter:        adapter,
-		pipeline:       pipeline,
 		schema:         sch,
 		schemaInferred: sch == nil,
 		variantCols:    variantCols,
+		temporalCols:   temporalCols,
+		parseCols:      parseCols,
+		parseSchema:    parseSchema,
+		inferring:      make(chan struct{}, 1),
+		reading:        make(chan struct{}, 1),
+		opened:         make(chan struct{}),
 	}
-	ws := s.writers[writerID]
 	if target != nil {
 		adoptTarget(ws, target)
 	}
-	s.mu.Unlock()
+	if err := s.registerWriter(ws); err != nil {
+		return nil, err
+	}
 
 	// A component-supplied schema is known now; an inferred one is logged by
 	// processParsedRecord once the first chunk resolves it.
 	logWriterSchema(ws, "component")
 
 	// Build HTTP endpoint URL
-	httpEndpoint := s.getHTTPEndpoint(fmt.Sprintf("/data/write/%s", writerID))
+	httpEndpoint := s.getHTTPEndpoint(fmt.Sprintf("/data/write/%s", ws.writerID))
 
 	return &pb.OpenWriterResponse{
-		WriterId:     writerID,
+		WriterId:     ws.writerID,
 		HttpEndpoint: httpEndpoint,
 		Bucket:       bucket,
 		Table:        table,
 	}, nil
 }
 
-func (s *ServerV2) WriteChunk(ctx context.Context, req *pb.WriteChunkRequest) (*pb.WriteChunkResponse, error) {
-	s.mu.RLock()
-	ws, ok := s.writers[req.WriterId]
-	s.mu.RUnlock()
-
-	if !ok {
-		return nil, fmt.Errorf("unknown writer: %s", req.WriterId)
-	}
-
-	// Use shared processing logic
-	resp, err := s.processWriteChunk(ctx, ws, req.Data)
-	return resp, partitionStatus(err)
-}
-
-func (s *ServerV2) CloseWriter(ctx context.Context, req *pb.CloseWriterRequest) (*pb.CloseWriterResponse, error) {
-	s.mu.Lock()
-	ws, ok := s.writers[req.WriterId]
-	// Don't delete writer from map here - Commit needs to process it later.
-	s.mu.Unlock()
-
-	if !ok {
-		return nil, fmt.Errorf("unknown writer: %s", req.WriterId)
-	}
-
-	if len(req.GetExternalFiles()) > 0 {
-		return nil, fmt.Errorf("external data files are not supported (writer %s, table %s.%s)", req.WriterId, ws.bucket, ws.table)
-	}
-
-	// Close the plane writer (the writer stays in the map for Commit).
-	files, err := s.closeTableWriter(ctx, ws)
-	if err != nil {
-		return nil, fmt.Errorf("failed to close writer: %w", err)
-	}
-
-	// Dispatch the inline commit for the files just written.
-	if err := s.finalizeAndDispatch(ctx, ws, s.config.GetRunID()); err != nil {
-		return nil, err
-	}
-
-	var totalRows, totalBytes int64
-	for _, f := range files {
-		totalRows += f.Rows
-		totalBytes += f.Bytes
-	}
-	return &pb.CloseWriterResponse{
-		TotalRows:    totalRows,
-		TotalBytes:   totalBytes,
-		FilesWritten: int32(len(files)),
-	}, nil
-}
-
-// closeTableWriter closes ws's plane writer and records its files. A writer
-// that never received a chunk has no plane writer and no files. Safe to call
-// again (TableWriter.Close is idempotent): the Commit sweep relies on that.
-func (s *ServerV2) closeTableWriter(ctx context.Context, ws *writerState) ([]WrittenFile, error) {
-	ws.initMu.Lock()
-	defer ws.initMu.Unlock()
-	if ws.tw == nil {
-		return nil, nil
-	}
-	files, err := ws.tw.Close(ctx)
-	if err != nil {
-		return nil, err
-	}
-	s.mu.Lock()
-	ws.files = files
-	s.mu.Unlock()
-	return files, nil
-}
-
-// finalizeAndDispatch dispatches a closed writer's parquet files to the
-// commit pool. Zero files: nothing is dispatched (the table result is
-// SKIPPED).
-//
-// Claims the writer under s.mu (sets ws.committed) then releases the lock for
-// the dispatch. MUST be called WITHOUT s.mu held. No-op when the writer is
-// already claimed. When s.commitPool is nil (tests) the writer is still
-// claimed but no commit is dispatched.
-func (s *ServerV2) finalizeAndDispatch(ctx context.Context, ws *writerState, runID string) error {
-	s.mu.Lock()
-	if ws.committed {
-		s.mu.Unlock()
+// refusal returns why the session takes no write call, nil while it is open.
+// The caller holds s.mu.
+func (s *ServerV2) refusal() error {
+	switch s.session {
+	case sessionOpen:
 		return nil
+	case sessionFailed:
+		return status.Errorf(codes.FailedPrecondition, "the Commit of this session failed (%s); nothing more is written or committed", s.commitFailure)
 	}
-	ws.committed = true
-	files := ws.files
-	s.mu.Unlock()
+	return status.Error(codes.FailedPrecondition, "Commit was already called; open, write and close every writer before it")
+}
 
-	if s.commitPool == nil || len(files) == 0 {
-		return nil
+// openRefusal returns why no plane writer may be opened or published any more,
+// nil while it may. The caller holds s.mu.
+func (s *ServerV2) openRefusal() error {
+	if s.cancelled {
+		return errRunCancelled
 	}
-	paths := make([]string, len(files))
-	for i, f := range files {
-		paths[i] = f.Path
+	return s.refusal()
+}
+
+// registerWriter gives ws its id and adds it to the session. The writers of
+// one table, whichever output entry they came from, share its commit and so
+// its write mode.
+func (s *ServerV2) registerWriter(ws *writerState) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.refusal(); err != nil {
+		return err
 	}
-	var part *icebergjob.PartitionedFiles
-	if files[0].Partition != nil {
-		part = &icebergjob.PartitionedFiles{SpecID: files[0].SpecID, Tuples: make([]map[int]any, len(files))}
-		for i, f := range files {
-			part.Tuples[i] = f.Partition
-		}
+	mode := commitMode(ws.output)
+	i := slices.IndexFunc(s.outputs, func(t *outputTable) bool { return t.bucket == ws.bucket && t.table == ws.table })
+	if i < 0 {
+		i = len(s.outputs)
+		s.outputs = append(s.outputs, &outputTable{bucket: ws.bucket, table: ws.table, mode: mode, key: ws.output.Key(), strategy: ws.output.Strategy()})
 	}
-	mode := icebergjob.WriteModeAppend
-	if m := s.writeModeForTable(ws.bucket, ws.table); m != "" {
-		mode = m
+	t := s.outputs[i]
+	if t.mode != mode {
+		return status.Errorf(codes.FailedPrecondition, "table %s.%s already has a writer with another write.mode than %s in this component: two outputs entries cover the table; give them the same write.mode, or write through one of them", ws.bucket, ws.table, ws.output.WriteMode())
 	}
-	if err := s.commitPool.Dispatch(ctx, CommitJob{
-		WriterID: ws.writerID, Namespace: ws.bucket, Table: ws.table,
-		DataPaths: paths, Partition: part, Mode: mode, RunID: runID,
-	}); err != nil {
-		return fmt.Errorf("dispatch commit %s.%s: %w", ws.bucket, ws.table, err)
+	if !slices.Equal(t.key, ws.output.Key()) {
+		return status.Errorf(codes.FailedPrecondition, "table %s.%s already has a writer with another write.key in this component: two outputs entries cover the table; give them the same write.key, or write through one of them", ws.bucket, ws.table)
 	}
-	log.Printf("dispatched inline commit: writer=%s table=%s.%s files=%d mode=%s", ws.writerID, ws.bucket, ws.table, len(paths), mode)
+	if t.strategy != ws.output.Strategy() {
+		return status.Errorf(codes.FailedPrecondition, "table %s.%s already has a writer with another write.strategy in this component: two outputs entries cover the table; give them the same write.strategy, or write through one of them", ws.bucket, ws.table)
+	}
+	s.writerCounter++
+	ws.writerID = fmt.Sprintf("w%d", s.writerCounter)
+	s.writers[ws.writerID] = ws
+	t.writers = append(t.writers, ws)
 	return nil
 }
 
-// outputSchemaFor applies the drop pipeline (if any) to an input schema.
-func outputSchemaFor(in *schema.Schema, pipeline *processor.Pipeline) (*schema.Schema, error) {
-	if pipeline == nil {
-		return in, nil
+// errUnknownWriter fails calls for a writer id that was never handed out.
+var errUnknownWriter = errors.New("unknown writer")
+
+func (s *ServerV2) WriteChunk(ctx context.Context, req *pb.WriteChunkRequest) (*pb.WriteChunkResponse, error) {
+	resp, err := s.writeChunk(ctx, req.WriterId, func(ctx context.Context, ws *writerState) (*pb.WriteChunkResponse, error) {
+		return s.processWriteChunk(ctx, ws, req.Data)
+	})
+	return resp, partitionStatus(err)
+}
+
+// writeChunk admits one chunk (gRPC or HTTP) of a writer, runs process on it
+// and records its failure. The writer cannot be closed while the chunk is
+// processed, nor after it failed or was refused, so Commit never misses it. The
+// ctx of process ends with ctx and with s.writes.
+func (s *ServerV2) writeChunk(ctx context.Context, writerID string, process func(context.Context, *writerState) (*pb.WriteChunkResponse, error)) (*pb.WriteChunkResponse, error) {
+	ws, err := s.admitChunk(writerID)
+	if err != nil {
+		return nil, err
 	}
-	return pipeline.TransformSchema(in)
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	defer context.AfterFunc(s.writes, func() { cancel(context.Cause(s.writes)) })()
+	resp, err := process(ctx, ws)
+	if errors.Is(err, context.Canceled) && s.writes.Err() != nil {
+		err = context.Cause(s.writes)
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ws.pendingWrites--
+	if err != nil && ws.err == nil {
+		ws.err = fmt.Errorf("a chunk was not written: %w", err)
+	}
+	return resp, err
+}
+
+func (s *ServerV2) admitChunk(writerID string) (*writerState, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.refusal(); err != nil {
+		return nil, err
+	}
+	ws, ok := s.writers[writerID]
+	if !ok {
+		return nil, fmt.Errorf("%w: %s", errUnknownWriter, writerID)
+	}
+	if ws.closing {
+		err := status.Errorf(codes.FailedPrecondition, "writer %s is closed", writerID)
+		if ws.err == nil {
+			ws.err = fmt.Errorf("a chunk was not written: %w", err)
+		}
+		return nil, err
+	}
+	ws.pendingWrites++
+	return ws, nil
+}
+
+// CloseWriter ends the writer's files and records them for Commit. It commits
+// nothing: the response counts what was uploaded.
+func (s *ServerV2) CloseWriter(ctx context.Context, req *pb.CloseWriterRequest) (*pb.CloseWriterResponse, error) {
+	if len(req.GetExternalFiles()) > 0 {
+		return nil, fmt.Errorf("external data files are not supported (writer %s)", req.WriterId)
+	}
+	files, err := s.closeWriter(ctx, req.WriterId)
+	if err != nil {
+		return nil, partitionStatus(fmt.Errorf("failed to close writer: %w", err))
+	}
+	resp := &pb.CloseWriterResponse{FilesWritten: int32(len(files))}
+	for _, f := range files {
+		resp.TotalRows += f.Rows
+		resp.TotalBytes += f.Bytes
+	}
+	return resp, nil
+}
+
+// closeWriter closes the plane writer and records its files. A writer that
+// never received a chunk has no plane writer and no files. Closing a closed
+// writer returns the recorded files.
+func (s *ServerV2) closeWriter(ctx context.Context, writerID string) ([]WrittenFile, error) {
+	ws, err := s.admitClose(writerID)
+	if err != nil {
+		return nil, err
+	}
+	ws.initMu.Lock()
+	defer ws.initMu.Unlock()
+	var files []WrittenFile
+	if ws.tw != nil {
+		files, err = ws.tw.Close(ctx) // idempotent
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if ws.closed {
+		return ws.files, nil
+	}
+	if ws.err != nil { // a chunk was refused meanwhile
+		return nil, ws.err
+	}
+	// A Commit that found the writer open failed, and aborted it.
+	if err = cmp.Or(s.refusal(), err); err != nil {
+		ws.err = err
+		return nil, err
+	}
+	ws.files, ws.closed = files, true
+	return files, nil
+}
+
+func (s *ServerV2) admitClose(writerID string) (*writerState, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.refusal(); err != nil {
+		return nil, err
+	}
+	ws, ok := s.writers[writerID]
+	switch {
+	case !ok:
+		return nil, fmt.Errorf("%w: %s", errUnknownWriter, writerID)
+	case ws.err != nil:
+		return nil, ws.err
+	case ws.pendingWrites > 0:
+		return nil, status.Errorf(codes.FailedPrecondition, "a chunk of writer %s is still being written", writerID)
+	}
+	ws.closing = true
+	return ws, nil
 }
 
 // credsSource keeps a nil *VendedCreds (file:// prefixes) from becoming a
@@ -456,47 +503,32 @@ func credsSource(vc *catalogwriter.VendedCreds) CredsSource {
 	return vc
 }
 
-// filePrefix is the run-scoped file name prefix part-<run8>-<writerID>, so
-// writers of different runs never collide in a shared data/ directory.
-func filePrefix(runID, writerID string) string {
+// filePrefix is the file name prefix part-<run8>-<attempt>-<writerID>. The
+// attempt is random per gateway process, so that no other run and no retry of
+// this one writes a file of the same name to the table's data directory.
+func filePrefix(runID, attempt, writerID string) string {
 	if len(runID) > 8 {
 		runID = runID[:8]
 	}
-	return fmt.Sprintf("part-%s-%s", runID, writerID)
+	return fmt.Sprintf("part-%s-%s-%s", runID, attempt, writerID)
 }
 
-// acceptRecordTypes is today's record-type acceptance check (formerly in
-// BufferManager.Add: structural schema equality, then the column types its
-// copy path supported), applied to the post-drop record before the plane
-// sees it. want is the writer's output schema.
+// acceptRecordTypes checks the schema got of a record before the plane sees it:
+// its columns have the types of the writer's output schema want (names,
+// nullability and metadata do not matter), and the plane can write them.
 func acceptRecordTypes(got, want *arrow.Schema) error {
-	if !schemasCompatible(got, want) {
-		return errors.New("record schema does not match buffer manager schema")
+	if got.NumFields() != want.NumFields() {
+		return invalidInput{fmt.Errorf("buffer error: %d columns, want %d", got.NumFields(), want.NumFields())}
 	}
 	for i, f := range got.Fields() {
+		if t := want.Field(i).Type; !arrow.TypeEqual(f.Type, t) {
+			return invalidInput{fmt.Errorf("buffer error: column %q: expected type %s, got %s", f.Name, t, f.Type)}
+		}
 		if !writableArrowType(f.Type) {
-			return fmt.Errorf("col %d (%q): unsupported Arrow type %s", i, f.Name, f.Type)
+			return invalidInput{fmt.Errorf("buffer error: column %q: unsupported Arrow type %s", f.Name, f.Type)}
 		}
 	}
 	return nil
-}
-
-// schemasCompatible reports whether two Arrow schemas have the same field
-// count and structurally equal field types (names, nullability and metadata
-// do not matter).
-func schemasCompatible(a, b *arrow.Schema) bool {
-	if a == nil || b == nil {
-		return a == b
-	}
-	if a.NumFields() != b.NumFields() {
-		return false
-	}
-	for i := 0; i < a.NumFields(); i++ {
-		if !arrow.TypeEqual(a.Field(i).Type, b.Field(i).Type) {
-			return false
-		}
-	}
-	return true
 }
 
 // writableArrowType reports whether today's write path accepted a column of
@@ -515,41 +547,15 @@ func writableArrowType(dt arrow.DataType) bool {
 	return false
 }
 
-// writeModeForTable returns the configured WriteMode for the given (bucket,
-// table) pair, or "" if no explicit mode is set (caller defaults to APPEND).
-// Matches on BOTH bucket AND table — never on table name alone — to prevent
-// accidentally applying FULL_LOAD to a same-named table in a different bucket.
-//
-// Resolution order:
-//  1. Explicit OutputTables entry matching (bucket, table) — highest priority.
-//  2. DefaultBucket + DefaultWriteMode: applies to every table written to the
-//     default bucket (the common "defaultBucket: FULL_LOAD" pipeline form).
-//  3. No match → "" (caller defaults to APPEND).
-//
-// OutputBuckets entries are plain strings with no per-bucket write mode, so
-// they are intentionally not consulted here.
-func (s *ServerV2) writeModeForTable(bucket, table string) icebergjob.WriteMode {
-	// 1. Explicit per-table config wins.
-	for _, t := range s.config.OutputTables {
-		if t.Bucket == bucket && t.Name == table {
-			switch strings.ToUpper(t.WriteMode) {
-			case "FULL_LOAD":
-				return icebergjob.WriteModeFullLoad
-			default:
-				return icebergjob.WriteModeAppend
-			}
-		}
-	}
-	// 2. DefaultBucket + DefaultWriteMode fallback: covers the common pipeline
-	// form where all outputs go to a single default bucket and the operator
-	// sets default_write_mode (defaults to "FULL_LOAD" when not specified).
-	if s.config.DefaultBucket != "" && s.config.DefaultBucket == bucket {
-		if strings.ToUpper(s.config.DefaultWriteMode) == "FULL_LOAD" {
-			return icebergjob.WriteModeFullLoad
-		}
-		// DefaultBucket set but mode is APPEND (or empty → operator defaults
-		// FULL_LOAD, so empty here means something unusual — default to APPEND).
+// commitMode returns the commit mode of an output entry.
+func commitMode(out *iospec.Output) icebergjob.WriteMode {
+	switch out.WriteMode() {
+	case iospec.WriteModeAppend:
 		return icebergjob.WriteModeAppend
+	case iospec.WriteModeReplacePartitions:
+		return icebergjob.WriteModeReplacePartitions
+	case iospec.WriteModeUpsert:
+		return icebergjob.WriteModeUpsert
 	}
-	return ""
+	return icebergjob.WriteModeFullLoad
 }

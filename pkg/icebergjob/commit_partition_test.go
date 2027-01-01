@@ -2,6 +2,7 @@ package icebergjob
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -21,7 +22,7 @@ import (
 
 // snapshotDataPaths lists the data file paths of tbl's current snapshot.
 func snapshotDataPaths(ctx context.Context, tbl *icebergtable.Table) ([]string, error) {
-	files, err := currentSnapshotDataFiles(ctx, tbl)
+	files, _, err := currentSnapshotFiles(ctx, tbl)
 	if err != nil {
 		return nil, err
 	}
@@ -62,6 +63,16 @@ func partTable(t *testing.T, fx *commitSharedFixture, name string, partitioned b
 	return ident
 }
 
+// appendRow appends (id, name) to b; an empty name is null.
+func appendRow(b *array.RecordBuilder, id int64, name string) {
+	b.Field(0).(*array.Int64Builder).Append(id)
+	if name == "" {
+		b.Field(1).AppendNull()
+		return
+	}
+	b.Field(1).(*array.StringBuilder).Append(name)
+}
+
 // writeRows writes rows (id, name) without field ids under the table's
 // data/ directory and returns the file:// path.
 func writeRows(t *testing.T, fx *commitSharedFixture, ident icebergtable.Identifier, file string, ids []int64, name string) string {
@@ -78,8 +89,7 @@ func writeRows(t *testing.T, fx *commitSharedFixture, ident icebergtable.Identif
 	b := array.NewRecordBuilder(memory.NewGoAllocator(), partArrowSchema)
 	defer b.Release()
 	for _, id := range ids {
-		b.Field(0).(*array.Int64Builder).Append(id)
-		b.Field(1).(*array.StringBuilder).Append(name)
+		appendRow(b, id, name)
 	}
 	rec := b.NewRecordBatch()
 	defer rec.Release()
@@ -116,7 +126,7 @@ func snapshotFiles(t *testing.T, fx *commitSharedFixture, ident icebergtable.Ide
 	if err != nil {
 		t.Fatal(err)
 	}
-	files, err := currentSnapshotDataFiles(context.Background(), tbl)
+	files, _, err := currentSnapshotFiles(context.Background(), tbl)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -200,7 +210,7 @@ func TestPartitionedCommitSpecChanged(t *testing.T) {
 	part := tuples("a")
 	part.SpecID = 0
 	_, err = CommitTableFiles(context.Background(), fx.cat, ident, []string{a}, part, WriteModeAppend, nil, "key-2")
-	if err == nil || !strings.Contains(err.Error(), "partition spec changed during the run (spec id 0 → 1)") {
+	if err == nil || !strings.Contains(err.Error(), "partition spec changed during the run (spec id 0 → 1 ") {
 		t.Fatalf("err = %v, want the spec-changed error", err)
 	}
 	if got := snapshotFiles(t, fx, ident); len(got) != 0 {
@@ -226,75 +236,6 @@ func TestPartitionedFullLoadReplaces(t *testing.T) {
 	got := snapshotFiles(t, fx, ident)
 	if len(got) != 2 || got[c] != "c" || got[n] != nil {
 		t.Fatalf("files after FULL_LOAD = %v, want only %s (c) and %s (null)", got, c, n)
-	}
-}
-
-// TestFullLoadListsDataFilesOnly: FULL_LOAD replaces only data files; a
-// position delete file in the current snapshot is not listed (so the commit
-// does not try to delete it as a data file), on both commit paths.
-func TestFullLoadListsDataFilesOnly(t *testing.T) {
-	for _, partitioned := range []bool{false, true} {
-		name := map[bool]string{false: "unpart", true: "part"}[partitioned]
-		t.Run(name, func(t *testing.T) {
-			fx := newCommitSharedFixture(t, icebergtable.Identifier{"ns1", "base"})
-			ident := partTable(t, fx, name, partitioned, iceberg.Properties{
-				icebergtable.PropertyFormatVersion: "2",
-				icebergtable.WriteDeleteModeKey:    icebergtable.WriteModeMergeOnRead,
-			})
-			a := writeRows(t, fx, ident, "name=a/f-0.parquet", []int64{1, 2, 3}, "a")
-			var part *PartitionedFiles
-			if partitioned {
-				part = tuples("a")
-			}
-			if _, err := CommitTableFiles(context.Background(), fx.cat, ident, []string{a}, part, WriteModeAppend, nil, "k1"); err != nil {
-				t.Fatalf("append: %v", err)
-			}
-			tbl, err := fx.cat.LoadTable(context.Background(), ident)
-			if err != nil {
-				t.Fatal(err)
-			}
-			txn := tbl.NewTransaction()
-			if err := txn.Delete(context.Background(), iceberg.EqualTo(iceberg.Reference("id"), int64(2)), nil); err != nil {
-				t.Fatalf("Delete: %v", err)
-			}
-			if tbl, err = txn.Commit(context.Background()); err != nil {
-				t.Fatalf("delete commit: %v", err)
-			}
-			var deletes int
-			fs, _ := tbl.FS(context.Background())
-			mfs, err := tbl.CurrentSnapshot().Manifests(fs)
-			if err != nil {
-				t.Fatal(err)
-			}
-			for _, mf := range mfs {
-				entries, err := mf.FetchEntries(fs, true)
-				if err != nil {
-					t.Fatal(err)
-				}
-				for _, e := range entries {
-					if e.DataFile().ContentType() != iceberg.EntryContentData {
-						deletes++
-					}
-				}
-			}
-			if deletes == 0 {
-				t.Fatal("setup: the delete wrote no delete file")
-			}
-			if got, err := snapshotDataPaths(context.Background(), tbl); err != nil || !slices.Equal(got, []string{a}) {
-				t.Fatalf("data files = %v, %v; want only %s", got, err, a)
-			}
-
-			c := writeRows(t, fx, ident, "name=c/f-1.parquet", []int64{9}, "c")
-			if partitioned {
-				part = tuples("c")
-			}
-			if _, err := CommitTableFiles(context.Background(), fx.cat, ident, []string{c}, part, WriteModeFullLoad, nil, "k2"); err != nil {
-				t.Fatalf("FULL_LOAD: %v", err)
-			}
-			if got := snapshotFiles(t, fx, ident); len(got) != 1 {
-				t.Fatalf("data files after FULL_LOAD = %v, want only %s", got, c)
-			}
-		})
 	}
 }
 
@@ -326,5 +267,84 @@ func TestUnpartitionedStillUsesAddFiles(t *testing.T) {
 	}
 	if len(calls) != 1 {
 		t.Fatalf("partitioned append went through AddFiles: %v", calls)
+	}
+}
+
+// Files of an unpartitioned spec commit only while it is the table's default
+// spec, also when only the spec changes between the attempt and its commit.
+func TestFlatFilesSpecChanged(t *testing.T) {
+	byName := &Layout{PartitionSpec: iceberg.NewPartitionSpec(layoutByName), DeclaresSpec: true}
+	for _, tc := range []struct {
+		name string
+		part *PartitionedFiles
+	}{
+		{"spec id", &PartitionedFiles{}},
+		{"unknown spec id", nil},
+	} {
+		for _, mode := range []WriteMode{WriteModeAppend, WriteModeFullLoad} {
+			for _, when := range []string{"before the commit", "within the commit"} {
+				t.Run(fmt.Sprintf("%s/%s/%s", tc.name, mode, when), func(t *testing.T) {
+					fx := newCommitSharedFixture(t, icebergtable.Identifier{"ns1", "base"})
+					ident := partTable(t, fx, "flat", false, nil)
+					seed := writeRows(t, fx, ident, "seed.parquet", []int64{1}, "a")
+					if _, err := CommitTableFiles(context.Background(), fx.cat, ident, []string{seed}, tc.part, WriteModeAppend, nil, "seed"); err != nil {
+						t.Fatal(err)
+					}
+					cat, commits := &unknownCatalog{Catalog: fx.cat}, 0
+					if when == "before the commit" {
+						evolve(t, fx.cat, ident, byName)
+					} else {
+						commits = 1
+						cat.before = func(n int) {
+							if n == 1 {
+								evolve(t, fx.cat, ident, byName)
+							}
+						}
+					}
+					ours := writeRows(t, fx, ident, "ours.parquet", []int64{2}, "a")
+					_, err := CommitTableFiles(context.Background(), cat, ident, []string{ours}, tc.part, mode, nil, "ours")
+					if err == nil || !strings.Contains(err.Error(), "partition spec changed during the run") || !strings.Contains(err.Error(), "run it again") {
+						t.Fatalf("err = %v, want the spec change", err)
+					}
+					if cat.commits != commits {
+						t.Errorf("%d commits, want %d", cat.commits, commits)
+					}
+					files, _, err := currentSnapshotFiles(context.Background(), mustLoad(t, fx.cat, ident))
+					if err != nil || len(files) != 1 || files[0].FilePath() != seed || files[0].SpecID() != 0 {
+						t.Fatalf("files %v, %v; want only the seed", files, err)
+					}
+				})
+			}
+		}
+	}
+}
+
+// A tuple has a value, maybe null, for exactly the fields of the spec, also when
+// the output declares no layout.
+func TestPartitionTupleFields(t *testing.T) {
+	fx := newCommitSharedFixture(t, icebergtable.Identifier{"ns1", "base"})
+	ident := partTable(t, fx, "tuples", true, nil)
+	seed := writeRows(t, fx, ident, "seed.parquet", []int64{1}, "")
+	if _, err := CommitTableFiles(context.Background(), fx.cat, ident, []string{seed}, tuples(nil), WriteModeAppend, nil, "seed"); err != nil {
+		t.Fatalf("a null: %v", err)
+	}
+	ours := writeRows(t, fx, ident, "ours.parquet", []int64{2}, "a")
+	for name, tc := range map[string]struct {
+		tuple map[int]any
+		want  string
+	}{
+		"other field":   {map[int]any{1001: "a"}, "has no value for field 1000 (name)"},
+		"no tuple":      {nil, "has no value for field 1000 (name)"},
+		"unknown field": {map[int]any{1000: "a", 1001: "a"}, "the unknown field 1001"},
+	} {
+		for _, mode := range []WriteMode{WriteModeAppend, WriteModeFullLoad, WriteModeReplacePartitions} {
+			_, err := CommitTableFiles(context.Background(), fx.cat, ident, []string{ours}, &PartitionedFiles{Tuples: []map[int]any{tc.tuple}}, mode, nil, name)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("%s, %s: err = %v, want %q", name, mode, err, tc.want)
+			}
+			if got := snapshotFiles(t, fx, ident); len(got) != 1 {
+				t.Fatalf("%s, %s: files %v, want only the seed", name, mode, got)
+			}
+		}
 	}
 }

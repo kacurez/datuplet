@@ -88,7 +88,7 @@ func TestRun_ExitCodes(t *testing.T) {
 		{name: "superseded", tables: events, res: &sdk.CompactResult{Status: "SUPERSEDED"}, want: 0},
 		{name: "already committed", tables: events, res: &sdk.CompactResult{Status: "ALREADY_COMMITTED"}, want: 0},
 		{name: "dry run", tables: events, res: &sdk.CompactResult{Status: "DRY_RUN"}, want: 0},
-		{name: "default bucket only", defaultBucket: "raw", want: 1},
+		{name: "bucket output only", defaultBucket: "raw", want: 1},
 		{name: "no outputs", want: 1},
 		{name: "NotFound", tables: events, err: status.Error(codes.NotFound, "x"), want: 1},
 		{name: "PermissionDenied", tables: events, err: status.Error(codes.PermissionDenied, "x"), want: 1},
@@ -350,5 +350,16 @@ func TestRun_OrphansRefusedExitsUser(t *testing.T) {
 	code, msg := run(context.Background(), f, cfg, "", []sdk.OutputTableRef{tbl("raw", "a")})
 	if code != exitUser || !strings.Contains(msg, "delete_orphan_files FailedPrecondition") {
 		t.Fatalf("exit %d, msg %q", code, msg)
+	}
+}
+
+func TestRun_SkippedExpiryShowsReasonAndExitsZero(t *testing.T) {
+	off := false
+	const skip = "SKIPPED: unresolved commit intent (blocked)"
+	f := &fakeMaintainer{exRes: &sdk.ExpireResult{Status: skip}}
+	cfg := Config{Compact: CompactTask{Enabled: &off}, ExpireSnapshots: ExpireSnapshotsTask{Enabled: true}}
+	code, msg := run(context.Background(), f, cfg, "", []sdk.OutputTableRef{tbl("raw", "a")})
+	if want := "maintenance: raw.a: expire_snapshots " + skip; code != 0 || msg != want {
+		t.Fatalf("exit %d, message %q, want %q", code, msg, want)
 	}
 }

@@ -126,45 +126,73 @@ func UpsertSystemPipeline(ctx context.Context, pool *pgxpool.Pool, projectID uui
 	return id, nil
 }
 
-// UpdatePipeline replaces the doc + description of an existing pipeline.
+// UpdatePipeline replaces the doc + description of an existing pipeline, and
+// forgets the state of the components doc removes or renames. It refuses to
+// remove some of them: see removeComponents.
 func UpdatePipeline(ctx context.Context, pool *pgxpool.Pool, projectID uuid.UUID, name, description string, doc []byte) error {
-	tag, err := pool.Exec(ctx,
-		`UPDATE pipelines SET description = $3, doc = $4, updated_at = now()
-		  WHERE project_id = $1 AND name = $2`, projectID, name, description, doc)
+	keep, err := docComponents(doc)
 	if err != nil {
-		return fmt.Errorf("update: %w", err)
+		return err
 	}
-	if tag.RowsAffected() == 0 {
-		return ErrPipelineNotFound
-	}
-	return nil
+	return inReadCommitted(ctx, pool, func(tx pgx.Tx) error {
+		// The lock keeps a prepare from storing an intent before the update.
+		var id uuid.UUID
+		err := tx.QueryRow(ctx,
+			`SELECT id FROM pipelines WHERE project_id = $1 AND name = $2 FOR NO KEY UPDATE`,
+			projectID, name).Scan(&id)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrPipelineNotFound
+		}
+		if err != nil {
+			return fmt.Errorf("lock pipeline: %w", err)
+		}
+		if err := removeComponents(ctx, tx, id, name, keep); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx,
+			`UPDATE pipelines SET description = $2, doc = $3, updated_at = now() WHERE id = $1`,
+			id, description, doc); err != nil {
+			return fmt.Errorf("update: %w", err)
+		}
+		return nil
+	})
 }
 
 // ErrSystemPipeline is returned by DeletePipeline for a system pipeline.
 var ErrSystemPipeline = errors.New("system pipeline")
 
-// DeletePipeline removes a non-system pipeline row. The CASCADE on runs.pipeline_id
+// DeletePipeline removes a non-system pipeline row, or returns
+// ErrIntentUnresolved while a commit of it is unresolved. The CASCADE on runs.pipeline_id
 // takes care of in-flight run rows; the corresponding Pipeline CRD in
 // K8s is NOT deleted by this call (operators can kubectl delete manually
 // once Plan C3 makes this a routine operation).
 func DeletePipeline(ctx context.Context, pool *pgxpool.Pool, projectID uuid.UUID, name string) error {
-	tag, err := pool.Exec(ctx,
-		`DELETE FROM pipelines WHERE project_id = $1 AND name = $2 AND NOT system`, projectID, name)
-	if err != nil {
-		return fmt.Errorf("delete: %w", err)
-	}
-	if tag.RowsAffected() > 0 {
+	return inReadCommitted(ctx, pool, func(tx pgx.Tx) error {
+		var (
+			id     uuid.UUID
+			system bool
+		)
+		err := tx.QueryRow(ctx,
+			`SELECT id, system FROM pipelines WHERE project_id = $1 AND name = $2 FOR UPDATE`,
+			projectID, name).Scan(&id, &system)
+		switch {
+		case errors.Is(err, pgx.ErrNoRows):
+			return ErrPipelineNotFound
+		case err != nil:
+			return fmt.Errorf("lock pipeline: %w", err)
+		case system:
+			return ErrSystemPipeline
+		}
+		unresolved, err := unresolvedComponents(ctx, tx, id)
+		if err != nil {
+			return err
+		}
+		if len(unresolved) > 0 {
+			return unresolvedError(unresolved[0], name)
+		}
+		if _, err := tx.Exec(ctx, `DELETE FROM pipelines WHERE id = $1`, id); err != nil {
+			return fmt.Errorf("delete: %w", err)
+		}
 		return nil
-	}
-	var system bool
-	err = pool.QueryRow(ctx, `SELECT system FROM pipelines WHERE project_id = $1 AND name = $2`, projectID, name).Scan(&system)
-	switch {
-	case errors.Is(err, pgx.ErrNoRows):
-		return ErrPipelineNotFound
-	case err != nil:
-		return fmt.Errorf("select pipeline: %w", err)
-	case system:
-		return ErrSystemPipeline
-	}
-	return ErrPipelineNotFound
+	})
 }

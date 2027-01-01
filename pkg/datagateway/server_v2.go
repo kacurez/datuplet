@@ -16,6 +16,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -26,16 +27,19 @@ import (
 	icebergtable "github.com/apache/iceberg-go/table"
 	"github.com/datuplet/datuplet/pkg/icebergjob"
 	"github.com/datuplet/datuplet/pkg/lib/secrets"
+	"github.com/google/uuid"
 	"google.golang.org/grpc"
 
+	"github.com/datuplet/datuplet/pkg/commitproto"
+	"github.com/datuplet/datuplet/pkg/commitproto/memproto"
 	"github.com/datuplet/datuplet/pkg/datagateway/format"
 	"github.com/datuplet/datuplet/pkg/datagateway/jwks"
 	dglakekeeper "github.com/datuplet/datuplet/pkg/datagateway/lakekeeper"
-	"github.com/datuplet/datuplet/pkg/datagateway/processor"
 	pb "github.com/datuplet/datuplet/pkg/datagateway/proto/v2"
 	runtokenpkg "github.com/datuplet/datuplet/pkg/datagateway/runtoken"
 	"github.com/datuplet/datuplet/pkg/datagateway/schema"
 	"github.com/datuplet/datuplet/pkg/datupleticeio"
+	"github.com/datuplet/datuplet/pkg/pipeline/iospec"
 )
 
 // ServerV2 implements the DataGateway v2 gRPC service.
@@ -56,12 +60,30 @@ type ServerV2 struct {
 	rowCap *rowCap
 
 	writers map[string]*writerState
+	// outputs are the physical tables writers were opened for, in the order
+	// of their first writer. Commit makes one commit of each.
+	outputs []*outputTable
 	readers map[string]*readerState
 
 	writerCounter int
-	readerCounter int
+
+	increments incrementPlanner
 
 	mu sync.RWMutex
+
+	// session is the state of the component's one write session. The write
+	// calls are admitted, and Commit validates and closes the session, under
+	// mu. commitFailure is why it failed; commitResult is what a repeated
+	// Commit returns once it is committed.
+	session       sessionState
+	commitFailure string
+	commitResult  *pb.CommitResponse
+
+	// writes ends, with the reason as its cause, when no chunk can be written
+	// any more: the Commit failed, the run was cancelled or the server closes.
+	// It aborts the chunks in progress, also one that waits for its body.
+	writes     context.Context
+	stopWrites context.CancelCauseFunc
 
 	// gRPC and HTTP servers (published under mu by BootGate.Ready; used by
 	// Close for graceful stop).
@@ -84,6 +106,10 @@ type ServerV2 struct {
 	cancelCtx  context.Context
 	cancelStop context.CancelFunc
 
+	// grpcStopWait and httpStopWait are how long stopServers waits for the
+	// requests in progress of each server.
+	grpcStopWait, httpStopWait time.Duration
+
 	// cancelled is set (under mu) by the cancel watcher before it snapshots
 	// the open writers and readers; one published afterwards is aborted or
 	// closed instead.
@@ -95,10 +121,24 @@ type ServerV2 struct {
 	// nil when DG runs without lakekeeper (tests).
 	lakekeeperResolver tableResolver
 
-	// commitPool dispatches per-table iceberg commits inline after
-	// CloseWriter. nil when lakekeeperResolver is nil (test mode). In that
-	// case CloseWriter still writes metadata but skips the commit dispatch.
+	// commitPool runs the per-table iceberg commits of the session Commit.
+	// nil when lakekeeperResolver is nil: with Config.LocalDataDir (tests) Commit
+	// then reports the written files as committed, else it fails.
 	commitPool *CommitPool
+
+	// protocol coordinates the session Commit with pipeline-api; begun is what
+	// it answered at the start. attempt is in the names of the files this
+	// process writes.
+	protocol commitProtocol
+	begun    *commitproto.BeginResponse
+	attempt  string
+
+	// state is the component's key-value state in this session, under mu.
+	state componentState
+
+	// auditProps are the snapshot summary entries from the run token: actor,
+	// run-id, run-mode and pipeline-api. nil without one (tests).
+	auditProps iceberg.Properties
 
 	// compactFn runs one table compaction against the catalog (seam over
 	// icebergjob.CompactTable). nil without a lakekeeper resolver.
@@ -116,28 +156,71 @@ type ServerV2 struct {
 	// (warehouse + project_id) from the JWT payload rather than from
 	// operator-supplied config fields.
 	validatedClaims *runtokenpkg.ValidatedClaims
+
+	recordSize recordSize
+	// The limits of write.mode upsert, within the operator's ceilings; 0 (a
+	// server not built by NewServerV2) is the default.
+	upsertKeys     int64
+	pendingDeletes int64
 }
+
+// String redacts the run token, which must not reach a log (RFC 019 §4.10).
+func (s *ServerV2) String() string {
+	return fmt.Sprintf("ServerV2{run_id=%q component=%q token=<redacted>}", s.config.RunID, s.config.ComponentName)
+}
+
+func (s *ServerV2) GoString() string { return s.String() }
 
 // tableResolver is the catalog surface the server uses;
 // *lakekeeper.Resolver implements it (an interface so tests can observe
 // table creates).
 type tableResolver interface {
-	LoadOrCreateForWrite(ctx context.Context, ns, tbl string, sp dglakekeeper.SchemaProvider, fields []dglakekeeper.PartitionField) (*dglakekeeper.WriterTarget, error)
+	LoadOrCreateForWrite(ctx context.Context, ns, tbl string, sp dglakekeeper.SchemaProvider, layout dglakekeeper.Layout) (*dglakekeeper.WriterTarget, error)
 	Catalog(ctx context.Context) (catalog.Catalog, error)
 	Close() error
+}
+
+// sessionState is the state of the write session: open → committing →
+// committed or failed, or open → failed when Commit finds a writer it must not
+// commit. Only an open session takes OpenWriter, chunks and CloseWriter.
+type sessionState int
+
+const (
+	sessionOpen sessionState = iota
+	sessionCommitting
+	sessionCommitted
+	sessionFailed
+)
+
+// outputTable is a physical table and its writers.
+type outputTable struct {
+	bucket, table string
+	mode          icebergjob.WriteMode
+	writers       []*writerState
+	key           []string // of an upsert
+	strategy      string   // of an upsert
+	keys          KeySet   // of an upsert, once a plane writer is opened; guarded by mu
+	rebuilt       bool     // an append output that is replaced: see commitIncrements
 }
 
 // writerState holds the state for an active writer.
 type writerState struct {
 	writerID   string // Writer ID (e.g., "w1") - used in run-scoped file prefixes
 	outputName string
-	bucket     string // Logical bucket (e.g., "raw") - used for logging/metadata only
-	table      string // Logical table (e.g., "orders") - used for logging/metadata only
-	basePath   string // Data prefix from lakekeeper (opaque, passed as-is to the plane); "" until the table exists
+	bucket     string         // Logical bucket (e.g., "raw") - used for logging/metadata only
+	table      string         // Logical table (e.g., "orders") - used for logging/metadata only
+	output     *iospec.Output // the entry that covers the table
+	tableUUID  uuid.UUID      // set with basePath
+	basePath   string         // Data prefix from lakekeeper (opaque, passed as-is to the plane); "" until the table exists
 	creds      CredsSource
 	// partSpec and tableSchema are the table's current partition spec and
-	// schema once it exists (nil without a catalog: unpartitioned).
+	// schema once it exists (nil without a catalog: unpartitioned). layout is
+	// the layout the files are written for, nil without a catalog. When the
+	// commit changes the table's, partSpec is the spec the table will have.
 	partSpec    *iceberg.PartitionSpec
+	layout      *icebergjob.Layout
+	clusterBy   []string // see WriterSpec.ClusterBy
+	sortOrderID int
 	tableSchema *iceberg.Schema
 	// formatVersion is the table's format version once it exists (0 =
 	// unknown).
@@ -146,6 +229,13 @@ type writerState struct {
 	// C3c) and the table's variant columns when it existed at OpenWriter.
 	// Read-only once the writer is published.
 	variantCols map[string]bool
+	// temporalCols are the columns declared date, timestamp or timestamptz.
+	temporalCols map[string]schema.DataType
+	// parseCols are the columns text input is parsed as strings for (see
+	// textTemporalColumns); parseSchema is the component's schema with them
+	// so typed, nil when the schema is inferred or the format is not text.
+	parseCols   map[string]schema.DataType
+	parseSchema *schema.Schema
 
 	// Input format for Content-Type validation
 	inputFormat format.DataFormat
@@ -153,16 +243,13 @@ type writerState struct {
 	// Format adapter for parsing input
 	adapter format.FormatAdapter
 
-	// Transform pipeline (optional)
-	pipeline *processor.Pipeline
-
-	// schema is the input (pre-drop) schema records are parsed with:
-	// component-supplied, or inferred from the first chunk.
+	// schema is the input schema records are parsed with:
+	// component-supplied, or inferred from the first chunk and then set
+	// under s.mu.
 	schema *schema.Schema
-	// outputSchema is the destination schema: schema after the drop
-	// processors with its variant columns (spec C4) in the canonical
-	// layout. It is the table schema, the plane writer's schema, and what
-	// every normalized record must match.
+	// outputSchema is the destination schema: schema with its variant
+	// columns (spec C4) in the canonical layout. It is the table schema, the
+	// plane writer's schema, and what every normalized record must match.
 	outputSchema   *schema.Schema
 	schemaInferred bool
 
@@ -171,18 +258,38 @@ type writerState struct {
 	// the same writerID cannot open two plane writers.
 	initMu sync.Mutex
 
+	// inferring holds an element while a chunk is processed whose schema is
+	// inferred: the later chunks are parsed with the schema it publishes. A
+	// channel, so that waiting for it ends with the request; never held while
+	// a body is read. Taken before initMu.
+	inferring chan struct{}
+	// reading holds an element while the one chunk that may be buffered before
+	// the schema is known is read and processed. Taken before inferring; the
+	// chunks waiting for it go on when opened is closed, with tw set.
+	reading, opened chan struct{}
+
 	// tw is the plane writer, opened on the first chunk. Set under initMu
 	// and s.mu.
 	tw TableWriter
 
-	// files are the Parquet files tw produced, set once it closed
-	// successfully. Set under s.mu.
-	files []WrittenFile
+	// pendingWrites counts the chunks being processed. closing is set when a
+	// close starts and refuses later chunks. closed is set, with the Parquet
+	// files tw produced, when the close succeeded. err is the first failed or
+	// refused chunk, or the failed close: the writer lost rows and can no
+	// longer be closed. All under s.mu.
+	pendingWrites   int
+	closing, closed bool
+	files           []WrittenFile
+	err             error
+}
 
-	// committed is set once finalizeAndDispatch has CLAIMED this writer,
-	// so a later defensive sweep in Commit() does not double-process it.
-	// Set under s.mu.
-	committed bool
+// schemaID is the id of the table's schema the writer writes for, 0 without a
+// catalog.
+func (ws *writerState) schemaID() int {
+	if ws.tableSchema == nil {
+		return 0
+	}
+	return ws.tableSchema.ID
 }
 
 // joinStoragePath joins a base path with a filename in a URL-safe way.
@@ -196,7 +303,8 @@ func joinStoragePath(basePath, filename string) string {
 
 // NewServerV2 creates a new v2 gateway server: it resolves secret refs,
 // validates the run token, builds the lakekeeper resolver and commit pool,
-// then calls newPlane exactly once and only then starts the cancel watcher.
+// calls newPlane exactly once, begins the component's attempt at pipeline-api
+// and only then starts the cancel watcher.
 // Boot failures are returned (the binary exits with an application code).
 func NewServerV2(cfg *Config, newPlane DataPlaneFactory) (*ServerV2, error) {
 	if newPlane == nil {
@@ -215,6 +323,17 @@ func NewServerV2(cfg *Config, newPlane DataPlaneFactory) (*ServerV2, error) {
 	// that lakekeeper routing requires.
 	if cfg.LakekeeperURL != "" && cfg.LocalDataDir != "" {
 		return nil, errors.New("data gateway: a local data dir must not be set when LakekeeperURL is configured")
+	}
+
+	for i := range cfg.Inputs {
+		if _, err := readWindow(&cfg.Inputs[i], cfg.RunTime); err != nil {
+			return nil, fmt.Errorf("data gateway: input %s: %w", cfg.Inputs[i].Table, err)
+		}
+	}
+
+	upsertKeys, pendingDeletes, err := upsertLimits(cfg)
+	if err != nil {
+		return nil, fmt.Errorf("data gateway: %w", err)
 	}
 
 	httpAddr := cfg.HTTPListenAddr()
@@ -236,9 +355,15 @@ func NewServerV2(cfg *Config, newPlane DataPlaneFactory) (*ServerV2, error) {
 		if err != nil {
 			return nil, fmt.Errorf("data gateway: run-token validation failed: %w", err)
 		}
+		// pipeline-api would take commits as made that no catalog has.
+		if cfg.LakekeeperURL == "" {
+			return nil, errors.New("data gateway: RunTokenPath is set but LakekeeperURL is empty — refusing to boot without a catalog to commit to")
+		}
 		log.Printf("data gateway: run-token validated; routing to warehouse=%q project_id=%q", validatedClaims.Warehouse, validatedClaims.ProjectID)
 	}
 	s := &ServerV2{
+		grpcStopWait:    10 * time.Second,
+		httpStopWait:    5 * time.Second,
 		config:          cfg,
 		allocator:       memory.NewGoAllocator(),
 		registry:        format.DefaultRegistry(),
@@ -247,7 +372,17 @@ func NewServerV2(cfg *Config, newPlane DataPlaneFactory) (*ServerV2, error) {
 		httpAddr:        httpAddr,
 		runToken:        runToken,
 		validatedClaims: validatedClaims,
+		attempt:         uuid.NewString()[:8],
+		upsertKeys:      upsertKeys,
+		pendingDeletes:  pendingDeletes,
 	}
+	if validatedClaims != nil {
+		s.protocol = newProtocolClient(cfg.PipelineAPIJWKSURL, runToken, cfg.GetRunID(), cfg.ComponentName)
+	} else {
+		// No pipeline-api, and no catalog either (tests).
+		s.protocol = memproto.New().Session(cfg.GetRunID(), cfg.ComponentName, cfg.Preview != nil)
+	}
+	s.writes, s.stopWrites = context.WithCancelCause(context.Background())
 	if cfg.Preview != nil && cfg.Preview.RowLimit > 0 {
 		s.rowCap = newRowCap(cfg.Preview.RowLimit)
 	}
@@ -267,24 +402,23 @@ func NewServerV2(cfg *Config, newPlane DataPlaneFactory) (*ServerV2, error) {
 		}
 		s.lakekeeperResolver = res
 
-		// Audit summary stamped on every inline-commit snapshot: actor /
-		// run-id / run-mode / pipeline-api, parsed from the run-token JWT
-		// claims (same shape the deleted TableCommit Job wrote via
-		// BuildSnapshotSummary). Computed once — the token is fixed for the
-		// gateway's lifetime. nil when there's no run-token (dev/test); then
-		// snapshots carry only the commit-key, as before. CommitTableFiles
-		// merges these with the idempotency key it adds.
+		// Computed once: the token is fixed for the gateway's lifetime.
 		auditProps := icebergjob.BuildSnapshotSummary(runToken, cfg.GetRunID())
+		s.auditProps = auditProps
 
-		// Inline-commit pool: dispatches per-table iceberg commits after
-		// CloseWriter. Workers/queue are small fixed defaults — RFC 021
-		// open-question: make them env-configurable in a later slice.
 		s.commitPool = NewCommitPool(CommitPoolConfig{
-			Workers:      4,
-			MaxQueueSize: 256,
-			CatalogFn:    res.Catalog,
-			CommitFn: func(ctx context.Context, cat catalog.Catalog, ident icebergtable.Identifier, paths []string, part *icebergjob.PartitionedFiles, mode icebergjob.WriteMode, key string) (*icebergjob.CommitResult, error) {
-				return icebergjob.CommitTableFiles(ctx, cat, ident, paths, part, mode, auditProps, key)
+			Timeout:   commitTimeoutFromEnv(),
+			CatalogFn: res.Catalog,
+			CommitFn: func(ctx context.Context, cat catalog.Catalog, j CommitJob) (*icebergjob.CommitResult, error) {
+				opts := []icebergjob.CommitOption{icebergjob.WithSchemaID(j.SchemaID)}
+				if j.Before != nil {
+					opts = append(opts, icebergjob.BeforeCommit(j.Before))
+				}
+				if j.Strategy == iospec.StrategyCopyOnWrite {
+					opts = append(opts, icebergjob.WithRewriter(s.plane.OpenRewriter(j.Namespace, j.Table)))
+				}
+				return icebergjob.CommitTableFiles(ctx, icebergjob.PinTable(cat, j.TableUUID), icebergtable.Identifier{j.Namespace, j.Table},
+					j.DataPaths, j.Partition, j.Mode, j.Props, j.Key, opts...)
 			},
 		})
 
@@ -334,7 +468,8 @@ func NewServerV2(cfg *Config, newPlane DataPlaneFactory) (*ServerV2, error) {
 	}
 
 	// The plane is built after token validation (a reader's catalog ATTACH
-	// needs the validated claims) and published BEFORE the cancel watcher
+	// needs the validated claims), before the session begins, which can carry out
+	// a commit that rewrites files, and published BEFORE the cancel watcher
 	// starts, so a cancel annotation already present at boot interrupts it.
 	boot := BootInfo{RunID: cfg.GetRunID(), LakekeeperURL: cfg.LakekeeperURL, Token: runToken}
 	if validatedClaims != nil {
@@ -353,6 +488,14 @@ func NewServerV2(cfg *Config, newPlane DataPlaneFactory) (*ServerV2, error) {
 	}
 	s.plane = plane
 
+	if err := s.beginSession(); err != nil {
+		if s.commitPool != nil {
+			s.commitPool.Cancel()
+		}
+		_ = plane.Close()
+		return nil, fmt.Errorf("data gateway: %w", err)
+	}
+
 	// Kick off the in-band cancel watcher. WatchCancelAnnotation only
 	// waits for ctx when PodAnnotationsPath is empty (non-K8s).
 	cancelCtx, cancelStop := context.WithCancel(context.Background())
@@ -366,6 +509,9 @@ func NewServerV2(cfg *Config, newPlane DataPlaneFactory) (*ServerV2, error) {
 // errRunCancelled fails writes that would open a plane writer after the cancel
 // annotation was observed.
 var errRunCancelled = errors.New("data gateway: run cancelled")
+
+// errClosing fails the chunks in progress when the server closes.
+var errClosing = errors.New("data gateway: shutting down")
 
 func (s *ServerV2) isCancelled() bool {
 	s.mu.RLock()
@@ -387,22 +533,38 @@ func (s *ServerV2) watchCancel(ctx context.Context, stop context.CancelFunc) {
 	}
 	s.mu.Lock()
 	s.cancelled = true
-	open := make([]TableWriter, 0, len(s.writers))
-	for _, ws := range s.writers {
-		if ws.tw != nil {
-			open = append(open, ws.tw)
-		}
-	}
+	s.stopWrites(errRunCancelled)
+	open := s.unfinishedWriters()
 	readers := s.openReadersLocked()
 	s.mu.Unlock()
 	s.plane.Interrupt()
-	for _, tw := range open {
-		tw.Abort()
-	}
+	abortWriters(open)
 	for _, rs := range readers {
 		rs.close()
 	}
 	stop()
+}
+
+// unfinishedWriters returns the plane writers that were not closed; the caller
+// holds s.mu, and aborts them after releasing it.
+func (s *ServerV2) unfinishedWriters() []TableWriter {
+	var out []TableWriter
+	for _, ws := range s.writers {
+		if ws.tw != nil && !ws.closed {
+			out = append(out, ws.tw)
+		}
+	}
+	return out
+}
+
+// abortWriters aborts writers concurrently, as each may wait for the abort of
+// its upload, and returns when all have ended.
+func abortWriters(writers []TableWriter) {
+	var wg sync.WaitGroup
+	for _, tw := range writers {
+		wg.Go(tw.Abort)
+	}
+	wg.Wait()
 }
 
 // openReadersLocked returns the open readers; the caller holds s.mu.
@@ -475,8 +637,8 @@ func resolveSecretRefsInConfig(cfg *Config) error {
 }
 
 // stopServersOnCancel reacts to in-band cancellation: when the cancel
-// watcher fires, the cancelCtx becomes Done and we initiate GracefulStop on
-// the gRPC server AND shut down the HTTP data plane, so a cancel that arrives
+// watcher fires, the cancelCtx becomes Done and we stop the gRPC server
+// AND shut down the HTTP data plane, so a cancel that arrives
 // while serving still causes a clean exit without requiring the orchestrator
 // to call Close explicitly.
 //
@@ -491,18 +653,28 @@ func (s *ServerV2) stopServersOnCancel(grpcServer *grpc.Server) {
 	go func() {
 		<-s.cancelCtx.Done()
 		log.Printf("data gateway: cancel context fired; stopping gRPC server")
-		grpcServer.GracefulStop()
-		s.mu.Lock()
-		httpSrv := s.httpServer
-		s.mu.Unlock()
-		if httpSrv != nil {
-			shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			if err := httpSrv.Shutdown(shutdownCtx); err != nil {
-				log.Printf("data gateway: HTTP server shutdown after cancel: %v", err)
-			}
-		}
+		s.mu.RLock()
+		httpServer := s.httpServer
+		s.mu.RUnlock()
+		s.stopServers(grpcServer, httpServer)
 	}()
+}
+
+// stopServers stops the servers that are not nil, gRPC first. A client that
+// stopped receiving would keep a graceful stop waiting for ever, so each is
+// forced after its wait: the connections are closed, which ends their handlers.
+func (s *ServerV2) stopServers(grpcServer *grpc.Server, httpServer *http.Server) {
+	if grpcServer != nil {
+		stopGRPC(grpcServer, s.grpcStopWait)
+	}
+	if httpServer != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), s.httpStopWait)
+		defer cancel()
+		if err := httpServer.Shutdown(ctx); err != nil {
+			log.Printf("Warning: HTTP server shutdown: %v; closing its connections", err)
+			_ = httpServer.Close()
+		}
+	}
 }
 
 // ServeWithHTTP binds the HTTP data plane (Config.HTTPAddr) and gRPC
@@ -550,32 +722,35 @@ func (s *ServerV2) handleHealth(w http.ResponseWriter, r *http.Request) {
 // ============================================================================
 
 func (s *ServerV2) GetConfig(ctx context.Context, req *pb.GetConfigRequest) (*pb.ComponentConfig, error) {
-	// Convert outputs to simple path map for proto (legacy)
-	outputPaths := make(map[string]string)
-	for name, out := range s.config.Outputs {
-		outputPaths[name] = out.Path
+	var inputBuckets, outputBuckets []string
+	addBucket := func(list []string, bucket string) []string {
+		if slices.Contains(list, bucket) {
+			return list
+		}
+		return append(list, bucket)
 	}
 
-	// Convert input tables to proto
-	inputTables := make([]*pb.InputTableConfig, 0, len(s.config.InputTables))
-	for _, t := range s.config.InputTables {
-		inputTables = append(inputTables, &pb.InputTableConfig{
-			Bucket:      t.Bucket,
-			Table:       t.Table,
-			LogicalName: t.As,
-		})
+	inputTables := make([]*pb.InputTableConfig, 0, len(s.config.Inputs))
+	for i := range s.config.Inputs {
+		in := &s.config.Inputs[i]
+		bucket, table := in.BucketAndTable()
+		inputBuckets = addBucket(inputBuckets, bucket)
+		if !in.IsBucket() {
+			inputTables = append(inputTables, &pb.InputTableConfig{Bucket: bucket, Table: table, Alias: in.Alias})
+		}
 	}
 
-	// Build OutputConfig from server config
-	outputConfig := &pb.OutputConfig{
-		DefaultBucket:    s.config.DefaultBucket,
-		DefaultWriteMode: s.config.DefaultWriteMode,
-	}
-
-	// Add explicit output tables
-	for _, t := range s.config.OutputTables {
+	outputConfig := &pb.OutputConfig{DefaultBucket: s.config.defaultBucket()}
+	for i := range s.config.Outputs {
+		out := &s.config.Outputs[i]
+		bucket, table := out.BucketAndTable()
+		outputBuckets = addBucket(outputBuckets, bucket)
+		if out.IsBucket() {
+			outputConfig.Buckets = append(outputConfig.Buckets, &pb.BucketOutputConfig{Name: bucket, WriteMode: out.WriteMode()})
+			continue
+		}
 		var columns []*pb.ColumnConfig
-		for _, c := range t.Columns {
+		for _, c := range out.Columns {
 			typ := c.Type
 			if typ == schema.TypeVariant.String() {
 				typ = schema.TypeString.String()
@@ -586,19 +761,11 @@ func (s *ServerV2) GetConfig(ctx context.Context, req *pb.GetConfigRequest) (*pb
 			})
 		}
 		outputConfig.Tables = append(outputConfig.Tables, &pb.TableOutputConfig{
-			Name:        t.Name,
-			Bucket:      t.Bucket,
-			WriteMode:   t.WriteMode,
-			LogicalName: t.LogicalName,
-			Columns:     columns,
-		})
-	}
-
-	// Add processors
-	for _, p := range s.config.Processors {
-		outputConfig.Processors = append(outputConfig.Processors, &pb.ProcessorConfig{
-			Type:    p.Type,
-			Columns: p.Columns,
+			Name:      table,
+			Bucket:    bucket,
+			WriteMode: out.WriteMode(),
+			Alias:     out.Alias,
+			Columns:   columns,
 		})
 	}
 
@@ -609,18 +776,17 @@ func (s *ServerV2) GetConfig(ctx context.Context, req *pb.GetConfigRequest) (*pb
 		previewRowLimit = s.config.Preview.RowLimit
 	}
 	return &pb.ComponentConfig{
+		DefaultedModeOutputs: s.config.defaultedModeOutputs(),
+
 		PreviewRowLimit: previewRowLimit,
 		ExecutionId:     s.config.RunID,
 		ComponentName:   s.config.ComponentName,
-		InputBuckets:    s.config.InputBuckets,
-		OutputBuckets:   s.config.OutputBuckets,
+		InputBuckets:    inputBuckets,
+		OutputBuckets:   outputBuckets,
 		InputTables:     inputTables,
 		OutputConfig:    outputConfig,
 		Config:          s.config.ComponentCfg,
 		ChunkSize:       s.config.ChunkSize,
-		// Legacy fields
-		Inputs:  s.config.Inputs,
-		Outputs: outputPaths,
 	}, nil
 }
 
@@ -639,33 +805,20 @@ func (s *ServerV2) Close() error {
 	if s.cancelStop != nil {
 		s.cancelStop()
 	}
+	// Nothing is committed any more, so no chunk is worth waiting for.
+	if s.stopWrites != nil {
+		s.stopWrites(errClosing)
+	}
 
-	// Gracefully stop gRPC server if running; force-stop if drain exceeds the timeout.
 	s.mu.RLock()
 	grpcServer, httpServer := s.grpcServer, s.httpServer
 	s.mu.RUnlock()
-	if grpcServer != nil {
-		stopGRPC(grpcServer, 10*time.Second)
-	}
+	s.stopServers(grpcServer, httpServer)
 
-	// Shut down HTTP data plane with a short deadline.
-	if httpServer != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if err := httpServer.Shutdown(ctx); err != nil {
-			log.Printf("Warning: HTTP server shutdown error: %v", err)
-		}
-	}
-
-	// Drain the inline-commit pool before releasing the lakekeeper
-	// resolver. Cancel first so new Dispatches are rejected; then Wait
-	// with a bounded timeout so in-flight commits can finish cleanly
-	// before the catalog connection goes away.
+	// Commits in flight end before the catalog connection goes away.
 	if s.commitPool != nil {
 		s.commitPool.Cancel()
-		drainCtx, drainCancel := context.WithTimeout(context.Background(), 30*time.Second)
-		s.commitPool.Wait(drainCtx)
-		drainCancel()
+		s.commitPool.Drain()
 	}
 
 	// Close the data plane once no commit can still be running; open
@@ -793,25 +946,4 @@ func schemaToProto(s *schema.Schema) *pb.Schema {
 	}
 
 	return &pb.Schema{Columns: columns}
-}
-
-// buildPipelineFromProcessors builds a transform pipeline from config processors.
-func buildPipelineFromProcessors(processors []ProcessorConfig) *processor.Pipeline {
-	if len(processors) == 0 {
-		return nil
-	}
-
-	p := processor.NewPipeline()
-	for _, proc := range processors {
-		switch proc.Type {
-		case "drop":
-			p.Add(processor.NewDropOp(proc.Columns))
-			// Add more processor types here as needed
-		}
-	}
-
-	if len(p.Operations) == 0 {
-		return nil
-	}
-	return p
 }

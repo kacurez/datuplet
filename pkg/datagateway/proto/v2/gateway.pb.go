@@ -129,7 +129,7 @@ func (x BucketCommitResult_Status) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use BucketCommitResult_Status.Descriptor instead.
 func (BucketCommitResult_Status) EnumDescriptor() ([]byte, []int) {
-	return file_gateway_proto_rawDescGZIP(), []int{35, 0}
+	return file_gateway_proto_rawDescGZIP(), []int{30, 0}
 }
 
 type TableCommitResult_Status int32
@@ -181,7 +181,7 @@ func (x TableCommitResult_Status) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use TableCommitResult_Status.Descriptor instead.
 func (TableCommitResult_Status) EnumDescriptor() ([]byte, []int) {
-	return file_gateway_proto_rawDescGZIP(), []int{36, 0}
+	return file_gateway_proto_rawDescGZIP(), []int{31, 0}
 }
 
 // Schema defines the structure of the data.
@@ -233,7 +233,7 @@ func (x *Schema) GetColumns() []*ColumnDef {
 type ColumnDef struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Name          string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
-	Type          string                 `protobuf:"bytes,2,opt,name=type,proto3" json:"type,omitempty"` // int64, float64, string, bool, timestamp, date, binary
+	Type          string                 `protobuf:"bytes,2,opt,name=type,proto3" json:"type,omitempty"` // int64, float64, string, bool, timestamp, timestamptz, date, binary
 	Nullable      bool                   `protobuf:"varint,3,opt,name=nullable,proto3" json:"nullable,omitempty"`
 	FieldId       int32                  `protobuf:"varint,4,opt,name=field_id,json=fieldId,proto3" json:"field_id,omitempty"` // Iceberg field ID (required for Parquet compatibility)
 	unknownFields protoimpl.UnknownFields
@@ -353,8 +353,11 @@ type ComponentConfig struct {
 	Inputs          map[string]string `protobuf:"bytes,10,rep,name=inputs,proto3" json:"inputs,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`   // name -> table_path (deprecated)
 	Outputs         map[string]string `protobuf:"bytes,11,rep,name=outputs,proto3" json:"outputs,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"` // name -> table_path (deprecated)
 	PreviewRowLimit int64             `protobuf:"varint,16,opt,name=preview_row_limit,json=previewRowLimit,proto3" json:"preview_row_limit,omitempty"`                                 // >0 in a preview run: rows per output table the gateway keeps
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	// The output entries (bucket or <bucket>.<table>) that leave write.mode to
+	// the default. A component that keeps state must not have any.
+	DefaultedModeOutputs []string `protobuf:"bytes,17,rep,name=defaulted_mode_outputs,json=defaultedModeOutputs,proto3" json:"defaulted_mode_outputs,omitempty"`
+	unknownFields        protoimpl.UnknownFields
+	sizeCache            protoimpl.SizeCache
 }
 
 func (x *ComponentConfig) Reset() {
@@ -471,12 +474,19 @@ func (x *ComponentConfig) GetPreviewRowLimit() int64 {
 	return 0
 }
 
+func (x *ComponentConfig) GetDefaultedModeOutputs() []string {
+	if x != nil {
+		return x.DefaultedModeOutputs
+	}
+	return nil
+}
+
 // InputTableConfig defines a specific table input.
 type InputTableConfig struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Bucket        string                 `protobuf:"bytes,1,opt,name=bucket,proto3" json:"bucket,omitempty"`
 	Table         string                 `protobuf:"bytes,2,opt,name=table,proto3" json:"table,omitempty"`
-	LogicalName   string                 `protobuf:"bytes,3,opt,name=logical_name,json=logicalName,proto3" json:"logical_name,omitempty"` // SDK-facing identifier (defaults to table name when empty)
+	Alias         string                 `protobuf:"bytes,3,opt,name=alias,proto3" json:"alias,omitempty"` // Name the component uses for the table (defaults to table name when empty)
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -525,9 +535,9 @@ func (x *InputTableConfig) GetTable() string {
 	return ""
 }
 
-func (x *InputTableConfig) GetLogicalName() string {
+func (x *InputTableConfig) GetAlias() string {
 	if x != nil {
-		return x.LogicalName
+		return x.Alias
 	}
 	return ""
 }
@@ -535,15 +545,13 @@ func (x *InputTableConfig) GetLogicalName() string {
 // OutputConfig defines the output configuration for the component.
 type OutputConfig struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// DefaultBucket mode (exclusive): all writes go to this bucket
-	DefaultBucket    string `protobuf:"bytes,1,opt,name=default_bucket,json=defaultBucket,proto3" json:"default_bucket,omitempty"`
-	DefaultWriteMode string `protobuf:"bytes,2,opt,name=default_write_mode,json=defaultWriteMode,proto3" json:"default_write_mode,omitempty"` // APPEND or FULL_LOAD
+	// The only bucket in buckets, empty if there is none or several. A table
+	// written without a bucket goes there.
+	DefaultBucket string `protobuf:"bytes,1,opt,name=default_bucket,json=defaultBucket,proto3" json:"default_bucket,omitempty"`
 	// Explicit bucket outputs (for dynamic table creation)
 	Buckets []*BucketOutputConfig `protobuf:"bytes,3,rep,name=buckets,proto3" json:"buckets,omitempty"`
 	// Explicit table outputs (for fixed table names)
-	Tables []*TableOutputConfig `protobuf:"bytes,4,rep,name=tables,proto3" json:"tables,omitempty"`
-	// Processors apply transformations to all outputs
-	Processors    []*ProcessorConfig `protobuf:"bytes,5,rep,name=processors,proto3" json:"processors,omitempty"`
+	Tables        []*TableOutputConfig `protobuf:"bytes,4,rep,name=tables,proto3" json:"tables,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -585,13 +593,6 @@ func (x *OutputConfig) GetDefaultBucket() string {
 	return ""
 }
 
-func (x *OutputConfig) GetDefaultWriteMode() string {
-	if x != nil {
-		return x.DefaultWriteMode
-	}
-	return ""
-}
-
 func (x *OutputConfig) GetBuckets() []*BucketOutputConfig {
 	if x != nil {
 		return x.Buckets
@@ -606,18 +607,11 @@ func (x *OutputConfig) GetTables() []*TableOutputConfig {
 	return nil
 }
 
-func (x *OutputConfig) GetProcessors() []*ProcessorConfig {
-	if x != nil {
-		return x.Processors
-	}
-	return nil
-}
-
 // BucketOutputConfig defines a bucket output with dynamic table creation.
 type BucketOutputConfig struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Name          string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`                            // Bucket name
-	WriteMode     string                 `protobuf:"bytes,2,opt,name=write_mode,json=writeMode,proto3" json:"write_mode,omitempty"` // APPEND or FULL_LOAD
+	WriteMode     string                 `protobuf:"bytes,2,opt,name=write_mode,json=writeMode,proto3" json:"write_mode,omitempty"` // append, replace or replace_partitions
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -669,11 +663,11 @@ func (x *BucketOutputConfig) GetWriteMode() string {
 // TableOutputConfig defines a fixed table output.
 type TableOutputConfig struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	Name          string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`                                  // Iceberg target table name
-	Bucket        string                 `protobuf:"bytes,2,opt,name=bucket,proto3" json:"bucket,omitempty"`                              // Bucket name
-	WriteMode     string                 `protobuf:"bytes,3,opt,name=write_mode,json=writeMode,proto3" json:"write_mode,omitempty"`       // APPEND or FULL_LOAD
-	LogicalName   string                 `protobuf:"bytes,4,opt,name=logical_name,json=logicalName,proto3" json:"logical_name,omitempty"` // SDK-facing identifier (defaults to name when empty)
-	Columns       []*ColumnConfig        `protobuf:"bytes,5,rep,name=columns,proto3" json:"columns,omitempty"`                            // Optional explicit column mapping; empty = producer infers
+	Name          string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`                            // Iceberg target table name
+	Bucket        string                 `protobuf:"bytes,2,opt,name=bucket,proto3" json:"bucket,omitempty"`                        // Bucket name
+	WriteMode     string                 `protobuf:"bytes,3,opt,name=write_mode,json=writeMode,proto3" json:"write_mode,omitempty"` // append, replace or replace_partitions
+	Alias         string                 `protobuf:"bytes,4,opt,name=alias,proto3" json:"alias,omitempty"`                          // Name the component uses for the table (defaults to name when empty)
+	Columns       []*ColumnConfig        `protobuf:"bytes,5,rep,name=columns,proto3" json:"columns,omitempty"`                      // Optional explicit column mapping; empty = producer infers
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -729,9 +723,9 @@ func (x *TableOutputConfig) GetWriteMode() string {
 	return ""
 }
 
-func (x *TableOutputConfig) GetLogicalName() string {
+func (x *TableOutputConfig) GetAlias() string {
 	if x != nil {
-		return x.LogicalName
+		return x.Alias
 	}
 	return ""
 }
@@ -743,79 +737,23 @@ func (x *TableOutputConfig) GetColumns() []*ColumnConfig {
 	return nil
 }
 
-// ProcessorConfig defines a data processor operation.
-type ProcessorConfig struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Type          string                 `protobuf:"bytes,1,opt,name=type,proto3" json:"type,omitempty"`       // Processor type: "drop"
-	Columns       []string               `protobuf:"bytes,2,rep,name=columns,proto3" json:"columns,omitempty"` // For drop: columns to remove
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *ProcessorConfig) Reset() {
-	*x = ProcessorConfig{}
-	mi := &file_gateway_proto_msgTypes[8]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *ProcessorConfig) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*ProcessorConfig) ProtoMessage() {}
-
-func (x *ProcessorConfig) ProtoReflect() protoreflect.Message {
-	mi := &file_gateway_proto_msgTypes[8]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use ProcessorConfig.ProtoReflect.Descriptor instead.
-func (*ProcessorConfig) Descriptor() ([]byte, []int) {
-	return file_gateway_proto_rawDescGZIP(), []int{8}
-}
-
-func (x *ProcessorConfig) GetType() string {
-	if x != nil {
-		return x.Type
-	}
-	return ""
-}
-
-func (x *ProcessorConfig) GetColumns() []string {
-	if x != nil {
-		return x.Columns
-	}
-	return nil
-}
-
 // OpenWriterRequest opens a writer for a table.
 // Two modes:
 // 1. DefaultBucket mode: specify only table (bucket from config)
 // 2. Explicit mode: specify bucket + table
 type OpenWriterRequest struct {
-	state       protoimpl.MessageState `protogen:"open.v1"`
-	Table       string                 `protobuf:"bytes,1,opt,name=table,proto3" json:"table,omitempty"`                                                                     // Table name (required)
-	Bucket      string                 `protobuf:"bytes,2,opt,name=bucket,proto3" json:"bucket,omitempty"`                                                                   // Bucket name (optional - uses defaultBucket if not set)
-	InputFormat DataFormat             `protobuf:"varint,3,opt,name=input_format,json=inputFormat,proto3,enum=datuplet.gateway.v2.DataFormat" json:"input_format,omitempty"` // Format of chunks component will send
-	Schema      *Schema                `protobuf:"bytes,4,opt,name=schema,proto3" json:"schema,omitempty"`                                                                   // Optional - inferred from first chunk if not provided
-	Transforms  *TransformSpec         `protobuf:"bytes,5,opt,name=transforms,proto3" json:"transforms,omitempty"`                                                           // Optional write-time transforms
-	// Legacy field (deprecated)
-	OutputName    string `protobuf:"bytes,10,opt,name=output_name,json=outputName,proto3" json:"output_name,omitempty"` // References config.outputs key (deprecated)
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Table         string                 `protobuf:"bytes,1,opt,name=table,proto3" json:"table,omitempty"`                                                                     // Alias, table name, or <bucket>.<table> (required)
+	Bucket        string                 `protobuf:"bytes,2,opt,name=bucket,proto3" json:"bucket,omitempty"`                                                                   // Bucket name (optional)
+	InputFormat   DataFormat             `protobuf:"varint,3,opt,name=input_format,json=inputFormat,proto3,enum=datuplet.gateway.v2.DataFormat" json:"input_format,omitempty"` // Format of chunks component will send
+	Schema        *Schema                `protobuf:"bytes,4,opt,name=schema,proto3" json:"schema,omitempty"`                                                                   // Optional - inferred from first chunk if not provided
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *OpenWriterRequest) Reset() {
 	*x = OpenWriterRequest{}
-	mi := &file_gateway_proto_msgTypes[9]
+	mi := &file_gateway_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -827,7 +765,7 @@ func (x *OpenWriterRequest) String() string {
 func (*OpenWriterRequest) ProtoMessage() {}
 
 func (x *OpenWriterRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_gateway_proto_msgTypes[9]
+	mi := &file_gateway_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -840,7 +778,7 @@ func (x *OpenWriterRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OpenWriterRequest.ProtoReflect.Descriptor instead.
 func (*OpenWriterRequest) Descriptor() ([]byte, []int) {
-	return file_gateway_proto_rawDescGZIP(), []int{9}
+	return file_gateway_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *OpenWriterRequest) GetTable() string {
@@ -871,20 +809,6 @@ func (x *OpenWriterRequest) GetSchema() *Schema {
 	return nil
 }
 
-func (x *OpenWriterRequest) GetTransforms() *TransformSpec {
-	if x != nil {
-		return x.Transforms
-	}
-	return nil
-}
-
-func (x *OpenWriterRequest) GetOutputName() string {
-	if x != nil {
-		return x.OutputName
-	}
-	return ""
-}
-
 type OpenWriterResponse struct {
 	state          protoimpl.MessageState `protogen:"open.v1"`
 	WriterId       string                 `protobuf:"bytes,1,opt,name=writer_id,json=writerId,proto3" json:"writer_id,omitempty"`
@@ -898,7 +822,7 @@ type OpenWriterResponse struct {
 
 func (x *OpenWriterResponse) Reset() {
 	*x = OpenWriterResponse{}
-	mi := &file_gateway_proto_msgTypes[10]
+	mi := &file_gateway_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -910,7 +834,7 @@ func (x *OpenWriterResponse) String() string {
 func (*OpenWriterResponse) ProtoMessage() {}
 
 func (x *OpenWriterResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_gateway_proto_msgTypes[10]
+	mi := &file_gateway_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -923,7 +847,7 @@ func (x *OpenWriterResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OpenWriterResponse.ProtoReflect.Descriptor instead.
 func (*OpenWriterResponse) Descriptor() ([]byte, []int) {
-	return file_gateway_proto_rawDescGZIP(), []int{10}
+	return file_gateway_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *OpenWriterResponse) GetWriterId() string {
@@ -971,7 +895,7 @@ type WriteChunkRequest struct {
 
 func (x *WriteChunkRequest) Reset() {
 	*x = WriteChunkRequest{}
-	mi := &file_gateway_proto_msgTypes[11]
+	mi := &file_gateway_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -983,7 +907,7 @@ func (x *WriteChunkRequest) String() string {
 func (*WriteChunkRequest) ProtoMessage() {}
 
 func (x *WriteChunkRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_gateway_proto_msgTypes[11]
+	mi := &file_gateway_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -996,7 +920,7 @@ func (x *WriteChunkRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WriteChunkRequest.ProtoReflect.Descriptor instead.
 func (*WriteChunkRequest) Descriptor() ([]byte, []int) {
-	return file_gateway_proto_rawDescGZIP(), []int{11}
+	return file_gateway_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *WriteChunkRequest) GetWriterId() string {
@@ -1025,7 +949,7 @@ type WriteChunkResponse struct {
 
 func (x *WriteChunkResponse) Reset() {
 	*x = WriteChunkResponse{}
-	mi := &file_gateway_proto_msgTypes[12]
+	mi := &file_gateway_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1037,7 +961,7 @@ func (x *WriteChunkResponse) String() string {
 func (*WriteChunkResponse) ProtoMessage() {}
 
 func (x *WriteChunkResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_gateway_proto_msgTypes[12]
+	mi := &file_gateway_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1050,7 +974,7 @@ func (x *WriteChunkResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WriteChunkResponse.ProtoReflect.Descriptor instead.
 func (*WriteChunkResponse) Descriptor() ([]byte, []int) {
-	return file_gateway_proto_rawDescGZIP(), []int{12}
+	return file_gateway_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *WriteChunkResponse) GetRowsAccepted() int64 {
@@ -1093,7 +1017,7 @@ type CloseWriterRequest struct {
 
 func (x *CloseWriterRequest) Reset() {
 	*x = CloseWriterRequest{}
-	mi := &file_gateway_proto_msgTypes[13]
+	mi := &file_gateway_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1105,7 +1029,7 @@ func (x *CloseWriterRequest) String() string {
 func (*CloseWriterRequest) ProtoMessage() {}
 
 func (x *CloseWriterRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_gateway_proto_msgTypes[13]
+	mi := &file_gateway_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1118,7 +1042,7 @@ func (x *CloseWriterRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CloseWriterRequest.ProtoReflect.Descriptor instead.
 func (*CloseWriterRequest) Descriptor() ([]byte, []int) {
-	return file_gateway_proto_rawDescGZIP(), []int{13}
+	return file_gateway_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *CloseWriterRequest) GetWriterId() string {
@@ -1146,7 +1070,7 @@ type CloseWriterResponse struct {
 
 func (x *CloseWriterResponse) Reset() {
 	*x = CloseWriterResponse{}
-	mi := &file_gateway_proto_msgTypes[14]
+	mi := &file_gateway_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1158,7 +1082,7 @@ func (x *CloseWriterResponse) String() string {
 func (*CloseWriterResponse) ProtoMessage() {}
 
 func (x *CloseWriterResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_gateway_proto_msgTypes[14]
+	mi := &file_gateway_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1171,7 +1095,7 @@ func (x *CloseWriterResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CloseWriterResponse.ProtoReflect.Descriptor instead.
 func (*CloseWriterResponse) Descriptor() ([]byte, []int) {
-	return file_gateway_proto_rawDescGZIP(), []int{14}
+	return file_gateway_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *CloseWriterResponse) GetTotalRows() int64 {
@@ -1208,7 +1132,7 @@ type ExternalDataFile struct {
 
 func (x *ExternalDataFile) Reset() {
 	*x = ExternalDataFile{}
-	mi := &file_gateway_proto_msgTypes[15]
+	mi := &file_gateway_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1220,7 +1144,7 @@ func (x *ExternalDataFile) String() string {
 func (*ExternalDataFile) ProtoMessage() {}
 
 func (x *ExternalDataFile) ProtoReflect() protoreflect.Message {
-	mi := &file_gateway_proto_msgTypes[15]
+	mi := &file_gateway_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1233,7 +1157,7 @@ func (x *ExternalDataFile) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ExternalDataFile.ProtoReflect.Descriptor instead.
 func (*ExternalDataFile) Descriptor() ([]byte, []int) {
-	return file_gateway_proto_rawDescGZIP(), []int{15}
+	return file_gateway_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *ExternalDataFile) GetPath() string {
@@ -1260,22 +1184,17 @@ func (x *ExternalDataFile) GetSizeBytes() int64 {
 // OpenReaderRequest opens a reader for a table.
 // Always requires bucket + table (no defaultBucket for reads).
 type OpenReaderRequest struct {
-	state          protoimpl.MessageState `protogen:"open.v1"`
-	Bucket         string                 `protobuf:"bytes,1,opt,name=bucket,proto3" json:"bucket,omitempty"`                                                                      // Bucket name (required)
-	Table          string                 `protobuf:"bytes,2,opt,name=table,proto3" json:"table,omitempty"`                                                                        // Table name (required)
-	OutputFormat   DataFormat             `protobuf:"varint,3,opt,name=output_format,json=outputFormat,proto3,enum=datuplet.gateway.v2.DataFormat" json:"output_format,omitempty"` // Format component wants to receive
-	ChunkSizeBytes int64                  `protobuf:"varint,4,opt,name=chunk_size_bytes,json=chunkSizeBytes,proto3" json:"chunk_size_bytes,omitempty"`                             // Target chunk size (0 = default)
-	Transforms     *TransformSpec         `protobuf:"bytes,5,opt,name=transforms,proto3" json:"transforms,omitempty"`                                                              // Optional read-time transforms
-	Incremental    *IncrementalReadSpec   `protobuf:"bytes,6,opt,name=incremental,proto3" json:"incremental,omitempty"`                                                            // Optional incremental read
-	// Legacy field (deprecated)
-	InputName     string `protobuf:"bytes,10,opt,name=input_name,json=inputName,proto3" json:"input_name,omitempty"` // References config.inputs key (deprecated)
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Bucket        string                 `protobuf:"bytes,1,opt,name=bucket,proto3" json:"bucket,omitempty"`                                                                      // Bucket name (optional)
+	Table         string                 `protobuf:"bytes,2,opt,name=table,proto3" json:"table,omitempty"`                                                                        // Alias, table name, or <bucket>.<table> (required)
+	OutputFormat  DataFormat             `protobuf:"varint,3,opt,name=output_format,json=outputFormat,proto3,enum=datuplet.gateway.v2.DataFormat" json:"output_format,omitempty"` // Format component wants to receive
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *OpenReaderRequest) Reset() {
 	*x = OpenReaderRequest{}
-	mi := &file_gateway_proto_msgTypes[16]
+	mi := &file_gateway_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1287,7 +1206,7 @@ func (x *OpenReaderRequest) String() string {
 func (*OpenReaderRequest) ProtoMessage() {}
 
 func (x *OpenReaderRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_gateway_proto_msgTypes[16]
+	mi := &file_gateway_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1300,7 +1219,7 @@ func (x *OpenReaderRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OpenReaderRequest.ProtoReflect.Descriptor instead.
 func (*OpenReaderRequest) Descriptor() ([]byte, []int) {
-	return file_gateway_proto_rawDescGZIP(), []int{16}
+	return file_gateway_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *OpenReaderRequest) GetBucket() string {
@@ -1324,186 +1243,6 @@ func (x *OpenReaderRequest) GetOutputFormat() DataFormat {
 	return DataFormat_FORMAT_UNSPECIFIED
 }
 
-func (x *OpenReaderRequest) GetChunkSizeBytes() int64 {
-	if x != nil {
-		return x.ChunkSizeBytes
-	}
-	return 0
-}
-
-func (x *OpenReaderRequest) GetTransforms() *TransformSpec {
-	if x != nil {
-		return x.Transforms
-	}
-	return nil
-}
-
-func (x *OpenReaderRequest) GetIncremental() *IncrementalReadSpec {
-	if x != nil {
-		return x.Incremental
-	}
-	return nil
-}
-
-func (x *OpenReaderRequest) GetInputName() string {
-	if x != nil {
-		return x.InputName
-	}
-	return ""
-}
-
-// IncrementalReadSpec specifies the base snapshot for incremental (delta) reads.
-type IncrementalReadSpec struct {
-	state protoimpl.MessageState `protogen:"open.v1"`
-	// Types that are valid to be assigned to BaseSelector:
-	//
-	//	*IncrementalReadSpec_FromSnapshotId
-	//	*IncrementalReadSpec_FromTimestampMs
-	BaseSelector  isIncrementalReadSpec_BaseSelector `protobuf_oneof:"base_selector"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *IncrementalReadSpec) Reset() {
-	*x = IncrementalReadSpec{}
-	mi := &file_gateway_proto_msgTypes[17]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *IncrementalReadSpec) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*IncrementalReadSpec) ProtoMessage() {}
-
-func (x *IncrementalReadSpec) ProtoReflect() protoreflect.Message {
-	mi := &file_gateway_proto_msgTypes[17]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use IncrementalReadSpec.ProtoReflect.Descriptor instead.
-func (*IncrementalReadSpec) Descriptor() ([]byte, []int) {
-	return file_gateway_proto_rawDescGZIP(), []int{17}
-}
-
-func (x *IncrementalReadSpec) GetBaseSelector() isIncrementalReadSpec_BaseSelector {
-	if x != nil {
-		return x.BaseSelector
-	}
-	return nil
-}
-
-func (x *IncrementalReadSpec) GetFromSnapshotId() int64 {
-	if x != nil {
-		if x, ok := x.BaseSelector.(*IncrementalReadSpec_FromSnapshotId); ok {
-			return x.FromSnapshotId
-		}
-	}
-	return 0
-}
-
-func (x *IncrementalReadSpec) GetFromTimestampMs() int64 {
-	if x != nil {
-		if x, ok := x.BaseSelector.(*IncrementalReadSpec_FromTimestampMs); ok {
-			return x.FromTimestampMs
-		}
-	}
-	return 0
-}
-
-type isIncrementalReadSpec_BaseSelector interface {
-	isIncrementalReadSpec_BaseSelector()
-}
-
-type IncrementalReadSpec_FromSnapshotId struct {
-	FromSnapshotId int64 `protobuf:"varint,1,opt,name=from_snapshot_id,json=fromSnapshotId,proto3,oneof"` // Read data added after this snapshot
-}
-
-type IncrementalReadSpec_FromTimestampMs struct {
-	FromTimestampMs int64 `protobuf:"varint,2,opt,name=from_timestamp_ms,json=fromTimestampMs,proto3,oneof"` // Read data added after this point in time (epoch ms)
-}
-
-func (*IncrementalReadSpec_FromSnapshotId) isIncrementalReadSpec_BaseSelector() {}
-
-func (*IncrementalReadSpec_FromTimestampMs) isIncrementalReadSpec_BaseSelector() {}
-
-// DeltaInfo contains metadata about a delta read response.
-type DeltaInfo struct {
-	state            protoimpl.MessageState `protogen:"open.v1"`
-	BaseSnapshotId   int64                  `protobuf:"varint,1,opt,name=base_snapshot_id,json=baseSnapshotId,proto3" json:"base_snapshot_id,omitempty"`       // Base snapshot ID
-	TargetSnapshotId int64                  `protobuf:"varint,2,opt,name=target_snapshot_id,json=targetSnapshotId,proto3" json:"target_snapshot_id,omitempty"` // Target snapshot ID
-	Kind             string                 `protobuf:"bytes,3,opt,name=kind,proto3" json:"kind,omitempty"`                                                    // "APPEND_ONLY" or "REQUIRES_FULL_REFRESH"
-	SnapshotsInRange int32                  `protobuf:"varint,4,opt,name=snapshots_in_range,json=snapshotsInRange,proto3" json:"snapshots_in_range,omitempty"` // Number of snapshots in delta range
-	unknownFields    protoimpl.UnknownFields
-	sizeCache        protoimpl.SizeCache
-}
-
-func (x *DeltaInfo) Reset() {
-	*x = DeltaInfo{}
-	mi := &file_gateway_proto_msgTypes[18]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *DeltaInfo) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*DeltaInfo) ProtoMessage() {}
-
-func (x *DeltaInfo) ProtoReflect() protoreflect.Message {
-	mi := &file_gateway_proto_msgTypes[18]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use DeltaInfo.ProtoReflect.Descriptor instead.
-func (*DeltaInfo) Descriptor() ([]byte, []int) {
-	return file_gateway_proto_rawDescGZIP(), []int{18}
-}
-
-func (x *DeltaInfo) GetBaseSnapshotId() int64 {
-	if x != nil {
-		return x.BaseSnapshotId
-	}
-	return 0
-}
-
-func (x *DeltaInfo) GetTargetSnapshotId() int64 {
-	if x != nil {
-		return x.TargetSnapshotId
-	}
-	return 0
-}
-
-func (x *DeltaInfo) GetKind() string {
-	if x != nil {
-		return x.Kind
-	}
-	return ""
-}
-
-func (x *DeltaInfo) GetSnapshotsInRange() int32 {
-	if x != nil {
-		return x.SnapshotsInRange
-	}
-	return 0
-}
-
 type OpenReaderResponse struct {
 	state             protoimpl.MessageState `protogen:"open.v1"`
 	ReaderId          string                 `protobuf:"bytes,1,opt,name=reader_id,json=readerId,proto3" json:"reader_id,omitempty"`
@@ -1513,14 +1252,20 @@ type OpenReaderResponse struct {
 	HttpEndpoint      string                 `protobuf:"bytes,5,opt,name=http_endpoint,json=httpEndpoint,proto3" json:"http_endpoint,omitempty"` // HTTP endpoint for data transfer
 	Bucket            string                 `protobuf:"bytes,6,opt,name=bucket,proto3" json:"bucket,omitempty"`                                 // Bucket name
 	Table             string                 `protobuf:"bytes,7,opt,name=table,proto3" json:"table,omitempty"`                                   // Table name
-	DeltaInfo         *DeltaInfo             `protobuf:"bytes,8,opt,name=delta_info,json=deltaInfo,proto3" json:"delta_info,omitempty"`          // Populated when incremental read
-	unknownFields     protoimpl.UnknownFields
-	sizeCache         protoimpl.SizeCache
+	// Set for an input in read.mode new only.
+	Range *SnapshotRange `protobuf:"bytes,9,opt,name=range,proto3" json:"range,omitempty"` // What of the table is read
+	// The component starts over: every input in read.mode new is read in full,
+	// because the new rows of one of them cannot be told or a full refresh was
+	// asked for, and append outputs are committed as replace. A component that
+	// keeps something from earlier runs has to drop it. false on the first run.
+	FullRefresh   bool `protobuf:"varint,10,opt,name=full_refresh,json=fullRefresh,proto3" json:"full_refresh,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *OpenReaderResponse) Reset() {
 	*x = OpenReaderResponse{}
-	mi := &file_gateway_proto_msgTypes[19]
+	mi := &file_gateway_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1532,7 +1277,7 @@ func (x *OpenReaderResponse) String() string {
 func (*OpenReaderResponse) ProtoMessage() {}
 
 func (x *OpenReaderResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_gateway_proto_msgTypes[19]
+	mi := &file_gateway_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1545,7 +1290,7 @@ func (x *OpenReaderResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OpenReaderResponse.ProtoReflect.Descriptor instead.
 func (*OpenReaderResponse) Descriptor() ([]byte, []int) {
-	return file_gateway_proto_rawDescGZIP(), []int{19}
+	return file_gateway_proto_rawDescGZIP(), []int{16}
 }
 
 func (x *OpenReaderResponse) GetReaderId() string {
@@ -1597,11 +1342,71 @@ func (x *OpenReaderResponse) GetTable() string {
 	return ""
 }
 
-func (x *OpenReaderResponse) GetDeltaInfo() *DeltaInfo {
+func (x *OpenReaderResponse) GetRange() *SnapshotRange {
 	if x != nil {
-		return x.DeltaInfo
+		return x.Range
 	}
 	return nil
+}
+
+func (x *OpenReaderResponse) GetFullRefresh() bool {
+	if x != nil {
+		return x.FullRefresh
+	}
+	return false
+}
+
+// SnapshotRange is a range of a table's Iceberg snapshots.
+type SnapshotRange struct {
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	FromSnapshotId int64                  `protobuf:"varint,1,opt,name=from_snapshot_id,json=fromSnapshotId,proto3" json:"from_snapshot_id,omitempty"` // Exclusive; 0 = the whole table
+	ToSnapshotId   int64                  `protobuf:"varint,2,opt,name=to_snapshot_id,json=toSnapshotId,proto3" json:"to_snapshot_id,omitempty"`       // Inclusive; 0 = the table has no snapshot yet
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
+}
+
+func (x *SnapshotRange) Reset() {
+	*x = SnapshotRange{}
+	mi := &file_gateway_proto_msgTypes[17]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SnapshotRange) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SnapshotRange) ProtoMessage() {}
+
+func (x *SnapshotRange) ProtoReflect() protoreflect.Message {
+	mi := &file_gateway_proto_msgTypes[17]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SnapshotRange.ProtoReflect.Descriptor instead.
+func (*SnapshotRange) Descriptor() ([]byte, []int) {
+	return file_gateway_proto_rawDescGZIP(), []int{17}
+}
+
+func (x *SnapshotRange) GetFromSnapshotId() int64 {
+	if x != nil {
+		return x.FromSnapshotId
+	}
+	return 0
+}
+
+func (x *SnapshotRange) GetToSnapshotId() int64 {
+	if x != nil {
+		return x.ToSnapshotId
+	}
+	return 0
 }
 
 type ReadChunkRequest struct {
@@ -1613,7 +1418,7 @@ type ReadChunkRequest struct {
 
 func (x *ReadChunkRequest) Reset() {
 	*x = ReadChunkRequest{}
-	mi := &file_gateway_proto_msgTypes[20]
+	mi := &file_gateway_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1625,7 +1430,7 @@ func (x *ReadChunkRequest) String() string {
 func (*ReadChunkRequest) ProtoMessage() {}
 
 func (x *ReadChunkRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_gateway_proto_msgTypes[20]
+	mi := &file_gateway_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1638,7 +1443,7 @@ func (x *ReadChunkRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReadChunkRequest.ProtoReflect.Descriptor instead.
 func (*ReadChunkRequest) Descriptor() ([]byte, []int) {
-	return file_gateway_proto_rawDescGZIP(), []int{20}
+	return file_gateway_proto_rawDescGZIP(), []int{18}
 }
 
 func (x *ReadChunkRequest) GetReaderId() string {
@@ -1661,7 +1466,7 @@ type DataChunk struct {
 
 func (x *DataChunk) Reset() {
 	*x = DataChunk{}
-	mi := &file_gateway_proto_msgTypes[21]
+	mi := &file_gateway_proto_msgTypes[19]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1673,7 +1478,7 @@ func (x *DataChunk) String() string {
 func (*DataChunk) ProtoMessage() {}
 
 func (x *DataChunk) ProtoReflect() protoreflect.Message {
-	mi := &file_gateway_proto_msgTypes[21]
+	mi := &file_gateway_proto_msgTypes[19]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1686,7 +1491,7 @@ func (x *DataChunk) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DataChunk.ProtoReflect.Descriptor instead.
 func (*DataChunk) Descriptor() ([]byte, []int) {
-	return file_gateway_proto_rawDescGZIP(), []int{21}
+	return file_gateway_proto_rawDescGZIP(), []int{19}
 }
 
 func (x *DataChunk) GetData() []byte {
@@ -1722,6 +1527,96 @@ func (x *DataChunk) GetMetadata() map[string]string {
 		return x.Metadata
 	}
 	return nil
+}
+
+// AckReaderRequest is sent before CloseReader, after the last chunk was received
+// and processed. POST <http_endpoint>/ack with {"rows": N} is the same.
+type AckReaderRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	ReaderId      string                 `protobuf:"bytes,1,opt,name=reader_id,json=readerId,proto3" json:"reader_id,omitempty"`
+	Rows          int64                  `protobuf:"varint,2,opt,name=rows,proto3" json:"rows,omitempty"` // Sum of rows_in_chunk over the chunks received
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *AckReaderRequest) Reset() {
+	*x = AckReaderRequest{}
+	mi := &file_gateway_proto_msgTypes[20]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *AckReaderRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*AckReaderRequest) ProtoMessage() {}
+
+func (x *AckReaderRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_gateway_proto_msgTypes[20]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use AckReaderRequest.ProtoReflect.Descriptor instead.
+func (*AckReaderRequest) Descriptor() ([]byte, []int) {
+	return file_gateway_proto_rawDescGZIP(), []int{20}
+}
+
+func (x *AckReaderRequest) GetReaderId() string {
+	if x != nil {
+		return x.ReaderId
+	}
+	return ""
+}
+
+func (x *AckReaderRequest) GetRows() int64 {
+	if x != nil {
+		return x.Rows
+	}
+	return 0
+}
+
+type AckReaderResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *AckReaderResponse) Reset() {
+	*x = AckReaderResponse{}
+	mi := &file_gateway_proto_msgTypes[21]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *AckReaderResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*AckReaderResponse) ProtoMessage() {}
+
+func (x *AckReaderResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_gateway_proto_msgTypes[21]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use AckReaderResponse.ProtoReflect.Descriptor instead.
+func (*AckReaderResponse) Descriptor() ([]byte, []int) {
+	return file_gateway_proto_rawDescGZIP(), []int{21}
 }
 
 type CloseReaderRequest struct {
@@ -1804,28 +1699,26 @@ func (*CloseReaderResponse) Descriptor() ([]byte, []int) {
 	return file_gateway_proto_rawDescGZIP(), []int{23}
 }
 
-// TransformSpec defines a sequence of transformations to apply.
-type TransformSpec struct {
+type GetStateRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	Operations    []*TransformOp         `protobuf:"bytes,1,rep,name=operations,proto3" json:"operations,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
-func (x *TransformSpec) Reset() {
-	*x = TransformSpec{}
+func (x *GetStateRequest) Reset() {
+	*x = GetStateRequest{}
 	mi := &file_gateway_proto_msgTypes[24]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
 
-func (x *TransformSpec) String() string {
+func (x *GetStateRequest) String() string {
 	return protoimpl.X.MessageStringOf(x)
 }
 
-func (*TransformSpec) ProtoMessage() {}
+func (*GetStateRequest) ProtoMessage() {}
 
-func (x *TransformSpec) ProtoReflect() protoreflect.Message {
+func (x *GetStateRequest) ProtoReflect() protoreflect.Message {
 	mi := &file_gateway_proto_msgTypes[24]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
@@ -1837,49 +1730,34 @@ func (x *TransformSpec) ProtoReflect() protoreflect.Message {
 	return mi.MessageOf(x)
 }
 
-// Deprecated: Use TransformSpec.ProtoReflect.Descriptor instead.
-func (*TransformSpec) Descriptor() ([]byte, []int) {
+// Deprecated: Use GetStateRequest.ProtoReflect.Descriptor instead.
+func (*GetStateRequest) Descriptor() ([]byte, []int) {
 	return file_gateway_proto_rawDescGZIP(), []int{24}
 }
 
-func (x *TransformSpec) GetOperations() []*TransformOp {
-	if x != nil {
-		return x.Operations
-	}
-	return nil
-}
-
-// TransformOp defines a single transformation operation.
-type TransformOp struct {
+type GetStateResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// Types that are valid to be assigned to Op:
-	//
-	//	*TransformOp_Filter
-	//	*TransformOp_Select
-	//	*TransformOp_Drop
-	//	*TransformOp_Rename
-	//	*TransformOp_Compute
-	//	*TransformOp_Cast
-	//	*TransformOp_Reorder
-	Op            isTransformOp_Op `protobuf_oneof:"op"`
+	// A JSON object: what the last commit stored, with what SetState changed in
+	// this attempt. It is {} on the first run and in a full refresh.
+	State         []byte `protobuf:"bytes,1,opt,name=state,proto3" json:"state,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
-func (x *TransformOp) Reset() {
-	*x = TransformOp{}
+func (x *GetStateResponse) Reset() {
+	*x = GetStateResponse{}
 	mi := &file_gateway_proto_msgTypes[25]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
 
-func (x *TransformOp) String() string {
+func (x *GetStateResponse) String() string {
 	return protoimpl.X.MessageStringOf(x)
 }
 
-func (*TransformOp) ProtoMessage() {}
+func (*GetStateResponse) ProtoMessage() {}
 
-func (x *TransformOp) ProtoReflect() protoreflect.Message {
+func (x *GetStateResponse) ProtoReflect() protoreflect.Message {
 	mi := &file_gateway_proto_msgTypes[25]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
@@ -1891,148 +1769,40 @@ func (x *TransformOp) ProtoReflect() protoreflect.Message {
 	return mi.MessageOf(x)
 }
 
-// Deprecated: Use TransformOp.ProtoReflect.Descriptor instead.
-func (*TransformOp) Descriptor() ([]byte, []int) {
+// Deprecated: Use GetStateResponse.ProtoReflect.Descriptor instead.
+func (*GetStateResponse) Descriptor() ([]byte, []int) {
 	return file_gateway_proto_rawDescGZIP(), []int{25}
 }
 
-func (x *TransformOp) GetOp() isTransformOp_Op {
+func (x *GetStateResponse) GetState() []byte {
 	if x != nil {
-		return x.Op
+		return x.State
 	}
 	return nil
 }
 
-func (x *TransformOp) GetFilter() *FilterOp {
-	if x != nil {
-		if x, ok := x.Op.(*TransformOp_Filter); ok {
-			return x.Filter
-		}
-	}
-	return nil
-}
-
-func (x *TransformOp) GetSelect() *SelectOp {
-	if x != nil {
-		if x, ok := x.Op.(*TransformOp_Select); ok {
-			return x.Select
-		}
-	}
-	return nil
-}
-
-func (x *TransformOp) GetDrop() *DropOp {
-	if x != nil {
-		if x, ok := x.Op.(*TransformOp_Drop); ok {
-			return x.Drop
-		}
-	}
-	return nil
-}
-
-func (x *TransformOp) GetRename() *RenameOp {
-	if x != nil {
-		if x, ok := x.Op.(*TransformOp_Rename); ok {
-			return x.Rename
-		}
-	}
-	return nil
-}
-
-func (x *TransformOp) GetCompute() *ComputeOp {
-	if x != nil {
-		if x, ok := x.Op.(*TransformOp_Compute); ok {
-			return x.Compute
-		}
-	}
-	return nil
-}
-
-func (x *TransformOp) GetCast() *CastOp {
-	if x != nil {
-		if x, ok := x.Op.(*TransformOp_Cast); ok {
-			return x.Cast
-		}
-	}
-	return nil
-}
-
-func (x *TransformOp) GetReorder() *ReorderOp {
-	if x != nil {
-		if x, ok := x.Op.(*TransformOp_Reorder); ok {
-			return x.Reorder
-		}
-	}
-	return nil
-}
-
-type isTransformOp_Op interface {
-	isTransformOp_Op()
-}
-
-type TransformOp_Filter struct {
-	Filter *FilterOp `protobuf:"bytes,1,opt,name=filter,proto3,oneof"`
-}
-
-type TransformOp_Select struct {
-	Select *SelectOp `protobuf:"bytes,2,opt,name=select,proto3,oneof"`
-}
-
-type TransformOp_Drop struct {
-	Drop *DropOp `protobuf:"bytes,3,opt,name=drop,proto3,oneof"`
-}
-
-type TransformOp_Rename struct {
-	Rename *RenameOp `protobuf:"bytes,4,opt,name=rename,proto3,oneof"`
-}
-
-type TransformOp_Compute struct {
-	Compute *ComputeOp `protobuf:"bytes,5,opt,name=compute,proto3,oneof"`
-}
-
-type TransformOp_Cast struct {
-	Cast *CastOp `protobuf:"bytes,6,opt,name=cast,proto3,oneof"`
-}
-
-type TransformOp_Reorder struct {
-	Reorder *ReorderOp `protobuf:"bytes,7,opt,name=reorder,proto3,oneof"`
-}
-
-func (*TransformOp_Filter) isTransformOp_Op() {}
-
-func (*TransformOp_Select) isTransformOp_Op() {}
-
-func (*TransformOp_Drop) isTransformOp_Op() {}
-
-func (*TransformOp_Rename) isTransformOp_Op() {}
-
-func (*TransformOp_Compute) isTransformOp_Op() {}
-
-func (*TransformOp_Cast) isTransformOp_Op() {}
-
-func (*TransformOp_Reorder) isTransformOp_Op() {}
-
-type FilterOp struct {
+type SetStateRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	Condition     string                 `protobuf:"bytes,1,opt,name=condition,proto3" json:"condition,omitempty"` // SQL-like expression: "price > 100 AND status = 'active'"
+	Key           string                 `protobuf:"bytes,1,opt,name=key,proto3" json:"key,omitempty"`     // Required
+	Value         []byte                 `protobuf:"bytes,2,opt,name=value,proto3" json:"value,omitempty"` // A JSON value
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
-func (x *FilterOp) Reset() {
-	*x = FilterOp{}
+func (x *SetStateRequest) Reset() {
+	*x = SetStateRequest{}
 	mi := &file_gateway_proto_msgTypes[26]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
 
-func (x *FilterOp) String() string {
+func (x *SetStateRequest) String() string {
 	return protoimpl.X.MessageStringOf(x)
 }
 
-func (*FilterOp) ProtoMessage() {}
+func (*SetStateRequest) ProtoMessage() {}
 
-func (x *FilterOp) ProtoReflect() protoreflect.Message {
+func (x *SetStateRequest) ProtoReflect() protoreflect.Message {
 	mi := &file_gateway_proto_msgTypes[26]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
@@ -2044,39 +1814,45 @@ func (x *FilterOp) ProtoReflect() protoreflect.Message {
 	return mi.MessageOf(x)
 }
 
-// Deprecated: Use FilterOp.ProtoReflect.Descriptor instead.
-func (*FilterOp) Descriptor() ([]byte, []int) {
+// Deprecated: Use SetStateRequest.ProtoReflect.Descriptor instead.
+func (*SetStateRequest) Descriptor() ([]byte, []int) {
 	return file_gateway_proto_rawDescGZIP(), []int{26}
 }
 
-func (x *FilterOp) GetCondition() string {
+func (x *SetStateRequest) GetKey() string {
 	if x != nil {
-		return x.Condition
+		return x.Key
 	}
 	return ""
 }
 
-type SelectOp struct {
+func (x *SetStateRequest) GetValue() []byte {
+	if x != nil {
+		return x.Value
+	}
+	return nil
+}
+
+type SetStateResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	Columns       []string               `protobuf:"bytes,1,rep,name=columns,proto3" json:"columns,omitempty"` // Columns to keep
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
-func (x *SelectOp) Reset() {
-	*x = SelectOp{}
+func (x *SetStateResponse) Reset() {
+	*x = SetStateResponse{}
 	mi := &file_gateway_proto_msgTypes[27]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
 
-func (x *SelectOp) String() string {
+func (x *SetStateResponse) String() string {
 	return protoimpl.X.MessageStringOf(x)
 }
 
-func (*SelectOp) ProtoMessage() {}
+func (*SetStateResponse) ProtoMessage() {}
 
-func (x *SelectOp) ProtoReflect() protoreflect.Message {
+func (x *SetStateResponse) ProtoReflect() protoreflect.Message {
 	mi := &file_gateway_proto_msgTypes[27]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
@@ -2088,272 +1864,20 @@ func (x *SelectOp) ProtoReflect() protoreflect.Message {
 	return mi.MessageOf(x)
 }
 
-// Deprecated: Use SelectOp.ProtoReflect.Descriptor instead.
-func (*SelectOp) Descriptor() ([]byte, []int) {
+// Deprecated: Use SetStateResponse.ProtoReflect.Descriptor instead.
+func (*SetStateResponse) Descriptor() ([]byte, []int) {
 	return file_gateway_proto_rawDescGZIP(), []int{27}
-}
-
-func (x *SelectOp) GetColumns() []string {
-	if x != nil {
-		return x.Columns
-	}
-	return nil
-}
-
-type DropOp struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Columns       []string               `protobuf:"bytes,1,rep,name=columns,proto3" json:"columns,omitempty"` // Columns to remove
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *DropOp) Reset() {
-	*x = DropOp{}
-	mi := &file_gateway_proto_msgTypes[28]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *DropOp) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*DropOp) ProtoMessage() {}
-
-func (x *DropOp) ProtoReflect() protoreflect.Message {
-	mi := &file_gateway_proto_msgTypes[28]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use DropOp.ProtoReflect.Descriptor instead.
-func (*DropOp) Descriptor() ([]byte, []int) {
-	return file_gateway_proto_rawDescGZIP(), []int{28}
-}
-
-func (x *DropOp) GetColumns() []string {
-	if x != nil {
-		return x.Columns
-	}
-	return nil
-}
-
-type RenameOp struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Mapping       map[string]string      `protobuf:"bytes,1,rep,name=mapping,proto3" json:"mapping,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"` // old_name -> new_name
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *RenameOp) Reset() {
-	*x = RenameOp{}
-	mi := &file_gateway_proto_msgTypes[29]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *RenameOp) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*RenameOp) ProtoMessage() {}
-
-func (x *RenameOp) ProtoReflect() protoreflect.Message {
-	mi := &file_gateway_proto_msgTypes[29]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use RenameOp.ProtoReflect.Descriptor instead.
-func (*RenameOp) Descriptor() ([]byte, []int) {
-	return file_gateway_proto_rawDescGZIP(), []int{29}
-}
-
-func (x *RenameOp) GetMapping() map[string]string {
-	if x != nil {
-		return x.Mapping
-	}
-	return nil
-}
-
-type ComputeOp struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Column        string                 `protobuf:"bytes,1,opt,name=column,proto3" json:"column,omitempty"`         // New column name
-	Expression    string                 `protobuf:"bytes,2,opt,name=expression,proto3" json:"expression,omitempty"` // SQL-like expression: "price * quantity"
-	Replace       bool                   `protobuf:"varint,3,opt,name=replace,proto3" json:"replace,omitempty"`      // Replace existing column if true
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *ComputeOp) Reset() {
-	*x = ComputeOp{}
-	mi := &file_gateway_proto_msgTypes[30]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *ComputeOp) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*ComputeOp) ProtoMessage() {}
-
-func (x *ComputeOp) ProtoReflect() protoreflect.Message {
-	mi := &file_gateway_proto_msgTypes[30]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use ComputeOp.ProtoReflect.Descriptor instead.
-func (*ComputeOp) Descriptor() ([]byte, []int) {
-	return file_gateway_proto_rawDescGZIP(), []int{30}
-}
-
-func (x *ComputeOp) GetColumn() string {
-	if x != nil {
-		return x.Column
-	}
-	return ""
-}
-
-func (x *ComputeOp) GetExpression() string {
-	if x != nil {
-		return x.Expression
-	}
-	return ""
-}
-
-func (x *ComputeOp) GetReplace() bool {
-	if x != nil {
-		return x.Replace
-	}
-	return false
-}
-
-type CastOp struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Column        string                 `protobuf:"bytes,1,opt,name=column,proto3" json:"column,omitempty"`
-	TargetType    string                 `protobuf:"bytes,2,opt,name=target_type,json=targetType,proto3" json:"target_type,omitempty"` // int64, float64, string, bool, timestamp, date
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *CastOp) Reset() {
-	*x = CastOp{}
-	mi := &file_gateway_proto_msgTypes[31]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *CastOp) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*CastOp) ProtoMessage() {}
-
-func (x *CastOp) ProtoReflect() protoreflect.Message {
-	mi := &file_gateway_proto_msgTypes[31]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use CastOp.ProtoReflect.Descriptor instead.
-func (*CastOp) Descriptor() ([]byte, []int) {
-	return file_gateway_proto_rawDescGZIP(), []int{31}
-}
-
-func (x *CastOp) GetColumn() string {
-	if x != nil {
-		return x.Column
-	}
-	return ""
-}
-
-func (x *CastOp) GetTargetType() string {
-	if x != nil {
-		return x.TargetType
-	}
-	return ""
-}
-
-type ReorderOp struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Columns       []string               `protobuf:"bytes,1,rep,name=columns,proto3" json:"columns,omitempty"` // Column order (first columns listed, rest appended)
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *ReorderOp) Reset() {
-	*x = ReorderOp{}
-	mi := &file_gateway_proto_msgTypes[32]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *ReorderOp) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*ReorderOp) ProtoMessage() {}
-
-func (x *ReorderOp) ProtoReflect() protoreflect.Message {
-	mi := &file_gateway_proto_msgTypes[32]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use ReorderOp.ProtoReflect.Descriptor instead.
-func (*ReorderOp) Descriptor() ([]byte, []int) {
-	return file_gateway_proto_rawDescGZIP(), []int{32}
-}
-
-func (x *ReorderOp) GetColumns() []string {
-	if x != nil {
-		return x.Columns
-	}
-	return nil
 }
 
 type CommitRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	BestEffort    bool                   `protobuf:"varint,1,opt,name=best_effort,json=bestEffort,proto3" json:"best_effort,omitempty"` // Continue on individual bucket failures
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *CommitRequest) Reset() {
 	*x = CommitRequest{}
-	mi := &file_gateway_proto_msgTypes[33]
+	mi := &file_gateway_proto_msgTypes[28]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2365,7 +1889,7 @@ func (x *CommitRequest) String() string {
 func (*CommitRequest) ProtoMessage() {}
 
 func (x *CommitRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_gateway_proto_msgTypes[33]
+	mi := &file_gateway_proto_msgTypes[28]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2378,14 +1902,7 @@ func (x *CommitRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CommitRequest.ProtoReflect.Descriptor instead.
 func (*CommitRequest) Descriptor() ([]byte, []int) {
-	return file_gateway_proto_rawDescGZIP(), []int{33}
-}
-
-func (x *CommitRequest) GetBestEffort() bool {
-	if x != nil {
-		return x.BestEffort
-	}
-	return false
+	return file_gateway_proto_rawDescGZIP(), []int{28}
 }
 
 type CommitResponse struct {
@@ -2399,7 +1916,7 @@ type CommitResponse struct {
 
 func (x *CommitResponse) Reset() {
 	*x = CommitResponse{}
-	mi := &file_gateway_proto_msgTypes[34]
+	mi := &file_gateway_proto_msgTypes[29]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2411,7 +1928,7 @@ func (x *CommitResponse) String() string {
 func (*CommitResponse) ProtoMessage() {}
 
 func (x *CommitResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_gateway_proto_msgTypes[34]
+	mi := &file_gateway_proto_msgTypes[29]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2424,7 +1941,7 @@ func (x *CommitResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CommitResponse.ProtoReflect.Descriptor instead.
 func (*CommitResponse) Descriptor() ([]byte, []int) {
-	return file_gateway_proto_rawDescGZIP(), []int{34}
+	return file_gateway_proto_rawDescGZIP(), []int{29}
 }
 
 func (x *CommitResponse) GetSuccess() bool {
@@ -2462,7 +1979,7 @@ type BucketCommitResult struct {
 
 func (x *BucketCommitResult) Reset() {
 	*x = BucketCommitResult{}
-	mi := &file_gateway_proto_msgTypes[35]
+	mi := &file_gateway_proto_msgTypes[30]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2474,7 +1991,7 @@ func (x *BucketCommitResult) String() string {
 func (*BucketCommitResult) ProtoMessage() {}
 
 func (x *BucketCommitResult) ProtoReflect() protoreflect.Message {
-	mi := &file_gateway_proto_msgTypes[35]
+	mi := &file_gateway_proto_msgTypes[30]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2487,7 +2004,7 @@ func (x *BucketCommitResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BucketCommitResult.ProtoReflect.Descriptor instead.
 func (*BucketCommitResult) Descriptor() ([]byte, []int) {
-	return file_gateway_proto_rawDescGZIP(), []int{35}
+	return file_gateway_proto_rawDescGZIP(), []int{30}
 }
 
 func (x *BucketCommitResult) GetBucket() string {
@@ -2535,7 +2052,7 @@ type TableCommitResult struct {
 
 func (x *TableCommitResult) Reset() {
 	*x = TableCommitResult{}
-	mi := &file_gateway_proto_msgTypes[36]
+	mi := &file_gateway_proto_msgTypes[31]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2547,7 +2064,7 @@ func (x *TableCommitResult) String() string {
 func (*TableCommitResult) ProtoMessage() {}
 
 func (x *TableCommitResult) ProtoReflect() protoreflect.Message {
-	mi := &file_gateway_proto_msgTypes[36]
+	mi := &file_gateway_proto_msgTypes[31]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2560,7 +2077,7 @@ func (x *TableCommitResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TableCommitResult.ProtoReflect.Descriptor instead.
 func (*TableCommitResult) Descriptor() ([]byte, []int) {
-	return file_gateway_proto_rawDescGZIP(), []int{36}
+	return file_gateway_proto_rawDescGZIP(), []int{31}
 }
 
 func (x *TableCommitResult) GetTable() string {
@@ -2636,7 +2153,7 @@ type CompactTableRequest struct {
 
 func (x *CompactTableRequest) Reset() {
 	*x = CompactTableRequest{}
-	mi := &file_gateway_proto_msgTypes[37]
+	mi := &file_gateway_proto_msgTypes[32]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2648,7 +2165,7 @@ func (x *CompactTableRequest) String() string {
 func (*CompactTableRequest) ProtoMessage() {}
 
 func (x *CompactTableRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_gateway_proto_msgTypes[37]
+	mi := &file_gateway_proto_msgTypes[32]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2661,7 +2178,7 @@ func (x *CompactTableRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CompactTableRequest.ProtoReflect.Descriptor instead.
 func (*CompactTableRequest) Descriptor() ([]byte, []int) {
-	return file_gateway_proto_rawDescGZIP(), []int{37}
+	return file_gateway_proto_rawDescGZIP(), []int{32}
 }
 
 func (x *CompactTableRequest) GetBucket() string {
@@ -2729,7 +2246,7 @@ type CompactTableResponse struct {
 
 func (x *CompactTableResponse) Reset() {
 	*x = CompactTableResponse{}
-	mi := &file_gateway_proto_msgTypes[38]
+	mi := &file_gateway_proto_msgTypes[33]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2741,7 +2258,7 @@ func (x *CompactTableResponse) String() string {
 func (*CompactTableResponse) ProtoMessage() {}
 
 func (x *CompactTableResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_gateway_proto_msgTypes[38]
+	mi := &file_gateway_proto_msgTypes[33]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2754,7 +2271,7 @@ func (x *CompactTableResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CompactTableResponse.ProtoReflect.Descriptor instead.
 func (*CompactTableResponse) Descriptor() ([]byte, []int) {
-	return file_gateway_proto_rawDescGZIP(), []int{38}
+	return file_gateway_proto_rawDescGZIP(), []int{33}
 }
 
 func (x *CompactTableResponse) GetStatus() string {
@@ -2862,7 +2379,7 @@ type RewriteManifestsRequest struct {
 
 func (x *RewriteManifestsRequest) Reset() {
 	*x = RewriteManifestsRequest{}
-	mi := &file_gateway_proto_msgTypes[39]
+	mi := &file_gateway_proto_msgTypes[34]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2874,7 +2391,7 @@ func (x *RewriteManifestsRequest) String() string {
 func (*RewriteManifestsRequest) ProtoMessage() {}
 
 func (x *RewriteManifestsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_gateway_proto_msgTypes[39]
+	mi := &file_gateway_proto_msgTypes[34]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2887,7 +2404,7 @@ func (x *RewriteManifestsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RewriteManifestsRequest.ProtoReflect.Descriptor instead.
 func (*RewriteManifestsRequest) Descriptor() ([]byte, []int) {
-	return file_gateway_proto_rawDescGZIP(), []int{39}
+	return file_gateway_proto_rawDescGZIP(), []int{34}
 }
 
 func (x *RewriteManifestsRequest) GetBucket() string {
@@ -2933,7 +2450,7 @@ type RewriteManifestsResponse struct {
 
 func (x *RewriteManifestsResponse) Reset() {
 	*x = RewriteManifestsResponse{}
-	mi := &file_gateway_proto_msgTypes[40]
+	mi := &file_gateway_proto_msgTypes[35]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2945,7 +2462,7 @@ func (x *RewriteManifestsResponse) String() string {
 func (*RewriteManifestsResponse) ProtoMessage() {}
 
 func (x *RewriteManifestsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_gateway_proto_msgTypes[40]
+	mi := &file_gateway_proto_msgTypes[35]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2958,7 +2475,7 @@ func (x *RewriteManifestsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RewriteManifestsResponse.ProtoReflect.Descriptor instead.
 func (*RewriteManifestsResponse) Descriptor() ([]byte, []int) {
-	return file_gateway_proto_rawDescGZIP(), []int{40}
+	return file_gateway_proto_rawDescGZIP(), []int{35}
 }
 
 func (x *RewriteManifestsResponse) GetStatus() string {
@@ -3018,7 +2535,7 @@ type ExpireSnapshotsRequest struct {
 
 func (x *ExpireSnapshotsRequest) Reset() {
 	*x = ExpireSnapshotsRequest{}
-	mi := &file_gateway_proto_msgTypes[41]
+	mi := &file_gateway_proto_msgTypes[36]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3030,7 +2547,7 @@ func (x *ExpireSnapshotsRequest) String() string {
 func (*ExpireSnapshotsRequest) ProtoMessage() {}
 
 func (x *ExpireSnapshotsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_gateway_proto_msgTypes[41]
+	mi := &file_gateway_proto_msgTypes[36]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3043,7 +2560,7 @@ func (x *ExpireSnapshotsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ExpireSnapshotsRequest.ProtoReflect.Descriptor instead.
 func (*ExpireSnapshotsRequest) Descriptor() ([]byte, []int) {
-	return file_gateway_proto_rawDescGZIP(), []int{41}
+	return file_gateway_proto_rawDescGZIP(), []int{36}
 }
 
 func (x *ExpireSnapshotsRequest) GetBucket() string {
@@ -3101,7 +2618,7 @@ type ExpireSnapshotsResponse struct {
 
 func (x *ExpireSnapshotsResponse) Reset() {
 	*x = ExpireSnapshotsResponse{}
-	mi := &file_gateway_proto_msgTypes[42]
+	mi := &file_gateway_proto_msgTypes[37]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3113,7 +2630,7 @@ func (x *ExpireSnapshotsResponse) String() string {
 func (*ExpireSnapshotsResponse) ProtoMessage() {}
 
 func (x *ExpireSnapshotsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_gateway_proto_msgTypes[42]
+	mi := &file_gateway_proto_msgTypes[37]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3126,7 +2643,7 @@ func (x *ExpireSnapshotsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ExpireSnapshotsResponse.ProtoReflect.Descriptor instead.
 func (*ExpireSnapshotsResponse) Descriptor() ([]byte, []int) {
-	return file_gateway_proto_rawDescGZIP(), []int{42}
+	return file_gateway_proto_rawDescGZIP(), []int{37}
 }
 
 func (x *ExpireSnapshotsResponse) GetStatus() string {
@@ -3193,7 +2710,7 @@ type DeleteOrphanFilesRequest struct {
 
 func (x *DeleteOrphanFilesRequest) Reset() {
 	*x = DeleteOrphanFilesRequest{}
-	mi := &file_gateway_proto_msgTypes[43]
+	mi := &file_gateway_proto_msgTypes[38]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3205,7 +2722,7 @@ func (x *DeleteOrphanFilesRequest) String() string {
 func (*DeleteOrphanFilesRequest) ProtoMessage() {}
 
 func (x *DeleteOrphanFilesRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_gateway_proto_msgTypes[43]
+	mi := &file_gateway_proto_msgTypes[38]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3218,7 +2735,7 @@ func (x *DeleteOrphanFilesRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteOrphanFilesRequest.ProtoReflect.Descriptor instead.
 func (*DeleteOrphanFilesRequest) Descriptor() ([]byte, []int) {
-	return file_gateway_proto_rawDescGZIP(), []int{43}
+	return file_gateway_proto_rawDescGZIP(), []int{38}
 }
 
 func (x *DeleteOrphanFilesRequest) GetBucket() string {
@@ -3270,7 +2787,7 @@ type DeleteOrphanFilesResponse struct {
 
 func (x *DeleteOrphanFilesResponse) Reset() {
 	*x = DeleteOrphanFilesResponse{}
-	mi := &file_gateway_proto_msgTypes[44]
+	mi := &file_gateway_proto_msgTypes[39]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3282,7 +2799,7 @@ func (x *DeleteOrphanFilesResponse) String() string {
 func (*DeleteOrphanFilesResponse) ProtoMessage() {}
 
 func (x *DeleteOrphanFilesResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_gateway_proto_msgTypes[44]
+	mi := &file_gateway_proto_msgTypes[39]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3295,7 +2812,7 @@ func (x *DeleteOrphanFilesResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteOrphanFilesResponse.ProtoReflect.Descriptor instead.
 func (*DeleteOrphanFilesResponse) Descriptor() ([]byte, []int) {
-	return file_gateway_proto_rawDescGZIP(), []int{44}
+	return file_gateway_proto_rawDescGZIP(), []int{39}
 }
 
 func (x *DeleteOrphanFilesResponse) GetStatus() string {
@@ -3333,248 +2850,6 @@ func (x *DeleteOrphanFilesResponse) GetDurationMs() int64 {
 	return 0
 }
 
-type GetSchemaRequest struct {
-	state  protoimpl.MessageState `protogen:"open.v1"`
-	Bucket string                 `protobuf:"bytes,1,opt,name=bucket,proto3" json:"bucket,omitempty"` // Bucket name
-	Table  string                 `protobuf:"bytes,2,opt,name=table,proto3" json:"table,omitempty"`   // Table name
-	// Legacy field (deprecated)
-	InputName     string `protobuf:"bytes,10,opt,name=input_name,json=inputName,proto3" json:"input_name,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *GetSchemaRequest) Reset() {
-	*x = GetSchemaRequest{}
-	mi := &file_gateway_proto_msgTypes[45]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *GetSchemaRequest) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*GetSchemaRequest) ProtoMessage() {}
-
-func (x *GetSchemaRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_gateway_proto_msgTypes[45]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use GetSchemaRequest.ProtoReflect.Descriptor instead.
-func (*GetSchemaRequest) Descriptor() ([]byte, []int) {
-	return file_gateway_proto_rawDescGZIP(), []int{45}
-}
-
-func (x *GetSchemaRequest) GetBucket() string {
-	if x != nil {
-		return x.Bucket
-	}
-	return ""
-}
-
-func (x *GetSchemaRequest) GetTable() string {
-	if x != nil {
-		return x.Table
-	}
-	return ""
-}
-
-func (x *GetSchemaRequest) GetInputName() string {
-	if x != nil {
-		return x.InputName
-	}
-	return ""
-}
-
-type SchemaResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Schema        *Schema                `protobuf:"bytes,1,opt,name=schema,proto3" json:"schema,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *SchemaResponse) Reset() {
-	*x = SchemaResponse{}
-	mi := &file_gateway_proto_msgTypes[46]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *SchemaResponse) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*SchemaResponse) ProtoMessage() {}
-
-func (x *SchemaResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_gateway_proto_msgTypes[46]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use SchemaResponse.ProtoReflect.Descriptor instead.
-func (*SchemaResponse) Descriptor() ([]byte, []int) {
-	return file_gateway_proto_rawDescGZIP(), []int{46}
-}
-
-func (x *SchemaResponse) GetSchema() *Schema {
-	if x != nil {
-		return x.Schema
-	}
-	return nil
-}
-
-type GetSampleRequest struct {
-	state  protoimpl.MessageState `protogen:"open.v1"`
-	Bucket string                 `protobuf:"bytes,1,opt,name=bucket,proto3" json:"bucket,omitempty"` // Bucket name
-	Table  string                 `protobuf:"bytes,2,opt,name=table,proto3" json:"table,omitempty"`   // Table name
-	Limit  int32                  `protobuf:"varint,3,opt,name=limit,proto3" json:"limit,omitempty"`
-	Format DataFormat             `protobuf:"varint,4,opt,name=format,proto3,enum=datuplet.gateway.v2.DataFormat" json:"format,omitempty"` // Format for sample rows (default: JSON)
-	// Legacy field (deprecated)
-	InputName     string `protobuf:"bytes,10,opt,name=input_name,json=inputName,proto3" json:"input_name,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *GetSampleRequest) Reset() {
-	*x = GetSampleRequest{}
-	mi := &file_gateway_proto_msgTypes[47]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *GetSampleRequest) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*GetSampleRequest) ProtoMessage() {}
-
-func (x *GetSampleRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_gateway_proto_msgTypes[47]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use GetSampleRequest.ProtoReflect.Descriptor instead.
-func (*GetSampleRequest) Descriptor() ([]byte, []int) {
-	return file_gateway_proto_rawDescGZIP(), []int{47}
-}
-
-func (x *GetSampleRequest) GetBucket() string {
-	if x != nil {
-		return x.Bucket
-	}
-	return ""
-}
-
-func (x *GetSampleRequest) GetTable() string {
-	if x != nil {
-		return x.Table
-	}
-	return ""
-}
-
-func (x *GetSampleRequest) GetLimit() int32 {
-	if x != nil {
-		return x.Limit
-	}
-	return 0
-}
-
-func (x *GetSampleRequest) GetFormat() DataFormat {
-	if x != nil {
-		return x.Format
-	}
-	return DataFormat_FORMAT_UNSPECIFIED
-}
-
-func (x *GetSampleRequest) GetInputName() string {
-	if x != nil {
-		return x.InputName
-	}
-	return ""
-}
-
-type SampleResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Schema        *Schema                `protobuf:"bytes,1,opt,name=schema,proto3" json:"schema,omitempty"`
-	Rows          [][]byte               `protobuf:"bytes,2,rep,name=rows,proto3" json:"rows,omitempty"` // Rows in requested format
-	TotalEstimate int64                  `protobuf:"varint,3,opt,name=total_estimate,json=totalEstimate,proto3" json:"total_estimate,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *SampleResponse) Reset() {
-	*x = SampleResponse{}
-	mi := &file_gateway_proto_msgTypes[48]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *SampleResponse) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*SampleResponse) ProtoMessage() {}
-
-func (x *SampleResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_gateway_proto_msgTypes[48]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use SampleResponse.ProtoReflect.Descriptor instead.
-func (*SampleResponse) Descriptor() ([]byte, []int) {
-	return file_gateway_proto_rawDescGZIP(), []int{48}
-}
-
-func (x *SampleResponse) GetSchema() *Schema {
-	if x != nil {
-		return x.Schema
-	}
-	return nil
-}
-
-func (x *SampleResponse) GetRows() [][]byte {
-	if x != nil {
-		return x.Rows
-	}
-	return nil
-}
-
-func (x *SampleResponse) GetTotalEstimate() int64 {
-	if x != nil {
-		return x.TotalEstimate
-	}
-	return 0
-}
-
 type LogRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Level         string                 `protobuf:"bytes,1,opt,name=level,proto3" json:"level,omitempty"` // "DEBUG", "INFO", "WARN", "ERROR"
@@ -3586,7 +2861,7 @@ type LogRequest struct {
 
 func (x *LogRequest) Reset() {
 	*x = LogRequest{}
-	mi := &file_gateway_proto_msgTypes[49]
+	mi := &file_gateway_proto_msgTypes[40]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3598,7 +2873,7 @@ func (x *LogRequest) String() string {
 func (*LogRequest) ProtoMessage() {}
 
 func (x *LogRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_gateway_proto_msgTypes[49]
+	mi := &file_gateway_proto_msgTypes[40]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3611,7 +2886,7 @@ func (x *LogRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use LogRequest.ProtoReflect.Descriptor instead.
 func (*LogRequest) Descriptor() ([]byte, []int) {
-	return file_gateway_proto_rawDescGZIP(), []int{49}
+	return file_gateway_proto_rawDescGZIP(), []int{40}
 }
 
 func (x *LogRequest) GetLevel() string {
@@ -3643,7 +2918,7 @@ type LogResponse struct {
 
 func (x *LogResponse) Reset() {
 	*x = LogResponse{}
-	mi := &file_gateway_proto_msgTypes[50]
+	mi := &file_gateway_proto_msgTypes[41]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3655,7 +2930,7 @@ func (x *LogResponse) String() string {
 func (*LogResponse) ProtoMessage() {}
 
 func (x *LogResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_gateway_proto_msgTypes[50]
+	mi := &file_gateway_proto_msgTypes[41]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3668,7 +2943,7 @@ func (x *LogResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use LogResponse.ProtoReflect.Descriptor instead.
 func (*LogResponse) Descriptor() ([]byte, []int) {
-	return file_gateway_proto_rawDescGZIP(), []int{50}
+	return file_gateway_proto_rawDescGZIP(), []int{41}
 }
 
 type ShutdownRequest struct {
@@ -3679,7 +2954,7 @@ type ShutdownRequest struct {
 
 func (x *ShutdownRequest) Reset() {
 	*x = ShutdownRequest{}
-	mi := &file_gateway_proto_msgTypes[51]
+	mi := &file_gateway_proto_msgTypes[42]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3691,7 +2966,7 @@ func (x *ShutdownRequest) String() string {
 func (*ShutdownRequest) ProtoMessage() {}
 
 func (x *ShutdownRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_gateway_proto_msgTypes[51]
+	mi := &file_gateway_proto_msgTypes[42]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3704,7 +2979,7 @@ func (x *ShutdownRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ShutdownRequest.ProtoReflect.Descriptor instead.
 func (*ShutdownRequest) Descriptor() ([]byte, []int) {
-	return file_gateway_proto_rawDescGZIP(), []int{51}
+	return file_gateway_proto_rawDescGZIP(), []int{42}
 }
 
 type ShutdownResponse struct {
@@ -3715,7 +2990,7 @@ type ShutdownResponse struct {
 
 func (x *ShutdownResponse) Reset() {
 	*x = ShutdownResponse{}
-	mi := &file_gateway_proto_msgTypes[52]
+	mi := &file_gateway_proto_msgTypes[43]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3727,7 +3002,7 @@ func (x *ShutdownResponse) String() string {
 func (*ShutdownResponse) ProtoMessage() {}
 
 func (x *ShutdownResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_gateway_proto_msgTypes[52]
+	mi := &file_gateway_proto_msgTypes[43]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3740,7 +3015,7 @@ func (x *ShutdownResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ShutdownResponse.ProtoReflect.Descriptor instead.
 func (*ShutdownResponse) Descriptor() ([]byte, []int) {
-	return file_gateway_proto_rawDescGZIP(), []int{52}
+	return file_gateway_proto_rawDescGZIP(), []int{43}
 }
 
 // StorageBootstrap provides resolved storage locations and credentials
@@ -3759,7 +3034,7 @@ type StorageBootstrap struct {
 
 func (x *StorageBootstrap) Reset() {
 	*x = StorageBootstrap{}
-	mi := &file_gateway_proto_msgTypes[53]
+	mi := &file_gateway_proto_msgTypes[44]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3771,7 +3046,7 @@ func (x *StorageBootstrap) String() string {
 func (*StorageBootstrap) ProtoMessage() {}
 
 func (x *StorageBootstrap) ProtoReflect() protoreflect.Message {
-	mi := &file_gateway_proto_msgTypes[53]
+	mi := &file_gateway_proto_msgTypes[44]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3784,7 +3059,7 @@ func (x *StorageBootstrap) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StorageBootstrap.ProtoReflect.Descriptor instead.
 func (*StorageBootstrap) Descriptor() ([]byte, []int) {
-	return file_gateway_proto_rawDescGZIP(), []int{53}
+	return file_gateway_proto_rawDescGZIP(), []int{44}
 }
 
 func (x *StorageBootstrap) GetInputs() []*ResolvedInput {
@@ -3811,18 +3086,18 @@ func (x *StorageBootstrap) GetBucketCredentials() map[string]*S3Credentials {
 // ResolvedInput provides the physical location and file list for an input table.
 type ResolvedInput struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	Bucket        string                 `protobuf:"bytes,1,opt,name=bucket,proto3" json:"bucket,omitempty"`                              // Logical bucket name
-	Table         string                 `protobuf:"bytes,2,opt,name=table,proto3" json:"table,omitempty"`                                // Logical table name
-	FilePaths     []string               `protobuf:"bytes,3,rep,name=file_paths,json=filePaths,proto3" json:"file_paths,omitempty"`       // Explicit Parquet file paths (snapshot-consistent)
-	Format        string                 `protobuf:"bytes,4,opt,name=format,proto3" json:"format,omitempty"`                              // Data format (typically "parquet")
-	LogicalName   string                 `protobuf:"bytes,5,opt,name=logical_name,json=logicalName,proto3" json:"logical_name,omitempty"` // SQL identifier for this input (defaults to table name if not specified)
+	Bucket        string                 `protobuf:"bytes,1,opt,name=bucket,proto3" json:"bucket,omitempty"`                        // Logical bucket name
+	Table         string                 `protobuf:"bytes,2,opt,name=table,proto3" json:"table,omitempty"`                          // Logical table name
+	FilePaths     []string               `protobuf:"bytes,3,rep,name=file_paths,json=filePaths,proto3" json:"file_paths,omitempty"` // Explicit Parquet file paths (snapshot-consistent)
+	Format        string                 `protobuf:"bytes,4,opt,name=format,proto3" json:"format,omitempty"`                        // Data format (typically "parquet")
+	Alias         string                 `protobuf:"bytes,5,opt,name=alias,proto3" json:"alias,omitempty"`                          // SQL identifier for this input (defaults to table name if not specified)
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *ResolvedInput) Reset() {
 	*x = ResolvedInput{}
-	mi := &file_gateway_proto_msgTypes[54]
+	mi := &file_gateway_proto_msgTypes[45]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3834,7 +3109,7 @@ func (x *ResolvedInput) String() string {
 func (*ResolvedInput) ProtoMessage() {}
 
 func (x *ResolvedInput) ProtoReflect() protoreflect.Message {
-	mi := &file_gateway_proto_msgTypes[54]
+	mi := &file_gateway_proto_msgTypes[45]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3847,7 +3122,7 @@ func (x *ResolvedInput) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ResolvedInput.ProtoReflect.Descriptor instead.
 func (*ResolvedInput) Descriptor() ([]byte, []int) {
-	return file_gateway_proto_rawDescGZIP(), []int{54}
+	return file_gateway_proto_rawDescGZIP(), []int{45}
 }
 
 func (x *ResolvedInput) GetBucket() string {
@@ -3878,9 +3153,9 @@ func (x *ResolvedInput) GetFormat() string {
 	return ""
 }
 
-func (x *ResolvedInput) GetLogicalName() string {
+func (x *ResolvedInput) GetAlias() string {
 	if x != nil {
-		return x.LogicalName
+		return x.Alias
 	}
 	return ""
 }
@@ -3897,7 +3172,7 @@ type ResolvedOutput struct {
 
 func (x *ResolvedOutput) Reset() {
 	*x = ResolvedOutput{}
-	mi := &file_gateway_proto_msgTypes[55]
+	mi := &file_gateway_proto_msgTypes[46]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3909,7 +3184,7 @@ func (x *ResolvedOutput) String() string {
 func (*ResolvedOutput) ProtoMessage() {}
 
 func (x *ResolvedOutput) ProtoReflect() protoreflect.Message {
-	mi := &file_gateway_proto_msgTypes[55]
+	mi := &file_gateway_proto_msgTypes[46]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3922,7 +3197,7 @@ func (x *ResolvedOutput) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ResolvedOutput.ProtoReflect.Descriptor instead.
 func (*ResolvedOutput) Descriptor() ([]byte, []int) {
-	return file_gateway_proto_rawDescGZIP(), []int{55}
+	return file_gateway_proto_rawDescGZIP(), []int{46}
 }
 
 func (x *ResolvedOutput) GetBucket() string {
@@ -3965,7 +3240,7 @@ type S3Credentials struct {
 
 func (x *S3Credentials) Reset() {
 	*x = S3Credentials{}
-	mi := &file_gateway_proto_msgTypes[56]
+	mi := &file_gateway_proto_msgTypes[47]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3977,7 +3252,7 @@ func (x *S3Credentials) String() string {
 func (*S3Credentials) ProtoMessage() {}
 
 func (x *S3Credentials) ProtoReflect() protoreflect.Message {
-	mi := &file_gateway_proto_msgTypes[56]
+	mi := &file_gateway_proto_msgTypes[47]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3990,7 +3265,7 @@ func (x *S3Credentials) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use S3Credentials.ProtoReflect.Descriptor instead.
 func (*S3Credentials) Descriptor() ([]byte, []int) {
-	return file_gateway_proto_rawDescGZIP(), []int{56}
+	return file_gateway_proto_rawDescGZIP(), []int{47}
 }
 
 func (x *S3Credentials) GetAccessKeyId() string {
@@ -4077,7 +3352,7 @@ type ColumnConfig struct {
 
 func (x *ColumnConfig) Reset() {
 	*x = ColumnConfig{}
-	mi := &file_gateway_proto_msgTypes[57]
+	mi := &file_gateway_proto_msgTypes[48]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4089,7 +3364,7 @@ func (x *ColumnConfig) String() string {
 func (*ColumnConfig) ProtoMessage() {}
 
 func (x *ColumnConfig) ProtoReflect() protoreflect.Message {
-	mi := &file_gateway_proto_msgTypes[57]
+	mi := &file_gateway_proto_msgTypes[48]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4102,7 +3377,7 @@ func (x *ColumnConfig) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ColumnConfig.ProtoReflect.Descriptor instead.
 func (*ColumnConfig) Descriptor() ([]byte, []int) {
-	return file_gateway_proto_rawDescGZIP(), []int{57}
+	return file_gateway_proto_rawDescGZIP(), []int{48}
 }
 
 func (x *ColumnConfig) GetName() string {
@@ -4131,7 +3406,7 @@ const file_gateway_proto_rawDesc = "" +
 	"\x04type\x18\x02 \x01(\tR\x04type\x12\x1a\n" +
 	"\bnullable\x18\x03 \x01(\bR\bnullable\x12\x19\n" +
 	"\bfield_id\x18\x04 \x01(\x05R\afieldId\"\x12\n" +
-	"\x10GetConfigRequest\"\xfe\x05\n" +
+	"\x10GetConfigRequest\"\xb4\x06\n" +
 	"\x0fComponentConfig\x12!\n" +
 	"\fexecution_id\x18\x01 \x01(\tR\vexecutionId\x12%\n" +
 	"\x0ecomponent_name\x18\x02 \x01(\tR\rcomponentName\x12#\n" +
@@ -4146,50 +3421,39 @@ const file_gateway_proto_rawDesc = "" +
 	"\x06inputs\x18\n" +
 	" \x03(\v20.datuplet.gateway.v2.ComponentConfig.InputsEntryR\x06inputs\x12K\n" +
 	"\aoutputs\x18\v \x03(\v21.datuplet.gateway.v2.ComponentConfig.OutputsEntryR\aoutputs\x12*\n" +
-	"\x11preview_row_limit\x18\x10 \x01(\x03R\x0fpreviewRowLimit\x1a9\n" +
+	"\x11preview_row_limit\x18\x10 \x01(\x03R\x0fpreviewRowLimit\x124\n" +
+	"\x16defaulted_mode_outputs\x18\x11 \x03(\tR\x14defaultedModeOutputs\x1a9\n" +
 	"\vInputsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\x1a:\n" +
 	"\fOutputsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"c\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"V\n" +
 	"\x10InputTableConfig\x12\x16\n" +
 	"\x06bucket\x18\x01 \x01(\tR\x06bucket\x12\x14\n" +
-	"\x05table\x18\x02 \x01(\tR\x05table\x12!\n" +
-	"\flogical_name\x18\x03 \x01(\tR\vlogicalName\"\xac\x02\n" +
+	"\x05table\x18\x02 \x01(\tR\x05table\x12\x14\n" +
+	"\x05alias\x18\x03 \x01(\tR\x05alias\"\xc4\x01\n" +
 	"\fOutputConfig\x12%\n" +
-	"\x0edefault_bucket\x18\x01 \x01(\tR\rdefaultBucket\x12,\n" +
-	"\x12default_write_mode\x18\x02 \x01(\tR\x10defaultWriteMode\x12A\n" +
+	"\x0edefault_bucket\x18\x01 \x01(\tR\rdefaultBucket\x12A\n" +
 	"\abuckets\x18\x03 \x03(\v2'.datuplet.gateway.v2.BucketOutputConfigR\abuckets\x12>\n" +
-	"\x06tables\x18\x04 \x03(\v2&.datuplet.gateway.v2.TableOutputConfigR\x06tables\x12D\n" +
-	"\n" +
-	"processors\x18\x05 \x03(\v2$.datuplet.gateway.v2.ProcessorConfigR\n" +
-	"processors\"G\n" +
+	"\x06tables\x18\x04 \x03(\v2&.datuplet.gateway.v2.TableOutputConfigR\x06tablesJ\x04\b\x02\x10\x03J\x04\b\x05\x10\x06\"G\n" +
 	"\x12BucketOutputConfig\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x1d\n" +
 	"\n" +
-	"write_mode\x18\x02 \x01(\tR\twriteMode\"\xbe\x01\n" +
+	"write_mode\x18\x02 \x01(\tR\twriteMode\"\xb1\x01\n" +
 	"\x11TableOutputConfig\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x16\n" +
 	"\x06bucket\x18\x02 \x01(\tR\x06bucket\x12\x1d\n" +
 	"\n" +
-	"write_mode\x18\x03 \x01(\tR\twriteMode\x12!\n" +
-	"\flogical_name\x18\x04 \x01(\tR\vlogicalName\x12;\n" +
-	"\acolumns\x18\x05 \x03(\v2!.datuplet.gateway.v2.ColumnConfigR\acolumns\"?\n" +
-	"\x0fProcessorConfig\x12\x12\n" +
-	"\x04type\x18\x01 \x01(\tR\x04type\x12\x18\n" +
-	"\acolumns\x18\x02 \x03(\tR\acolumns\"\x9f\x02\n" +
+	"write_mode\x18\x03 \x01(\tR\twriteMode\x12\x14\n" +
+	"\x05alias\x18\x04 \x01(\tR\x05alias\x12;\n" +
+	"\acolumns\x18\x05 \x03(\v2!.datuplet.gateway.v2.ColumnConfigR\acolumns\"\xc6\x01\n" +
 	"\x11OpenWriterRequest\x12\x14\n" +
 	"\x05table\x18\x01 \x01(\tR\x05table\x12\x16\n" +
 	"\x06bucket\x18\x02 \x01(\tR\x06bucket\x12B\n" +
 	"\finput_format\x18\x03 \x01(\x0e2\x1f.datuplet.gateway.v2.DataFormatR\vinputFormat\x123\n" +
-	"\x06schema\x18\x04 \x01(\v2\x1b.datuplet.gateway.v2.SchemaR\x06schema\x12B\n" +
-	"\n" +
-	"transforms\x18\x05 \x01(\v2\".datuplet.gateway.v2.TransformSpecR\n" +
-	"transforms\x12\x1f\n" +
-	"\voutput_name\x18\n" +
-	" \x01(\tR\n" +
-	"outputName\"\xca\x01\n" +
+	"\x06schema\x18\x04 \x01(\v2\x1b.datuplet.gateway.v2.SchemaR\x06schemaJ\x04\b\x05\x10\x06J\x04\b\n" +
+	"\x10\v\"\xca\x01\n" +
 	"\x12OpenWriterResponse\x12\x1b\n" +
 	"\twriter_id\x18\x01 \x01(\tR\bwriterId\x12D\n" +
 	"\x0finferred_schema\x18\x02 \x01(\v2\x1b.datuplet.gateway.v2.SchemaR\x0einferredSchema\x12#\n" +
@@ -4217,28 +3481,12 @@ const file_gateway_proto_rawDesc = "" +
 	"\x04path\x18\x01 \x01(\tR\x04path\x12\x1b\n" +
 	"\trow_count\x18\x02 \x01(\x03R\browCount\x12\x1d\n" +
 	"\n" +
-	"size_bytes\x18\x03 \x01(\x03R\tsizeBytes\"\xe0\x02\n" +
+	"size_bytes\x18\x03 \x01(\x03R\tsizeBytes\"\x9f\x01\n" +
 	"\x11OpenReaderRequest\x12\x16\n" +
 	"\x06bucket\x18\x01 \x01(\tR\x06bucket\x12\x14\n" +
 	"\x05table\x18\x02 \x01(\tR\x05table\x12D\n" +
-	"\routput_format\x18\x03 \x01(\x0e2\x1f.datuplet.gateway.v2.DataFormatR\foutputFormat\x12(\n" +
-	"\x10chunk_size_bytes\x18\x04 \x01(\x03R\x0echunkSizeBytes\x12B\n" +
-	"\n" +
-	"transforms\x18\x05 \x01(\v2\".datuplet.gateway.v2.TransformSpecR\n" +
-	"transforms\x12J\n" +
-	"\vincremental\x18\x06 \x01(\v2(.datuplet.gateway.v2.IncrementalReadSpecR\vincremental\x12\x1d\n" +
-	"\n" +
-	"input_name\x18\n" +
-	" \x01(\tR\tinputName\"\x80\x01\n" +
-	"\x13IncrementalReadSpec\x12*\n" +
-	"\x10from_snapshot_id\x18\x01 \x01(\x03H\x00R\x0efromSnapshotId\x12,\n" +
-	"\x11from_timestamp_ms\x18\x02 \x01(\x03H\x00R\x0ffromTimestampMsB\x0f\n" +
-	"\rbase_selector\"\xa5\x01\n" +
-	"\tDeltaInfo\x12(\n" +
-	"\x10base_snapshot_id\x18\x01 \x01(\x03R\x0ebaseSnapshotId\x12,\n" +
-	"\x12target_snapshot_id\x18\x02 \x01(\x03R\x10targetSnapshotId\x12\x12\n" +
-	"\x04kind\x18\x03 \x01(\tR\x04kind\x12,\n" +
-	"\x12snapshots_in_range\x18\x04 \x01(\x05R\x10snapshotsInRange\"\xd8\x02\n" +
+	"\routput_format\x18\x03 \x01(\x0e2\x1f.datuplet.gateway.v2.DataFormatR\foutputFormatJ\x04\b\x04\x10\x05J\x04\b\x05\x10\x06J\x04\b\x06\x10\aJ\x04\b\n" +
+	"\x10\v\"\xfc\x02\n" +
 	"\x12OpenReaderResponse\x12\x1b\n" +
 	"\treader_id\x18\x01 \x01(\tR\breaderId\x123\n" +
 	"\x06schema\x18\x02 \x01(\v2\x1b.datuplet.gateway.v2.SchemaR\x06schema\x12.\n" +
@@ -4246,9 +3494,13 @@ const file_gateway_proto_rawDesc = "" +
 	"\x13total_size_estimate\x18\x04 \x01(\x03R\x11totalSizeEstimate\x12#\n" +
 	"\rhttp_endpoint\x18\x05 \x01(\tR\fhttpEndpoint\x12\x16\n" +
 	"\x06bucket\x18\x06 \x01(\tR\x06bucket\x12\x14\n" +
-	"\x05table\x18\a \x01(\tR\x05table\x12=\n" +
-	"\n" +
-	"delta_info\x18\b \x01(\v2\x1e.datuplet.gateway.v2.DeltaInfoR\tdeltaInfo\"/\n" +
+	"\x05table\x18\a \x01(\tR\x05table\x128\n" +
+	"\x05range\x18\t \x01(\v2\".datuplet.gateway.v2.SnapshotRangeR\x05range\x12!\n" +
+	"\ffull_refresh\x18\n" +
+	" \x01(\bR\vfullRefreshJ\x04\b\b\x10\t\"_\n" +
+	"\rSnapshotRange\x12(\n" +
+	"\x10from_snapshot_id\x18\x01 \x01(\x03R\x0efromSnapshotId\x12$\n" +
+	"\x0eto_snapshot_id\x18\x02 \x01(\x03R\ftoSnapshotId\"/\n" +
 	"\x10ReadChunkRequest\x12\x1b\n" +
 	"\treader_id\x18\x01 \x01(\tR\breaderId\"\x9c\x02\n" +
 	"\tDataChunk\x12\x12\n" +
@@ -4259,49 +3511,22 @@ const file_gateway_proto_rawDesc = "" +
 	"\bmetadata\x18\x05 \x03(\v2,.datuplet.gateway.v2.DataChunk.MetadataEntryR\bmetadata\x1a;\n" +
 	"\rMetadataEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"1\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"C\n" +
+	"\x10AckReaderRequest\x12\x1b\n" +
+	"\treader_id\x18\x01 \x01(\tR\breaderId\x12\x12\n" +
+	"\x04rows\x18\x02 \x01(\x03R\x04rows\"\x13\n" +
+	"\x11AckReaderResponse\"1\n" +
 	"\x12CloseReaderRequest\x12\x1b\n" +
 	"\treader_id\x18\x01 \x01(\tR\breaderId\"\x15\n" +
-	"\x13CloseReaderResponse\"Q\n" +
-	"\rTransformSpec\x12@\n" +
-	"\n" +
-	"operations\x18\x01 \x03(\v2 .datuplet.gateway.v2.TransformOpR\n" +
-	"operations\"\x9c\x03\n" +
-	"\vTransformOp\x127\n" +
-	"\x06filter\x18\x01 \x01(\v2\x1d.datuplet.gateway.v2.FilterOpH\x00R\x06filter\x127\n" +
-	"\x06select\x18\x02 \x01(\v2\x1d.datuplet.gateway.v2.SelectOpH\x00R\x06select\x121\n" +
-	"\x04drop\x18\x03 \x01(\v2\x1b.datuplet.gateway.v2.DropOpH\x00R\x04drop\x127\n" +
-	"\x06rename\x18\x04 \x01(\v2\x1d.datuplet.gateway.v2.RenameOpH\x00R\x06rename\x12:\n" +
-	"\acompute\x18\x05 \x01(\v2\x1e.datuplet.gateway.v2.ComputeOpH\x00R\acompute\x121\n" +
-	"\x04cast\x18\x06 \x01(\v2\x1b.datuplet.gateway.v2.CastOpH\x00R\x04cast\x12:\n" +
-	"\areorder\x18\a \x01(\v2\x1e.datuplet.gateway.v2.ReorderOpH\x00R\areorderB\x04\n" +
-	"\x02op\"(\n" +
-	"\bFilterOp\x12\x1c\n" +
-	"\tcondition\x18\x01 \x01(\tR\tcondition\"$\n" +
-	"\bSelectOp\x12\x18\n" +
-	"\acolumns\x18\x01 \x03(\tR\acolumns\"\"\n" +
-	"\x06DropOp\x12\x18\n" +
-	"\acolumns\x18\x01 \x03(\tR\acolumns\"\x8c\x01\n" +
-	"\bRenameOp\x12D\n" +
-	"\amapping\x18\x01 \x03(\v2*.datuplet.gateway.v2.RenameOp.MappingEntryR\amapping\x1a:\n" +
-	"\fMappingEntry\x12\x10\n" +
+	"\x13CloseReaderResponse\"\x11\n" +
+	"\x0fGetStateRequest\"(\n" +
+	"\x10GetStateResponse\x12\x14\n" +
+	"\x05state\x18\x01 \x01(\fR\x05state\"9\n" +
+	"\x0fSetStateRequest\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"]\n" +
-	"\tComputeOp\x12\x16\n" +
-	"\x06column\x18\x01 \x01(\tR\x06column\x12\x1e\n" +
-	"\n" +
-	"expression\x18\x02 \x01(\tR\n" +
-	"expression\x12\x18\n" +
-	"\areplace\x18\x03 \x01(\bR\areplace\"A\n" +
-	"\x06CastOp\x12\x16\n" +
-	"\x06column\x18\x01 \x01(\tR\x06column\x12\x1f\n" +
-	"\vtarget_type\x18\x02 \x01(\tR\n" +
-	"targetType\"%\n" +
-	"\tReorderOp\x12\x18\n" +
-	"\acolumns\x18\x01 \x03(\tR\acolumns\"0\n" +
-	"\rCommitRequest\x12\x1f\n" +
-	"\vbest_effort\x18\x01 \x01(\bR\n" +
-	"bestEffort\"\x83\x01\n" +
+	"\x05value\x18\x02 \x01(\fR\x05value\"\x12\n" +
+	"\x10SetStateResponse\"\x15\n" +
+	"\rCommitRequestJ\x04\b\x01\x10\x02\"\x83\x01\n" +
 	"\x0eCommitResponse\x12\x18\n" +
 	"\asuccess\x18\x01 \x01(\bR\asuccess\x12\x14\n" +
 	"\x05error\x18\x02 \x01(\tR\x05error\x12A\n" +
@@ -4402,27 +3627,7 @@ const file_gateway_proto_rawDesc = "" +
 	"\forphan_bytes\x18\x03 \x01(\x03R\vorphanBytes\x12#\n" +
 	"\rfiles_deleted\x18\x04 \x01(\x05R\ffilesDeleted\x12\x1f\n" +
 	"\vduration_ms\x18\x05 \x01(\x03R\n" +
-	"durationMs\"_\n" +
-	"\x10GetSchemaRequest\x12\x16\n" +
-	"\x06bucket\x18\x01 \x01(\tR\x06bucket\x12\x14\n" +
-	"\x05table\x18\x02 \x01(\tR\x05table\x12\x1d\n" +
-	"\n" +
-	"input_name\x18\n" +
-	" \x01(\tR\tinputName\"E\n" +
-	"\x0eSchemaResponse\x123\n" +
-	"\x06schema\x18\x01 \x01(\v2\x1b.datuplet.gateway.v2.SchemaR\x06schema\"\xae\x01\n" +
-	"\x10GetSampleRequest\x12\x16\n" +
-	"\x06bucket\x18\x01 \x01(\tR\x06bucket\x12\x14\n" +
-	"\x05table\x18\x02 \x01(\tR\x05table\x12\x14\n" +
-	"\x05limit\x18\x03 \x01(\x05R\x05limit\x127\n" +
-	"\x06format\x18\x04 \x01(\x0e2\x1f.datuplet.gateway.v2.DataFormatR\x06format\x12\x1d\n" +
-	"\n" +
-	"input_name\x18\n" +
-	" \x01(\tR\tinputName\"\x80\x01\n" +
-	"\x0eSampleResponse\x123\n" +
-	"\x06schema\x18\x01 \x01(\v2\x1b.datuplet.gateway.v2.SchemaR\x06schema\x12\x12\n" +
-	"\x04rows\x18\x02 \x03(\fR\x04rows\x12%\n" +
-	"\x0etotal_estimate\x18\x03 \x01(\x03R\rtotalEstimate\"\xbc\x01\n" +
+	"durationMs\"\xbc\x01\n" +
 	"\n" +
 	"LogRequest\x12\x14\n" +
 	"\x05level\x18\x01 \x01(\tR\x05level\x12\x18\n" +
@@ -4440,14 +3645,14 @@ const file_gateway_proto_rawDesc = "" +
 	"\x12bucket_credentials\x18\x03 \x03(\v2<.datuplet.gateway.v2.StorageBootstrap.BucketCredentialsEntryR\x11bucketCredentials\x1ah\n" +
 	"\x16BucketCredentialsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x128\n" +
-	"\x05value\x18\x02 \x01(\v2\".datuplet.gateway.v2.S3CredentialsR\x05value:\x028\x01\"\x97\x01\n" +
+	"\x05value\x18\x02 \x01(\v2\".datuplet.gateway.v2.S3CredentialsR\x05value:\x028\x01\"\x8a\x01\n" +
 	"\rResolvedInput\x12\x16\n" +
 	"\x06bucket\x18\x01 \x01(\tR\x06bucket\x12\x14\n" +
 	"\x05table\x18\x02 \x01(\tR\x05table\x12\x1d\n" +
 	"\n" +
 	"file_paths\x18\x03 \x03(\tR\tfilePaths\x12\x16\n" +
-	"\x06format\x18\x04 \x01(\tR\x06format\x12!\n" +
-	"\flogical_name\x18\x05 \x01(\tR\vlogicalName\"Z\n" +
+	"\x06format\x18\x04 \x01(\tR\x06format\x12\x14\n" +
+	"\x05alias\x18\x05 \x01(\tR\x05alias\"Z\n" +
 	"\x0eResolvedOutput\x12\x16\n" +
 	"\x06bucket\x18\x01 \x01(\tR\x06bucket\x12\x14\n" +
 	"\x05table\x18\x02 \x01(\tR\x05table\x12\x1a\n" +
@@ -4476,7 +3681,7 @@ const file_gateway_proto_rawDesc = "" +
 	"\vFORMAT_JSON\x10\x02\x12\x10\n" +
 	"\fFORMAT_JSONL\x10\x03\x12\x12\n" +
 	"\x0eFORMAT_PARQUET\x10\x04\x12\x14\n" +
-	"\x10FORMAT_ARROW_IPC\x10\x052\xfe\v\n" +
+	"\x10FORMAT_ARROW_IPC\x10\x052\xda\f\n" +
 	"\vDataGateway\x12X\n" +
 	"\tGetConfig\x12%.datuplet.gateway.v2.GetConfigRequest\x1a$.datuplet.gateway.v2.ComponentConfig\x12W\n" +
 	"\bShutdown\x12$.datuplet.gateway.v2.ShutdownRequest\x1a%.datuplet.gateway.v2.ShutdownResponse\x12]\n" +
@@ -4487,15 +3692,16 @@ const file_gateway_proto_rawDesc = "" +
 	"\vCloseWriter\x12'.datuplet.gateway.v2.CloseWriterRequest\x1a(.datuplet.gateway.v2.CloseWriterResponse\x12]\n" +
 	"\n" +
 	"OpenReader\x12&.datuplet.gateway.v2.OpenReaderRequest\x1a'.datuplet.gateway.v2.OpenReaderResponse\x12T\n" +
-	"\tReadChunk\x12%.datuplet.gateway.v2.ReadChunkRequest\x1a\x1e.datuplet.gateway.v2.DataChunk0\x01\x12`\n" +
-	"\vCloseReader\x12'.datuplet.gateway.v2.CloseReaderRequest\x1a(.datuplet.gateway.v2.CloseReaderResponse\x12Q\n" +
+	"\tReadChunk\x12%.datuplet.gateway.v2.ReadChunkRequest\x1a\x1e.datuplet.gateway.v2.DataChunk0\x01\x12Z\n" +
+	"\tAckReader\x12%.datuplet.gateway.v2.AckReaderRequest\x1a&.datuplet.gateway.v2.AckReaderResponse\x12`\n" +
+	"\vCloseReader\x12'.datuplet.gateway.v2.CloseReaderRequest\x1a(.datuplet.gateway.v2.CloseReaderResponse\x12W\n" +
+	"\bGetState\x12$.datuplet.gateway.v2.GetStateRequest\x1a%.datuplet.gateway.v2.GetStateResponse\x12W\n" +
+	"\bSetState\x12$.datuplet.gateway.v2.SetStateRequest\x1a%.datuplet.gateway.v2.SetStateResponse\x12Q\n" +
 	"\x06Commit\x12\".datuplet.gateway.v2.CommitRequest\x1a#.datuplet.gateway.v2.CommitResponse\x12c\n" +
 	"\fCompactTable\x12(.datuplet.gateway.v2.CompactTableRequest\x1a).datuplet.gateway.v2.CompactTableResponse\x12o\n" +
 	"\x10RewriteManifests\x12,.datuplet.gateway.v2.RewriteManifestsRequest\x1a-.datuplet.gateway.v2.RewriteManifestsResponse\x12l\n" +
 	"\x0fExpireSnapshots\x12+.datuplet.gateway.v2.ExpireSnapshotsRequest\x1a,.datuplet.gateway.v2.ExpireSnapshotsResponse\x12r\n" +
-	"\x11DeleteOrphanFiles\x12-.datuplet.gateway.v2.DeleteOrphanFilesRequest\x1a..datuplet.gateway.v2.DeleteOrphanFilesResponse\x12W\n" +
-	"\tGetSchema\x12%.datuplet.gateway.v2.GetSchemaRequest\x1a#.datuplet.gateway.v2.SchemaResponse\x12W\n" +
-	"\tGetSample\x12%.datuplet.gateway.v2.GetSampleRequest\x1a#.datuplet.gateway.v2.SampleResponse\x12H\n" +
+	"\x11DeleteOrphanFiles\x12-.datuplet.gateway.v2.DeleteOrphanFilesRequest\x1a..datuplet.gateway.v2.DeleteOrphanFilesResponse\x12H\n" +
 	"\x03Log\x12\x1f.datuplet.gateway.v2.LogRequest\x1a .datuplet.gateway.v2.LogResponseBAZ?github.com/datuplet/datuplet/pkg/datagateway/proto/v2;gatewaypbb\x06proto3"
 
 var (
@@ -4511,7 +3717,7 @@ func file_gateway_proto_rawDescGZIP() []byte {
 }
 
 var file_gateway_proto_enumTypes = make([]protoimpl.EnumInfo, 3)
-var file_gateway_proto_msgTypes = make([]protoimpl.MessageInfo, 64)
+var file_gateway_proto_msgTypes = make([]protoimpl.MessageInfo, 54)
 var file_gateway_proto_goTypes = []any{
 	(DataFormat)(0),                   // 0: datuplet.gateway.v2.DataFormat
 	(BucketCommitResult_Status)(0),    // 1: datuplet.gateway.v2.BucketCommitResult.Status
@@ -4524,145 +3730,121 @@ var file_gateway_proto_goTypes = []any{
 	(*OutputConfig)(nil),              // 8: datuplet.gateway.v2.OutputConfig
 	(*BucketOutputConfig)(nil),        // 9: datuplet.gateway.v2.BucketOutputConfig
 	(*TableOutputConfig)(nil),         // 10: datuplet.gateway.v2.TableOutputConfig
-	(*ProcessorConfig)(nil),           // 11: datuplet.gateway.v2.ProcessorConfig
-	(*OpenWriterRequest)(nil),         // 12: datuplet.gateway.v2.OpenWriterRequest
-	(*OpenWriterResponse)(nil),        // 13: datuplet.gateway.v2.OpenWriterResponse
-	(*WriteChunkRequest)(nil),         // 14: datuplet.gateway.v2.WriteChunkRequest
-	(*WriteChunkResponse)(nil),        // 15: datuplet.gateway.v2.WriteChunkResponse
-	(*CloseWriterRequest)(nil),        // 16: datuplet.gateway.v2.CloseWriterRequest
-	(*CloseWriterResponse)(nil),       // 17: datuplet.gateway.v2.CloseWriterResponse
-	(*ExternalDataFile)(nil),          // 18: datuplet.gateway.v2.ExternalDataFile
-	(*OpenReaderRequest)(nil),         // 19: datuplet.gateway.v2.OpenReaderRequest
-	(*IncrementalReadSpec)(nil),       // 20: datuplet.gateway.v2.IncrementalReadSpec
-	(*DeltaInfo)(nil),                 // 21: datuplet.gateway.v2.DeltaInfo
-	(*OpenReaderResponse)(nil),        // 22: datuplet.gateway.v2.OpenReaderResponse
-	(*ReadChunkRequest)(nil),          // 23: datuplet.gateway.v2.ReadChunkRequest
-	(*DataChunk)(nil),                 // 24: datuplet.gateway.v2.DataChunk
+	(*OpenWriterRequest)(nil),         // 11: datuplet.gateway.v2.OpenWriterRequest
+	(*OpenWriterResponse)(nil),        // 12: datuplet.gateway.v2.OpenWriterResponse
+	(*WriteChunkRequest)(nil),         // 13: datuplet.gateway.v2.WriteChunkRequest
+	(*WriteChunkResponse)(nil),        // 14: datuplet.gateway.v2.WriteChunkResponse
+	(*CloseWriterRequest)(nil),        // 15: datuplet.gateway.v2.CloseWriterRequest
+	(*CloseWriterResponse)(nil),       // 16: datuplet.gateway.v2.CloseWriterResponse
+	(*ExternalDataFile)(nil),          // 17: datuplet.gateway.v2.ExternalDataFile
+	(*OpenReaderRequest)(nil),         // 18: datuplet.gateway.v2.OpenReaderRequest
+	(*OpenReaderResponse)(nil),        // 19: datuplet.gateway.v2.OpenReaderResponse
+	(*SnapshotRange)(nil),             // 20: datuplet.gateway.v2.SnapshotRange
+	(*ReadChunkRequest)(nil),          // 21: datuplet.gateway.v2.ReadChunkRequest
+	(*DataChunk)(nil),                 // 22: datuplet.gateway.v2.DataChunk
+	(*AckReaderRequest)(nil),          // 23: datuplet.gateway.v2.AckReaderRequest
+	(*AckReaderResponse)(nil),         // 24: datuplet.gateway.v2.AckReaderResponse
 	(*CloseReaderRequest)(nil),        // 25: datuplet.gateway.v2.CloseReaderRequest
 	(*CloseReaderResponse)(nil),       // 26: datuplet.gateway.v2.CloseReaderResponse
-	(*TransformSpec)(nil),             // 27: datuplet.gateway.v2.TransformSpec
-	(*TransformOp)(nil),               // 28: datuplet.gateway.v2.TransformOp
-	(*FilterOp)(nil),                  // 29: datuplet.gateway.v2.FilterOp
-	(*SelectOp)(nil),                  // 30: datuplet.gateway.v2.SelectOp
-	(*DropOp)(nil),                    // 31: datuplet.gateway.v2.DropOp
-	(*RenameOp)(nil),                  // 32: datuplet.gateway.v2.RenameOp
-	(*ComputeOp)(nil),                 // 33: datuplet.gateway.v2.ComputeOp
-	(*CastOp)(nil),                    // 34: datuplet.gateway.v2.CastOp
-	(*ReorderOp)(nil),                 // 35: datuplet.gateway.v2.ReorderOp
-	(*CommitRequest)(nil),             // 36: datuplet.gateway.v2.CommitRequest
-	(*CommitResponse)(nil),            // 37: datuplet.gateway.v2.CommitResponse
-	(*BucketCommitResult)(nil),        // 38: datuplet.gateway.v2.BucketCommitResult
-	(*TableCommitResult)(nil),         // 39: datuplet.gateway.v2.TableCommitResult
-	(*CompactTableRequest)(nil),       // 40: datuplet.gateway.v2.CompactTableRequest
-	(*CompactTableResponse)(nil),      // 41: datuplet.gateway.v2.CompactTableResponse
-	(*RewriteManifestsRequest)(nil),   // 42: datuplet.gateway.v2.RewriteManifestsRequest
-	(*RewriteManifestsResponse)(nil),  // 43: datuplet.gateway.v2.RewriteManifestsResponse
-	(*ExpireSnapshotsRequest)(nil),    // 44: datuplet.gateway.v2.ExpireSnapshotsRequest
-	(*ExpireSnapshotsResponse)(nil),   // 45: datuplet.gateway.v2.ExpireSnapshotsResponse
-	(*DeleteOrphanFilesRequest)(nil),  // 46: datuplet.gateway.v2.DeleteOrphanFilesRequest
-	(*DeleteOrphanFilesResponse)(nil), // 47: datuplet.gateway.v2.DeleteOrphanFilesResponse
-	(*GetSchemaRequest)(nil),          // 48: datuplet.gateway.v2.GetSchemaRequest
-	(*SchemaResponse)(nil),            // 49: datuplet.gateway.v2.SchemaResponse
-	(*GetSampleRequest)(nil),          // 50: datuplet.gateway.v2.GetSampleRequest
-	(*SampleResponse)(nil),            // 51: datuplet.gateway.v2.SampleResponse
-	(*LogRequest)(nil),                // 52: datuplet.gateway.v2.LogRequest
-	(*LogResponse)(nil),               // 53: datuplet.gateway.v2.LogResponse
-	(*ShutdownRequest)(nil),           // 54: datuplet.gateway.v2.ShutdownRequest
-	(*ShutdownResponse)(nil),          // 55: datuplet.gateway.v2.ShutdownResponse
-	(*StorageBootstrap)(nil),          // 56: datuplet.gateway.v2.StorageBootstrap
-	(*ResolvedInput)(nil),             // 57: datuplet.gateway.v2.ResolvedInput
-	(*ResolvedOutput)(nil),            // 58: datuplet.gateway.v2.ResolvedOutput
-	(*S3Credentials)(nil),             // 59: datuplet.gateway.v2.S3Credentials
-	(*ColumnConfig)(nil),              // 60: datuplet.gateway.v2.ColumnConfig
-	nil,                               // 61: datuplet.gateway.v2.ComponentConfig.InputsEntry
-	nil,                               // 62: datuplet.gateway.v2.ComponentConfig.OutputsEntry
-	nil,                               // 63: datuplet.gateway.v2.DataChunk.MetadataEntry
-	nil,                               // 64: datuplet.gateway.v2.RenameOp.MappingEntry
-	nil,                               // 65: datuplet.gateway.v2.LogRequest.FieldsEntry
-	nil,                               // 66: datuplet.gateway.v2.StorageBootstrap.BucketCredentialsEntry
+	(*GetStateRequest)(nil),           // 27: datuplet.gateway.v2.GetStateRequest
+	(*GetStateResponse)(nil),          // 28: datuplet.gateway.v2.GetStateResponse
+	(*SetStateRequest)(nil),           // 29: datuplet.gateway.v2.SetStateRequest
+	(*SetStateResponse)(nil),          // 30: datuplet.gateway.v2.SetStateResponse
+	(*CommitRequest)(nil),             // 31: datuplet.gateway.v2.CommitRequest
+	(*CommitResponse)(nil),            // 32: datuplet.gateway.v2.CommitResponse
+	(*BucketCommitResult)(nil),        // 33: datuplet.gateway.v2.BucketCommitResult
+	(*TableCommitResult)(nil),         // 34: datuplet.gateway.v2.TableCommitResult
+	(*CompactTableRequest)(nil),       // 35: datuplet.gateway.v2.CompactTableRequest
+	(*CompactTableResponse)(nil),      // 36: datuplet.gateway.v2.CompactTableResponse
+	(*RewriteManifestsRequest)(nil),   // 37: datuplet.gateway.v2.RewriteManifestsRequest
+	(*RewriteManifestsResponse)(nil),  // 38: datuplet.gateway.v2.RewriteManifestsResponse
+	(*ExpireSnapshotsRequest)(nil),    // 39: datuplet.gateway.v2.ExpireSnapshotsRequest
+	(*ExpireSnapshotsResponse)(nil),   // 40: datuplet.gateway.v2.ExpireSnapshotsResponse
+	(*DeleteOrphanFilesRequest)(nil),  // 41: datuplet.gateway.v2.DeleteOrphanFilesRequest
+	(*DeleteOrphanFilesResponse)(nil), // 42: datuplet.gateway.v2.DeleteOrphanFilesResponse
+	(*LogRequest)(nil),                // 43: datuplet.gateway.v2.LogRequest
+	(*LogResponse)(nil),               // 44: datuplet.gateway.v2.LogResponse
+	(*ShutdownRequest)(nil),           // 45: datuplet.gateway.v2.ShutdownRequest
+	(*ShutdownResponse)(nil),          // 46: datuplet.gateway.v2.ShutdownResponse
+	(*StorageBootstrap)(nil),          // 47: datuplet.gateway.v2.StorageBootstrap
+	(*ResolvedInput)(nil),             // 48: datuplet.gateway.v2.ResolvedInput
+	(*ResolvedOutput)(nil),            // 49: datuplet.gateway.v2.ResolvedOutput
+	(*S3Credentials)(nil),             // 50: datuplet.gateway.v2.S3Credentials
+	(*ColumnConfig)(nil),              // 51: datuplet.gateway.v2.ColumnConfig
+	nil,                               // 52: datuplet.gateway.v2.ComponentConfig.InputsEntry
+	nil,                               // 53: datuplet.gateway.v2.ComponentConfig.OutputsEntry
+	nil,                               // 54: datuplet.gateway.v2.DataChunk.MetadataEntry
+	nil,                               // 55: datuplet.gateway.v2.LogRequest.FieldsEntry
+	nil,                               // 56: datuplet.gateway.v2.StorageBootstrap.BucketCredentialsEntry
 }
 var file_gateway_proto_depIdxs = []int32{
 	4,  // 0: datuplet.gateway.v2.Schema.columns:type_name -> datuplet.gateway.v2.ColumnDef
 	7,  // 1: datuplet.gateway.v2.ComponentConfig.input_tables:type_name -> datuplet.gateway.v2.InputTableConfig
 	8,  // 2: datuplet.gateway.v2.ComponentConfig.output_config:type_name -> datuplet.gateway.v2.OutputConfig
-	56, // 3: datuplet.gateway.v2.ComponentConfig.storage_bootstrap:type_name -> datuplet.gateway.v2.StorageBootstrap
-	61, // 4: datuplet.gateway.v2.ComponentConfig.inputs:type_name -> datuplet.gateway.v2.ComponentConfig.InputsEntry
-	62, // 5: datuplet.gateway.v2.ComponentConfig.outputs:type_name -> datuplet.gateway.v2.ComponentConfig.OutputsEntry
+	47, // 3: datuplet.gateway.v2.ComponentConfig.storage_bootstrap:type_name -> datuplet.gateway.v2.StorageBootstrap
+	52, // 4: datuplet.gateway.v2.ComponentConfig.inputs:type_name -> datuplet.gateway.v2.ComponentConfig.InputsEntry
+	53, // 5: datuplet.gateway.v2.ComponentConfig.outputs:type_name -> datuplet.gateway.v2.ComponentConfig.OutputsEntry
 	9,  // 6: datuplet.gateway.v2.OutputConfig.buckets:type_name -> datuplet.gateway.v2.BucketOutputConfig
 	10, // 7: datuplet.gateway.v2.OutputConfig.tables:type_name -> datuplet.gateway.v2.TableOutputConfig
-	11, // 8: datuplet.gateway.v2.OutputConfig.processors:type_name -> datuplet.gateway.v2.ProcessorConfig
-	60, // 9: datuplet.gateway.v2.TableOutputConfig.columns:type_name -> datuplet.gateway.v2.ColumnConfig
-	0,  // 10: datuplet.gateway.v2.OpenWriterRequest.input_format:type_name -> datuplet.gateway.v2.DataFormat
-	3,  // 11: datuplet.gateway.v2.OpenWriterRequest.schema:type_name -> datuplet.gateway.v2.Schema
-	27, // 12: datuplet.gateway.v2.OpenWriterRequest.transforms:type_name -> datuplet.gateway.v2.TransformSpec
-	3,  // 13: datuplet.gateway.v2.OpenWriterResponse.inferred_schema:type_name -> datuplet.gateway.v2.Schema
-	3,  // 14: datuplet.gateway.v2.WriteChunkResponse.inferred_schema:type_name -> datuplet.gateway.v2.Schema
-	18, // 15: datuplet.gateway.v2.CloseWriterRequest.external_files:type_name -> datuplet.gateway.v2.ExternalDataFile
-	0,  // 16: datuplet.gateway.v2.OpenReaderRequest.output_format:type_name -> datuplet.gateway.v2.DataFormat
-	27, // 17: datuplet.gateway.v2.OpenReaderRequest.transforms:type_name -> datuplet.gateway.v2.TransformSpec
-	20, // 18: datuplet.gateway.v2.OpenReaderRequest.incremental:type_name -> datuplet.gateway.v2.IncrementalReadSpec
-	3,  // 19: datuplet.gateway.v2.OpenReaderResponse.schema:type_name -> datuplet.gateway.v2.Schema
-	21, // 20: datuplet.gateway.v2.OpenReaderResponse.delta_info:type_name -> datuplet.gateway.v2.DeltaInfo
-	0,  // 21: datuplet.gateway.v2.DataChunk.format:type_name -> datuplet.gateway.v2.DataFormat
-	63, // 22: datuplet.gateway.v2.DataChunk.metadata:type_name -> datuplet.gateway.v2.DataChunk.MetadataEntry
-	28, // 23: datuplet.gateway.v2.TransformSpec.operations:type_name -> datuplet.gateway.v2.TransformOp
-	29, // 24: datuplet.gateway.v2.TransformOp.filter:type_name -> datuplet.gateway.v2.FilterOp
-	30, // 25: datuplet.gateway.v2.TransformOp.select:type_name -> datuplet.gateway.v2.SelectOp
-	31, // 26: datuplet.gateway.v2.TransformOp.drop:type_name -> datuplet.gateway.v2.DropOp
-	32, // 27: datuplet.gateway.v2.TransformOp.rename:type_name -> datuplet.gateway.v2.RenameOp
-	33, // 28: datuplet.gateway.v2.TransformOp.compute:type_name -> datuplet.gateway.v2.ComputeOp
-	34, // 29: datuplet.gateway.v2.TransformOp.cast:type_name -> datuplet.gateway.v2.CastOp
-	35, // 30: datuplet.gateway.v2.TransformOp.reorder:type_name -> datuplet.gateway.v2.ReorderOp
-	64, // 31: datuplet.gateway.v2.RenameOp.mapping:type_name -> datuplet.gateway.v2.RenameOp.MappingEntry
-	38, // 32: datuplet.gateway.v2.CommitResponse.buckets:type_name -> datuplet.gateway.v2.BucketCommitResult
-	1,  // 33: datuplet.gateway.v2.BucketCommitResult.status:type_name -> datuplet.gateway.v2.BucketCommitResult.Status
-	39, // 34: datuplet.gateway.v2.BucketCommitResult.tables:type_name -> datuplet.gateway.v2.TableCommitResult
-	2,  // 35: datuplet.gateway.v2.TableCommitResult.status:type_name -> datuplet.gateway.v2.TableCommitResult.Status
-	3,  // 36: datuplet.gateway.v2.SchemaResponse.schema:type_name -> datuplet.gateway.v2.Schema
-	0,  // 37: datuplet.gateway.v2.GetSampleRequest.format:type_name -> datuplet.gateway.v2.DataFormat
-	3,  // 38: datuplet.gateway.v2.SampleResponse.schema:type_name -> datuplet.gateway.v2.Schema
-	65, // 39: datuplet.gateway.v2.LogRequest.fields:type_name -> datuplet.gateway.v2.LogRequest.FieldsEntry
-	57, // 40: datuplet.gateway.v2.StorageBootstrap.inputs:type_name -> datuplet.gateway.v2.ResolvedInput
-	58, // 41: datuplet.gateway.v2.StorageBootstrap.outputs:type_name -> datuplet.gateway.v2.ResolvedOutput
-	66, // 42: datuplet.gateway.v2.StorageBootstrap.bucket_credentials:type_name -> datuplet.gateway.v2.StorageBootstrap.BucketCredentialsEntry
-	59, // 43: datuplet.gateway.v2.StorageBootstrap.BucketCredentialsEntry.value:type_name -> datuplet.gateway.v2.S3Credentials
-	5,  // 44: datuplet.gateway.v2.DataGateway.GetConfig:input_type -> datuplet.gateway.v2.GetConfigRequest
-	54, // 45: datuplet.gateway.v2.DataGateway.Shutdown:input_type -> datuplet.gateway.v2.ShutdownRequest
-	12, // 46: datuplet.gateway.v2.DataGateway.OpenWriter:input_type -> datuplet.gateway.v2.OpenWriterRequest
-	14, // 47: datuplet.gateway.v2.DataGateway.WriteChunk:input_type -> datuplet.gateway.v2.WriteChunkRequest
-	16, // 48: datuplet.gateway.v2.DataGateway.CloseWriter:input_type -> datuplet.gateway.v2.CloseWriterRequest
-	19, // 49: datuplet.gateway.v2.DataGateway.OpenReader:input_type -> datuplet.gateway.v2.OpenReaderRequest
-	23, // 50: datuplet.gateway.v2.DataGateway.ReadChunk:input_type -> datuplet.gateway.v2.ReadChunkRequest
-	25, // 51: datuplet.gateway.v2.DataGateway.CloseReader:input_type -> datuplet.gateway.v2.CloseReaderRequest
-	36, // 52: datuplet.gateway.v2.DataGateway.Commit:input_type -> datuplet.gateway.v2.CommitRequest
-	40, // 53: datuplet.gateway.v2.DataGateway.CompactTable:input_type -> datuplet.gateway.v2.CompactTableRequest
-	42, // 54: datuplet.gateway.v2.DataGateway.RewriteManifests:input_type -> datuplet.gateway.v2.RewriteManifestsRequest
-	44, // 55: datuplet.gateway.v2.DataGateway.ExpireSnapshots:input_type -> datuplet.gateway.v2.ExpireSnapshotsRequest
-	46, // 56: datuplet.gateway.v2.DataGateway.DeleteOrphanFiles:input_type -> datuplet.gateway.v2.DeleteOrphanFilesRequest
-	48, // 57: datuplet.gateway.v2.DataGateway.GetSchema:input_type -> datuplet.gateway.v2.GetSchemaRequest
-	50, // 58: datuplet.gateway.v2.DataGateway.GetSample:input_type -> datuplet.gateway.v2.GetSampleRequest
-	52, // 59: datuplet.gateway.v2.DataGateway.Log:input_type -> datuplet.gateway.v2.LogRequest
-	6,  // 60: datuplet.gateway.v2.DataGateway.GetConfig:output_type -> datuplet.gateway.v2.ComponentConfig
-	55, // 61: datuplet.gateway.v2.DataGateway.Shutdown:output_type -> datuplet.gateway.v2.ShutdownResponse
-	13, // 62: datuplet.gateway.v2.DataGateway.OpenWriter:output_type -> datuplet.gateway.v2.OpenWriterResponse
-	15, // 63: datuplet.gateway.v2.DataGateway.WriteChunk:output_type -> datuplet.gateway.v2.WriteChunkResponse
-	17, // 64: datuplet.gateway.v2.DataGateway.CloseWriter:output_type -> datuplet.gateway.v2.CloseWriterResponse
-	22, // 65: datuplet.gateway.v2.DataGateway.OpenReader:output_type -> datuplet.gateway.v2.OpenReaderResponse
-	24, // 66: datuplet.gateway.v2.DataGateway.ReadChunk:output_type -> datuplet.gateway.v2.DataChunk
-	26, // 67: datuplet.gateway.v2.DataGateway.CloseReader:output_type -> datuplet.gateway.v2.CloseReaderResponse
-	37, // 68: datuplet.gateway.v2.DataGateway.Commit:output_type -> datuplet.gateway.v2.CommitResponse
-	41, // 69: datuplet.gateway.v2.DataGateway.CompactTable:output_type -> datuplet.gateway.v2.CompactTableResponse
-	43, // 70: datuplet.gateway.v2.DataGateway.RewriteManifests:output_type -> datuplet.gateway.v2.RewriteManifestsResponse
-	45, // 71: datuplet.gateway.v2.DataGateway.ExpireSnapshots:output_type -> datuplet.gateway.v2.ExpireSnapshotsResponse
-	47, // 72: datuplet.gateway.v2.DataGateway.DeleteOrphanFiles:output_type -> datuplet.gateway.v2.DeleteOrphanFilesResponse
-	49, // 73: datuplet.gateway.v2.DataGateway.GetSchema:output_type -> datuplet.gateway.v2.SchemaResponse
-	51, // 74: datuplet.gateway.v2.DataGateway.GetSample:output_type -> datuplet.gateway.v2.SampleResponse
-	53, // 75: datuplet.gateway.v2.DataGateway.Log:output_type -> datuplet.gateway.v2.LogResponse
-	60, // [60:76] is the sub-list for method output_type
-	44, // [44:60] is the sub-list for method input_type
-	44, // [44:44] is the sub-list for extension type_name
-	44, // [44:44] is the sub-list for extension extendee
-	0,  // [0:44] is the sub-list for field type_name
+	51, // 8: datuplet.gateway.v2.TableOutputConfig.columns:type_name -> datuplet.gateway.v2.ColumnConfig
+	0,  // 9: datuplet.gateway.v2.OpenWriterRequest.input_format:type_name -> datuplet.gateway.v2.DataFormat
+	3,  // 10: datuplet.gateway.v2.OpenWriterRequest.schema:type_name -> datuplet.gateway.v2.Schema
+	3,  // 11: datuplet.gateway.v2.OpenWriterResponse.inferred_schema:type_name -> datuplet.gateway.v2.Schema
+	3,  // 12: datuplet.gateway.v2.WriteChunkResponse.inferred_schema:type_name -> datuplet.gateway.v2.Schema
+	17, // 13: datuplet.gateway.v2.CloseWriterRequest.external_files:type_name -> datuplet.gateway.v2.ExternalDataFile
+	0,  // 14: datuplet.gateway.v2.OpenReaderRequest.output_format:type_name -> datuplet.gateway.v2.DataFormat
+	3,  // 15: datuplet.gateway.v2.OpenReaderResponse.schema:type_name -> datuplet.gateway.v2.Schema
+	20, // 16: datuplet.gateway.v2.OpenReaderResponse.range:type_name -> datuplet.gateway.v2.SnapshotRange
+	0,  // 17: datuplet.gateway.v2.DataChunk.format:type_name -> datuplet.gateway.v2.DataFormat
+	54, // 18: datuplet.gateway.v2.DataChunk.metadata:type_name -> datuplet.gateway.v2.DataChunk.MetadataEntry
+	33, // 19: datuplet.gateway.v2.CommitResponse.buckets:type_name -> datuplet.gateway.v2.BucketCommitResult
+	1,  // 20: datuplet.gateway.v2.BucketCommitResult.status:type_name -> datuplet.gateway.v2.BucketCommitResult.Status
+	34, // 21: datuplet.gateway.v2.BucketCommitResult.tables:type_name -> datuplet.gateway.v2.TableCommitResult
+	2,  // 22: datuplet.gateway.v2.TableCommitResult.status:type_name -> datuplet.gateway.v2.TableCommitResult.Status
+	55, // 23: datuplet.gateway.v2.LogRequest.fields:type_name -> datuplet.gateway.v2.LogRequest.FieldsEntry
+	48, // 24: datuplet.gateway.v2.StorageBootstrap.inputs:type_name -> datuplet.gateway.v2.ResolvedInput
+	49, // 25: datuplet.gateway.v2.StorageBootstrap.outputs:type_name -> datuplet.gateway.v2.ResolvedOutput
+	56, // 26: datuplet.gateway.v2.StorageBootstrap.bucket_credentials:type_name -> datuplet.gateway.v2.StorageBootstrap.BucketCredentialsEntry
+	50, // 27: datuplet.gateway.v2.StorageBootstrap.BucketCredentialsEntry.value:type_name -> datuplet.gateway.v2.S3Credentials
+	5,  // 28: datuplet.gateway.v2.DataGateway.GetConfig:input_type -> datuplet.gateway.v2.GetConfigRequest
+	45, // 29: datuplet.gateway.v2.DataGateway.Shutdown:input_type -> datuplet.gateway.v2.ShutdownRequest
+	11, // 30: datuplet.gateway.v2.DataGateway.OpenWriter:input_type -> datuplet.gateway.v2.OpenWriterRequest
+	13, // 31: datuplet.gateway.v2.DataGateway.WriteChunk:input_type -> datuplet.gateway.v2.WriteChunkRequest
+	15, // 32: datuplet.gateway.v2.DataGateway.CloseWriter:input_type -> datuplet.gateway.v2.CloseWriterRequest
+	18, // 33: datuplet.gateway.v2.DataGateway.OpenReader:input_type -> datuplet.gateway.v2.OpenReaderRequest
+	21, // 34: datuplet.gateway.v2.DataGateway.ReadChunk:input_type -> datuplet.gateway.v2.ReadChunkRequest
+	23, // 35: datuplet.gateway.v2.DataGateway.AckReader:input_type -> datuplet.gateway.v2.AckReaderRequest
+	25, // 36: datuplet.gateway.v2.DataGateway.CloseReader:input_type -> datuplet.gateway.v2.CloseReaderRequest
+	27, // 37: datuplet.gateway.v2.DataGateway.GetState:input_type -> datuplet.gateway.v2.GetStateRequest
+	29, // 38: datuplet.gateway.v2.DataGateway.SetState:input_type -> datuplet.gateway.v2.SetStateRequest
+	31, // 39: datuplet.gateway.v2.DataGateway.Commit:input_type -> datuplet.gateway.v2.CommitRequest
+	35, // 40: datuplet.gateway.v2.DataGateway.CompactTable:input_type -> datuplet.gateway.v2.CompactTableRequest
+	37, // 41: datuplet.gateway.v2.DataGateway.RewriteManifests:input_type -> datuplet.gateway.v2.RewriteManifestsRequest
+	39, // 42: datuplet.gateway.v2.DataGateway.ExpireSnapshots:input_type -> datuplet.gateway.v2.ExpireSnapshotsRequest
+	41, // 43: datuplet.gateway.v2.DataGateway.DeleteOrphanFiles:input_type -> datuplet.gateway.v2.DeleteOrphanFilesRequest
+	43, // 44: datuplet.gateway.v2.DataGateway.Log:input_type -> datuplet.gateway.v2.LogRequest
+	6,  // 45: datuplet.gateway.v2.DataGateway.GetConfig:output_type -> datuplet.gateway.v2.ComponentConfig
+	46, // 46: datuplet.gateway.v2.DataGateway.Shutdown:output_type -> datuplet.gateway.v2.ShutdownResponse
+	12, // 47: datuplet.gateway.v2.DataGateway.OpenWriter:output_type -> datuplet.gateway.v2.OpenWriterResponse
+	14, // 48: datuplet.gateway.v2.DataGateway.WriteChunk:output_type -> datuplet.gateway.v2.WriteChunkResponse
+	16, // 49: datuplet.gateway.v2.DataGateway.CloseWriter:output_type -> datuplet.gateway.v2.CloseWriterResponse
+	19, // 50: datuplet.gateway.v2.DataGateway.OpenReader:output_type -> datuplet.gateway.v2.OpenReaderResponse
+	22, // 51: datuplet.gateway.v2.DataGateway.ReadChunk:output_type -> datuplet.gateway.v2.DataChunk
+	24, // 52: datuplet.gateway.v2.DataGateway.AckReader:output_type -> datuplet.gateway.v2.AckReaderResponse
+	26, // 53: datuplet.gateway.v2.DataGateway.CloseReader:output_type -> datuplet.gateway.v2.CloseReaderResponse
+	28, // 54: datuplet.gateway.v2.DataGateway.GetState:output_type -> datuplet.gateway.v2.GetStateResponse
+	30, // 55: datuplet.gateway.v2.DataGateway.SetState:output_type -> datuplet.gateway.v2.SetStateResponse
+	32, // 56: datuplet.gateway.v2.DataGateway.Commit:output_type -> datuplet.gateway.v2.CommitResponse
+	36, // 57: datuplet.gateway.v2.DataGateway.CompactTable:output_type -> datuplet.gateway.v2.CompactTableResponse
+	38, // 58: datuplet.gateway.v2.DataGateway.RewriteManifests:output_type -> datuplet.gateway.v2.RewriteManifestsResponse
+	40, // 59: datuplet.gateway.v2.DataGateway.ExpireSnapshots:output_type -> datuplet.gateway.v2.ExpireSnapshotsResponse
+	42, // 60: datuplet.gateway.v2.DataGateway.DeleteOrphanFiles:output_type -> datuplet.gateway.v2.DeleteOrphanFilesResponse
+	44, // 61: datuplet.gateway.v2.DataGateway.Log:output_type -> datuplet.gateway.v2.LogResponse
+	45, // [45:62] is the sub-list for method output_type
+	28, // [28:45] is the sub-list for method input_type
+	28, // [28:28] is the sub-list for extension type_name
+	28, // [28:28] is the sub-list for extension extendee
+	0,  // [0:28] is the sub-list for field type_name
 }
 
 func init() { file_gateway_proto_init() }
@@ -4670,26 +3852,13 @@ func file_gateway_proto_init() {
 	if File_gateway_proto != nil {
 		return
 	}
-	file_gateway_proto_msgTypes[17].OneofWrappers = []any{
-		(*IncrementalReadSpec_FromSnapshotId)(nil),
-		(*IncrementalReadSpec_FromTimestampMs)(nil),
-	}
-	file_gateway_proto_msgTypes[25].OneofWrappers = []any{
-		(*TransformOp_Filter)(nil),
-		(*TransformOp_Select)(nil),
-		(*TransformOp_Drop)(nil),
-		(*TransformOp_Rename)(nil),
-		(*TransformOp_Compute)(nil),
-		(*TransformOp_Cast)(nil),
-		(*TransformOp_Reorder)(nil),
-	}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_gateway_proto_rawDesc), len(file_gateway_proto_rawDesc)),
 			NumEnums:      3,
-			NumMessages:   64,
+			NumMessages:   54,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

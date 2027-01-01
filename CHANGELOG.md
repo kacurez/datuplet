@@ -6,6 +6,52 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed (breaking)
+
+- **New shape for `inputs` and `outputs` in the pipeline document.** Both are
+  flat lists of entries: `table: <bucket>.<table>` or `bucket: <name>`, with
+  `alias`, `write.mode`, `partitionBy` (`column`, `transform`) and `columns`.
+  The CRD, gateway config and SDK use the same shape and names. The old shape
+  is rejected with no migration; rewrite stored pipelines (see
+  `docs/troubleshooting.md`).
+- **The default write mode is now `replace`.** Appending needs
+  `write: {mode: append}`.
+- **`replace` with no rows empties the table.** It kept the old data before.
+  `http-json-extractor` does this for an empty response. `replace` also removes
+  the table's delete files.
+- **Nothing is committed before the component calls `Commit`.** Tables used to
+  be committed as their writers closed. A component that fails before `Commit`
+  now changes no data. `Commit` makes one snapshot per table, with the files of
+  all its writers, and fails without committing anything if a writer was not
+  closed (open `append` writers used to be closed for the component) or lost a
+  chunk. After `Commit` the gateway refuses further writes; all writers of a
+  table need the same write mode. `TableCommitResult.snapshot_id` is now filled.
+- **The Data Gateway records every commit at pipeline-api before it makes it**
+  and calls pipeline-api when it starts, so component Pods must reach it. Data
+  file names contain a random part per attempt, and snapshot summaries name the
+  pipeline, the component, the write mode and the intent.
+- **An unfinished commit is finished by the retry or by the pipeline's next run**,
+  before it does anything else, and a component commits at most once per run: a Pod
+  retried after its commit no longer appends the rows twice. It exits 0 with the
+  status message `already committed`. Components end a failed `sdk.New` with the
+  new `sdk.ExitStartError`.
+- **The Data Gateway refuses reads and writes of tables no entry covers.**
+- **`replace` changes an existing table's partitioning and sort order to the
+  declared `partitionBy` and `clusterBy`**, in the same commit as the data. Under
+  `append` a different `partitionBy` now fails the write; it was ignored with a
+  warning.
+- Existing clusters need `make k8s-reload-crds` (or the equivalent
+  `kubectl apply` of the chart CRDs): helm does not upgrade CRDs.
+
+### Removed
+
+- `outputs.defaultBucket`/`defaultWriteMode`, `inputs.tables`/`buckets`,
+  `outputs.tables`/`buckets`, `logicalName`, `as`, `partitionSpec`, `since*`,
+  `timestampColumn`, the `APPEND`/`FULL_LOAD` spellings,
+  `outputs.processors` (the `drop` processor; use `sql-transform`), the gateway
+  RPCs `GetSchema` and `GetSample`, the SDK options `WithIncrementalSince*` and
+  `WithReadTransforms`, `DeltaInfo`, and the proto `TransformSpec`.
+
 ### Fixed
 
 - **Large table metadata no longer breaks gateway reads/writes (0.20.2,
@@ -21,6 +67,59 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **`write.mode: upsert`** with `write.key`: a row replaces the row with the same
+  key, by Iceberg equality deletes or, with `write.strategy: copy_on_write`, by
+  rewriting the files that have it. New `gateway.upsertMaxKeys` and
+  `gateway.maxPendingDeleteKeys` settings (default 2 million), which can only
+  lower the gateway's `DATUPLET_GATEWAY_UPSERT_MAX_KEYS` and
+  `DATUPLET_GATEWAY_MAX_PENDING_DELETE_KEYS`. The pipeline
+  builder edits the key and strategy.
+- **Component state**: a JSON object of at most 64 KiB per pipeline and
+  component, stored together with the commit. The SDK has `State` and
+  `SetState`; `SetState` needs an explicit `write.mode` on every output. A full
+  refresh starts from no state and replaces the `append` outputs of a component
+  that had some; a preview stores nothing.
+- **`cursor` option of `http-json-extractor`** (`field`, `param`, `initial`):
+  each run asks the API only for records newer than the last committed run saw.
+  With `max_records` or `max_pages` the records must come in ascending order.
+- `make extractor-local` takes `WRITE_MODE` and `STATE_FILE`, to try state and
+  cursors against the mock gateway.
+- **Component checkpoints and `datuplet pipeline state`** (show, `--reset`,
+  `--abandon`), with `…/pipelines/{name}/state` API routes and a read-only view
+  in the UI. A commit that can no longer be made, such as after a table was
+  dropped, is blocked until abandoned; cancelling a run does not undo a recorded
+  commit. See `docs/incremental.md`.
+- **`clusterBy` on table outputs** sets the table's sort order, and the gateway
+  sorts each write buffer by it. `gateway.bufferSize` (bytes) and
+  `gateway.rowGroupSize` now take effect; `rowGroupSize` counts rows, it was
+  documented as bytes.
+- **Pipeline builder fields** for `read.mode: window` and `new`, `clusterBy`,
+  `gateway.bufferSize` and `gateway.rowGroupSize`.
+- **`read.mode: window`** reads only the rows whose `column` is within `last`
+  (`7d`, `36h`) of the run's trigger time.
+- **`read.mode: new`** reads only the rows added to the input since the
+  component's last successful run. `read.onRewrite` says what happens when the
+  table was rewritten in between: `fail` (default), or `rebuild`, which reads
+  everything again and replaces the `append` outputs. Such a component must set
+  every `read.mode` and `write.mode`. The SDK's `Reader` has `Range()` and
+  `Refresh()`; see `docs/incremental.md`. Reload the CRDs. The component must be
+  the only writer of its `append` outputs: validation rejects another one in the
+  pipeline, and a rebuild refuses to replace rows of a writer outside it. A reader
+  counts as read once the component acknowledged it (`AckReader`), which the SDK
+  does at `io.EOF`.
+- **`datuplet trigger --full-refresh`** (`{"fullRefresh": true}` on the trigger
+  API) reads every `read.mode: new` input of the run in full again and replaces
+  the `append` outputs of those components. Run JSON and `…/runs/{id}/commits`
+  report `full_refresh`, and the run page shows it. Migration 019. The trigger
+  API now rejects a body with unknown fields, and `datuplet trigger` accepts
+  flags after the pipeline name.
+- **`sql-transform`** keeps an input's columns when it has no rows, and sets the
+  `datuplet_refresh`, `datuplet_from_snapshot_<name>` and
+  `datuplet_to_snapshot_<name>` variables for `getvariable()`.
+- **`write.mode: replace_partitions`.** Replaces the partitions a run writes to
+  and leaves the others alone. The component must write each of them whole. With
+  a `window` input it gives pipelines that recompute the last days and can be
+  rerun; see `examples/pipelines/incremental-window.yaml`.
 - **Iceberg maintenance (0.21.0).** A new `iceberg-maintenance` component (new image)
   runs up to four tasks per declared output table as a pipeline stage:
   compaction (on by default), manifest rewrite, snapshot expiry
@@ -59,6 +158,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **Compaction tolerates changes to files it does not rewrite.** It ends
+  `SUPERSEDED` only when an input is gone, a new delete file could apply to one,
+  or a rollback or snapshot expiry cut off the planned snapshot, no longer
+  after every concurrent commit that is not an append.
 - **BREAKING: Datuplet no longer ships an OpenFGA model; Lakekeeper v0.15.3;
   fresh install required.** `lakekeeper migrate` installs Lakekeeper's own
   model 4.15 (this replaces the 4.13 fork below), with Lakekeeper subchart

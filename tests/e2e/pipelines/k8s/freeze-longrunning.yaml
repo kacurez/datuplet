@@ -22,5 +22,5 @@ stages:
                   rowsCount: 100000000
                   timeoutInSeconds: 60
         outputs:
-          defaultBucket: "{{.RunPrefix}}-freeze"
-          defaultWriteMode: APPEND
+          - bucket: "{{.RunPrefix}}-freeze"
+            write: {mode: append}

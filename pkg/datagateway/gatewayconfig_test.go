@@ -4,54 +4,49 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
+	"time"
+
+	"github.com/datuplet/datuplet/pkg/pipeline/iospec"
 )
 
 // operatorShapeYAML mirrors what the operator's generateGatewayConfig
 // (pkg/k8s/controllers/pipelinerun_jobs.go) renders for a component with a
-// default bucket, an explicit output table with columns + partition fields,
-// a drop processor, a referenced secret and a lakekeeper catalog.
-const operatorShapeYAML = `component:
-  config:
-    url: https://example.test/api
-    token: $[api_token]
-  outputs:
-    processors:
-      - columns:
-          - secret_col
-        type: drop
-default_bucket: raw
-default_write_mode: FULL_LOAD
+// bucket output, a table output with columns and partitioning, a referenced
+// secret and a lakekeeper catalog.
+const operatorShapeYAML = `component: load
+config:
+  token: $[api_token]
+  url: https://example.test/api
 gateway:
-  buffer_size: 33554432
   chunk_size: 16777216
-  row_group_size: 8388608
   target_file_size: 67108864
-input_buckets:
-  - staging
-input_tables:
-  - bucket: staging
-    table: users
+  buffer_size: 1048576
+  row_group_size: 2048
+inputs:
+  - table: staging.users
+    alias: u
 lakekeeper_url: http://lakekeeper.lakekeeper.svc.cluster.local:8181/catalog
-mode: minio
-output_buckets:
-  - raw
-  - curated
-output_tables:
-  - bucket: curated
+outputs:
+  - bucket: raw
+  - table: curated.orders
+    alias: orders_out
+    write:
+      mode: append
+    partitionBy:
+      - column: created
+        transform: day
     columns:
       - name: id
-        type: INT64
+        type: long
       - name: name
-        type: STRING
-    logical_name: orders_out
-    name: orders
-    partition_fields:
-      - source_column: created
-        transform: day
-    write_mode: APPEND
+        type: string
+pipeline: shop
 pipeline_api_jwks_url: http://pipeline-api.datuplet.svc.cluster.local:8081/api/v1/auth/jwks.json
+project_id: 7d9f3a52-1111-4222-8333-444455556666
 run_id: 0b1c2d3e-aaaa-bbbb-cccc-1234567890ab
+run_time_ms: 1767323045000
 secrets_dir: /var/run/secrets/datuplet
 `
 
@@ -86,39 +81,35 @@ func TestLoadConfigFile_OperatorShape(t *testing.T) {
 	if cfg.SecretsDir != "/var/run/secrets/datuplet" {
 		t.Errorf("SecretsDir = %q", cfg.SecretsDir)
 	}
-	if cfg.DefaultBucket != "raw" || cfg.DefaultWriteMode != "FULL_LOAD" {
-		t.Errorf("default bucket/mode = %q/%q", cfg.DefaultBucket, cfg.DefaultWriteMode)
+	if cfg.ProjectID != "7d9f3a52-1111-4222-8333-444455556666" {
+		t.Errorf("ProjectID = %q", cfg.ProjectID)
 	}
-	if !reflect.DeepEqual(cfg.InputBuckets, []string{"staging"}) {
-		t.Errorf("InputBuckets = %v", cfg.InputBuckets)
+	if cfg.PipelineName != "shop" || cfg.ComponentName != "load" {
+		t.Errorf("pipeline/component = %q/%q", cfg.PipelineName, cfg.ComponentName)
 	}
-	if !reflect.DeepEqual(cfg.OutputBuckets, []string{"raw", "curated"}) {
-		t.Errorf("OutputBuckets = %v", cfg.OutputBuckets)
+	if want := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC); !cfg.RunTime.Equal(want) {
+		t.Errorf("RunTime = %v, want %v", cfg.RunTime, want)
 	}
-	if len(cfg.InputTables) != 1 || cfg.InputTables[0].Bucket != "staging" || cfg.InputTables[0].Table != "users" {
-		t.Errorf("InputTables = %+v", cfg.InputTables)
+	if want := []iospec.Input{{Table: "staging.users", Alias: "u"}}; !reflect.DeepEqual(cfg.Inputs, want) {
+		t.Errorf("Inputs = %+v, want %+v", cfg.Inputs, want)
 	}
-
-	wantOut := OutputTableConfig{
-		Name:            "orders",
-		Bucket:          "curated",
-		WriteMode:       "APPEND",
-		LogicalName:     "orders_out",
-		PartitionFields: []PartitionFieldConfig{{SourceColumn: "created", Transform: "day"}},
-		Columns:         []ColumnConfig{{Name: "id", Type: "INT64"}, {Name: "name", Type: "STRING"}},
-	}
-	if len(cfg.OutputTables) != 1 || !reflect.DeepEqual(cfg.OutputTables[0], wantOut) {
-		t.Errorf("OutputTables = %+v, want [%+v]", cfg.OutputTables, wantOut)
+	wantOut := []iospec.Output{{Bucket: "raw"}, {
+		Table:       "curated.orders",
+		Alias:       "orders_out",
+		Write:       &iospec.Write{Mode: "append"},
+		PartitionBy: []iospec.PartitionField{{Column: "created", Transform: "day"}},
+		Columns:     []iospec.Column{{Name: "id", Type: "long"}, {Name: "name", Type: "string"}},
+	}}
+	if !reflect.DeepEqual(cfg.Outputs, wantOut) {
+		t.Errorf("Outputs = %+v, want %+v", cfg.Outputs, wantOut)
 	}
 
-	wantProc := []ProcessorConfig{{Type: "drop", Columns: []string{"secret_col"}}}
-	if !reflect.DeepEqual(cfg.Processors, wantProc) {
-		t.Errorf("Processors = %+v, want %+v", cfg.Processors, wantProc)
+	if cfg.BufferSize != 1<<20 || cfg.RowGroupSize != 2048 {
+		t.Errorf("BufferSize, RowGroupSize = %d, %d", cfg.BufferSize, cfg.RowGroupSize)
 	}
-
-	if cfg.ChunkSize != 16<<20 || cfg.BufferSize != 32<<20 || cfg.RowGroupSize != 8<<20 || cfg.TargetFileSize != 64<<20 {
-		t.Errorf("sizes = chunk %d buffer %d rowgroup %d target %d",
-			cfg.ChunkSize, cfg.BufferSize, cfg.RowGroupSize, cfg.TargetFileSize)
+	if cfg.ChunkSize != 16<<20 || cfg.TargetFileSize != 64<<20 {
+		t.Errorf("sizes = chunk %d target %d",
+			cfg.ChunkSize, cfg.TargetFileSize)
 	}
 	if string(cfg.ComponentCfg) != `{"token":"$[api_token]","url":"https://example.test/api"}` {
 		t.Errorf("ComponentCfg = %s", cfg.ComponentCfg)
@@ -134,31 +125,34 @@ func TestLoadConfigFile_Defaults(t *testing.T) {
 	if cfg.ChunkSize != 32<<20 {
 		t.Errorf("ChunkSize = %d, want 32 MiB", cfg.ChunkSize)
 	}
-	if cfg.BufferSize != 64<<20 {
-		t.Errorf("BufferSize = %d, want 64 MiB", cfg.BufferSize)
-	}
-	if cfg.RowGroupSize != 64<<20 {
-		t.Errorf("RowGroupSize = %d, want BufferSize (64 MiB)", cfg.RowGroupSize)
-	}
 	if cfg.TargetFileSize != 128<<20 {
 		t.Errorf("TargetFileSize = %d, want 128 MiB", cfg.TargetFileSize)
 	}
 }
 
-func TestLoadConfigFile_LegacyOutputsAndErrors(t *testing.T) {
-	p := writeTemp(t, "component:\n  legacy_outputs:\n    out: /data/out\n")
-	cfg, err := LoadConfigFile(p, "", "")
-	if err != nil {
-		t.Fatalf("LoadConfigFile: %v", err)
-	}
-	if got := cfg.Outputs["out"].Path; got != "/data/out" {
-		t.Errorf("legacy output path = %q", got)
-	}
-
+func TestLoadConfigFile_Errors(t *testing.T) {
 	if _, err := LoadConfigFile(filepath.Join(t.TempDir(), "missing.yaml"), "", ""); err == nil {
 		t.Error("missing file: want error")
 	}
-	if _, err := LoadConfigFile(writeTemp(t, "run_id: [unterminated"), "", ""); err == nil {
-		t.Error("bad yaml: want error")
+	for _, tc := range []struct{ name, yaml, want string }{
+		{"bad yaml", "run_id: [unterminated", "failed to parse config file"},
+		{"unknown field", "run_id: r\ncomponent_name: c\n", `unknown field "component_name"`},
+		{"unknown nested field", "gateway: {chunk: 1}\n", `unknown field "chunk"`},
+		{"old outputs", "outputs: {default_bucket: raw}\n", "outputs is a list of entries"},
+		{"unknown entry field", "outputs: [{bucket: raw, write_mode: APPEND}]\n", `unknown field "write_mode"`},
+		{"row group too small", "gateway: {row_group_size: 1}\n", "gateway.row_group_size=1 is not in 1024-1048576"},
+		{"row group too large", "gateway: {row_group_size: 1048577}\n", "gateway.row_group_size=1048577 is not in"},
+		{"negative buffer", "gateway: {buffer_size: -1}\n", "gateway.buffer_size=-1 is not in 1048576-1073741824"},
+		{"buffer too large", "gateway: {buffer_size: 1073741825}\n", "gateway.buffer_size=1073741825 is not in"},
+		{"bad entry", "inputs: [{table: users}]\n", `inputs[0].table: table "users" must be <bucket>.<table>`},
+		{"unknown strategy", "outputs: [{table: raw.a, write: {mode: upsert, key: [id], strategy: merge}}]\n", `outputs[0].write.strategy: invalid write.strategy "merge"`},
+		{"upsert without key", "outputs: [{table: raw.a, write: {mode: upsert}}]\n", "outputs[0].write.key: write.mode upsert needs write.key"},
+		{"negative key cap", "gateway: {upsert_max_keys: -1}\n", "gateway.upsert_max_keys=-1 is not in"},
+		{"zero key cap", "gateway: {upsert_max_keys: 0}\n", "gateway.upsert_max_keys=0 is not in"},
+		{"zero pending cap", "gateway: {max_pending_delete_keys: 0}\n", "gateway.max_pending_delete_keys=0 is not in"},
+	} {
+		if _, err := LoadConfigFile(writeTemp(t, tc.yaml), "", ""); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: error = %v, want %q", tc.name, err, tc.want)
+		}
 	}
 }
