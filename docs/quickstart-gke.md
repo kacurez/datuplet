@@ -136,12 +136,9 @@ objectStore:
   enabled: false
 EOF
 
-# datuplet: point at the GCS bucket and open query-worker egress to it.
+# datuplet: open query-worker egress to GCS. The bucket and the admin account are
+# not chart values: register.sh takes them.
 cat > /tmp/datuplet-gke.yaml <<EOF
-warehouse:
-  type: gcs
-  gcs:
-    bucket: "${GCS_BUCKET}"
 networkPolicy:
   objectStoreEgress:
     - to:

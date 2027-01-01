@@ -129,9 +129,10 @@ No Kubernetes Secret is needed: the key goes to `register.sh`.
 `--s3-endpoint` defaults to the development bundle's object store and `--s3-region` to
 `local-01`, so pass both. `install.sh` forwards the same flags after `--`.
 
-The warehouse is registered as S3-compatible with path-style addressing and
-STS-vended credentials; `--no-path-style` and `--no-sts` currently have no effect
-([limitation](known-limitations.md#registration)). This is tested with RustFS,
+The warehouse is registered as S3-compatible with path-style addressing
+(`--no-path-style` turns it off) and STS-vended credentials; `--no-sts` is
+refused for S3 ([limitation](known-limitations.md#registration)). An endpoint
+URL with credentials, a query or a fragment is refused. This is tested with RustFS,
 and before that with a MinIO fork. Registration against AWS S3 itself is not verified.
 
 The warehouse name must be stable after the first registration — Lakekeeper
@@ -344,9 +345,8 @@ rule (`{}`), or omitted destination/ports, can grant much broader access.
 
 ## Switching between S3 and GCS
 
-`warehouse.type`, `warehouse.s3.*` and `warehouse.gcs.bucket` in the chart values
-are informational; the warehouse registered with `register.sh` decides the
-storage.
+The chart has no storage settings: the warehouse registered with `register.sh`
+decides the storage.
 
 Switching the storage backend of an existing warehouse is **not supported** —
 Lakekeeper persists the warehouse storage profile in Postgres and cannot migrate

@@ -441,6 +441,9 @@ external:
 The catalog URL must end in `/catalog` and resolve from pipeline-api,
 query-worker and every run's gateway sidecar.
 
+None of these three URLs may contain credentials (`user:password@`), a query
+string or a fragment: rendering fails.
+
 An external Lakekeeper must:
 
 - use OpenFGA authorization on the store named by `platform.openfgaStoreName`
@@ -505,6 +508,14 @@ untouched.
 | `--mode exec` (default) | `kubectl exec` into a pipeline-api pod. The values you pass, credentials included, are command arguments ([limitation](known-limitations.md#registration)) |
 | `--mode job` | One-shot Jobs, for CI/CD without exec rights. Credentials go into a short-lived Secret that the script deletes |
 
+In job mode the run's Jobs and Secret carry the label
+`datuplet.io/register-run=<id>`, and a failed or interrupted run deletes them by
+it. The Secret is also owned by the run's first Job, so if the script is killed,
+Kubernetes deletes the Secret together with that Job, within half an hour.
+
+`register.sh` refuses an S3 endpoint, and endpoint URLs in the Deployment, that
+hold credentials (`user:password@`), a query or a fragment.
+
 RBAC needed by whoever runs it, all in the release namespace:
 
 | Resource | Verbs | Mode |
@@ -516,7 +527,7 @@ RBAC needed by whoever runs it, all in the release namespace:
 | `pods/exec` | create, get | exec |
 | `pods` | watch | job |
 | `pods/log` | get | job |
-| `secrets` | create, delete | job |
+| `secrets` | create, delete, list | job, `list` to delete by label |
 | `jobs` | create, get, list, watch, delete | job |
 
 Job pods carry `app.kubernetes.io/name=datuplet-register`, which the bundled
@@ -594,6 +605,21 @@ Jobs, CRD applies, and DB migrations sit outside helm's rollback scope).
 Recovery from a failed upgrade is: fix the cause, re-run the same command.
 
 `register.sh` is NOT re-run on upgrade unless adding new warehouses or projects.
+
+The bundled Lakekeeper reads its OpenFGA, OIDC and GCP settings (the
+`lakekeeper-config` Secret) only at start. After `helm upgrade` and
+`helm rollback`, the `lakekeeper-restart` hook Job writes the checksum of those
+settings into the Lakekeeper pod template and waits for the rollout, so the pods
+restart when they changed. The first upgrade to a chart with this hook restarts
+them once. If you skip hooks (`--no-hooks`, or a tool that does not run them),
+restart by hand after changing those settings:
+
+```bash
+kubectl rollout restart deployment/lakekeeper -n datuplet
+```
+
+The hook restarts only the catalog Deployment. If you enable the subchart's task
+or optimize workers, restart those by hand too.
 
 For later Lakekeeper upgrades, see "Lakekeeper upgrades" in
 [docs/dependency-upgrades.md](dependency-upgrades.md).

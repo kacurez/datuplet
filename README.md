@@ -43,7 +43,7 @@ make docker-build-k8s build-components-local
 CTAG=$(sed -n 's/^  tag: *//p' charts/datuplet/values.yaml | tail -1)
 for img in \
   datuplet/pipeline-api:latest datuplet/pipeline-observer:latest \
-  datuplet/pipeline-operator:latest datuplet/gateway:latest datuplet/query-worker:latest \
+  datuplet/pipeline-operator:latest datuplet/gateway:latest datuplet/query-worker:latest datuplet/app-worker:latest \
   "datuplet/data-generator:$CTAG" "datuplet/sql-transform:$CTAG" \
   "datuplet/http-json-extractor:$CTAG" "datuplet/iceberg-maintenance:$CTAG" \
 ; do kind load docker-image --name datuplet "$img"; done

@@ -26,6 +26,13 @@ queryWorker:
     tag: latest
     pullPolicy: IfNotPresent
 
+# app-worker too: its default is the GHCR image.
+appWorker:
+  image:
+    repository: datuplet/app-worker
+    tag: latest
+    pullPolicy: IfNotPresent
+
 # Point the built-in ComponentDefinitions at the locally-built component
 # images. Preserves what `deploy-local-helm` does today via
 # `--set components.registry=datuplet` (Makefile) — WITHOUT this the built-ins

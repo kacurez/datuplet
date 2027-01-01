@@ -20,7 +20,13 @@ It creates, in the release namespace:
 
 Install it before `datuplet`, and give `datuplet` the egress rules for it:
 
+From a clone, `charts/datuplet` needs its two subcharts downloaded first:
+
 ```bash
+helm repo add openfga https://openfga.github.io/helm-charts
+helm repo add lakekeeper https://lakekeeper.github.io/lakekeeper-charts
+helm dependency build charts/datuplet
+
 helm install datuplet-dev charts/datuplet-dev -n datuplet --create-namespace --wait
 helm install datuplet charts/datuplet -n datuplet --wait --wait-for-jobs --timeout 15m \
   -f charts/datuplet-dev/values-for-datuplet.yaml

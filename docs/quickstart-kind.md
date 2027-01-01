@@ -89,19 +89,8 @@ for img in \
   kind load docker-image --name datuplet "$img"
 done
 
-# The local values file does not cover app-worker: without this override the
-# chart pulls ghcr.io/kacurez/app-worker instead of using the image just loaded.
-cat > /tmp/datuplet-app-worker.yaml <<'EOF'
-appWorker:
-  image:
-    repository: datuplet/app-worker
-    tag: latest
-    pullPolicy: IfNotPresent
-EOF
-
 ./scripts/install.sh --namespace datuplet --with-dev-deps \
-  -f-datuplet tests/local/values-local-datuplet.yaml \
-  -f-datuplet /tmp/datuplet-app-worker.yaml
+  -f-datuplet tests/local/values-local-datuplet.yaml
 ```
 
 The first registration decides the admin account. To use your own credentials,
@@ -151,7 +140,6 @@ through `install.sh`'s `--` passthrough (everything after `--` goes to
 ```bash
 ./scripts/install.sh --namespace datuplet --with-dev-deps \
   -f-datuplet tests/local/values-local-datuplet.yaml \
-  -f-datuplet /tmp/datuplet-app-worker.yaml \
   -- --admin-email you@example.com --admin-password 'replace-with-a-strong-password'
 ```
 

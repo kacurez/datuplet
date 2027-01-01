@@ -63,13 +63,23 @@ done
 # built-in ComponentDefinitions use components.tag as a STABLE version, which the
 # reconciler requires to match ^v\d+\.\d+\.\d+$; and the Makefile COMPONENT_TAG
 # (what build-components-local tags local images) must equal it, or deploy-local
-# built-ins resolve to an image that was never built. (appVersion sync
-# is a RELEASE-time concern — release.yml verify-tag enforces components.tag=v<tag>.)
+# built-ins resolve to an image that was never built.
 ct=$(yq '.components.tag' charts/datuplet/values.yaml)
 [[ "$ct" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] \
   || err "charts/datuplet components.tag=$ct is not a stable vX.Y.Z version (built-in ComponentDefinitions require ^v\\d+\\.\\d+\\.\\d+\$)"
 mct=$(sed -n 's/^COMPONENT_TAG *?*= *//p' Makefile | tail -1)
 [ "$ct" = "$mct" ] || err "components.tag=$ct != Makefile COMPONENT_TAG=$mct (local/e2e built-in images would not resolve)"
+
+# `make bump-version` sets version and appVersion of both charts, and
+# components.tag, to one number.
+version=$(yq '.version' charts/datuplet/Chart.yaml)
+for c in $CHARTS; do
+  for field in version appVersion; do
+    got=$(yq ".$field" "charts/$c/Chart.yaml")
+    [ "$got" = "$version" ] || err "charts/$c $field=$got != charts/datuplet version=$version (make bump-version sets them together)"
+  done
+done
+[ "$ct" = "v$version" ] || err "components.tag=$ct != v$version, the charts' version"
 
 # 5. duckdb-go pin parity. The image verify stage runs the extension baker
 # (utils/docker/install-duckdb-ext, its own go.mod), and the baked extension dir

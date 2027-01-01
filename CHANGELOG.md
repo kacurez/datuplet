@@ -73,6 +73,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `lakekeeper.enabled=false` with `external.openfga.{httpUrl,grpcUrl}` and
   `external.lakekeeper.url`.
 - `pipelineApi.signingKey.existingSecret` now takes effect.
+- After `helm upgrade` or `helm rollback`, a `lakekeeper-restart` hook restarts
+  the bundled Lakekeeper when the settings in its `lakekeeper-config` Secret
+  changed.
 
 ### Removed
 
@@ -81,6 +84,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `outputs.defaultBucket`/`defaultWriteMode`, `inputs.tables`/`buckets`,
   `outputs.tables`/`buckets`, `logicalName`, `as`, `partitionSpec`, `since*`,
   `timestampColumn`, the `APPEND`/`FULL_LOAD` spellings,
+  the chart values `pipelineApi.initAdmin.*` and `warehouse.*`, which no
+  template read (give the admin account and the warehouse to `register.sh`),
   `outputs.processors` (the `drop` processor; use `sql-transform`), the gateway
   RPCs `GetSchema` and `GetSample`, the SDK options `WithIncrementalSince*` and
   `WithReadTransforms`, `DeltaInfo`, and the proto `TransformSpec`.
@@ -92,6 +97,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   bucket. The commit was retried without end. The gateway now lists the file
   with the same credentials and blocks only when the listing does not have it.
   Snapshot expiry and orphan cleanup count such a file as deleted.
+- **Endpoint URLs with credentials, a query or a fragment are refused** by the
+  chart and by `register.sh`. The chart also refuses bundled OpenFGA settings it
+  cannot work with.
 - **Large table metadata no longer breaks gateway reads/writes (0.20.2,
   #55).** The Data Gateway truncated Lakekeeper's loadTable response at
   1 MiB when fetching vended credentials; tables with ~1,000+ snapshots

@@ -49,8 +49,10 @@ every pipeline-api pod first
 ([warehouse-setup.md](warehouse-setup.md#mode-b--static-service-account-key-works-anywhere)).
 Job mode has no way to provide the file.
 
-**`--no-path-style` and `--no-sts` have no effect for S3.** The script omits the
-corresponding flag, and the underlying subcommands default both to on.
+**S3 warehouses always use STS-vended credentials.** `register.sh` refuses
+`--no-sts` for S3: `attach-warehouse`, which registers the project's warehouse,
+turns STS on whatever it is told. The flag works for GCS with a
+service-account key.
 
 ## Installation
 
