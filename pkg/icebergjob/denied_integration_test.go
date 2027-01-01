@@ -4,7 +4,6 @@ package icebergjob
 
 import (
 	"context"
-	"fmt"
 	"os/exec"
 	"strings"
 	"testing"
@@ -22,23 +21,14 @@ import (
 func TestIntegrationDeniedObject(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
-	const (
-		name, bucket = "ij-it-denied", "denied"
-		user, secret = "ij-it-root", "ij-it-secret-pw"
-		image        = "docker.io/rustfs/rustfs:1.1.0@sha256:2b7ab5b97481d4670de29826b09999ec809ad94e1825cec39642023477742620"
-	)
+	const name, bucket = "ij-it-denied", "denied"
 	remove := func() { _ = exec.Command("docker", "rm", "-f", "-v", name).Run() }
 	remove()
 	t.Cleanup(remove)
-	addr := fmt.Sprintf("127.0.0.1:%d", freePort(t))
-	runDetached(t, name, []string{"RUSTFS_ACCESS_KEY=" + user, "RUSTFS_SECRET_KEY=" + secret, "RUSTFS_REGION=local-01",
-		"RUSTFS_ADDRESS=" + addr, "RUSTFS_CONSOLE_ENABLE=false"}, image)
-	endpoint := "http://" + addr
+	f := &fixture{storePort: freePort(t)}
+	runDetached(t, name, storeEnv(f.storePort), storeImage)
+	endpoint, root := f.storeEndpoint(), f.storeCore(t).Client
 	waitHTTP(ctx, t, endpoint+"/health/ready")
-	root, err := minio.New(addr, &minio.Options{Creds: credentials.NewStaticV4(user, secret, ""), Region: "local-01"})
-	if err != nil {
-		t.Fatal(err)
-	}
 	if err := root.MakeBucket(ctx, bucket, minio.MakeBucketOptions{Region: "local-01"}); err != nil {
 		t.Fatal(err)
 	}
@@ -68,7 +58,7 @@ func TestIntegrationDeniedObject(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			sts, err := credentials.NewSTSAssumeRole(endpoint, credentials.STSAssumeRoleOptions{
-				AccessKey: user, SecretKey: secret, Location: "local-01", DurationSeconds: 3600,
+				AccessKey: storeRootUser, SecretKey: storeRootPassword, Location: "local-01", DurationSeconds: 3600,
 				Policy: `{"Version":"2012-10-17","Statement":[` + strings.Join(tc.statement, ",") + `]}`,
 			})
 			if err != nil {

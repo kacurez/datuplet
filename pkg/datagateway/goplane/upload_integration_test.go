@@ -22,7 +22,7 @@ import (
 )
 
 // TestIntegrationPartitionedUploadSmallParts writes ~16 MiB of incompressible
-// data into one partition: silo accepts the 5 MiB multipart parts (the
+// data into one partition: RustFS accepts the 5 MiB multipart parts (the
 // object's ETag counts ceil(size / 5 MiB) parts, not the 8 MiB default's),
 // and the file commits and reads back.
 func TestIntegrationPartitionedUploadSmallParts(t *testing.T) {
@@ -85,8 +85,8 @@ func TestIntegrationPartitionedUploadSmallParts(t *testing.T) {
 		t.Fatalf("files = %d, want 1", len(files))
 	}
 
-	key := strings.TrimPrefix(files[0].Path, "s3://"+siloBucket+"/")
-	info, err := fx.siloCore(t).StatObject(context.Background(), siloBucket, key, minio.StatObjectOptions{})
+	key := strings.TrimPrefix(files[0].Path, "s3://"+storeBucket+"/")
+	info, err := fx.storeCore(t).StatObject(context.Background(), storeBucket, key, minio.StatObjectOptions{})
 	if err != nil {
 		t.Fatalf("StatObject: %v", err)
 	}

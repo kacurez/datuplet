@@ -288,8 +288,8 @@ func TestIntegrationRecoveryMissingFile(t *testing.T) {
 	if resp, err := srv.Commit(context.Background(), &pb.CommitRequest{}); err == nil {
 		t.Fatalf("Commit = %+v", resp)
 	}
-	key := strings.TrimPrefix(h.unresolved().Intent.Tables[0].Files[0].Path, "s3://"+siloBucket+"/")
-	if err := h.fx.siloCore(t).RemoveObject(context.Background(), siloBucket, key, minio.RemoveObjectOptions{}); err != nil {
+	key := strings.TrimPrefix(h.unresolved().Intent.Tables[0].Files[0].Path, "s3://"+storeBucket+"/")
+	if err := h.fx.storeCore(t).RemoveObject(context.Background(), storeBucket, key, minio.RemoveObjectOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := h.gateway(run, stopPoint{}, out); err == nil || !strings.Contains(err.Error(), "is gone") {

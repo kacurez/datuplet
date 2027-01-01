@@ -477,9 +477,9 @@ func (f *upsertFlow) maintenance() *datagateway.ServerV2 {
 // objects returns the paths of the files in the data directory of a table.
 func (f *upsertFlow) objects(tbl string) (paths []string) {
 	f.t.Helper()
-	bucket := "s3://" + siloBucket + "/"
+	bucket := "s3://" + storeBucket + "/"
 	prefix := strings.TrimPrefix(strings.TrimRight(f.table(tbl).Location(), "/")+"/data/", bucket)
-	for o := range f.fx.siloCore(f.t).Client.ListObjects(context.Background(), siloBucket, minio.ListObjectsOptions{Prefix: prefix, Recursive: true}) {
+	for o := range f.fx.storeCore(f.t).Client.ListObjects(context.Background(), storeBucket, minio.ListObjectsOptions{Prefix: prefix, Recursive: true}) {
 		f.must(o.Err)
 		paths = append(paths, bucket+o.Key)
 	}

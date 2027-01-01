@@ -3,7 +3,7 @@
 // RFC 022 Task 1.4 (D) — integration-tagged deny additions.
 //
 // These probes require the LIVE fixture from integration_test.go (lakekeeper +
-// MinIO + seeded table) and the iceberg/httpfs extensions loaded by
+// RustFS + seeded table) and the iceberg/httpfs extensions loaded by
 // attachCatalog. They run post-ATTACH, post-lock(), on the SAME engine as
 // TestAttachIntegration, so the fixture is provisioned exactly once per run.
 //

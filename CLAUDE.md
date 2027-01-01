@@ -48,7 +48,7 @@ Test gates — `go test ./...` must stay green on a bare machine:
   `postgres://postgres:test@localhost:55432/test?sslmode=disable`.
 - `//go:build integration` tests need Docker (testcontainers). CI runs
   `go test -tags=integration ./pkg/datagateway/goplane/... ./pkg/icebergjob/... ./pkg/datupleticeio/... ./pkg/pipelineapi/authz/... ./pkg/pipelineapi/preview/...`
-  (Postgres + Lakekeeper + silo fixtures, fake-gcs-server, OpenFGA).
+  (Postgres + Lakekeeper + RustFS fixtures, fake-gcs-server, OpenFGA).
 - `tests/charttmpl` renders `charts/datuplet` and skips until its subcharts
   are built: `helm dependency build charts/datuplet` (CI does, and fails
   without them).
