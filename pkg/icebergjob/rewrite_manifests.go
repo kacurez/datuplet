@@ -65,7 +65,7 @@ func RewriteTableManifests(ctx context.Context, cat catalog.Catalog, ident icebe
 		res.Status = RewriteDryRun
 		res.ManifestsAfter = res.ManifestsBefore - len(rw.RewrittenManifests) + len(rw.AddedManifests)
 		for _, m := range rw.AddedManifests {
-			if err := fsys.Remove(m.FilePath()); err != nil {
+			if err := removeFile(ctx, fsys, m.FilePath()); err != nil {
 				log.Printf("WARN: RewriteTableManifests dry run: remove planned manifest %s: %v", m.FilePath(), err)
 			}
 		}

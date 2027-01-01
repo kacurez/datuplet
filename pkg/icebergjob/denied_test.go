@@ -1,6 +1,7 @@
 package icebergjob
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/xml"
@@ -19,15 +20,20 @@ import (
 
 	"github.com/apache/iceberg-go"
 	iceio "github.com/apache/iceberg-go/io"
+	"github.com/apache/iceberg-go/io/gocloud/blobfs"
 	icebergtable "github.com/apache/iceberg-go/table"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"gocloud.dev/blob/s3blob"
 )
 
 // s3Answers is an S3 server with one bucket, "b". It answers a request for an
 // object with the status its key has in objects, or 404, and a listing with
 // listStatus and the keys in listed. fault changes every listing but those of a
 // directory, which always succeed: the plan of an orphan cleanup needs one.
+// Requests for other buckets are recorded, and allowed.
 type s3Answers struct {
 	objects    map[string]int
+	bodies     map[string][]byte // objects that can be read, with their content
 	listed     []string
 	listStatus int
 	fault      listFault
@@ -36,36 +42,55 @@ type s3Answers struct {
 
 	mu      sync.Mutex
 	deletes []string // the keys of the DELETE requests
+	foreign []string // the requests for other buckets
 }
 
 type listFault int
 
 const (
-	noAnswer     listFault = iota + 1 // the connection is closed instead of an answer
-	noNextPage                        // the same, after a first page that says there is more
-	cutAnswer                         // the connection is closed within the answer
-	emptyBody                         // an answer without a body
-	noToken                           // a page that says there is more, but not where
-	sameToken                         // every page names the same next one
-	tokenAtEnd                        // the last page names a next one
-	otherBucket                       // the listing of another bucket
-	otherPrefix                       // the listing of another prefix
-	noKeyCount                        // a listing that does not count its keys
-	wrongCount                        // a listing that counts more keys than it has
-	noTruncated                       // a listing that does not say whether it is complete
-	onSecondPage                      // no fault: the keys are on a second page
+	noAnswer       listFault = iota + 1 // the connection is closed instead of an answer
+	noNextPage                          // the same, after a first page that says there is more
+	cutAnswer                           // the connection is closed within the answer
+	emptyBody                           // an answer without a body
+	noToken                             // a page that says there is more, but not where
+	sameToken                           // every page names the same next one
+	tokenAtEnd                          // the last page names a next one
+	otherBucket                         // the listing of another bucket
+	otherPrefix                         // the listing of another prefix
+	noKeyCount                          // a listing that does not count its keys
+	wrongCount                          // a listing that counts more keys than it has
+	noTruncated                         // a listing that does not say whether it is complete
+	noKey                               // the listing of an object without a key
+	foreignKey                          // the listing of an object that does not have the prefix
+	commonPrefix                        // a listing that hides keys behind a common prefix
+	zeroMaxKeys                         // a listing that was limited to no keys
+	withDelimiter                       // a listing with a delimiter, which was not asked for
+	withStartAfter                      // a listing of only later keys, the same
+	withEncoding                        // a listing of encoded keys, the same
+	tokenCycle                          // pages that name each other as the next one
+	endless                             // every page names a new next one
+	onSecondPage                        // no fault: the keys are on a second page
 )
 
 func (s *s3Answers) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Amz-Request-Id", s.requestID)
 	status, body := http.StatusOK, "x"
+	if !strings.HasPrefix(r.URL.Path+"/", "/b/") {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.foreign = append(s.foreign, r.Method+" "+r.URL.String())
+		return
+	}
 	if key := strings.TrimPrefix(r.URL.Path, "/b"); strings.Trim(key, "/") == "" {
-		s.listings.Add(1)
+		n := s.listings.Add(1)
 		q := r.URL.Query()
 		prefix, next := q.Get("prefix"), q.Has("continuation-token")
 		fault, listStatus := s.fault, s.listStatus
 		if strings.HasSuffix(prefix, "/") {
 			fault, listStatus = 0, http.StatusOK
+		}
+		if n > 1000 { // the client does not stop
+			fault, listStatus = 0, http.StatusInternalServerError
 		}
 		if fault == noAnswer || fault == noNextPage && next {
 			panic(http.ErrAbortHandler)
@@ -77,21 +102,34 @@ func (s *s3Answers) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			panic(http.ErrAbortHandler)
 		}
 		type object struct {
-			Key, LastModified string
-			Size              int
+			Key          string `xml:",omitempty"`
+			LastModified string
+			Size         int
 		}
+		type common struct{ Prefix string }
 		page := struct {
 			XMLName               xml.Name `xml:"ListBucketResult"`
 			Name, Prefix          string
 			KeyCount              *int
+			MaxKeys               int
 			Contents              []object
+			CommonPrefixes        []common
 			IsTruncated           *bool
 			NextContinuationToken string `xml:",omitempty"`
-		}{Name: "b", Prefix: prefix, KeyCount: new(int), IsTruncated: new(bool)}
+			Delimiter             string `xml:",omitempty"`
+			StartAfter            string `xml:",omitempty"`
+			EncodingType          string `xml:",omitempty"`
+		}{Name: "b", Prefix: prefix, KeyCount: new(int), MaxKeys: 1000, IsTruncated: new(bool)}
 		for _, k := range s.listed {
 			if strings.HasPrefix(k, prefix) && (fault != onSecondPage || next) {
 				page.Contents = append(page.Contents, object{Key: k, LastModified: "2026-01-01T00:00:00.000Z", Size: 1})
 			}
+		}
+		switch fault {
+		case noKey:
+			page.Contents = append(page.Contents, object{LastModified: "2026-01-01T00:00:00.000Z", Size: 1})
+		case foreignKey:
+			page.Contents = append(page.Contents, object{Key: "t/other", LastModified: "2026-01-01T00:00:00.000Z", Size: 1})
 		}
 		*page.KeyCount = len(page.Contents)
 		switch fault {
@@ -115,6 +153,23 @@ func (s *s3Answers) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			*page.KeyCount++
 		case noTruncated:
 			page.IsTruncated = nil
+		case commonPrefix:
+			page.CommonPrefixes = []common{{prefix}}
+		case zeroMaxKeys:
+			page.MaxKeys = 0
+		case withDelimiter:
+			page.Delimiter = "/"
+		case withStartAfter:
+			page.StartAfter = prefix
+		case withEncoding:
+			page.EncodingType = "url"
+		case tokenCycle:
+			*page.IsTruncated, page.NextContinuationToken = true, "A"
+			if q.Get("continuation-token") == "A" {
+				page.NextContinuationToken = "B"
+			}
+		case endless:
+			*page.IsTruncated, page.NextContinuationToken = true, fmt.Sprint("next", n)
 		}
 		out, _ := xml.Marshal(page)
 		status, body = listStatus, string(out)
@@ -127,6 +182,10 @@ func (s *s3Answers) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			s.mu.Lock()
 			s.deletes = append(s.deletes, key)
 			s.mu.Unlock()
+		}
+		if content, ok := s.bodies[key]; ok && r.Method == http.MethodGet {
+			http.ServeContent(w, r, "", time.Unix(1, 0), bytes.NewReader(content))
+			return
 		}
 		status = cmp.Or(s.objects[key], http.StatusNotFound)
 	}
@@ -207,12 +266,17 @@ func TestIsGone(t *testing.T) {
 
 func deniedTable(t *testing.T, fsys iceio.IO) *icebergtable.Table {
 	t.Helper()
+	return deniedTableAt(t, fsys, "s3://b/t")
+}
+
+func deniedTableAt(t *testing.T, fsys iceio.IO, location string) *icebergtable.Table {
+	t.Helper()
 	schema := iceberg.NewSchema(0, iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64})
-	md, err := icebergtable.NewMetadata(schema, iceberg.UnpartitionedSpec, icebergtable.UnsortedSortOrder, "s3://b/t", nil)
+	md, err := icebergtable.NewMetadata(schema, iceberg.UnpartitionedSpec, icebergtable.UnsortedSortOrder, location, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return icebergtable.New(icebergtable.Identifier{"ns", "t"}, md, "s3://b/t/m.json",
+	return icebergtable.New(icebergtable.Identifier{"ns", "t"}, md, location+"/m.json",
 		func(context.Context) (iceio.IO, error) { return fsys, nil }, nil)
 }
 
@@ -261,10 +325,12 @@ func mustNotBeGone(t *testing.T, s *s3Answers, fsys iceio.IO, tbl *icebergtable.
 	if deleted, left, bytes := deleteFiles(ctx, fsys, []string{path}, map[string]int64{path: 5}); deleted != 0 || left != 1 || bytes != 0 {
 		t.Errorf("expiry: deleted %d (%d bytes), left %d; want 0, 1 left", deleted, bytes, left)
 	}
-	key := strings.TrimPrefix(path, "s3://b/")
+	key := strings.TrimPrefix(strings.TrimPrefix(path, "s3://"), "b/")
 	s.listed = []string{key} // for the plan; a listing of the key stays as it is
 	res, err := DeleteOrphansOnTable(ctx, tbl, OrphanOpts{OlderThan: time.Hour, MaxFiles: 10})
-	if err == nil || !strings.Contains(err.Error(), "deleted 0 of 1 orphan files") {
+	// A listing does not spell a path as bucket/key, so that plan is refused.
+	refused := strings.HasPrefix(path, "b/") && errors.Is(err, ErrRefused)
+	if err == nil || !refused && !strings.Contains(err.Error(), "deleted 0 of 1 orphan files") {
 		t.Errorf("orphan cleanup = %+v, %v; want an error that says 0 of 1 deleted", res, err)
 	}
 	s.mu.Lock()
@@ -289,6 +355,13 @@ func TestUnprovenIsNotGone(t *testing.T) {
 		"no key count":             {fault: noKeyCount},
 		"fewer keys than counted":  {fault: wrongCount},
 		"not said to be complete":  {fault: noTruncated},
+		"an object without a key":  {fault: noKey},
+		"an object elsewhere":      {fault: foreignKey},
+		"a common prefix":          {fault: commonPrefix},
+		"at most 0 keys":           {fault: zeroMaxKeys},
+		"a delimiter":              {fault: withDelimiter},
+		"only later keys":          {fault: withStartAfter},
+		"encoded keys":             {fault: withEncoding},
 		"server error":             {listStatus: 500},
 		"server error, id has 301": {listStatus: 500, requestID: "7301A"},
 		"denied, id has 301":       {listStatus: 403, requestID: "7301A"},
@@ -311,7 +384,6 @@ func TestUnprovenIsNotGone(t *testing.T) {
 // has its name and a slash, which iceberg-go deletes then, stays.
 func TestMisreadNotFoundIsNotGone(t *testing.T) {
 	t.Setenv("AWS_MAX_ATTEMPTS", "1")
-	const path = "s3://b/t/a.parquet"
 	for name, tc := range map[string]struct{ status, slash int }{
 		"500":                    {500, 404},
 		"403":                    {403, 404},
@@ -319,15 +391,18 @@ func TestMisreadNotFoundIsNotGone(t *testing.T) {
 		"403, a slash object":    {403, 200},
 		"500, slash not allowed": {500, 403},
 	} {
-		t.Run(name, func(t *testing.T) {
-			s := &s3Answers{objects: map[string]int{"t/a.parquet": tc.status, "t/a.parquet/": tc.slash}, listStatus: 200,
-				listed: []string{"t/a.parquet"}, requestID: "7301A"}
-			fsys := s.open(t)
-			if _, err := fsys.Open(path); !isNotFoundErr(err) {
-				t.Fatalf("open = %v, which is no longer taken for not found", err)
-			}
-			mustNotBeGone(t, s, fsys, deniedTable(t, fsys), path)
-		})
+		// The IO takes all these spellings of the same object.
+		for _, location := range []string{"s3://b/t", "t", "b/t"} {
+			t.Run(name+", "+location, func(t *testing.T) {
+				s := &s3Answers{objects: map[string]int{"t/a.parquet": tc.status, "t/a.parquet/": tc.slash}, listStatus: 200,
+					listed: []string{"t/a.parquet"}, requestID: "7301A"}
+				fsys, path := s.open(t), location+"/a.parquet"
+				if _, err := fsys.Open(path); !isNotFoundErr(err) {
+					t.Fatalf("open = %v, which is no longer taken for not found", err)
+				}
+				mustNotBeGone(t, s, fsys, deniedTableAt(t, fsys, location), path)
+			})
+		}
 	}
 }
 
@@ -422,5 +497,200 @@ func TestDeleteFilesDenied(t *testing.T) {
 		map[string]int64{"s3://b/t/gone": 5, "s3://b/t/kept": 7})
 	if deleted != 1 || left != 1 || bytes != 5 {
 		t.Errorf("deleted %d (%d bytes), left %d; want 1 (5 bytes), 1", deleted, bytes, left)
+	}
+}
+
+// A listing whose pages go in a circle, or on forever, is given up.
+func TestEndlessListingIsNotGone(t *testing.T) {
+	const path = "s3://b/t/a.parquet"
+	for name, tc := range map[string]struct {
+		fault listFault
+		pages int32
+	}{"a circle": {tokenCycle, 3}, "no end": {endless, 100}} {
+		t.Run(name, func(t *testing.T) {
+			s := &s3Answers{objects: map[string]int{"t/a.parquet": 404}, listStatus: 200, fault: tc.fault}
+			fsys := s.open(t)
+			if listed, err := isListed(context.Background(), fsys, path); listed || err == nil {
+				t.Errorf("isListed = %v, %v; want an error", listed, err)
+			}
+			if n := s.listings.Load(); n != tc.pages {
+				t.Errorf("%d pages asked for, want %d", n, tc.pages)
+			}
+			mustNotBeGone(t, s, fsys, deniedTable(t, fsys), path)
+		})
+	}
+}
+
+// The credentials of a table may reach other buckets. Nothing is asked of them,
+// and nothing deleted there, whatever a manifest or a listing names.
+func TestOtherBucketIsLeftAlone(t *testing.T) {
+	ctx := context.Background()
+	nothingAsked := func(t *testing.T, s *s3Answers) {
+		t.Helper()
+		if len(s.foreign) != 0 || len(s.deletes) != 0 {
+			t.Errorf("requests for other buckets: %q, DELETE of %q; want none", s.foreign, s.deletes)
+		}
+	}
+
+	t.Run("listing proof", func(t *testing.T) {
+		s := &s3Answers{listStatus: 200}
+		fsys := s.open(t)
+		for _, path := range []string{"s3://other/t/a.parquet", "s3a://other/t/a.parquet", "s3://bb/a", "s3://B/a"} {
+			if isGone(ctx, fsys, path, fs.ErrNotExist) {
+				t.Errorf("%s is taken for gone", path)
+			}
+			if err := removeFile(ctx, fsys, path); !errors.Is(err, blobfs.ErrUnsupportedObjectAuthority) {
+				t.Errorf("removeFile(%s) = %v, want an error about the bucket", path, err)
+			}
+			if got := missingFile(ctx, deniedTable(t, fsys), []string{path}, fs.ErrNotExist); got != fs.ErrNotExist {
+				t.Errorf("missingFile(%s) = %v, want the error as it is", path, got)
+			}
+		}
+		nothingAsked(t, s)
+		if n := s.listings.Load(); n != 0 {
+			t.Errorf("%d listings, want none", n)
+		}
+	})
+
+	t.Run("expiry", func(t *testing.T) {
+		const manifest, list, valuable = "s3://b/t/metadata/m.avro", "s3://b/t/metadata/l.avro", "s3://other/valuable"
+		f := newManifestFixture(t)
+		var m, l bytes.Buffer
+		mf, err := iceberg.WriteManifest(manifest, &m, 2, *iceberg.UnpartitionedSpec, f.sch, 1,
+			[]iceberg.ManifestEntry{entry(iceberg.EntryStatusADDED, 1, f.dataFile(valuable, 5))})
+		if err != nil {
+			t.Fatal(err)
+		}
+		seq := int64(1)
+		if err := iceberg.WriteManifestList(2, &l, 1, nil, &seq, 0, []iceberg.ManifestFile{mf}); err != nil {
+			t.Fatal(err)
+		}
+		s := &s3Answers{listStatus: 200, bodies: map[string][]byte{"t/metadata/m.avro": m.Bytes(), "t/metadata/l.avro": l.Bytes()},
+			objects: map[string]int{"t/metadata/m.avro": 200, "t/metadata/l.avro": 200}}
+		fsys, paths, sizes, err := committedDeletionSet(ctx, deniedTable(t, s.open(t)),
+			[]icebergtable.Snapshot{{SnapshotID: 1, SequenceNumber: 1, ManifestList: list}})
+		if err != nil || !slices.Contains(paths, valuable) || len(paths) != 3 {
+			t.Fatalf("deletion set = %q, %v; want 3 files with %s", paths, err, valuable)
+		}
+		if deleted, left, _ := deleteFiles(ctx, fsys, paths, sizes); deleted != 2 || left != 1 {
+			t.Errorf("deleted %d, left %d; want 2, 1", deleted, left)
+		}
+		slices.Sort(s.deletes)
+		if want := []string{"t/metadata/l.avro", "t/metadata/m.avro"}; !slices.Equal(s.deletes, want) {
+			t.Errorf("DELETE of %q, want %q", s.deletes, want)
+		}
+		s.deletes = nil
+		nothingAsked(t, s)
+	})
+
+	t.Run("orphan cleanup", func(t *testing.T) {
+		s := &s3Answers{listStatus: 200, listed: []string{"t/a.parquet"}}
+		var client *s3.Client
+		if !s.open(t).(*blobfs.FileIO).As(&client) {
+			t.Fatal("no S3 client")
+		}
+		bucket, err := s3blob.OpenBucket(ctx, client, "b", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// An IO that lists its bucket under the name of another one.
+		fsys := blobfs.New(ctx, bucket, func(string) (blobfs.ObjectLocation, error) {
+			return blobfs.NewObjectLocation("s3", "other", "t"), nil
+		})
+		_, err = DeleteOrphansOnTable(ctx, deniedTableAt(t, fsys, "s3://other/t"), OrphanOpts{OlderThan: time.Hour, MaxFiles: 10})
+		if err == nil || !strings.Contains(err.Error(), "deleted 0 of 1 orphan files") {
+			t.Errorf("orphan cleanup = %v; want an error that says 0 of 1 deleted", err)
+		}
+		nothingAsked(t, s)
+	})
+}
+
+// The object that is listed and deleted for a path is the one that the IO uses
+// for it: that of iceberg-go's extractor, and of the IO's own request.
+func TestS3ObjectIsThatOfTheIO(t *testing.T) {
+	ctx := context.Background()
+	s := &s3Answers{}
+	fsys := s.open(t)
+	extract := blobfs.DefaultObjectLocationExtractor("b", s3Schemes...)
+	for path, want := range map[string]string{ // "" is no object
+		"s3://b/t/a.parquet":  "t/a.parquet",
+		"s3a://b/t/a.parquet": "t/a.parquet",
+		"s3n://b/t/a.parquet": "t/a.parquet",
+		"oss://b/t/a.parquet": "t/a.parquet",
+		"t/a.parquet":         "t/a.parquet",
+		"b/t/a.parquet":       "t/a.parquet",
+		"b/b/t":               "b/t",
+		"s3://b/b/t":          "b/t",
+		"bb/t":                "bb/t",
+		"other/t":             "other/t",
+		"b":                   "b",
+		"/t/a":                "/t/a",
+		"/b/t/a":              "/b/t/a",
+		"b//t/a":              "/t/a",
+		"s3://b//t/a":         "/t/a",
+		"s3://b/t//a":         "t//a",
+		"s3://b/t/":           "t/",
+		"s3://b/d=a%20b/c%2F": "d=a%20b/c%2F",
+		"d=a%20b/c%2F":        "d=a%20b/c%2F",
+		"b/d=a b+&<é>/x?y#z":  "d=a b+&<é>/x?y#z",
+		"s3://b/d=a b/x?y#z":  "d=a b/x?y#z",
+		"s3://b":              "",
+		"s3://b/":             "",
+		"b/":                  "",
+		"":                    "",
+		"s3://b?x/t":          "",
+		"s3:///t":             "",
+		"s3://other/t":        "",
+		"gs://b/t":            "",
+		"S3://b/t":            "",
+		"https://b/t":         "",
+	} {
+		_, bucket, key, err := s3Object(ctx, fsys, path)
+		location, extractErr := extract(path)
+		if (err != nil) != (want == "") || (extractErr != nil) != (want == "") || errors.Is(err, errNotS3) {
+			t.Errorf("%q: s3Object = %v, the extractor = %v; want an error: %v", path, err, extractErr, want == "")
+			continue
+		}
+		if want == "" {
+			continue
+		}
+		s.deletes, s.objects = nil, map[string]int{want: 200}
+		if err := fsys.Remove(path); err != nil {
+			t.Errorf("%q: remove = %v", path, err)
+		}
+		if bucket != "b" || key != want || location.Key() != want || !slices.Equal(s.deletes, []string{want}) {
+			t.Errorf("%q: s3Object = %q in %q, the extractor %q, the IO's requests %q; want %q in b", path, key, bucket, location.Key(), s.deletes, want)
+		}
+	}
+	if len(s.foreign) != 0 {
+		t.Errorf("requests for other buckets: %q", s.foreign)
+	}
+}
+
+// s3Schemes are all the schemes that open an S3 IO.
+func TestS3Schemes(t *testing.T) {
+	t.Setenv("AWS_REGION", "local-01")
+	for _, scheme := range iceio.GetRegisteredSchemes() {
+		fsys, err := iceio.LoadFS(context.Background(), nil, scheme+"://b/t")
+		var client *s3.Client
+		blobs, ok := fsys.(*blobfs.FileIO)
+		if isS3 := err == nil && ok && blobs.As(&client); isS3 != slices.Contains(s3Schemes, scheme) {
+			t.Errorf("%s: an S3 IO = %v (%v), which s3Schemes does not say", scheme, isS3, err)
+		}
+	}
+}
+
+// The files that a compaction or a dry run wrote and no longer needs are deleted
+// like the others: after a misread error the object key + "/" stays.
+func TestDeleteWrittenKeepsSlashObject(t *testing.T) {
+	t.Setenv("AWS_MAX_ATTEMPTS", "1")
+	s := &s3Answers{objects: map[string]int{"t/a.parquet": 500, "t/a.parquet/": 200}, listStatus: 200,
+		listed: []string{"t/a.parquet"}, requestID: "7301A"}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel() // it also runs after a cancellation
+	deleteWritten(ctx, deniedTable(t, s.open(t)), []icebergtable.CompactionGroupResult{
+		{NewDataFiles: []iceberg.DataFile{newManifestFixture(t).dataFile("s3://b/t/a.parquet", 5)}}})
+	if want := []string{"t/a.parquet"}; !slices.Equal(s.deletes, want) {
+		t.Errorf("DELETE of %q, want %q", s.deletes, want)
 	}
 }

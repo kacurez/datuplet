@@ -824,13 +824,14 @@ func deleteWritten(ctx context.Context, tbl *icebergtable.Table, results []icebe
 	if len(paths) == 0 {
 		return
 	}
-	fs, err := tbl.FS(context.WithoutCancel(ctx))
+	ctx = context.WithoutCancel(ctx)
+	fs, err := tbl.FS(ctx)
 	if err != nil {
 		slog.Warn("compaction: cannot open table FS to delete written files", "files", len(paths), "err", err)
 		return
 	}
 	for _, p := range paths {
-		if err := fs.Remove(p); err != nil {
+		if err := removeFile(ctx, fs, p); err != nil {
 			slog.Warn("compaction: delete written file", "path", p, "err", err)
 		}
 	}
