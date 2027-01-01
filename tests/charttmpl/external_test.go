@@ -12,6 +12,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/intstr"
 )
 
 const noOpenFGAWait = "lakekeeper.catalog.dbMigrations.extraInitContainers=[]"
@@ -208,8 +209,12 @@ func TestBundledAndExternalModes(t *testing.T) {
 				mustContain(t, "prerequisite-check", check, `check "my-key" keys global.datuplet.openfga.apiKeySecret `)
 			}
 
-			if rules := rulesForPort(egress(t, docs, "query-worker"), 8181); (len(rules) == 1) != tc.lakekeeperEgress {
-				t.Errorf("query-worker rules for the bundled Lakekeeper = %+v, want present: %v", rules, tc.lakekeeperEgress)
+			wantCatalogRules := 0
+			if tc.lakekeeperEgress {
+				wantCatalogRules = 1
+			}
+			if rules := rulesForPort(egress(t, docs, "query-worker"), 8181); len(rules) != wantCatalogRules {
+				t.Errorf("query-worker rules for the bundled Lakekeeper = %+v, want %d", rules, wantCatalogRules)
 			}
 
 			if tc.catalogURL != bundledCatalog && strings.Contains(strings.Join(docs, "\n"), "lakekeeper.ns.svc") {
@@ -223,21 +228,55 @@ func TestBundledAndExternalModes(t *testing.T) {
 }
 
 // Like objectStoreEgress, catalogEgress is closed when empty: the worker runs
-// user SQL. Only DNS and pipeline-api remain.
+// user SQL. Only DNS and pipeline-api remain. The whole rule set is compared,
+// so that no other rule can open the policy.
 func TestQueryWorkerExternalCatalogEgress(t *testing.T) {
-	if rules := egress(t, render(t, "datuplet", bothExternal...), "query-worker"); len(rules) != 2 {
-		t.Errorf("empty catalogEgress: want DNS and pipeline-api only, got %+v", rules)
+	port := func(protocol corev1.Protocol, n int) networkingv1.NetworkPolicyPort {
+		p := intstr.FromInt(n)
+		return networkingv1.NetworkPolicyPort{Protocol: &protocol, Port: &p}
+	}
+	podsNamed := func(name string) *metav1.LabelSelector {
+		return &metav1.LabelSelector{MatchLabels: map[string]string{
+			"app.kubernetes.io/part-of": "datuplet", "app.kubernetes.io/name": name,
+		}}
+	}
+	dns := networkingv1.NetworkPolicyEgressRule{
+		To: []networkingv1.NetworkPolicyPeer{{
+			NamespaceSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"kubernetes.io/metadata.name": "kube-system"}},
+			PodSelector:       &metav1.LabelSelector{MatchLabels: map[string]string{"k8s-app": "kube-dns"}},
+		}},
+		Ports: []networkingv1.NetworkPolicyPort{port(corev1.ProtocolUDP, 53), port(corev1.ProtocolTCP, 53)},
+	}
+	pipelineAPI := networkingv1.NetworkPolicyEgressRule{
+		To:    []networkingv1.NetworkPolicyPeer{{PodSelector: podsNamed("pipeline-api")}},
+		Ports: []networkingv1.NetworkPolicyPort{port(corev1.ProtocolTCP, 8081)},
+	}
+	lakekeeper := networkingv1.NetworkPolicyEgressRule{
+		To:    []networkingv1.NetworkPolicyPeer{{PodSelector: podsNamed("lakekeeper")}},
+		Ports: []networkingv1.NetworkPolicyPort{port(corev1.ProtocolTCP, 8181)},
+	}
+	external := networkingv1.NetworkPolicyEgressRule{
+		To:    []networkingv1.NetworkPolicyPeer{{IPBlock: &networkingv1.IPBlock{CIDR: "203.0.113.20/32"}}},
+		Ports: []networkingv1.NetworkPolicyPort{port(corev1.ProtocolTCP, 443)},
 	}
 
 	rule := `networkPolicy.catalogEgress=[{"to":[{"ipBlock":{"cidr":"203.0.113.20/32"}}],"ports":[{"protocol":"TCP","port":443}]}]`
-	rules := rulesForPort(egress(t, render(t, "datuplet", append([]string{"--set-json", rule}, bothExternal...)...), "query-worker"), 443)
-	if len(rules) != 1 || len(rules[0].To) != 1 || rules[0].To[0].IPBlock == nil || rules[0].To[0].IPBlock.CIDR != "203.0.113.20/32" {
-		t.Errorf("catalogEgress not rendered as given, got %+v", rules)
-	}
-
-	rules = egress(t, render(t, "datuplet", "--set-json", rule), "query-worker")
-	if len(rulesForPort(rules, 443)) != 0 || len(rulesForPort(rules, 8181)) != 1 {
-		t.Errorf("bundled Lakekeeper: catalogEgress must not be read, got %+v", rules)
+	for name, tc := range map[string]struct {
+		args []string
+		want []networkingv1.NetworkPolicyEgressRule
+	}{
+		"external, empty catalogEgress": {bothExternal, []networkingv1.NetworkPolicyEgressRule{dns, pipelineAPI}},
+		"external with catalogEgress": {
+			append([]string{"--set-json", rule}, bothExternal...),
+			[]networkingv1.NetworkPolicyEgressRule{dns, external, pipelineAPI},
+		},
+		"bundled, catalogEgress not read": {[]string{"--set-json", rule}, []networkingv1.NetworkPolicyEgressRule{dns, lakekeeper, pipelineAPI}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if rules := egress(t, render(t, "datuplet", tc.args...), "query-worker"); !reflect.DeepEqual(rules, tc.want) {
+				t.Errorf("query-worker egress = %+v, want %+v", rules, tc.want)
+			}
+		})
 	}
 }
 
@@ -296,6 +335,132 @@ func TestRefusedModes(t *testing.T) {
 			[]string{"--set", "external.lakekeeper.url=https://l/catalog"},
 			"used only with lakekeeper.enabled=false",
 		},
+		"openfga enabled null": {
+			[]string{"--set", "openfga.enabled=null"},
+			"openfga.enabled must be true or false",
+		},
+		"openfga enabled empty": {
+			[]string{"--set", "openfga.enabled="},
+			// The openfga subchart's values schema refuses it before validate.yaml.
+			"Expected: boolean, given: string",
+		},
+		"lakekeeper enabled null": {
+			[]string{"--set", "lakekeeper.enabled=null"},
+			"lakekeeper.enabled must be true or false",
+		},
+		"lakekeeper enabled empty": {
+			[]string{"--set", "lakekeeper.enabled="},
+			"lakekeeper.enabled must be true or false",
+		},
+		"storeName": {
+			[]string{"--set", "external.openfga.storeName=x"},
+			"platform.openfgaStoreName",
+		},
+		"storeName with external OpenFGA": {
+			append(slices.Clone(externalOpenFGA), "--set", "external.openfga.storeName=x"),
+			"external.openfga.storeName does not exist",
+		},
+		"empty OpenFGA key Secret, external": {
+			append(slices.Clone(externalOpenFGA), "--set", "global.datuplet.openfga.apiKeySecret="),
+			"global.datuplet.openfga.apiKeySecret must name a Secret",
+		},
+		"blank OpenFGA key Secret, both external": {
+			append(slices.Clone(bothExternal), "--set-string", "global.datuplet.openfga.apiKeySecret= "),
+			"global.datuplet.openfga.apiKeySecret must name a Secret",
+		},
+		"Secret name postgres.pipelineApi.existingSecret": {
+			[]string{"--set-string", "postgres.pipelineApi.existingSecret=x$(id)"},
+			"postgres.pipelineApi.existingSecret: ",
+		},
+		"Secret name openfga.datastore.uriSecret": {
+			[]string{"--set-string", "openfga.datastore.uriSecret=x$(id)"},
+			"openfga.datastore.uriSecret: ",
+		},
+		"Secret name global.datuplet.postgres.lakekeeperSecret": {
+			[]string{"--set-string", "global.datuplet.postgres.lakekeeperSecret=x$(id)"},
+			"global.datuplet.postgres.lakekeeperSecret: ",
+		},
+		"Secret name global.datuplet.openfga.apiKeySecret": {
+			// External: bundled, keygen's check that the two names match fires too.
+			append(slices.Clone(externalOpenFGA), "--set-string", "global.datuplet.openfga.apiKeySecret=x$(id)"),
+			"global.datuplet.openfga.apiKeySecret: ",
+		},
+		"Secret name pipelineApi.signingKey.existingSecret": {
+			[]string{"--set-string", "pipelineApi.signingKey.existingSecret=x$(id)"},
+			"pipelineApi.signingKey.existingSecret: ",
+		},
+		"Secret name pipelineOperator.gatewayInstrumentation.profiling.auth.existingSecret": {
+			[]string{"--set-string", "pipelineOperator.gatewayInstrumentation.profiling.auth.existingSecret=x$(id)"},
+			"pipelineOperator.gatewayInstrumentation.profiling.auth.existingSecret: ",
+		},
+		"Secret name appWorker.ingress.tls.secretName": {
+			[]string{"--set-string", "appWorker.ingress.tls.secretName=x$(id)"},
+			"appWorker.ingress.tls.secretName: ",
+		},
+		"Secret name image.pullSecrets[0]": {
+			[]string{"--set-string", "image.pullSecrets[0]=x$(id)"},
+			"image.pullSecrets[0]: ",
+		},
+		"Secret name upper case": {
+			[]string{"--set", "postgres.pipelineApi.existingSecret=My_Secret"},
+			"is not a valid Secret name",
+		},
+		"Secret name too long": {
+			[]string{"--set", "postgres.pipelineApi.existingSecret=" + strings.Repeat("a", 254)},
+			"is not a valid Secret name",
+		},
+		"Lakekeeper url /catalog": {
+			append(slices.Clone(bothExternal), "--set", "external.lakekeeper.url=/catalog"),
+			"external.lakekeeper.url must be http:// or https:// and a host",
+		},
+		"Lakekeeper url lk:8181/catalog": {
+			append(slices.Clone(bothExternal), "--set", "external.lakekeeper.url=lk:8181/catalog"),
+			"external.lakekeeper.url must be http:// or https:// and a host",
+		},
+		"Lakekeeper url ftp://lk/catalog": {
+			append(slices.Clone(bothExternal), "--set", "external.lakekeeper.url=ftp://lk/catalog"),
+			"external.lakekeeper.url must be http:// or https:// and a host",
+		},
+		"Lakekeeper url http:///catalog": {
+			append(slices.Clone(bothExternal), "--set", "external.lakekeeper.url=http:///catalog"),
+			"external.lakekeeper.url must be http:// or https:// and a host",
+		},
+		"Lakekeeper url http://:8181/catalog": {
+			append(slices.Clone(bothExternal), "--set", "external.lakekeeper.url=http://:8181/catalog"),
+			"external.lakekeeper.url must be http:// or https:// and a host",
+		},
+		"OpenFGA httpUrl fga:8080": {
+			append(slices.Clone(externalOpenFGA), "--set", "external.openfga.httpUrl=fga:8080"),
+			"external.openfga.httpUrl must be http:// or https:// and a host",
+		},
+		"OpenFGA httpUrl //fga": {
+			append(slices.Clone(externalOpenFGA), "--set", "external.openfga.httpUrl=//fga"),
+			"external.openfga.httpUrl must be http:// or https:// and a host",
+		},
+		"OpenFGA httpUrl https://": {
+			append(slices.Clone(externalOpenFGA), "--set", "external.openfga.httpUrl=https://"),
+			"external.openfga.httpUrl must be http:// or https:// and a host",
+		},
+		"OpenFGA httpUrl http://:8081": {
+			append(slices.Clone(externalOpenFGA), "--set", "external.openfga.httpUrl=http://:8081"),
+			"external.openfga.httpUrl must be http:// or https:// and a host",
+		},
+		"OpenFGA grpcUrl fga:8080": {
+			append(slices.Clone(externalOpenFGA), "--set", "external.openfga.grpcUrl=fga:8080"),
+			"external.openfga.grpcUrl must be http:// or https:// and a host",
+		},
+		"OpenFGA grpcUrl //fga": {
+			append(slices.Clone(externalOpenFGA), "--set", "external.openfga.grpcUrl=//fga"),
+			"external.openfga.grpcUrl must be http:// or https:// and a host",
+		},
+		"OpenFGA grpcUrl https://": {
+			append(slices.Clone(externalOpenFGA), "--set", "external.openfga.grpcUrl=https://"),
+			"external.openfga.grpcUrl must be http:// or https:// and a host",
+		},
+		"OpenFGA grpcUrl http://:8081": {
+			append(slices.Clone(externalOpenFGA), "--set", "external.openfga.grpcUrl=http://:8081"),
+			"external.openfga.grpcUrl must be http:// or https:// and a host",
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			out, err := exec.Command(helmOrSkip(t, "datuplet"),
@@ -304,5 +469,14 @@ func TestRefusedModes(t *testing.T) {
 				t.Errorf("want a render error containing %q, got err=%v\n%.2000s", tc.want, err, out)
 			}
 		})
+	}
+}
+
+func TestAcceptedExternalURLs(t *testing.T) {
+	for _, url := range []string{"http://fga", "http://fga.ns.svc:8081", "https://fga.example.com:443/base", "http://10.0.0.1:8080", "http://[fd00::1]:8080"} {
+		render(t, "datuplet", append(slices.Clone(externalOpenFGA),
+			"--set", "external.openfga.httpUrl="+url, "--set", "external.openfga.grpcUrl="+url)...)
+		render(t, "datuplet", append(slices.Clone(bothExternal),
+			"--set", "external.lakekeeper.url="+url+"/catalog")...)
 	}
 }

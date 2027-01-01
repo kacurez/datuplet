@@ -74,7 +74,25 @@ spec:
         - name: provision
           image: {{ .Values.postgres.image | quote }}
           imagePullPolicy: {{ .Values.postgres.imagePullPolicy }}
-          command: ["bash", "-ec", "/provision/provision.sh; trap 'exit 0' INT TERM; sleep infinity & wait"]
+          # The traps come first and the script runs in the background: bash
+          # delays a trap until a foreground child exits. The marker is in this
+          # container's own filesystem, so a restart starts without it.
+          command:
+            - bash
+            - -ec
+            - |
+              trap 'exit 0' INT TERM
+              rm -f /tmp/provisioned
+              /provision/provision.sh &
+              wait $!
+              touch /tmp/provisioned
+              sleep infinity &
+              wait
+          # The pod is not Ready until provisioning has finished in this start.
+          readinessProbe:
+            exec:
+              command: ["test", "-f", "/tmp/provisioned"]
+            periodSeconds: 5
           envFrom:
             - secretRef:
                 name: datuplet-dev-postgres

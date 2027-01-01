@@ -1,4 +1,4 @@
-{{- include "datuplet-dev.validateNames" . }}
+{{- include "datuplet-dev.validateValues" . }}
 {{- /*
 The `provision` sidecar runs this on every start, so a first start that was cut
 short is completed by the next one: the image's own init scripts only run on an
@@ -31,6 +31,12 @@ data:
     until pg_isready -q; do sleep 1; done
 
     provision() { # database, role, password
+      local super
+      super=$(psql -XtAq -v ON_ERROR_STOP=1 -v role="$2" <<<"SELECT rolsuper FROM pg_roles WHERE rolname = :'role'")
+      if [ "$super" = t ]; then
+        echo "ERROR: role '$2' is a superuser; refusing to change it. Set another postgres.databases.*.user" >&2
+        exit 1
+      fi
       psql -X -v ON_ERROR_STOP=1 -v db="$1" -v role="$2" -v pw="$3" <<'SQL'
     SELECT format('CREATE ROLE %I', :'role')
       WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname = :'role') \gexec

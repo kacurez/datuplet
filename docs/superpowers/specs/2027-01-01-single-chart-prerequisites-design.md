@@ -180,14 +180,15 @@ external:
   openfga:
     httpUrl: ""            # pipeline-api and the reaper use HTTP (8080 when bundled)
     grpcUrl: ""            # bundled Lakekeeper uses gRPC (8081 when bundled)
-    storeName: datuplet
+  lakekeeper:
+    url: ""                # .../catalog
 global:
   datuplet:
     openfga:
       apiKeySecret: openfga-api-key   # key "keys"; a global so Lakekeeper sees it
-  lakekeeper:
-    url: ""                # .../catalog
 ```
+
+The store name is `platform.openfgaStoreName`.
 
 Rules the templates enforce with `fail`:
 
@@ -197,7 +198,9 @@ Rules the templates enforce with `fail`:
   `openfga.enabled=false`: Datuplet writes grants into the store Lakekeeper
   reads, and an external Lakekeeper does not use the bundled OpenFGA.
 - Bundled Lakekeeper with external OpenFGA is allowed; Lakekeeper is pointed
-  at the external gRPC URL and key.
+  at the external gRPC URL and key. It also needs
+  `lakekeeper.catalog.dbMigrations.extraInitContainers: []`, because the
+  subchart renders that list without templating.
 
 One store name is used everywhere: pipeline-api, the reaper and the
 Lakekeeper config Secret all take it from the same value. The Lakekeeper

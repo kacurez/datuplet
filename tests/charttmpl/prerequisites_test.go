@@ -302,10 +302,54 @@ func TestDevBundleRejectsUnsafeNames(t *testing.T) {
 		"--set-string", "postgres.databases.openfga.database="+strings.Repeat("a", 63),
 		"--set-string", "postgres.databases.openfga.password=p@ss w'rd+/")
 	want := "postgres://_fga2:p%40ss%20w%27rd%2B%2F@datuplet-dev-postgres.ns.svc.cluster.local:5432/" + strings.Repeat("a", 63) + "?sslmode=disable"
+	var uris []string
 	for _, s := range ofKind[corev1.Secret](t, docs, "Secret") {
-		if s.Name == "datuplet-pg-openfga" && s.StringData["uri"] != want {
-			t.Errorf("uri = %q, want %q", s.StringData["uri"], want)
+		if s.Name == "datuplet-pg-openfga" {
+			uris = append(uris, s.StringData["uri"])
 		}
+	}
+	if !slices.Equal(uris, []string{want}) {
+		t.Errorf("datuplet-pg-openfga uris = %q, want one %q", uris, want)
+	}
+}
+
+func TestDevBundleRefusedValues(t *testing.T) {
+	const dbs = "postgres.databases."
+	for name, tc := range map[string]struct{ set, want string }{
+		"role postgres":        {dbs + "openfga.user=postgres", `openfga.user: "postgres" is reserved`},
+		"role pg_":             {dbs + "lakekeeper.user=pg_monitor", `lakekeeper.user: "pg_monitor" is reserved`},
+		"database postgres":    {dbs + "openfga.database=postgres", `openfga.database: "postgres" is reserved`},
+		"database template0":   {dbs + "openfga.database=template0", `openfga.database: "template0" is reserved`},
+		"database template1":   {dbs + "openfga.database=template1", `openfga.database: "template1" is reserved`},
+		"same database":        {dbs + "openfga.database=pipeline_api", `are both "pipeline_api"`},
+		"same role":            {dbs + "pipelineApi.user=lakekeeper_user", `are both "lakekeeper_user"`},
+		"empty password":       {dbs + "openfga.password=", "postgres.databases.openfga.password must not be empty"},
+		"null password":        {dbs + "lakekeeper.password=null", "postgres.databases.lakekeeper.password must not be empty"},
+		"empty superuser pass": {"postgres.superuserPassword=", "postgres.superuserPassword must not be empty"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			out, err := exec.Command(helmOrSkip(t, "datuplet-dev"),
+				"template", filepath.Join(chartsDir(t), "datuplet-dev"), "--set", tc.set).CombinedOutput()
+			// helm prints the error with its quotes escaped or not, by version.
+			if err == nil || !strings.Contains(strings.ReplaceAll(string(out), `\"`, `"`), tc.want) {
+				t.Errorf("want a render error containing %q, got err=%v\n%s", tc.want, err, out)
+			}
+		})
+	}
+}
+
+func TestDevBundleReadyOnlyAfterProvisioning(t *testing.T) {
+	sidecar := pods(t, render(t, "datuplet-dev"))["StatefulSet/datuplet-dev-postgres"].container(t, "provision")
+	if p := sidecar.ReadinessProbe; p == nil || p.Exec == nil || !slices.Equal(p.Exec.Command, []string{"test", "-f", "/tmp/provisioned"}) {
+		t.Errorf("provision readiness probe = %+v, want a test of the marker", p)
+	}
+	script := sidecar.Command[len(sidecar.Command)-1]
+	var at []int
+	for _, step := range []string{"trap 'exit 0' INT TERM", "rm -f /tmp/provisioned", "/provision/provision.sh &", "touch /tmp/provisioned"} {
+		at = append(at, strings.Index(script, step))
+	}
+	if at[0] < 0 || !slices.IsSorted(at) {
+		t.Errorf("want traps, marker removal, provisioning, marker in that order, got %v in %q", at, script)
 	}
 }
 
