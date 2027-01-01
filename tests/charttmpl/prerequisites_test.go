@@ -186,7 +186,7 @@ func TestKeygenOpenFGAKey(t *testing.T) {
 		return pods(t, render(t, "datuplet", args...))["Job/keygen"].container(t, "apply").Args[0]
 	}
 	mustContain(t, "bundled OpenFGA", apply(), `create_secret "openfga-api-key"`)
-	if strings.Contains(apply("--set", "openfga.enabled=false"), "openfga-api-key") {
+	if script := apply(externalOpenFGA...); strings.Contains(script, "OPENFGA_API_KEY") || strings.Contains(script, "my-key") {
 		t.Error("keygen generates the OpenFGA key although openfga.enabled=false")
 	}
 

@@ -83,6 +83,8 @@ spec:
               check {{ .Values.postgres.pipelineApi.existingSecret | quote }} uri postgres.pipelineApi.existingSecret "Postgres connection URL for pipeline-api"
               {{- if .Values.openfga.enabled }}
               check {{ .Values.openfga.datastore.uriSecret | quote }} uri openfga.datastore.uriSecret "Postgres connection URL for OpenFGA"
+              {{- else }}
+              check {{ include "datuplet.openfgaApiKeySecret" . | quote }} keys global.datuplet.openfga.apiKeySecret "API key of the external OpenFGA"
               {{- end }}
               {{- if .Values.lakekeeper.enabled }}
               check {{ .Values.global.datuplet.postgres.lakekeeperSecret | quote }} uri global.datuplet.postgres.lakekeeperSecret "Postgres connection URL for Lakekeeper"

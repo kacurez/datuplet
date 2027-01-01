@@ -81,7 +81,7 @@ spec:
             # sidecars for run-token validation.
             - name: DATUPLET_QUERY_WORKER_JWKS_URL
               value: "{{ include "datuplet.pipelineApiInClusterUrl" . }}/api/v1/auth/jwks.json"
-            # Lakekeeper catalog: same in-cluster URL as all other components.
+            # Lakekeeper catalog: same URL as all other components.
             - name: DATUPLET_LAKEKEEPER_URL
               value: {{ include "datuplet.lakekeeperUrl" . | quote }}
 

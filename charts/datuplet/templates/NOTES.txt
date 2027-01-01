@@ -13,5 +13,11 @@ WARNING: networkPolicy.objectStoreEgress is empty. On a cluster that enforces
 NetworkPolicies, ad-hoc queries cannot read the object store until you set it
 (see the value's comment in values.yaml).
 {{- end }}
+{{- if and .Values.queryWorker.enabled (not .Values.lakekeeper.enabled) (not .Values.networkPolicy.catalogEgress) (not .Values.queryWorker.extraEgress) }}
+
+WARNING: networkPolicy.catalogEgress is empty. On a cluster that enforces
+NetworkPolicies, ad-hoc queries cannot reach the external Lakekeeper until you
+set it (see the value's comment in values.yaml).
+{{- end }}
 
 See docs/install.md.

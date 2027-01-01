@@ -352,6 +352,11 @@ These are conventions a new contributor wouldn't infer from the code:
   the only parent values its `tpl`-rendered `catalog.extraEnv` can see.
   `charts/datuplet-dev` (development only) supplies all of it, plus
   `values-for-datuplet.yaml` with the egress rules the main chart needs.
+- **OpenFGA and Lakekeeper can be external**: `openfga.enabled` /
+  `lakekeeper.enabled` = false plus `external.*`. An external Lakekeeper needs
+  an external OpenFGA. `templates/validate.yaml` refuses every other
+  combination; templates take the URLs from the `datuplet.openfgaHttpUrl`,
+  `openfgaGrpcUrl` and `lakekeeperUrl` helpers, never a Service name.
 - **Install hooks of `charts/datuplet`**, by weight: RBAC (-10),
   `prerequisite-check` (-5), `keygen` (0), `pipeline-api-migrate` (5). keygen
   creates `signing-key`, `datuplet-app-worker` and, with bundled OpenFGA,

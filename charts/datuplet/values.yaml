@@ -60,6 +60,9 @@ fgaModel:
 #   pipeline-api, observer, reaper, migrate Job   postgres.pipelineApi.existingSecret
 #   OpenFGA (bundled)                             openfga.datastore.uriSecret
 #   Lakekeeper (bundled)                          global.datuplet.postgres.lakekeeperSecret
+#
+# An external OpenFGA or Lakekeeper (see `external` below) has its own database
+# and needs no Secret here.
 postgres:
   pipelineApi:
     # The role must be able to create the pgcrypto extension (a trusted
@@ -73,9 +76,57 @@ global:
     postgres:
       lakekeeperSecret: datuplet-pg-lakekeeper
     openfga:
-      # Preshared key, Secret key `keys`. Generated when openfga.enabled. Change
-      # openfga.authn.preshared.keysSecret with it.
+      # Preshared key, Secret key `keys`. Generated when openfga.enabled; change
+      # openfga.authn.preshared.keysSecret with it. With an external OpenFGA
+      # you create this Secret, holding one key that OpenFGA accepts; the
+      # prerequisite-check hook fails when it is missing.
       apiKeySecret: openfga-api-key
+
+# ─── External OpenFGA and Lakekeeper ──────────────────────────────────────────
+#
+# Both are bundled by default. Supported combinations; rendering fails on any
+# other, and on a URL set here for a part that is still bundled:
+#
+#   1. Both bundled.
+#   2. External OpenFGA, bundled Lakekeeper:
+#        openfga.enabled: false
+#        external.openfga.httpUrl, external.openfga.grpcUrl
+#        lakekeeper.catalog.dbMigrations.extraInitContainers: []
+#      The last one drops wait-for-openfga, which polls the bundled OpenFGA.
+#      Your OpenFGA must be up before the install.
+#   3. Both external:
+#        openfga.enabled: false, lakekeeper.enabled: false
+#        external.openfga.httpUrl, external.lakekeeper.url
+#      OpenFGA is the one your Lakekeeper uses, because Datuplet writes its
+#      grants into the store Lakekeeper reads.
+#
+# An external OpenFGA must accept a preshared key, in the Secret named by
+# global.datuplet.openfga.apiKeySecret. Datuplet never creates the store or the
+# model in it: `lakekeeper migrate` does, the bundled one's or your own. The
+# store name is platform.openfgaStoreName, the model fgaModel.version.
+#
+# An external Lakekeeper must:
+#   - use OpenFGA authorization on the store named platform.openfgaStoreName
+#     (LAKEKEEPER__AUTHZ_BACKEND=openfga, LAKEKEEPER__OPENFGA__STORE_NAME) and
+#     have installed the model version in fgaModel.version;
+#   - have pipeline-api's public URL (pipelineApi.publicUrl) as its OpenID
+#     provider (LAKEKEEPER__OPENID_PROVIDER_URI);
+#   - accept the additional issuer datuplet-api
+#     (LAKEKEEPER__OPENID_ADDITIONAL_ISSUERS);
+#   - accept the audience datuplet-catalog (LAKEKEEPER__OPENID_AUDIENCE);
+#   - reach pipeline-api at that URL, and start after pipeline-api serves
+#     /.well-known/openid-configuration there: it exits when the provider does
+#     not answer.
+# Nothing checks this at install time. GET /healthz/authz on pipeline-api
+# answers 503 until the store and a model Datuplet can use are found.
+external:
+  openfga:
+    httpUrl: ""   # pipeline-api and the reaper, e.g. https://openfga.example.com
+    grpcUrl: ""   # the bundled Lakekeeper, e.g. https://openfga-grpc.example.com:443
+  lakekeeper:
+    # Catalog URL, ending in /catalog. Used by pipeline-api, query-worker and
+    # every run's gateway sidecar, so it must resolve from all of them.
+    url: ""       # e.g. https://lakekeeper.example.com/catalog
 
 # Egress rules for the prerequisites, which the chart's NetworkPolicies cannot
 # know. Each is a list of standard NetworkPolicy egress rules (`to` + `ports`).
@@ -93,10 +144,15 @@ networkPolicy:
   #     - to: [{ ipBlock: { cidr: 203.0.113.0/24 } }]
   #       ports: [{ protocol: TCP, port: 443 }]
   objectStoreEgress: []
+  # Where query-worker may reach an external Lakekeeper. Read only with
+  # lakekeeper.enabled=false; the bundled one is allowed by its pod labels.
+  # Empty: nowhere, as for objectStoreEgress, and then ad-hoc queries fail on a
+  # cluster that enforces NetworkPolicies. Same shape as objectStoreEgress.
+  catalogEgress: []
 
 platform:
-  # OpenFGA store Lakekeeper creates; pipeline-api, the reaper and the
-  # lakekeeper-config Secret all take it from here.
+  # OpenFGA store Lakekeeper creates, bundled or external; pipeline-api, the
+  # reaper and the lakekeeper-config Secret all take it from here.
   openfgaStoreName: datuplet
   # Set LAKEKEEPER__ENABLE_GCP_SYSTEM_CREDENTIALS=true so Lakekeeper accepts
   # the gcp-system-identity credential-type in warehouse registrations.
@@ -151,9 +207,6 @@ pipelineApi:
 # CLI flags (`pipeline-api admin lakekeeper-bootstrap`) and UI display only.
 warehouse:
   name: datuplet
-  # lakekeeper in-cluster URL (catalog endpoint). Defaults to the platform
-  # subchart's fixed fullnameOverride=lakekeeper service DNS.
-  lakekeeperUrl: ""   # rendered via helper; override to use external lakekeeper
   type: s3            # s3 | gcs — informational only; pipeline-api no longer
                       # reads DATUPLET_STORAGE_TYPE from env
   s3:
@@ -484,7 +537,7 @@ components:
 
 # OpenFGA — the authorization store behind Lakekeeper and pipeline-api.
 openfga:
-  enabled: true
+  enabled: true   # false: see `external` above
   fullnameOverride: openfga
   datastore:
     engine: postgres
@@ -522,7 +575,7 @@ openfga:
 # (upstream check-db) and for pipeline-api (wait-for-pipeline-api below).
 # pipeline-api never waits for Lakekeeper.
 lakekeeper:
-  enabled: true
+  enabled: true   # false: see `external` above
   # fullnameOverride is a top-level lakekeeper subchart key (not catalog.fullnameOverride)
   fullnameOverride: lakekeeper
   # helmWait=true tells the subchart to render its db-migration Job as a
@@ -535,7 +588,9 @@ lakekeeper:
   helmWait: true
   catalog:
     dbMigrations:
-      # Only meaningful while OpenFGA is bundled (openfga.enabled=true).
+      # Only for the bundled OpenFGA. The subchart does not template this list,
+      # so the container cannot adapt: with openfga.enabled=false set the list
+      # to [] (rendering fails otherwise).
       extraInitContainers:
         - name: wait-for-openfga
           image: alpine/k8s:1.31.12
@@ -663,9 +718,9 @@ lakekeeper:
     create: false
     name: lakekeeper
 
-# Workload Identity (GKE). When enabled=true, annotates the lakekeeper
-# KSA with the GSA email so the GKE metadata server lets the pod
-# impersonate the GSA. Required for --gcs-credential-type=system-identity.
+# Workload Identity (GKE), for the bundled Lakekeeper. When enabled=true,
+# annotates the lakekeeper KSA with the GSA email so the GKE metadata server
+# lets the pod impersonate the GSA. Required for --gcs-credential-type=system-identity.
 # Set gcpServiceAccount to the full email of the GSA bound via
 # `gcloud iam service-accounts add-iam-policy-binding ... --role=roles/iam.workloadIdentityUser`.
 workloadIdentity:

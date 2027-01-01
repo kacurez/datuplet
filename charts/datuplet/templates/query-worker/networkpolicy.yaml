@@ -11,8 +11,8 @@ ENFORCEMENT WARNING:
   The e2e suite self-checks enforcement via a probe pod; CI fails loudly
   when the CNI is not configured correctly.
 
-EGRESS — three built-in destinations, the object store named by
-networkPolicy.objectStoreEgress, and opt-in queryWorker.extraEgress:
+EGRESS — DNS, catalog, object store and pipeline-api, plus opt-in
+queryWorker.extraEgress:
   1. kube-dns (UDP + TCP :53) — scoped to kube-system/kube-dns pods only
      (k8s >= 1.21 guarantees the kubernetes.io/metadata.name label on
      namespaces; earlier clusters require manual namespace labelling).
@@ -22,6 +22,9 @@ networkPolicy.objectStoreEgress, and opt-in queryWorker.extraEgress:
      label maps, so the effective label is part-of=datuplet. Selector must
      use part-of=datuplet or it matches zero pods (production-only breakage
      when a policy CNI is active).
+     With lakekeeper.enabled=false there is no such pod, and
+     networkPolicy.catalogEgress names the external catalog instead. Empty
+     means no catalog egress, for the reason given under 3.
   3. the object store — reading Parquet files after ATTACH. The chart does not
      know where it runs; networkPolicy.objectStoreEgress names it. Empty means
      no object-store egress: this pod runs user SQL, so it stays closed rather
@@ -86,6 +89,7 @@ spec:
     #    twice (upstream chart sets 'lakekeeper', overlay sets 'datuplet');
     #    last-key-wins → effective value is 'datuplet'. The old selector
     #    part-of=lakekeeper matches zero pods in a running cluster.
+    {{- if .Values.lakekeeper.enabled }}
     - to:
         - podSelector:
             matchLabels:
@@ -93,6 +97,11 @@ spec:
               app.kubernetes.io/name: lakekeeper
       ports:
         - { protocol: TCP, port: 8181 }
+    {{- else }}
+    {{- with .Values.networkPolicy.catalogEgress }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+    {{- end }}
 
     # 3. object store — Parquet data files of the attached warehouse.
     {{- with .Values.networkPolicy.objectStoreEgress }}

@@ -1,0 +1,37 @@
+{{- /*
+Renders nothing. Refuses combinations of bundled and external OpenFGA and
+Lakekeeper that cannot work; values.yaml describes them under `external`.
+*/}}
+{{- $fga := .Values.external.openfga }}
+{{- $lk := .Values.external.lakekeeper }}
+{{- if .Values.openfga.enabled }}
+  {{- if not .Values.lakekeeper.enabled }}
+    {{- fail "lakekeeper.enabled=false requires openfga.enabled=false: Datuplet writes its grants into the OpenFGA store Lakekeeper reads, and an external Lakekeeper does not use the bundled OpenFGA. Set openfga.enabled=false and external.openfga.httpUrl" }}
+  {{- end }}
+  {{- if or $fga.httpUrl $fga.grpcUrl }}
+    {{- fail "external.openfga.httpUrl and external.openfga.grpcUrl are used only with openfga.enabled=false; set that, or remove them to use the bundled OpenFGA" }}
+  {{- end }}
+{{- else }}
+  {{- if not $fga.httpUrl }}
+    {{- fail "openfga.enabled=false requires external.openfga.httpUrl, the HTTP URL of your OpenFGA" }}
+  {{- end }}
+  {{- if .Values.lakekeeper.enabled }}
+    {{- if not $fga.grpcUrl }}
+      {{- fail "openfga.enabled=false with lakekeeper.enabled=true requires external.openfga.grpcUrl, the gRPC URL of your OpenFGA: the bundled Lakekeeper talks gRPC" }}
+    {{- end }}
+    {{- range .Values.lakekeeper.catalog.dbMigrations.extraInitContainers }}
+      {{- if eq .name "wait-for-openfga" }}
+        {{- fail "openfga.enabled=false with lakekeeper.enabled=true requires lakekeeper.catalog.dbMigrations.extraInitContainers without wait-for-openfga (set it to []): that container waits for the bundled OpenFGA" }}
+      {{- end }}
+    {{- end }}
+  {{- end }}
+{{- end }}
+{{- if .Values.lakekeeper.enabled }}
+  {{- if $lk.url }}
+    {{- fail "external.lakekeeper.url is used only with lakekeeper.enabled=false; set that, or remove the URL to use the bundled Lakekeeper" }}
+  {{- end }}
+{{- else if not $lk.url }}
+  {{- fail "lakekeeper.enabled=false requires external.lakekeeper.url, the catalog URL of your Lakekeeper, ending in /catalog" }}
+{{- else if not (hasSuffix "/catalog" $lk.url) }}
+  {{- fail (printf "external.lakekeeper.url must end in /catalog, got %q" $lk.url) }}
+{{- end }}
