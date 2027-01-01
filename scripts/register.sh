@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 # scripts/register.sh — RFC 014.9.3 post-install business-state bootstrap.
 #
-# Runs AFTER `helm install datuplet-infra` and `helm install datuplet` are
-# complete.
+# Runs AFTER `helm install datuplet` is complete.
 #
 # Performs five idempotent steps in sequence:
 #   1. pipeline-api admin lakekeeper-bootstrap  (warehouse + server-admin FGA tuple)
@@ -267,28 +266,14 @@ job_admin() {
     exit 1
   fi
 
-  # Resolve DATABASE_URL from the Deployment env (pipeline-api reads DATABASE_URL).
-  local db_url
-  db_url=$($KUBECTL get deployment -n "$NAMESPACE" "pipeline-api" \
-    -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="DATABASE_URL")].value}' 2>/dev/null || true)
-  # The Deployment defines DATABASE_URL via K8s $(VAR) dependent-env
-  # substitution (postgres://$(POSTGRES_USER):$(POSTGRES_PASSWORD)@$(POSTGRES_HOST):…),
-  # expanded at pod start from envFrom + POSTGRES_PASSWORD. jsonpath returns
-  # that template verbatim, and the spawned Job carries none of those vars, so
-  # pgx would get a literal "$(POSTGRES_PORT)". Treat an unexpanded value
-  # (empty, or still containing "$(") as unresolved and build a concrete URL
-  # from the platform postgres connection Secret instead.
-  if [[ -z "$db_url" || "$db_url" == *'$('* ]]; then
-    # Fallback: construct from the platform postgres connection Secret.
-    local pg_secret="pg-pipeline-api"
-    local pg_host pg_port pg_db pg_user pg_pass
-    pg_host=$($KUBECTL get secret -n "$NAMESPACE" "$pg_secret" -o jsonpath='{.data.POSTGRES_HOST}' | base64 -d)
-    pg_port=$($KUBECTL get secret -n "$NAMESPACE" "$pg_secret" -o jsonpath='{.data.POSTGRES_PORT}' | base64 -d)
-    pg_db=$($KUBECTL get secret -n "$NAMESPACE" "$pg_secret"   -o jsonpath='{.data.POSTGRES_DB}'   | base64 -d)
-    pg_user=$($KUBECTL get secret -n "$NAMESPACE" "$pg_secret" -o jsonpath='{.data.POSTGRES_USER}'  | base64 -d)
-    local pw_secret="pg-pipeline-api-pw"
-    pg_pass=$($KUBECTL get secret -n "$NAMESPACE" "$pw_secret" -o jsonpath='{.data.password}' | base64 -d)
-    db_url="postgres://${pg_user}:${pg_pass}@${pg_host}:${pg_port}/${pg_db}?sslmode=disable"
+  # The Job reads DATABASE_URL from the same Secret as the Deployment.
+  local db_ref pg_secret pg_key
+  db_ref=$($KUBECTL get deployment -n "$NAMESPACE" "pipeline-api" \
+    -o jsonpath='{range .spec.template.spec.containers[0].env[?(@.name=="DATABASE_URL")]}{.valueFrom.secretKeyRef.name} {.valueFrom.secretKeyRef.key}{end}' 2>/dev/null || true)
+  read -r pg_secret pg_key <<<"$db_ref" || true
+  if [[ -z "$pg_secret" || -z "$pg_key" ]]; then
+    echo "ERROR: Deployment pipeline-api does not take DATABASE_URL from a Secret" >&2
+    exit 1
   fi
 
   # Resolve OpenFGA store-name + model-version from the Deployment env so the
@@ -317,7 +302,7 @@ job_admin() {
     -- /usr/local/bin/pipeline-api admin "$subcommand" "$@" \
   | $KUBECTL patch --local -f - -o json --type=json -p="[
     {\"op\": \"add\", \"path\": \"/spec/template/spec/containers/0/env\", \"value\": [
-      {\"name\": \"DATABASE_URL\",    \"value\": \"${db_url}\"},
+      {\"name\": \"DATABASE_URL\",    \"valueFrom\": {\"secretKeyRef\": {\"name\": \"${pg_secret}\", \"key\": \"${pg_key}\"}}},
       {\"name\": \"SIGNING_KEY_FILE\",\"value\": \"${SIGNING_KEY_FILE}\"},
       {\"name\": \"OPENFGA_URL\",     \"value\": \"${OPENFGA_URL}\"},
       {\"name\": \"OPENFGA_API_KEY\", \"value\": \"${openfga_api_key}\"},

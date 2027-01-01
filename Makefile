@@ -217,7 +217,6 @@ e2e-k8s: docker-build-k8s build-components-e2e e2e-k8s-deploy ## Run e2e against
 e2e-k8s-deploy: ## Deploy + test + teardown (images must already be present on the cluster nodes)
 	# `helm dependency build` (unlike `update`) requires each dependency's
 	# repo to be locally registered — it won't auto-fetch "unmanaged" repos.
-	helm repo add cloudnative-pg https://cloudnative-pg.github.io/charts >/dev/null 2>&1 || true
 	helm repo add openfga https://openfga.github.io/helm-charts >/dev/null 2>&1 || true
 	helm repo add minio https://charts.min.io/ >/dev/null 2>&1 || true
 	helm repo add lakekeeper https://lakekeeper.github.io/lakekeeper-charts >/dev/null 2>&1 || true
@@ -229,16 +228,15 @@ e2e-k8s-deploy: ## Deploy + test + teardown (images must already be present on t
 	# the schema in place; a no-op on a fresh cluster the first helm install
 	# would populate anyway.
 	kubectl apply -f charts/datuplet/crds/
-	# Install (operators → infra → datuplet → register), driven by the RFC 024
+	# Install (datuplet-dev → datuplet → register), driven by the RFC 024
 	# W1 single tested install entrypoint below. Strict order:
-	#   - infra owns CNPG Postgres + MinIO + keygen (no Datuplet code)
+	#   - datuplet-dev supplies the prerequisites: Postgres + MinIO
 	#   - datuplet owns the Datuplet workloads, OpenFGA and Lakekeeper. Its
 	#     migration Job creates the FGA store, model and pin; the install
 	#     fails unless that Job completes (--wait-for-jobs)
 	#   - register.sh fails unless GET /healthz/authz reports "ready"
-	./scripts/install.sh --namespace datuplet-e2e --from-source \
-	  -f-operators tests/e2e/values-operators.yaml \
-	  -f-infra tests/e2e/values-infra.yaml \
+	./scripts/install.sh --namespace datuplet-e2e --from-source --with-dev-deps \
+	  -f-dev tests/e2e/values-dev.yaml \
 	  -f-app tests/e2e/values-app.yaml
 	# Hermetic in-cluster HTTP fixture (RFC 024 W7 T7.4) — replaces the
 	# external jsonplaceholder.typicode.com dependency so the e2e data path
@@ -258,8 +256,7 @@ e2e-k8s-deploy: ## Deploy + test + teardown (images must already be present on t
 	# reach OpenFGA and every K8s scenario silently SKIPs.
 	./scripts/e2e-port-forward.sh datuplet-e2e
 	helm uninstall datuplet -n datuplet-e2e || true
-	helm uninstall datuplet-infra -n datuplet-e2e || true
-	helm uninstall datuplet-operators -n datuplet-e2e || true
+	helm uninstall datuplet-dev -n datuplet-e2e || true
 	# Cluster-scoped ComponentDefinitions created by the e2e bootstrap
 	# (tests/e2e/framework/components_bootstrap.go, outside helm) survive the
 	# namespace delete — sweep them so they don't collide with a later
@@ -277,29 +274,25 @@ e2e-k8s-gcs: ## Run the GCS e2e scenario against fake-gcs-server (skips when no 
 # =============================================================================
 
 .PHONY: deploy-local deploy-local-helm undeploy-local
-deploy-local: docker-build-k8s build-components-local deploy-local-helm ## Build images + helm install all 3 charts + register.sh
+deploy-local: docker-build-k8s build-components-local deploy-local-helm ## Build images + helm install both charts + register.sh
 
 # Helm-only deploy — skips image rebuild. Use this when images already exist
 # in the local Docker daemon (OrbStack shares its image cache with K8s, so
 # `make docker-build-k8s` once is enough; iterate on charts via this target).
 # Drives scripts/install.sh (RFC 024 W1) — the single tested install path;
-# tests/local/values-local-{infra,app}.yaml carry the local-dev image
-# overrides (infra keygen image; app pullPolicy + components.registry) that
-# used to be --set flags here.
-deploy-local-helm: ## Install/upgrade all 3 charts + register.sh via scripts/install.sh (no docker build)
-	./scripts/install.sh --namespace datuplet --from-source \
-	  -f-infra tests/local/values-local-infra.yaml \
+# tests/local/values-local-app.yaml carries the local-dev image overrides.
+deploy-local-helm: ## Install/upgrade both charts + register.sh via scripts/install.sh (no docker build)
+	./scripts/install.sh --namespace datuplet --from-source --with-dev-deps \
 	  -f-app tests/local/values-local-app.yaml
 
 # Symmetric tear-down for deploy-local-helm. Uninstalls in reverse install
-# order (datuplet → infra → operators) so dependents are gone
-# before their dependencies. Deletes the namespace last to clean up any
+# order (datuplet → datuplet-dev) so dependents are gone before their
+# dependencies. Deletes the namespace last to clean up any
 # lingering PVCs, kept Secrets (helm.sh/resource-policy: keep), and CRD
 # instances. Idempotent — `-` prefix swallows "not found" errors on re-runs.
-undeploy-local: ## Helm uninstall all 3 charts + delete datuplet namespace
+undeploy-local: ## Helm uninstall both charts + delete datuplet namespace
 	-helm uninstall datuplet -n datuplet
-	-helm uninstall datuplet-infra -n datuplet
-	-helm uninstall datuplet-operators -n datuplet
+	-helm uninstall datuplet-dev -n datuplet
 	# ComponentDefinitions are cluster-scoped — the namespace delete below does
 	# NOT remove them, and a leftover set blocks the next install's helm
 	# ownership check (esp. after an e2e run, which creates them programmatically
@@ -444,11 +437,11 @@ all: tidy build test ## Tidy + build + test (all-in-one)
 # =============================================================================
 
 .PHONY: bump-version
-bump-version: ## Set version+appVersion in all three charts + component tag (make bump-version VERSION=0.8.0)
+bump-version: ## Set version+appVersion in both charts + component tag (make bump-version VERSION=0.8.0)
 ifndef VERSION
 	$(error VERSION is required, e.g. make bump-version VERSION=0.8.0)
 endif
-	@for c in datuplet-operators datuplet-infra datuplet; do \
+	@for c in datuplet-dev datuplet; do \
 	  perl -pi -e 's/^version: .*/version: $(VERSION)/; s/^appVersion: .*/appVersion: "$(VERSION)"/' charts/$$c/Chart.yaml; \
 	done
 	@# RFC 024 T6.3: keep the built-in component image tag in lockstep with the

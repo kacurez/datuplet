@@ -11,7 +11,8 @@ ENFORCEMENT WARNING:
   The e2e suite self-checks enforcement via a probe pod; CI fails loudly
   when the CNI is not configured correctly.
 
-EGRESS — four built-in destinations plus opt-in queryWorker.extraEgress:
+EGRESS — three built-in destinations, the object store named by
+networkPolicy.objectStoreEgress, and opt-in queryWorker.extraEgress:
   1. kube-dns (UDP + TCP :53) — scoped to kube-system/kube-dns pods only
      (k8s >= 1.21 guarantees the kubernetes.io/metadata.name label on
      namespaces; earlier clusters require manual namespace labelling).
@@ -21,10 +22,10 @@ EGRESS — four built-in destinations plus opt-in queryWorker.extraEgress:
      label maps, so the effective label is part-of=datuplet. Selector must
      use part-of=datuplet or it matches zero pods (production-only breakage
      when a policy CNI is active).
-  3. minio / object-store Service (:9000) — S3-compatible data plane for
-     reading Parquet files after ATTACH. DuckDB's iceberg extension follows
-     the presigned URL returned by lakekeeper; that URL points at minio:9000
-     in a standard datuplet-infra install.
+  3. the object store — reading Parquet files after ATTACH. The chart does not
+     know where it runs; networkPolicy.objectStoreEgress names it. Empty means
+     no object-store egress: this pod runs user SQL, so it stays closed rather
+     than open to any host. NOTES.txt warns about it at install time.
   4. pipeline-api (:8081) — JWKS endpoint fetched at worker boot for
      run-token validation (DATUPLET_QUERY_WORKER_JWKS_URL). Without this
      rule the worker fails to start in any cluster that enforces NetworkPolicy
@@ -34,7 +35,6 @@ INGRESS — only pipeline-api pods on :8090.
 
 Selector conventions match what each chart actually emits:
   lakekeeper:   app.kubernetes.io/part-of=datuplet, name=lakekeeper  (last-key-wins, see above)
-  minio:        app.kubernetes.io/part-of=datuplet,   name=minio       (datuplet-infra chart, fullnameOverride=minio)
   pipeline-api: app.kubernetes.io/part-of=datuplet, name=pipeline-api
 
 Gated on queryWorker.enabled — renders nothing when false.
@@ -94,18 +94,10 @@ spec:
       ports:
         - { protocol: TCP, port: 8181 }
 
-    # 3. minio / object-store — S3-compatible data plane (:9000).
-    #    DuckDB follows the presigned S3 URL returned by lakekeeper after ATTACH.
-    #    In a datuplet-infra install this is minio (fullnameOverride=minio, port 9000).
-    #    External GCS/S3: add queryWorker.extraEgress rules for the endpoint;
-    #    this in-cluster minio selector does not grant external storage access.
-    - to:
-        - podSelector:
-            matchLabels:
-              app.kubernetes.io/part-of: datuplet
-              app.kubernetes.io/name: minio
-      ports:
-        - { protocol: TCP, port: 9000 }
+    # 3. object store — Parquet data files of the attached warehouse.
+    {{- with .Values.networkPolicy.objectStoreEgress }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
 
     # 4. pipeline-api — JWKS endpoint (:8081) fetched at worker boot for
     #    run-token validation (DATUPLET_QUERY_WORKER_JWKS_URL).

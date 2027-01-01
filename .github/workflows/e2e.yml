@@ -197,7 +197,7 @@ jobs:
           # land in per-project namespaces (datuplet-<uuid>), so the gateway
           # sidecar + component pods — where a failed commit shows up — live
           # there, not in the install namespace. Per-scenario cleanup deletes
-          # those pods, so this backstop mostly catches infra-level failures
+          # those pods, so this backstop mostly catches platform-level failures
           # (openfga/lakekeeper/pg not coming up); the surviving run-level
           # evidence comes from the framework's on-failure log dump.
           for ns in $(kubectl get ns -o name 2>/dev/null | sed 's|namespace/||' | grep -E '^datuplet'); do

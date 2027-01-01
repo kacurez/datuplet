@@ -32,7 +32,7 @@ jobs:
           set -eu
           VERSION="${GITHUB_REF#refs/tags/v}"
           fail=0
-          for c in datuplet-operators datuplet-infra datuplet; do
+          for c in datuplet-dev datuplet; do
             v=$(sed -n 's/^version: *//p' "charts/$c/Chart.yaml")
             av=$(sed -n 's/^appVersion: *"\{0,1\}\([^"]*\)"\{0,1\} *$/\1/p' "charts/$c/Chart.yaml")
             [ "$v" = "$VERSION" ]  || { echo "::error::charts/$c version=$v != tag $VERSION"; fail=1; }
@@ -144,11 +144,10 @@ jobs:
         # AFTER the gh-pages bootstrap's branch dance, so they're present when
         # chart-releaser runs.
         run: |
-          helm repo add cloudnative-pg https://cloudnative-pg.github.io/charts
           helm repo add openfga https://openfga.github.io/helm-charts
           helm repo add minio https://charts.min.io/
           helm repo add lakekeeper https://lakekeeper.github.io/lakekeeper-charts
-          for c in datuplet-operators datuplet-infra datuplet; do
+          for c in datuplet-dev datuplet; do
             helm dependency build "charts/$c"
           done
 

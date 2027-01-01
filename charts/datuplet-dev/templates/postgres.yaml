@@ -1,0 +1,88 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: datuplet-dev-postgres
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "datuplet-dev.labels" . | nindent 4 }}
+spec:
+  selector:
+    {{- include "datuplet-dev.postgresSelectorLabels" . | nindent 4 }}
+  ports:
+    - { name: postgres, port: 5432, targetPort: postgres }
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: datuplet-dev-postgres
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "datuplet-dev.labels" . | nindent 4 }}
+spec:
+  replicas: 1
+  serviceName: datuplet-dev-postgres
+  selector:
+    matchLabels:
+      {{- include "datuplet-dev.postgresSelectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "datuplet-dev.postgresSelectorLabels" . | nindent 8 }}
+    spec:
+      automountServiceAccountToken: false
+      {{- with .Values.postgres.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        # The image's postgres user.
+        runAsNonRoot: true
+        runAsUser: 999
+        runAsGroup: 999
+        fsGroup: 999
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: postgres
+          image: {{ .Values.postgres.image | quote }}
+          imagePullPolicy: {{ .Values.postgres.imagePullPolicy }}
+          ports:
+            - { containerPort: 5432, name: postgres }
+          envFrom:
+            - secretRef:
+                name: datuplet-dev-postgres
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql
+            - name: init
+              mountPath: /docker-entrypoint-initdb.d
+              readOnly: true
+          # Over TCP on purpose: while the init script runs, the server only
+          # listens on its Unix socket, so the pod is not Ready before the
+          # databases exist.
+          readinessProbe:
+            exec:
+              command: ["pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
+            periodSeconds: 5
+            timeoutSeconds: 5
+          resources:
+            {{- toYaml .Values.postgres.resources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: { drop: ["ALL"] }
+      volumes:
+        - name: init
+          configMap:
+            name: datuplet-dev-postgres-init
+            # Executable, or the entrypoint sources it into its own shell.
+            defaultMode: 0555
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        {{- with .Values.postgres.storage.storageClassName }}
+        storageClassName: {{ . | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.postgres.storage.size }}

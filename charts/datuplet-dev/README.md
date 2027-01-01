@@ -1,0 +1,25 @@
+# datuplet-dev — development only
+
+One Postgres and one MinIO, so that Datuplet can be tried on kind or OrbStack
+and tested in CI. Fixed passwords, one replica, no TLS, no backups. **Do not
+use it in production**: bring your own Postgres and object store there (see
+`docs/install.md` in the Datuplet repository).
+
+It creates, in the release namespace:
+
+- Postgres (`datuplet-dev-postgres:5432`) with one database and role each for
+  pipeline-api, OpenFGA and Lakekeeper;
+- the Secrets `datuplet-pg-pipeline-api`, `datuplet-pg-openfga` and
+  `datuplet-pg-lakekeeper`, each with a connection URL under the key `uri` —
+  the names the `datuplet` chart expects;
+- MinIO (`minio:9000`) with the bucket `datuplet`.
+
+Install it before `datuplet`, and give `datuplet` the egress rules for it:
+
+```bash
+helm install datuplet-dev charts/datuplet-dev -n datuplet --create-namespace --wait
+helm install datuplet charts/datuplet -n datuplet --wait --wait-for-jobs --timeout 15m \
+  -f charts/datuplet-dev/values-for-datuplet.yaml
+```
+
+`scripts/install.sh --with-dev-deps` does both, and registers the warehouse.

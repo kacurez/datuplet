@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# scripts/upgrade.sh — RFC 024 W1: phase-aware upgrade with explicit CRD apply.
+# scripts/upgrade.sh — RFC 024 W1: upgrade with explicit CRD apply.
 #
 # helm NEVER upgrades CRDs shipped in a chart's crds/ directory; this script
 # applies them (server-side) before upgrading the corresponding release.
@@ -7,8 +7,12 @@
 # applies and DB migrations sit outside helm's rollback scope). Recovery
 # from a mid-flight failure: fix the cause, re-run the same command.
 #
-#   scripts/upgrade.sh                             # common case: datuplet chart only, from source
-#   scripts/upgrade.sh --phase all --from-repo --version v0.9.0
+#   scripts/upgrade.sh                                  # from this checkout
+#   scripts/upgrade.sh --from-repo --version v0.9.0     # from the helm repo
+#
+# Without any -f and --with-dev-deps, helm keeps the values of the last
+# install. With one of them it starts from the chart defaults: pass all the
+# values files and the flag you installed with.
 set -euo pipefail
 
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
@@ -17,24 +21,22 @@ HELM_REPO_URL="${DATUPLET_HELM_REPO:-https://kacurez.github.io/datuplet}"
 FIELD_MANAGER=datuplet-upgrade
 
 NAMESPACE=datuplet
-PHASE=app
 MODE=from-source
 VERSION=""
 DRY_RUN=false
-COMMON_VALUES=() OPERATORS_VALUES=() INFRA_VALUES=() APP_VALUES=()
+WITH_DEV_DEPS=false
+COMMON_VALUES=() DEV_VALUES=() APP_VALUES=()
 
-usage() { sed -n '3,11p' "$0"; cat <<'EOF'
+usage() { sed -n '3,15p' "$0"; cat <<'EOF'
 
 Options:
   --namespace NS       Target namespace (default: datuplet)
-  --phase P            operators|infra|app|all (default: app; app = the
-                       datuplet chart with OpenFGA and Lakekeeper)
+  --with-dev-deps      DEVELOPMENT ONLY: upgrade datuplet-dev first
   --from-source        Upgrade from ./charts in this checkout (default)
   --from-repo          Upgrade from the published helm repo
   --version X.Y.Z      Chart version (required with --from-repo; leading v stripped)
   -f FILE              Values file applied to every upgraded chart (repeatable)
-  -f-operators FILE    Values for datuplet-operators only (repeatable)
-  -f-infra FILE        Values for datuplet-infra only (repeatable)
+  -f-dev FILE          Values for datuplet-dev only (repeatable)
   -f-app FILE          Values for datuplet only, subcharts included (repeatable)
   --dry-run            Print every mutating command instead of executing
 EOF
@@ -46,13 +48,12 @@ run() { if $DRY_RUN; then echo "+ $*"; else "$@"; fi; }
 while [ $# -gt 0 ]; do
   case "$1" in
     --namespace)   NAMESPACE=$2; shift 2 ;;
-    --phase)       PHASE=$2; shift 2 ;;
+    --with-dev-deps) WITH_DEV_DEPS=true; shift ;;
     --from-source) MODE=from-source; shift ;;
     --from-repo)   MODE=from-repo; shift ;;
     --version)     VERSION=${2#v}; shift 2 ;;
     -f)            COMMON_VALUES+=("$2"); shift 2 ;;
-    -f-operators)  OPERATORS_VALUES+=("$2"); shift 2 ;;
-    -f-infra)      INFRA_VALUES+=("$2"); shift 2 ;;
+    -f-dev)        DEV_VALUES+=("$2"); shift 2 ;;
     -f-app)        APP_VALUES+=("$2"); shift 2 ;;
     --dry-run)     DRY_RUN=true; shift ;;
     -h|--help)     usage; exit 0 ;;
@@ -60,17 +61,25 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-case "$PHASE" in operators|infra|app|all) : ;; *) die "invalid --phase: $PHASE" ;; esac
+$WITH_DEV_DEPS || [ ${#DEV_VALUES[@]} -eq 0 ] || die "-f-dev needs --with-dev-deps"
+
+DEV_CHART_DIR="$REPO_ROOT/charts/datuplet-dev"
 if [ "$MODE" = from-repo ]; then
   [ -n "$VERSION" ] || die "--from-repo requires --version"
   run helm repo add datuplet "$HELM_REPO_URL" --force-update
   run helm repo update datuplet
+  if $WITH_DEV_DEPS; then
+    # For values-for-datuplet.yaml, as in install.sh.
+    DEV_TMP=$(mktemp -d)
+    trap 'rm -rf "$DEV_TMP"' EXIT
+    run helm pull datuplet/datuplet-dev --version "$VERSION" --untar --untardir "$DEV_TMP"
+    DEV_CHART_DIR="$DEV_TMP/datuplet-dev"
+  fi
 else
   # helm dependency build (unlike update) requires each dependency repo to be
   # registered locally first; do this once, up front, before any chart's build.
-  run helm repo add cloudnative-pg https://cloudnative-pg.github.io/charts
   run helm repo add openfga https://openfga.github.io/helm-charts
-  run helm repo add minio https://charts.min.io/
+  if $WITH_DEV_DEPS; then run helm repo add minio https://charts.min.io/; fi
   run helm repo add lakekeeper https://lakekeeper.github.io/lakekeeper-charts
 fi
 
@@ -91,11 +100,11 @@ apply_crds() {  # $1 = chart that ships a crds/ dir
 
 chart_values() {  # $1 = chart name → echoes -f args, one per line
   local f
+  if [ "$1" = datuplet ] && $WITH_DEV_DEPS; then printf -- '-f\n%s\n' "$DEV_CHART_DIR/values-for-datuplet.yaml"; fi
   for f in ${COMMON_VALUES[@]+"${COMMON_VALUES[@]}"}; do printf -- '-f\n%s\n' "$f"; done
   case "$1" in
-    datuplet-operators)  for f in ${OPERATORS_VALUES[@]+"${OPERATORS_VALUES[@]}"};  do printf -- '-f\n%s\n' "$f"; done ;;
-    datuplet-infra)      for f in ${INFRA_VALUES[@]+"${INFRA_VALUES[@]}"};          do printf -- '-f\n%s\n' "$f"; done ;;
-    datuplet)            for f in ${APP_VALUES[@]+"${APP_VALUES[@]}"};              do printf -- '-f\n%s\n' "$f"; done ;;
+    datuplet-dev)  for f in ${DEV_VALUES[@]+"${DEV_VALUES[@]}"};  do printf -- '-f\n%s\n' "$f"; done ;;
+    datuplet)      for f in ${APP_VALUES[@]+"${APP_VALUES[@]}"};  do printf -- '-f\n%s\n' "$f"; done ;;
   esac
 }
 
@@ -113,19 +122,9 @@ upgrade_release() {  # $1 = chart name; $2.. = extra helm flags
     ${vflags[@]+"${vflags[@]}"} ${vals[@]+"${vals[@]}"} "$@"
 }
 
-do_phase() {
-  case "$1" in
-    operators)  apply_crds datuplet-operators
-                upgrade_release datuplet-operators --wait --timeout 5m ;;
-    infra)      upgrade_release datuplet-infra --wait --wait-for-jobs --timeout 10m ;;
-    app)        apply_crds datuplet
-                upgrade_release datuplet --wait --wait-for-jobs --timeout 15m ;;
-  esac
-}
-
-if [ "$PHASE" = all ]; then
-  for p in operators infra app; do do_phase "$p"; done
-else
-  do_phase "$PHASE"
+if $WITH_DEV_DEPS; then
+  upgrade_release datuplet-dev --wait --wait-for-jobs --timeout 10m
 fi
-echo "OK: upgrade complete (phase=$PHASE namespace=$NAMESPACE)"
+apply_crds datuplet
+upgrade_release datuplet --wait --wait-for-jobs --timeout 15m
+echo "OK: upgrade complete (namespace=$NAMESPACE)"

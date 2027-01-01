@@ -27,35 +27,34 @@ app.kubernetes.io/instance: {{ .ctx.Release.Name }}
 app.kubernetes.io/part-of: datuplet
 {{- end -}}
 
-{{/* Platform Secret references (datuplet-infra → datuplet convention).
-     datuplet-infra uses no release prefix so these return bare names. */}}
-{{- define "datuplet.platformSigningKeySecret" -}}
-signing-key
+{{/* RS256 signing key (keys signing-key.pem, signing-key.pub). The keygen hook
+     generates it unless the user names their own. */}}
+{{- define "datuplet.signingKeySecret" -}}
+{{- .Values.pipelineApi.signingKey.existingSecret | default "signing-key" -}}
 {{- end -}}
 
-{{- define "datuplet.platformOpenfgaApiKeySecret" -}}
-openfga-api-key
+{{/* OpenFGA preshared API key (key `keys`). A global because the Lakekeeper
+     subchart's extraEnv reads it too. */}}
+{{- define "datuplet.openfgaApiKeySecret" -}}
+{{- .Values.global.datuplet.openfga.apiKeySecret -}}
+{{- end -}}
+
+{{/* DATABASE_URL env entry for every process that uses pipeline-api's
+     database. TLS is the user's choice, in the URL. */}}
+{{- define "datuplet.databaseUrlEnv" -}}
+- name: DATABASE_URL
+  valueFrom:
+    secretKeyRef:
+      name: {{ .Values.postgres.pipelineApi.existingSecret | quote }}
+      key: uri
 {{- end -}}
 
 {{/* Shared app-worker Secret (RFC 028 Part 7). Two keys: `service-token` (the
      internal-API credential mounted into BOTH app-worker and pipeline-api —
      same value, one Secret) and `cookie-hmac-key` (app-worker only). Generated
-     by the datuplet-infra keygen Job; consumed here by bare name (empty
-     prefix), matching the platformSigningKeySecret convention above. */}}
+     by the keygen hook. */}}
 {{- define "datuplet.appWorkerSecret" -}}
 datuplet-app-worker
-{{- end -}}
-
-{{- define "datuplet.platformPgPipelineApiSecret" -}}
-pg-pipeline-api
-{{- end -}}
-
-{{- define "datuplet.platformPgPipelineApiPwSecret" -}}
-pg-pipeline-api-pw
-{{- end -}}
-
-{{- define "datuplet.platformClusterName" -}}
-pg
 {{- end -}}
 
 {{- define "datuplet.openfgaHttpUrl" -}}

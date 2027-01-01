@@ -1,0 +1,29 @@
+{{- /*
+The image's entrypoint runs this once, when the data directory is empty,
+before the server accepts TCP connections.
+*/}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: datuplet-dev-postgres-init
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "datuplet-dev.labels" . | nindent 4 }}
+data:
+  01-databases.sh: |
+    #!/bin/bash
+    set -euo pipefail
+
+    create_database() { # database, role, password
+      psql -v ON_ERROR_STOP=1 -U "${POSTGRES_USER:-postgres}" -d postgres \
+        -v db="$1" -v role="$2" -v pw="$3" <<'SQL'
+    CREATE ROLE :"role" LOGIN PASSWORD :'pw';
+    CREATE DATABASE :"db" OWNER :"role";
+    SQL
+    }
+    {{- with .Values.postgres.databases }}
+
+    create_database {{ .pipelineApi.database | squote }} {{ .pipelineApi.user | squote }} "$PIPELINE_API_PASSWORD"
+    create_database {{ .openfga.database | squote }} {{ .openfga.user | squote }} "$OPENFGA_PASSWORD"
+    create_database {{ .lakekeeper.database | squote }} {{ .lakekeeper.user | squote }} "$LAKEKEEPER_PASSWORD"
+    {{- end }}

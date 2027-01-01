@@ -40,9 +40,8 @@ spec:
         # Lakekeeper db-migration Job also runs an OpenFGA authorizer migration
         # ("Migrating authorizer..." -> lists/creates stores in the datuplet FGA
         # store) right after the Postgres migration. Its pod carries
-        # part-of=lakekeeper (upstream subchart default), NOT the datuplet overlay
-        # — same mismatch as the postgres-ingress db-migration rule — so match by
-        # the stable component label. Without this the OpenFGA step fails with
+        # part-of=lakekeeper (upstream subchart default), NOT the datuplet
+        # overlay, so match by the stable component label. Without this the OpenFGA step fails with
         # "tcp connect error", the Job CrashLoops to backoffLimit, and the
         # lakekeeper install --wait times out. Latent until a NP-enforcing CNI.
         - podSelector:

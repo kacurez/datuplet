@@ -8,7 +8,7 @@
 // stanzas (the app-worker secret mounts, the enable-guard, probes, hardening,
 // PDB) rather than diffing whole-file golden renders — the fit the RFC 028 D1
 // brief asks for. When `helm` is not on PATH (e.g. a unit-test CI job without
-// it), or the chart's subchart tarballs are not built, each test skips (in CI
+// it), or the charts' subchart tarballs are not built, each test skips (in CI
 // both fail instead); the repo's per-chart `helm lint`/`helm template` smoke
 // job (.github/workflows/pr.yml) still exercises a full render there.
 package charttmpl
@@ -26,12 +26,23 @@ import (
 // test file's location so it is independent of the test's working directory.
 func chartDir(t *testing.T) string {
 	t.Helper()
+	return filepath.Join(chartsDir(t), "datuplet")
+}
+
+// devValuesForDatuplet is the datuplet values file the dev bundle ships.
+func devValuesForDatuplet(t *testing.T) string {
+	t.Helper()
+	return filepath.Join(chartsDir(t), "datuplet-dev", "values-for-datuplet.yaml")
+}
+
+func chartsDir(t *testing.T) string {
+	t.Helper()
 	_, thisFile, _, ok := runtime.Caller(0)
 	if !ok {
 		t.Fatal("runtime.Caller failed")
 	}
 	// thisFile = <repo>/tests/charttmpl/render_test.go
-	return filepath.Clean(filepath.Join(filepath.Dir(thisFile), "..", "..", "charts", "datuplet"))
+	return filepath.Clean(filepath.Join(filepath.Dir(thisFile), "..", "..", "charts"))
 }
 
 // helmOrSkip skips the test when the helm binary is unavailable, or when the
@@ -47,11 +58,12 @@ func helmOrSkip(t *testing.T) string {
 		}
 		t.Skip("helm not on PATH — skipping chart-render assertions")
 	}
-	for _, sub := range []string{"openfga", "lakekeeper"} {
-		if m, _ := filepath.Glob(filepath.Join(chartDir(t), "charts", sub+"-*.tgz")); len(m) > 0 {
+	for _, sub := range []string{"datuplet/charts/openfga", "datuplet/charts/lakekeeper", "datuplet-dev/charts/minio"} {
+		if m, _ := filepath.Glob(filepath.Join(chartsDir(t), sub+"-*.tgz")); len(m) > 0 {
 			continue
 		}
-		msg := "subchart " + sub + " not built — run `helm dependency build charts/datuplet`"
+		chart, _, _ := strings.Cut(sub, "/")
+		msg := "subchart " + sub + " not built — run `helm dependency build charts/" + chart + "`"
 		if os.Getenv("CI") != "" {
 			t.Fatal(msg)
 		}

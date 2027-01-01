@@ -61,7 +61,7 @@ const (
 	// token (attachCatalog's shape guard rejects malformed ones).
 	dummyCatalogJWT = "eyJhbGciOiJub25lIn0.eyJzdWIiOiJxZSJ9.c2ln"
 	// siloImage is the S3 server + mc image for the fixture: the pinned
-	// drop-in from charts/datuplet-infra/values.yaml (MinIO's community
+	// drop-in from charts/datuplet-dev/values.yaml (MinIO's community
 	// images no longer pull). It serves `server /data --address :<port>` and
 	// bundles mc, so one image covers both the server and makeBucket. Keep the
 	// value identical to siloImage in components/queryengine/integration_test.go.

@@ -1,9 +1,6 @@
 fgaModel:
   version: "4.15"
 
-platform:
-  releaseName: datuplet-infra
-
 # OrbStack's kube-apiserver endpoint is <node>:26443 and OrbStack enforces
 # egress NetworkPolicy post-DNAT, so pipeline-observer (which watches
 # PipelineRun CRs) must be allowed to reach :26443 — production clusters serve

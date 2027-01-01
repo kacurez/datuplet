@@ -7,7 +7,7 @@ metadata:
     {{- include "datuplet.labels" . | nindent 4 }}
   annotations:
     "helm.sh/hook": pre-install,pre-upgrade
-    "helm.sh/hook-weight": "-5"
+    "helm.sh/hook-weight": "-10"
     "helm.sh/hook-delete-policy": before-hook-creation
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -19,15 +19,14 @@ metadata:
     {{- include "datuplet.labels" . | nindent 4 }}
   annotations:
     "helm.sh/hook": pre-install,pre-upgrade
-    "helm.sh/hook-weight": "-5"
+    "helm.sh/hook-weight": "-10"
     "helm.sh/hook-delete-policy": before-hook-creation
 rules:
+  # prerequisite-check reads Secrets; keygen also creates them and patches the
+  # helm.sh/resource-policy annotation.
   - apiGroups: [""]
     resources: ["secrets"]
-    verbs: ["get"]
-  - apiGroups: ["postgresql.cnpg.io"]
-    resources: ["clusters"]
-    verbs: ["get"]
+    verbs: ["get", "create", "patch"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -38,7 +37,7 @@ metadata:
     {{- include "datuplet.labels" . | nindent 4 }}
   annotations:
     "helm.sh/hook": pre-install,pre-upgrade
-    "helm.sh/hook-weight": "-5"
+    "helm.sh/hook-weight": "-10"
     "helm.sh/hook-delete-policy": before-hook-creation
 subjects:
   - kind: ServiceAccount

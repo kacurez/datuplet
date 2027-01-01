@@ -130,8 +130,6 @@ spec:
             - secretRef:
                 name: lakekeeper-config-envs
             - secretRef:
-                name: pg-lakekeeper
-            - secretRef:
                 name: lakekeeper-config
           env:
             - name: LAKEKEEPER__PG_ENCRYPTION_KEY
@@ -139,20 +137,21 @@ spec:
                 secretKeyRef:
                   name: golden-render
                   key: encryptionKey
-            - name: POSTGRES_PASSWORD
+            - name: LAKEKEEPER__PG_DATABASE_URL_READ
               valueFrom:
                 secretKeyRef:
-                  key: password
-                  name: pg-lakekeeper-pw
-            - name: LAKEKEEPER__PG_DATABASE_URL_READ
-              value: postgres://$(POSTGRES_USER):$(POSTGRES_PASSWORD)@$(POSTGRES_HOST):$(POSTGRES_PORT)/$(POSTGRES_DB)
+                  key: uri
+                  name: 'datuplet-pg-lakekeeper'
             - name: LAKEKEEPER__PG_DATABASE_URL_WRITE
-              value: postgres://$(POSTGRES_USER):$(POSTGRES_PASSWORD)@$(POSTGRES_HOST):$(POSTGRES_PORT)/$(POSTGRES_DB)
+              valueFrom:
+                secretKeyRef:
+                  key: uri
+                  name: 'datuplet-pg-lakekeeper'
             - name: LAKEKEEPER__OPENFGA__API_KEY
               valueFrom:
                 secretKeyRef:
                   key: keys
-                  name: openfga-api-key
+                  name: 'openfga-api-key'
             - name: LAKEKEEPER__PLACEHOLDER
               value: "placeholder"
           args:
@@ -175,27 +174,26 @@ spec:
                 secretKeyRef:
                   name: golden-render
                   key: encryptionKey
-            - name: POSTGRES_PASSWORD
+            - name: LAKEKEEPER__PG_DATABASE_URL_READ
               valueFrom:
                 secretKeyRef:
-                  key: password
-                  name: pg-lakekeeper-pw
-            - name: LAKEKEEPER__PG_DATABASE_URL_READ
-              value: postgres://$(POSTGRES_USER):$(POSTGRES_PASSWORD)@$(POSTGRES_HOST):$(POSTGRES_PORT)/$(POSTGRES_DB)
+                  key: uri
+                  name: 'datuplet-pg-lakekeeper'
             - name: LAKEKEEPER__PG_DATABASE_URL_WRITE
-              value: postgres://$(POSTGRES_USER):$(POSTGRES_PASSWORD)@$(POSTGRES_HOST):$(POSTGRES_PORT)/$(POSTGRES_DB)
+              valueFrom:
+                secretKeyRef:
+                  key: uri
+                  name: 'datuplet-pg-lakekeeper'
             - name: LAKEKEEPER__OPENFGA__API_KEY
               valueFrom:
                 secretKeyRef:
                   key: keys
-                  name: openfga-api-key
+                  name: 'openfga-api-key'
             - name: LAKEKEEPER__PLACEHOLDER
               value: "placeholder"
           envFrom:
             - secretRef:
                 name: lakekeeper-config-envs
-            - secretRef:
-                name: pg-lakekeeper
             - secretRef:
                 name: lakekeeper-config
           args:
@@ -364,8 +362,6 @@ spec:
             - secretRef:
                 name: lakekeeper-config-envs
             - secretRef:
-                name: pg-lakekeeper
-            - secretRef:
                 name: lakekeeper-config
           env:
             - name: LAKEKEEPER__PG_ENCRYPTION_KEY
@@ -373,20 +369,21 @@ spec:
                 secretKeyRef:
                   name: golden-render
                   key: encryptionKey
-            - name: POSTGRES_PASSWORD
+            - name: LAKEKEEPER__PG_DATABASE_URL_READ
               valueFrom:
                 secretKeyRef:
-                  key: password
-                  name: pg-lakekeeper-pw
-            - name: LAKEKEEPER__PG_DATABASE_URL_READ
-              value: postgres://$(POSTGRES_USER):$(POSTGRES_PASSWORD)@$(POSTGRES_HOST):$(POSTGRES_PORT)/$(POSTGRES_DB)
+                  key: uri
+                  name: 'datuplet-pg-lakekeeper'
             - name: LAKEKEEPER__PG_DATABASE_URL_WRITE
-              value: postgres://$(POSTGRES_USER):$(POSTGRES_PASSWORD)@$(POSTGRES_HOST):$(POSTGRES_PORT)/$(POSTGRES_DB)
+              valueFrom:
+                secretKeyRef:
+                  key: uri
+                  name: 'datuplet-pg-lakekeeper'
             - name: LAKEKEEPER__OPENFGA__API_KEY
               valueFrom:
                 secretKeyRef:
                   key: keys
-                  name: openfga-api-key
+                  name: 'openfga-api-key'
             - name: LAKEKEEPER__PLACEHOLDER
               value: "placeholder"
           args:
@@ -409,27 +406,26 @@ spec:
                 secretKeyRef:
                   name: golden-render
                   key: encryptionKey
-            - name: POSTGRES_PASSWORD
+            - name: LAKEKEEPER__PG_DATABASE_URL_READ
               valueFrom:
                 secretKeyRef:
-                  key: password
-                  name: pg-lakekeeper-pw
-            - name: LAKEKEEPER__PG_DATABASE_URL_READ
-              value: postgres://$(POSTGRES_USER):$(POSTGRES_PASSWORD)@$(POSTGRES_HOST):$(POSTGRES_PORT)/$(POSTGRES_DB)
+                  key: uri
+                  name: 'datuplet-pg-lakekeeper'
             - name: LAKEKEEPER__PG_DATABASE_URL_WRITE
-              value: postgres://$(POSTGRES_USER):$(POSTGRES_PASSWORD)@$(POSTGRES_HOST):$(POSTGRES_PORT)/$(POSTGRES_DB)
+              valueFrom:
+                secretKeyRef:
+                  key: uri
+                  name: 'datuplet-pg-lakekeeper'
             - name: LAKEKEEPER__OPENFGA__API_KEY
               valueFrom:
                 secretKeyRef:
                   key: keys
-                  name: openfga-api-key
+                  name: 'openfga-api-key'
             - name: LAKEKEEPER__PLACEHOLDER
               value: "placeholder"
           envFrom:
             - secretRef:
                 name: lakekeeper-config-envs
-            - secretRef:
-                name: pg-lakekeeper
             - secretRef:
                 name: lakekeeper-config
           ports:

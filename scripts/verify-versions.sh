@@ -9,12 +9,11 @@ command -v helm >/dev/null || { echo "FATAL: helm required"; exit 2; }
 fail=0
 err() { echo "FAIL: $*" >&2; fail=1; }
 ALLOW="${VERIFY_IMAGE_ALLOWLIST:-^$}"
-CHARTS="datuplet-operators datuplet-infra datuplet"
+CHARTS="datuplet-dev datuplet"
 
 # helm dependency build (used below) needs each dependency repo locally
 # registered — unlike `update` it won't auto-fetch "unmanaged" repos. Register
 # them up front so this check is self-contained (CI + local). Idempotent.
-helm repo add cloudnative-pg https://cloudnative-pg.github.io/charts >/dev/null 2>&1 || true
 helm repo add openfga https://openfga.github.io/helm-charts >/dev/null 2>&1 || true
 helm repo add minio https://charts.min.io/ >/dev/null 2>&1 || true
 helm repo add lakekeeper https://lakekeeper.github.io/lakekeeper-charts >/dev/null 2>&1 || true

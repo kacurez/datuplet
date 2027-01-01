@@ -8,7 +8,6 @@
 /scripts/upgrade.sh            @kacurez
 /scripts/verify-versions.sh    @kacurez
 /charts/datuplet/crds/         @kacurez
-/charts/datuplet-operators/crds/ @kacurez
 /pkg/pipelineapi/auth/         @kacurez
 /pkg/pipelineapi/authz/        @kacurez
 /pkg/pipelineapi/tokens/       @kacurez

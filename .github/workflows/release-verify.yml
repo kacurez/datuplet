@@ -79,7 +79,7 @@ jobs:
 
       - name: Install from published artifacts
         run: |
-          ./scripts/install.sh --namespace datuplet \
+          ./scripts/install.sh --namespace datuplet --with-dev-deps \
             --from-repo --version "${{ steps.ver.outputs.version }}" \
             --register-mode job \
             -- --admin-email verify@datuplet.local --admin-password 'rv-ci-password-1'
@@ -122,7 +122,7 @@ jobs:
 
       - name: Idempotent re-upgrade (no-op)
         run: |
-          ./scripts/upgrade.sh --namespace datuplet --phase app \
+          ./scripts/upgrade.sh --namespace datuplet --with-dev-deps \
             --from-repo --version "${{ steps.ver.outputs.version }}"
 
       - name: Dump state on failure

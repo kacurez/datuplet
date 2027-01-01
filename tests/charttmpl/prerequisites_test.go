@@ -1,0 +1,282 @@
+package charttmpl
+
+import (
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	appsv1 "k8s.io/api/apps/v1"
+	batchv1 "k8s.io/api/batch/v1"
+	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/util/intstr"
+	"sigs.k8s.io/yaml"
+)
+
+// pod is one rendered pod template, keyed by its owner as "Kind/name".
+type pod struct {
+	labels map[string]string
+	spec   corev1.PodSpec
+}
+
+func (p pod) container(t *testing.T, name string) corev1.Container {
+	t.Helper()
+	for _, c := range slices.Concat(p.spec.InitContainers, p.spec.Containers) {
+		if c.Name == name {
+			return c
+		}
+	}
+	t.Fatalf("no container %q", name)
+	return corev1.Container{}
+}
+
+// render templates a whole chart and returns its manifests.
+func render(t *testing.T, chart string, args ...string) []string {
+	t.Helper()
+	out, err := exec.Command(helmOrSkip(t),
+		append([]string{"template", chart, filepath.Join(chartsDir(t), chart), "--namespace", "ns"}, args...)...).CombinedOutput()
+	if err != nil {
+		t.Fatalf("helm template %s failed: %v\n%s", chart, err, out)
+	}
+	return strings.Split("\n"+string(out), "\n---\n")
+}
+
+func decode[T any](t *testing.T, doc string) T {
+	t.Helper()
+	var v T
+	if err := yaml.Unmarshal([]byte(doc), &v); err != nil {
+		t.Fatalf("%v\n%s", err, doc)
+	}
+	return v
+}
+
+// ofKind decodes the manifests of one kind.
+func ofKind[T any](t *testing.T, docs []string, kind string) []T {
+	t.Helper()
+	var got []T
+	for _, doc := range docs {
+		if decode[metav1.TypeMeta](t, doc).Kind == kind {
+			got = append(got, decode[T](t, doc))
+		}
+	}
+	return got
+}
+
+func pods(t *testing.T, docs []string) map[string]pod {
+	t.Helper()
+	got := map[string]pod{}
+	for _, doc := range docs {
+		meta := decode[metav1.PartialObjectMetadata](t, doc)
+		var tmpl corev1.PodTemplateSpec
+		switch meta.Kind {
+		case "Deployment":
+			tmpl = decode[appsv1.Deployment](t, doc).Spec.Template
+		case "StatefulSet":
+			tmpl = decode[appsv1.StatefulSet](t, doc).Spec.Template
+		case "Job":
+			tmpl = decode[batchv1.Job](t, doc).Spec.Template
+		case "CronJob":
+			tmpl = decode[batchv1.CronJob](t, doc).Spec.JobTemplate.Spec.Template
+		default:
+			continue
+		}
+		got[meta.Kind+"/"+meta.Name] = pod{labels: tmpl.Labels, spec: tmpl.Spec}
+	}
+	return got
+}
+
+// assertSecretEnv asserts that env var name comes from the given Secret key and
+// is set once.
+func assertSecretEnv(t *testing.T, where string, c corev1.Container, name, secret, key string) {
+	t.Helper()
+	var found []corev1.EnvVar
+	for _, e := range c.Env {
+		if e.Name == name {
+			found = append(found, e)
+		}
+	}
+	if len(found) != 1 || found[0].ValueFrom == nil || found[0].ValueFrom.SecretKeyRef == nil {
+		t.Errorf("%s: %s = %+v, want one secretKeyRef", where, name, found)
+		return
+	}
+	if ref := found[0].ValueFrom.SecretKeyRef; ref.Name != secret || ref.Key != key {
+		t.Errorf("%s: %s from %s/%s, want %s/%s", where, name, ref.Name, ref.Key, secret, key)
+	}
+}
+
+func TestPostgresURLsComeFromSecrets(t *testing.T) {
+	for name, tc := range map[string]struct {
+		args                               []string
+		api, openfga, lakekeeper, fgaToken string
+	}{
+		"defaults": {nil, "datuplet-pg-pipeline-api", "datuplet-pg-openfga", "datuplet-pg-lakekeeper", "openfga-api-key"},
+		"overrides": {[]string{
+			"--set", "postgres.pipelineApi.existingSecret=my-api",
+			"--set", "openfga.datastore.uriSecret=my-fga",
+			"--set", "global.datuplet.postgres.lakekeeperSecret=my-lk",
+			"--set", "global.datuplet.openfga.apiKeySecret=my-key",
+			"--set", "openfga.authn.preshared.keysSecret=my-key",
+		}, "my-api", "my-fga", "my-lk", "my-key"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got := pods(t, render(t, "datuplet", tc.args...))
+			for owner, container := range map[string]string{
+				"Deployment/pipeline-api":      "pipeline-api",
+				"Deployment/pipeline-observer": "pipeline-observer",
+				"CronJob/pipeline-api-reaper":  "reap",
+				"Job/pipeline-api-migrate":     "migrate",
+			} {
+				assertSecretEnv(t, owner, got[owner].container(t, container), "DATABASE_URL", tc.api, "uri")
+			}
+			for _, container := range []string{"migrate-database", "openfga"} {
+				assertSecretEnv(t, "openfga/"+container, got["Deployment/openfga"].container(t, container),
+					"OPENFGA_DATASTORE_URI", tc.openfga, "uri")
+			}
+			for owner, containers := range map[string][]string{
+				"Deployment/lakekeeper":         {"check-db", "lakekeeper"},
+				"Job/lakekeeper-db-migration-1": {"check-db", "migration"},
+			} {
+				for _, container := range containers {
+					c := got[owner].container(t, container)
+					assertSecretEnv(t, owner+"/"+container, c, "LAKEKEEPER__PG_DATABASE_URL_READ", tc.lakekeeper, "uri")
+					assertSecretEnv(t, owner+"/"+container, c, "LAKEKEEPER__PG_DATABASE_URL_WRITE", tc.lakekeeper, "uri")
+					assertSecretEnv(t, owner+"/"+container, c, "LAKEKEEPER__OPENFGA__API_KEY", tc.fgaToken, "keys")
+				}
+			}
+			check := got["Job/prerequisite-check"].container(t, "check").Args[0]
+			mustContain(t, "prerequisite-check", check,
+				`check "`+tc.api+`" uri `, `check "`+tc.openfga+`" uri `, `check "`+tc.lakekeeper+`" uri `, "docs/install.md")
+		})
+	}
+}
+
+func TestSigningKeyExistingSecret(t *testing.T) {
+	mounted := func(p pod) string {
+		for _, v := range p.spec.Volumes {
+			if v.Name == "signing-key" {
+				return v.Secret.SecretName
+			}
+		}
+		return ""
+	}
+
+	got := pods(t, render(t, "datuplet"))
+	if s := mounted(got["Deployment/pipeline-api"]); s != "signing-key" {
+		t.Errorf("default: pipeline-api mounts %q, want signing-key", s)
+	}
+	mustContain(t, "default keygen", got["Job/keygen"].container(t, "apply").Args[0], `create_secret "signing-key"`)
+
+	got = pods(t, render(t, "datuplet", "--set", "pipelineApi.signingKey.existingSecret=my-key"))
+	if s := mounted(got["Deployment/pipeline-api"]); s != "my-key" {
+		t.Errorf("override: pipeline-api mounts %q, want my-key", s)
+	}
+	keygen := got["Job/keygen"]
+	if len(keygen.spec.InitContainers) != 0 || strings.Contains(keygen.container(t, "apply").Args[0], "signing-key") {
+		t.Error("override: keygen still generates a signing key")
+	}
+	mustContain(t, "override check", got["Job/prerequisite-check"].container(t, "check").Args[0], `check "my-key" signing-key.pem `)
+}
+
+func TestKeygenOpenFGAKey(t *testing.T) {
+	apply := func(args ...string) string {
+		return pods(t, render(t, "datuplet", args...))["Job/keygen"].container(t, "apply").Args[0]
+	}
+	mustContain(t, "bundled OpenFGA", apply(), `create_secret "openfga-api-key"`)
+	if strings.Contains(apply("--set", "openfga.enabled=false"), "openfga-api-key") {
+		t.Error("keygen generates the OpenFGA key although openfga.enabled=false")
+	}
+
+	out, err := exec.Command(helmOrSkip(t), "template", chartDir(t),
+		"--set", "global.datuplet.openfga.apiKeySecret=other").CombinedOutput()
+	if err == nil || !strings.Contains(string(out), "must name the same Secret") {
+		t.Errorf("mismatched OpenFGA key Secret names must fail rendering, got err=%v\n%s", err, out)
+	}
+}
+
+func egress(t *testing.T, docs []string, policy string) []networkingv1.NetworkPolicyEgressRule {
+	t.Helper()
+	for _, np := range ofKind[networkingv1.NetworkPolicy](t, docs, "NetworkPolicy") {
+		if np.Name == policy {
+			return np.Spec.Egress
+		}
+	}
+	t.Fatalf("NetworkPolicy %s not rendered", policy)
+	return nil
+}
+
+func rulesForPort(rules []networkingv1.NetworkPolicyEgressRule, port int) []networkingv1.NetworkPolicyEgressRule {
+	var got []networkingv1.NetworkPolicyEgressRule
+	for _, r := range rules {
+		for _, p := range r.Ports {
+			if *p.Port == intstr.FromInt(port) {
+				got = append(got, r)
+			}
+		}
+	}
+	return got
+}
+
+// Without postgresEgress the observer may reach 5432 anywhere: the chart does
+// not know where Postgres runs and must not block a supported install.
+func TestObserverPostgresEgress(t *testing.T) {
+	rules := rulesForPort(egress(t, render(t, "datuplet"), "pipeline-observer-egress"), 5432)
+	if len(rules) != 1 || len(rules[0].To) != 0 {
+		t.Errorf("default: want one 5432 rule to any destination, got %+v", rules)
+	}
+
+	rules = rulesForPort(egress(t, render(t, "datuplet", "--set-json",
+		`networkPolicy.postgresEgress=[{"to":[{"ipBlock":{"cidr":"203.0.113.10/32"}}],"ports":[{"protocol":"TCP","port":6432}]}]`,
+	), "pipeline-observer-egress"), 5432)
+	if len(rules) != 0 {
+		t.Errorf("postgresEgress must replace the open 5432 rule, got %+v", rules)
+	}
+}
+
+// The two releases cannot see each other's values, so this is what keeps the
+// dev bundle's pod labels and the egress rules it ships for datuplet in step.
+func TestDevBundleEgressMatchesItsPods(t *testing.T) {
+	main := render(t, "datuplet", "-f", devValuesForDatuplet(t))
+	dev := pods(t, render(t, "datuplet-dev"))
+	for _, tc := range []struct {
+		policy, owner string
+		port          int
+	}{
+		{"pipeline-observer-egress", "StatefulSet/datuplet-dev-postgres", 5432},
+		{"query-worker", "Deployment/minio", 9000},
+	} {
+		rules := rulesForPort(egress(t, main, tc.policy), tc.port)
+		if len(rules) != 1 || len(rules[0].To) != 1 || rules[0].To[0].PodSelector == nil {
+			t.Errorf("%s: want one pod-selector rule on %d, got %+v", tc.policy, tc.port, rules)
+			continue
+		}
+		sel, err := metav1.LabelSelectorAsSelector(rules[0].To[0].PodSelector)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !sel.Matches(labels.Set(dev[tc.owner].labels)) {
+			t.Errorf("%s: selector %s does not match %s labels %v", tc.policy, sel, tc.owner, dev[tc.owner].labels)
+		}
+	}
+}
+
+// The dev bundle must supply exactly the Secrets the datuplet chart asks for by
+// default.
+func TestDevBundleSuppliesPrerequisiteSecrets(t *testing.T) {
+	uris := map[string]string{}
+	for _, s := range ofKind[corev1.Secret](t, render(t, "datuplet-dev"), "Secret") {
+		uris[s.Name] = s.StringData["uri"]
+	}
+	for secret, want := range map[string]string{
+		"datuplet-pg-pipeline-api": "postgres://pipeline_api_user:datuplet-dev@datuplet-dev-postgres.ns.svc.cluster.local:5432/pipeline_api?sslmode=disable",
+		"datuplet-pg-openfga":      "postgres://openfga_user:datuplet-dev@datuplet-dev-postgres.ns.svc.cluster.local:5432/openfga?sslmode=disable",
+		"datuplet-pg-lakekeeper":   "postgres://lakekeeper_user:datuplet-dev@datuplet-dev-postgres.ns.svc.cluster.local:5432/lakekeeper?sslmode=disable",
+	} {
+		if uris[secret] != want {
+			t.Errorf("%s uri = %q, want %q", secret, uris[secret], want)
+		}
+	}
+}

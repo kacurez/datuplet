@@ -1,7 +1,7 @@
 # charts/datuplet/Chart.yaml
 apiVersion: v2
 name: datuplet
-description: Datuplet — pipeline-api, pipeline-operator, CRDs, pipeline-observer, query-worker, app-worker and reaper, with OpenFGA and the Lakekeeper Iceberg REST catalog as subcharts. Requires datuplet-infra installed first.
+description: Datuplet — pipeline-api, pipeline-operator, CRDs, pipeline-observer, query-worker, app-worker and reaper, with OpenFGA and the Lakekeeper Iceberg REST catalog as subcharts. Needs a Postgres and an object store; datuplet-dev provides both for development.
 type: application
 version: 0.21.0
 appVersion: "0.21.0"

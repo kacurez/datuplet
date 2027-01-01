@@ -8,7 +8,7 @@ every 5 minutes (cron schedule: minute=every-5, rest=star).
 reap-once uses DB + K8s + FGA only — no storage access.
 
 Env carried by this CronJob:
-  DATABASE_URL (via CNPG Secret + password injection),
+  DATABASE_URL (from postgres.pipelineApi.existingSecret),
   PIPELINE_API_IN_CLUSTER,
   OPENFGA_URL, OPENFGA_API_KEY, OPENFGA_STORE_NAME, OPENFGA_MODEL_VERSION.
 
@@ -77,21 +77,8 @@ spec:
                   drop: ["ALL"]
                 seccompProfile:
                   type: RuntimeDefault
-              # envFrom carries POSTGRES_HOST, POSTGRES_PORT, POSTGRES_DB, POSTGRES_USER
-              # from the CNPG-managed connection Secret (datuplet-infra).
-              envFrom:
-                - secretRef:
-                    name: {{ include "datuplet.platformPgPipelineApiSecret" . }}
               env:
-                # Postgres credentials injected first so DATABASE_URL can
-                # reference $(POSTGRES_PASSWORD) via K8s dependent-env substitution.
-                - name: POSTGRES_PASSWORD
-                  valueFrom:
-                    secretKeyRef:
-                      name: {{ include "datuplet.platformPgPipelineApiPwSecret" . }}
-                      key: password
-                - name: DATABASE_URL
-                  value: "postgres://$(POSTGRES_USER):$(POSTGRES_PASSWORD)@$(POSTGRES_HOST):$(POSTGRES_PORT)/$(POSTGRES_DB)?sslmode=disable"
+                {{- include "datuplet.databaseUrlEnv" . | nindent 16 }}
                 - name: PIPELINE_API_IN_CLUSTER
                   value: "true"
                 # reap-once accesses DB + K8s + FGA only; no S3 or lakekeeper creds.
@@ -103,7 +90,7 @@ spec:
                 - name: OPENFGA_API_KEY
                   valueFrom:
                     secretKeyRef:
-                      name: {{ include "datuplet.platformOpenfgaApiKeySecret" . }}
+                      name: {{ include "datuplet.openfgaApiKeySecret" . }}
                       key: keys
                 - name: OPENFGA_STORE_NAME
                   value: {{ .Values.platform.openfgaStoreName | quote }}

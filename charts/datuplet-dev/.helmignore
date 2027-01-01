@@ -1,3 +1,4 @@
+# charts/datuplet-dev/.helmignore
 .DS_Store
 .git/
 .gitignore

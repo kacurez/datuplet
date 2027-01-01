@@ -36,8 +36,8 @@ jobs:
       - name: go vet
         run: go vet ./...
 
-      # tests/charttmpl renders charts/datuplet, whose subchart tarballs are
-      # not committed.
+      # tests/charttmpl renders both charts, whose subchart tarballs are not
+      # committed.
       - name: Install Helm
         uses: azure/setup-helm@v5
         with:
@@ -47,7 +47,9 @@ jobs:
         run: |
           helm repo add openfga https://openfga.github.io/helm-charts
           helm repo add lakekeeper https://lakekeeper.github.io/lakekeeper-charts
+          helm repo add minio https://charts.min.io/
           helm dependency build charts/datuplet
+          helm dependency build charts/datuplet-dev
 
       - name: go test
         run: go test -count=1 ./...
@@ -143,8 +145,7 @@ jobs:
       fail-fast: false
       matrix:
         chart:
-          - datuplet-operators
-          - datuplet-infra
+          - datuplet-dev
           - datuplet
     steps:
       - uses: actions/checkout@v6
@@ -158,7 +159,6 @@ jobs:
         # `helm dependency build` (unlike `update`) requires each dependency's
         # repo to be locally registered — it won't auto-fetch "unmanaged" repos.
         run: |
-          helm repo add cloudnative-pg https://cloudnative-pg.github.io/charts
           helm repo add openfga https://openfga.github.io/helm-charts
           helm repo add minio https://charts.min.io/
           helm repo add lakekeeper https://lakekeeper.github.io/lakekeeper-charts

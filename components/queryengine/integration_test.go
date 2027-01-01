@@ -79,7 +79,7 @@ const (
 	// lakekeeper authn is disabled here, so it is never actually validated.
 	dummyCatalogJWT = "eyJhbGciOiJub25lIn0.eyJzdWIiOiJxZSJ9.c2ln"
 	// siloImage is the S3 server + mc image for the fixture: the pinned
-	// drop-in from charts/datuplet-infra/values.yaml (MinIO's community
+	// drop-in from charts/datuplet-dev/values.yaml (MinIO's community
 	// images no longer pull). It serves `server /data --address :<port>` and
 	// bundles mc, so one image covers both the server and makeBucket.
 	siloImage = "docker.io/pgsty/silo:RELEASE.2026-10-26T00-00-00Z@sha256:7bb2aff6b89efe1cb1303c10fc21d579447434ed06649ac9ec05a5e2dbf30ad7"

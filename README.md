@@ -6,7 +6,7 @@
 
 Datuplet is an experimental streaming ETL platform for Kubernetes. It orchestrates
 multi-stage pipelines where thin component containers (~300 LOC per SDK) write to
-Apache Iceberg tables on S3, GCS, or bundled MinIO — with no long-lived cloud
+Apache Iceberg tables on S3, GCS, or MinIO — with no long-lived cloud
 credentials on any running Deployment. A Data Gateway sidecar handles all storage
 I/O for each component via gRPC (control) and HTTP (data); Lakekeeper, an Iceberg
 REST catalog, holds warehouse credentials and vends short-lived STS credentials per
@@ -48,9 +48,9 @@ for img in \
   "datuplet/http-json-extractor:$CTAG" \
 ; do kind load docker-image --name datuplet "$img"; done
 
-# 4. Install the three charts + bootstrap warehouse/admin user (register.sh runs last)
-./scripts/install.sh --namespace datuplet \
-  -f-infra tests/local/values-local-infra.yaml \
+# 4. Install a throwaway Postgres + MinIO (--with-dev-deps, development only),
+#    then Datuplet, then bootstrap warehouse/admin user (register.sh runs last)
+./scripts/install.sh --namespace datuplet --with-dev-deps \
   -f-app tests/local/values-local-app.yaml
 
 # 5. Open the UI
@@ -83,11 +83,12 @@ using a real GKE cluster and a GCS bucket as the Iceberg warehouse.
 
 ## What's in the box
 
-- Three-chart Helm install: `datuplet-operators`, `datuplet-infra`, and `datuplet`
-  (with OpenFGA and Lakekeeper as subcharts).
+- One Helm chart, `datuplet`, with OpenFGA and Lakekeeper as subcharts. You bring
+  Postgres and an object store; the development-only `datuplet-dev` chart provides
+  both on kind or OrbStack.
 - Streaming ETL via a Data Gateway sidecar (gRPC control + HTTP data) with
   a thin Go SDK.
-- Apache Iceberg table format on top of S3 / GCS / bundled MinIO.
+- Apache Iceberg table format on top of S3 / GCS / MinIO.
 - `pipeline-api` HTTP control plane and browser UI for pipelines, runs, secrets,
   storage browse, and the registry-driven component catalog.
 - `pipeline-observer` K8s informer that mirrors PipelineRun status into Postgres.

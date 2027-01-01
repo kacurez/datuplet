@@ -1,0 +1,141 @@
+{{- /*
+keygen pre-install Job. Generates the Secrets Datuplet owns:
+
+  - signing-key:          RS256 PEM keypair; not when
+                          pipelineApi.signingKey.existingSecret is set
+  - datuplet-app-worker:  service-token + cookie-hmac-key, 32 random bytes each
+                          in hex (RFC 028 Part 7 — shared by app-worker and
+                          pipeline-api)
+  - openfga-api-key:      32 random bytes in hex; only with openfga.enabled
+
+An existing Secret is never overwritten, so upgrades do not rotate keys.
+helm.sh/resource-policy: keep makes them survive helm uninstall.
+
+initContainer `keygen` (pipeline-api image) writes the PEM pair to a
+memory-backed emptyDir; container `apply` (kubectl image) creates the Secrets.
+*/}}
+{{- $generateSigningKey := not .Values.pipelineApi.signingKey.existingSecret }}
+{{- if and .Values.openfga.enabled (ne .Values.openfga.authn.preshared.keysSecret (include "datuplet.openfgaApiKeySecret" .)) }}
+{{- fail "openfga.authn.preshared.keysSecret and global.datuplet.openfga.apiKeySecret must name the same Secret" }}
+{{- end }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "datuplet.prefix" . }}keygen
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "datuplet.labels" . | nindent 4 }}
+    app.kubernetes.io/component: bootstrap
+  annotations:
+    "helm.sh/hook": pre-install,pre-upgrade
+    "helm.sh/hook-weight": "0"
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: 3
+  template:
+    metadata:
+      labels:
+        {{- include "datuplet.selectorLabels" (dict "ctx" . "name" "keygen") | nindent 8 }}
+        app.kubernetes.io/component: bootstrap
+    spec:
+      serviceAccountName: {{ include "datuplet.prefix" . }}bootstrap
+      restartPolicy: OnFailure
+      {{- with .Values.image.pullSecrets }}
+      imagePullSecrets:
+        {{- range . }}
+        - name: {{ . }}
+        {{- end }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if $generateSigningKey }}
+      initContainers:
+        - name: keygen
+          image: "{{ include "datuplet.image" (dict "img" .Values.image.pipelineApi "root" $) }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["sh", "-c"]
+          args:
+            - |
+              set -eu
+              pipeline-api admin keygen \
+                --private-out=/shared/sk.pem \
+                --public-out=/shared/pk.pem
+              chmod 0644 /shared/sk.pem /shared/pk.pem
+          volumeMounts:
+            - name: keymat
+              mountPath: /shared
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: { drop: ["ALL"] }
+            seccompProfile: { type: RuntimeDefault }
+          resources:
+            {{- toYaml .Values.bootstrap.resources | nindent 12 }}
+      {{- end }}
+      containers:
+        - name: apply
+          image: {{ .Values.bootstrap.externalImages.kubectl | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["sh", "-c"]
+          args:
+            - |
+              set -euo pipefail
+              NS={{ .Release.Namespace | quote }}
+
+              # create_secret <name> <kubectl --from-* flags...>
+              create_secret() {
+                local name="$1"; shift
+                if kubectl get secret -n "$NS" "$name" >/dev/null 2>&1; then
+                  echo "Secret $name already exists — skipping."
+                  return 0
+                fi
+                kubectl create secret generic "$name" -n "$NS" "$@"
+                kubectl annotate secret "$name" -n "$NS" \
+                  helm.sh/resource-policy=keep --overwrite
+                echo "Created Secret $name."
+              }
+
+              # Random 32 hex bytes via dd|od|tr (no SIGPIPE under pipefail).
+              gen_hex() {
+                dd if=/dev/urandom bs=32 count=1 status=none \
+                  | od -An -tx1 | tr -d ' \n'
+              }
+              {{- if $generateSigningKey }}
+
+              create_secret {{ include "datuplet.signingKeySecret" . | quote }} \
+                --from-file=signing-key.pem=/shared/sk.pem \
+                --from-file=signing-key.pub=/shared/pk.pem
+              {{- end }}
+
+              SERVICE_TOKEN=$(gen_hex)
+              COOKIE_KEY=$(gen_hex)
+              create_secret {{ include "datuplet.appWorkerSecret" . | quote }} \
+                --from-literal=service-token="$SERVICE_TOKEN" \
+                --from-literal=cookie-hmac-key="$COOKIE_KEY"
+              {{- if .Values.openfga.enabled }}
+
+              OPENFGA_API_KEY=$(gen_hex)
+              create_secret {{ include "datuplet.openfgaApiKeySecret" . | quote }} \
+                --from-literal=keys="$OPENFGA_API_KEY"
+              {{- end }}
+
+              echo "Keygen Job complete."
+          {{- if $generateSigningKey }}
+          volumeMounts:
+            - name: keymat
+              mountPath: /shared
+              readOnly: true
+          {{- end }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: { drop: ["ALL"] }
+            seccompProfile: { type: RuntimeDefault }
+          resources:
+            {{- toYaml .Values.bootstrap.resources | nindent 12 }}
+      {{- if $generateSigningKey }}
+      volumes:
+        - name: keymat
+          emptyDir:
+            medium: Memory
+      {{- end }}

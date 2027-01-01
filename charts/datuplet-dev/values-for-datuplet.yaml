@@ -1,0 +1,22 @@
+# Values for the DATUPLET chart when its Postgres and object store come from
+# datuplet-dev in the same namespace. scripts/install.sh --with-dev-deps
+# passes this file; by hand:
+#   helm install datuplet ... -f charts/datuplet-dev/values-for-datuplet.yaml
+# It is not a values file for datuplet-dev itself.
+networkPolicy:
+  postgresEgress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/part-of: datuplet
+              app.kubernetes.io/name: datuplet-dev-postgres
+      ports:
+        - { protocol: TCP, port: 5432 }
+  objectStoreEgress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/part-of: datuplet
+              app.kubernetes.io/name: minio
+      ports:
+        - { protocol: TCP, port: 9000 }

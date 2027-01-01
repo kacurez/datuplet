@@ -60,19 +60,10 @@ spec:
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           ports:
             - { containerPort: 8081, name: metrics }
-          envFrom:
-            - secretRef:
-                name: {{ include "datuplet.platformPgPipelineApiSecret" . }}
           env:
             - name: PIPELINE_OBSERVER_ADDR
               value: ":8081"
-            - name: POSTGRES_PASSWORD
-              valueFrom:
-                secretKeyRef:
-                  name: {{ include "datuplet.platformPgPipelineApiPwSecret" . }}
-                  key: password
-            - name: DATABASE_URL
-              value: "postgres://$(POSTGRES_USER):$(POSTGRES_PASSWORD)@$(POSTGRES_HOST):$(POSTGRES_PORT)/$(POSTGRES_DB)?sslmode=disable"
+            {{- include "datuplet.databaseUrlEnv" . | nindent 12 }}
             # In-cluster K8s API access. Uses the SA token mounted at
             # /var/run/secrets/kubernetes.io/serviceaccount/.
             - name: PIPELINE_API_IN_CLUSTER

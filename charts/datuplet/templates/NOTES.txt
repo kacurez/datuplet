@@ -7,4 +7,11 @@ To complete first-time setup (admin user, project, warehouse registration):
 
   ./scripts/register.sh --namespace {{ .Release.Namespace }}
 
+{{- if and .Values.queryWorker.enabled (not .Values.networkPolicy.objectStoreEgress) (not .Values.queryWorker.extraEgress) }}
+
+WARNING: networkPolicy.objectStoreEgress is empty. On a cluster that enforces
+NetworkPolicies, ad-hoc queries cannot read the object store until you set it
+(see the value's comment in values.yaml).
+{{- end }}
+
 See docs/install.md.

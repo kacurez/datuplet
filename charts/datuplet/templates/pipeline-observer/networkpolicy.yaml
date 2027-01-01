@@ -28,15 +28,14 @@ spec:
     - ports:
         - { protocol: UDP, port: 53 }
         - { protocol: TCP, port: 53 }
-    # Postgres (CNPG primary Service). Same selector as
-    # datuplet-infra/templates/networkpolicy/postgres-ingress.yaml uses
-    # on the receiving side.
-    - to:
-        - podSelector:
-            matchLabels:
-              cnpg.io/cluster: pg
-      ports:
+    # Postgres. The chart does not know where it runs, so without
+    # networkPolicy.postgresEgress this allows its default port anywhere.
+    {{- with .Values.networkPolicy.postgresEgress }}
+    {{- toYaml . | nindent 4 }}
+    {{- else }}
+    - ports:
         - { protocol: TCP, port: 5432 }
+    {{- end }}
     # K8s API server. We can't pod-select kube-apiserver (it's not a Pod
     # in the cluster), so allow the API ports to anywhere — the standard
     # NetworkPolicy idiom for in-cluster API access. Ports are configurable
