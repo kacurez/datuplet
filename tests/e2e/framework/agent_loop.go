@@ -2,17 +2,15 @@
 //
 // scenarios_agent_loop_test.go drives the REAL `datuplet` CLI binary end to
 // end (discover schema → validate → fix → put → trigger → verify) over the
-// headless auth surface (RFC 027 §7). These three thin wrappers expose the
+// headless auth surface (RFC 027 §7). These two thin wrappers expose the
 // package-internal E2 machinery that path needs to the e2e test package:
 //
 //   - ResolveDatupletProjectID: the Datuplet projects-store UUID pipeline-api
 //     resolves {pid} against — the value the CLI carries in $DATUPLET_PROJECT.
 //   - MintAdminCLIToken: the cli-api bearer JWT the CLI carries in
 //     $DATUPLET_API_TOKEN (the shape BearerJWTResolver accepts).
-//   - K8sQueryTarget: the S3 + lakekeeper-vended-Resolver QueryTarget the
-//     duckdb assertion helpers need to verify the run's output table.
 //
-// All three reuse existing E2 internals verbatim so E3 provisions its project,
+// Both reuse existing E2 internals verbatim so E3 provisions its project,
 // authenticates, and verifies output exactly the way the migrated scenarios do.
 package framework
 
@@ -20,7 +18,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"testing"
 	"time"
 
 	"github.com/google/uuid"
@@ -76,22 +73,4 @@ func MintAdminCLIToken(ctx context.Context, h *FGAHarness, lifetime time.Duratio
 		return "", fmt.Errorf("mint cli-api token: %w", err)
 	}
 	return signed, nil
-}
-
-// K8sQueryTarget builds the K8s-tier QueryTarget (object store S3 endpoint via
-// NodePort/port-forward + a lakekeeper-vended Resolver) the duckdb assertion
-// helpers (AssertSchema / AssertRowCount) need to read a run's output table.
-// Mirrors RunScenario's own target assembly (scenario.go) so E3 verifies output
-// the same way the migrated scenarios do. The returned target may be empty
-// (IsEmpty) when the object store is unreachable — callers should skip data assertions in
-// that case, matching RunScenario's behaviour.
-func K8sQueryTarget(t *testing.T, ctx context.Context, h *FGAHarness) (QueryTarget, error) {
-	t.Helper()
-	target := k8sQueryTarget(t)
-	resolver, err := buildK8sVerifier(ctx, h)
-	if err != nil {
-		return QueryTarget{}, fmt.Errorf("build lakekeeper verifier: %w", err)
-	}
-	target.Resolver = resolver
-	return target, nil
 }

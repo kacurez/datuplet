@@ -42,7 +42,8 @@ objectStore:
   # the integration fixtures (docs/dependency-upgrades.md).
   image: docker.io/rustfs/rustfs:1.1.0@sha256:2b7ab5b97481d4670de29826b09999ec809ad94e1825cec39642023477742620
   imagePullPolicy: IfNotPresent
-  # Created on every start when it is missing.
+  # Created on every start when it is missing. scripts/register.sh registers it,
+  # unless --s3-bucket names another; a warehouse keeps the one it has.
   bucket: datuplet
   # The root credentials, at least 3 and 8 characters. scripts/register.sh reads
   # them from the Secret datuplet-dev-object-store; a warehouse keeps the ones it

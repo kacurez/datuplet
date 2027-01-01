@@ -42,7 +42,9 @@
 #   --s3-endpoint    URL       S3 endpoint URL
 #                              (default: datuplet-dev's object store,
 #                               http://datuplet-dev-object-store.<namespace>.svc.cluster.local:9000)
-#   --s3-bucket      BUCKET    S3 bucket name               (default: datuplet)
+#   --s3-bucket      BUCKET    S3 bucket name
+#                              (default: key 'bucket' of Secret datuplet-dev-object-store
+#                               when the credentials come from it, else datuplet)
 #   --s3-access-key  KEY       S3 access key
 #                              (default: key 'accessKey' of Secret datuplet-dev-object-store)
 #   --s3-secret-key  SECRET    S3 secret key
@@ -67,7 +69,8 @@
 #
 # S3 credentials note:
 #   The defaults are for the development bundle, charts/datuplet-dev.
-#   If you use --s3-access-key / --s3-secret-key, the Secret is not consulted.
+#   If you use --s3-access-key / --s3-secret-key, the Secret is not consulted,
+#   and --s3-bucket defaults to datuplet.
 
 set -euo pipefail
 
@@ -80,6 +83,7 @@ WAREHOUSE_NAME="datuplet"
 WAREHOUSE_TYPE="s3"
 S3_ENDPOINT=""
 S3_BUCKET="datuplet"
+S3_BUCKET_GIVEN="false"
 S3_ACCESS_KEY=""
 S3_SECRET_KEY=""
 S3_REGION="local-01"
@@ -103,7 +107,7 @@ while [[ $# -gt 0 ]]; do
     --warehouse-name)   WAREHOUSE_NAME="$2";   shift 2 ;;
     --warehouse-type)   WAREHOUSE_TYPE="$2";   shift 2 ;;
     --s3-endpoint)      S3_ENDPOINT="$2";      shift 2 ;;
-    --s3-bucket)        S3_BUCKET="$2";        shift 2 ;;
+    --s3-bucket)        S3_BUCKET="$2"; S3_BUCKET_GIVEN="true"; shift 2 ;;
     --s3-access-key)    S3_ACCESS_KEY="$2";    shift 2 ;;
     --s3-secret-key)    S3_SECRET_KEY="$2";    shift 2 ;;
     --s3-region)        S3_REGION="$2";        shift 2 ;;
@@ -172,7 +176,7 @@ kube() {
   fi
 }
 
-# ─── Resolve the S3 credentials and endpoint ──────────────────────────────────
+# ─── Resolve the S3 credentials, bucket and endpoint ──────────────────────────
 # charts/datuplet-dev names its object store's Secret and Service so. We use them
 # unless overridden by flags.
 DEV_OBJECT_STORE="datuplet-dev-object-store"
@@ -186,6 +190,14 @@ resolve_s3_defaults() {
       S3_SECRET_KEY=$($KUBECTL get secret -n "$NAMESPACE" "$DEV_OBJECT_STORE" \
         -o jsonpath='{.data.secretKey}' | base64 -d)
       echo "  S3 credentials resolved from Secret."
+      if [[ "$S3_BUCKET_GIVEN" != "true" ]]; then
+        # Empty when the Secret has no such key: the default stays.
+        local bucket
+        bucket=$($KUBECTL get secret -n "$NAMESPACE" "$DEV_OBJECT_STORE" \
+          -o jsonpath='{.data.bucket}' | base64 -d)
+        S3_BUCKET="${bucket:-$S3_BUCKET}"
+        echo "  S3 bucket: ${S3_BUCKET}"
+      fi
     else
       echo "  WARNING: Secret '${DEV_OBJECT_STORE}' not found in namespace ${NAMESPACE}." >&2
       echo "  Pass --s3-access-key and --s3-secret-key explicitly." >&2

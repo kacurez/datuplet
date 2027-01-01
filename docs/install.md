@@ -511,7 +511,7 @@ RBAC needed by whoever runs it, all in the release namespace:
 |---|---|---|
 | `deployments` | get | both |
 | `services` | get | both, optional: only for the login URL hint |
-| `secrets`, name `datuplet-dev-object-store` | get | both, only for S3 when `--s3-access-key` or `--s3-secret-key` is missing; both keys are then read from the Secret |
+| `secrets`, name `datuplet-dev-object-store` | get | both, only for S3 when `--s3-access-key` or `--s3-secret-key` is missing; both keys are then read from the Secret, and the bucket when `--s3-bucket` is missing |
 | `pods` | get, list | both |
 | `pods/exec` | create, get | exec |
 | `pods` | watch | job |

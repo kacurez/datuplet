@@ -41,15 +41,6 @@ type QueryTarget struct {
 	Resolver *LakekeeperVerifier
 }
 
-// IsEmpty reports whether the target carries enough info to build a
-// DuckDB query. The Filesystem tier sets WarehouseDir, the S3 tiers
-// set S3Endpoint, and the K8s tier sets BOTH S3Endpoint (so DuckDB
-// can read the parquet) AND Resolver (so we know where the parquet
-// lives).
-func (q QueryTarget) IsEmpty() bool {
-	return q.WarehouseDir == "" && q.S3Endpoint == ""
-}
-
 // duckdbQuery runs a SQL query against an Iceberg table using the DuckDB CLI.
 // The sql parameter may contain {{TABLE}} which is replaced with iceberg_scan('path').
 func duckdbQuery(target QueryTarget, bucket, table, sql string) ([]map[string]any, error) {

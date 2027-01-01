@@ -34,7 +34,7 @@ aws s3api create-bucket \
 > Note: `--create-bucket-configuration` is required for every region except `us-east-1`.
 > For `us-east-1` omit the flag entirely.
 
-**Development bundle (`datuplet-dev`)** — its object store (RustFS) already has the bucket `datuplet`, and `register.sh` reads its credentials from the Secret `datuplet-dev-object-store`. No action needed.
+**Development bundle (`datuplet-dev`)** — its object store (RustFS) creates its bucket (`objectStore.bucket`, default `datuplet`), and `register.sh` reads the bucket and the credentials from the Secret `datuplet-dev-object-store`. No action needed.
 
 ### 2. IAM policy (AWS only)
 

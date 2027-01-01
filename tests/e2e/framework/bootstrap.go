@@ -187,7 +187,7 @@ func (c FGABootstrapConfig) Defaults() FGABootstrapConfig {
 		out.SigningKeyID = "key-1"
 	}
 	if out.S3Bucket == "" {
-		out.S3Bucket = "datuplet"
+		out.S3Bucket = storeBucket
 	}
 	if out.S3Endpoint == "" {
 		// Cluster object store endpoint reachable from the lakekeeper Pod.

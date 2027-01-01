@@ -13,9 +13,10 @@ It creates, in the release namespace:
   `datuplet-pg-lakekeeper`, each with a connection URL under the key `uri` —
   the names the `datuplet` chart expects;
 - RustFS, an S3-compatible object store (`datuplet-dev-object-store:9000`,
-  region `local-01`), with the bucket `datuplet` and its credentials in the
-  Secret `datuplet-dev-object-store`, keys `accessKey` and `secretKey`. Leave it
-  out with `objectStore.enabled=false`.
+  region `local-01`), with one bucket (`objectStore.bucket`, default `datuplet`).
+  The Secret `datuplet-dev-object-store` has its credentials and its name, keys
+  `accessKey`, `secretKey` and `bucket`; `scripts/register.sh` reads them. Leave
+  the store out with `objectStore.enabled=false`.
 
 Install it before `datuplet`, and give `datuplet` the egress rules for it:
 

@@ -67,8 +67,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `charts/datuplet-dev`, **for development only**: one Postgres and one
   RustFS object store (in place of MinIO) with fixed passwords, their Secrets,
   and `values-for-datuplet.yaml` with the matching egress rules. `register.sh`
-  reads the S3 credentials from the Secret `datuplet-dev-object-store`, keys
-  `accessKey` and `secretKey`.
+  reads the S3 credentials and the bucket from the Secret
+  `datuplet-dev-object-store`, keys `accessKey`, `secretKey` and `bucket`.
 - External OpenFGA and Lakekeeper: `openfga.enabled=false` /
   `lakekeeper.enabled=false` with `external.openfga.{httpUrl,grpcUrl}` and
   `external.lakekeeper.url`.

@@ -371,7 +371,7 @@ func TestDevBundleObjectStore(t *testing.T) {
 			secret = s.StringData
 		}
 	}
-	if want := map[string]string{"accessKey": "datuplet", "secretKey": "12345678"}; !maps.Equal(secret, want) {
+	if want := map[string]string{"accessKey": "datuplet", "secretKey": "12345678", "bucket": "other"}; !maps.Equal(secret, want) {
 		t.Errorf("Secret = %v, want %v", secret, want)
 	}
 	for _, c := range ofKind[corev1.ConfigMap](t, docs, "ConfigMap") {

@@ -11,6 +11,8 @@ type: Opaque
 stringData:
   accessKey: {{ .Values.objectStore.accessKey | toString | quote }}
   secretKey: {{ .Values.objectStore.secretKey | toString | quote }}
+  # For register.sh.
+  bucket: {{ .Values.objectStore.bucket | toString | quote }}
 ---
 apiVersion: v1
 kind: ConfigMap

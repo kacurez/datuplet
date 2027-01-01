@@ -39,6 +39,9 @@ const (
 	stubDir = "REGISTER_STUB_DIR"
 	// stubFault is "<wait|create>:<part of the object name>:<fail|INT|TERM>".
 	stubFault = "REGISTER_STUB_FAULT"
+	// stubBucket is the key "bucket" of the dev object store's Secret, which has
+	// none when it is empty.
+	stubBucket = "REGISTER_STUB_BUCKET"
 	// Sentinels that must not show up where they can be read back.
 	adminPassword = `pw-"sentinel"\1`
 	s3AccessKey   = "s3-access-sentinel"
@@ -105,7 +108,8 @@ func stubKubectl(dir string, args []string) error {
 	case strings.HasPrefix(joined, "get pods -n "+namespace+" "):
 		return getPods(dir, args[4:])
 	case strings.HasPrefix(joined, "get secret ") && slices.Contains(args, "datuplet-dev-object-store"):
-		v, ok := map[string]string{"{.data.accessKey}": s3AccessKey, "{.data.secretKey}": s3SecretKey}[flagValue(args, "jsonpath=")]
+		v, ok := map[string]string{"{.data.accessKey}": s3AccessKey, "{.data.secretKey}": s3SecretKey,
+			"{.data.bucket}": os.Getenv(stubBucket)}[flagValue(args, "jsonpath=")]
 		if !ok {
 			return fmt.Errorf("unexpected key in %q", joined)
 		}
@@ -616,6 +620,44 @@ func TestExecMode(t *testing.T) {
 			}
 			if !slices.Equal(ran, subcommands) {
 				t.Errorf("ran %v, want %v\n%s", ran, subcommands, out)
+			}
+		})
+	}
+}
+
+// The bucket of the dev object store's Secret is registered with its credentials,
+// unless the user names one, be it the default one.
+func TestBucket(t *testing.T) {
+	f := render(t, modes["bundled"])
+	keys := []string{"--s3-access-key", "a", "--s3-secret-key", "s"}
+	for name, tc := range map[string]struct {
+		secret string
+		args   []string
+		want   string
+	}{
+		"custom":                     {"custom", nil, "custom"},
+		"flag":                       {"custom", []string{"--s3-bucket", "mine"}, "mine"},
+		"flag with the default name": {"custom", []string{"--s3-bucket", "datuplet"}, "datuplet"},
+		"Secret without the key":     {"", nil, "datuplet"},
+		"Secret not read":            {"custom", keys, "datuplet"},
+		"one credential given":       {"custom", keys[:2], "custom"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			out, calls, err := register(t, f.dir, []string{stubBucket + "=" + tc.secret}, tc.args...)
+			if err != nil {
+				t.Fatalf("register.sh: %v\n%s", err, out)
+			}
+			seen := 0
+			for _, c := range calls {
+				if slices.Contains(c.Args, "lakekeeper-bootstrap") || slices.Contains(c.Args, "attach-warehouse") {
+					seen++
+					if got := flagValue(c.Args, "--bucket="); got != tc.want {
+						t.Errorf("--bucket=%q, want %q", got, tc.want)
+					}
+				}
+			}
+			if seen != 2 {
+				t.Errorf("%d subcommands with a bucket, want 2\n%s", seen, out)
 			}
 		})
 	}
