@@ -39,3 +39,8 @@ queryWorker:
 # the two, or tag the local builds to match components.tag).
 components:
   registry: datuplet
+
+# OrbStack's kube-apiserver listens on :26443 and OrbStack enforces egress
+# NetworkPolicy post-DNAT; without it pipeline-observer cannot watch PipelineRuns.
+pipelineObserver:
+  apiServerEgressPorts: [443, 6443, 26443]

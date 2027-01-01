@@ -36,6 +36,12 @@ spec:
     spec:
       serviceAccountName: {{ include "datuplet.prefix" . }}bootstrap
       restartPolicy: Never
+      {{- with .Values.image.pullSecrets }}
+      imagePullSecrets:
+        {{- range . }}
+        - name: {{ . | quote }}
+        {{- end }}
+      {{- end }}
       {{- with .Values.tolerations }}
       tolerations:
         {{- toYaml . | nindent 8 }}

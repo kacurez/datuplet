@@ -5,9 +5,10 @@ postgres:
   # /var/lib/postgresql, so the volume is mounted there.
   image: docker.io/library/postgres:18.4
   imagePullPolicy: IfNotPresent
-  # Passwords are applied once, when the data volume is empty. Changing them
-  # later changes the Secrets but not the database: delete the PVC
-  # (data-datuplet-dev-postgres-0) to start over.
+  # The databases, roles and their passwords are applied on every start.
+  # superuserPassword is applied once, when the data volume is empty: delete the
+  # PVC (data-datuplet-dev-postgres-0) to change it. Database and user names are
+  # lowercase letters, digits and _.
   superuserPassword: postgres
   databases:
     pipelineApi:

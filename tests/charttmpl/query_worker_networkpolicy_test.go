@@ -101,7 +101,7 @@ func TestQueryWorkerChart_CustomEndpointExtraEgress(t *testing.T) {
 }
 
 func TestQueryWorkerChart_DisabledRendersNoPolicy(t *testing.T) {
-	out, err := exec.Command(helmOrSkip(t), "template", chartDir(t),
+	out, err := exec.Command(helmOrSkip(t, "datuplet"), "template", chartDir(t),
 		"--set", "queryWorker.enabled=false", "--set", "appWorker.enabled=false",
 		"--set-json", `queryWorker.extraEgress=[{"ports":[{"protocol":"TCP","port":443}]}]`,
 	).CombinedOutput()

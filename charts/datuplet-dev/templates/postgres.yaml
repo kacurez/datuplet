@@ -28,6 +28,10 @@ spec:
     metadata:
       labels:
         {{- include "datuplet-dev.postgresSelectorLabels" . | nindent 8 }}
+      annotations:
+        # Restart, and so re-provision, when a name or password changes.
+        checksum/provision: {{ include (print .Template.BasePath "/postgres-init.yaml") . | sha256sum }}
+        checksum/secrets: {{ include (print .Template.BasePath "/postgres-secrets.yaml") . | sha256sum }}
     spec:
       automountServiceAccountToken: false
       {{- with .Values.postgres.tolerations }}
@@ -53,15 +57,13 @@ spec:
           volumeMounts:
             - name: data
               mountPath: /var/lib/postgresql
-            - name: init
-              mountPath: /docker-entrypoint-initdb.d
+            - name: provision
+              mountPath: /provision
               readOnly: true
-          # Over TCP on purpose: while the init script runs, the server only
-          # listens on its Unix socket, so the pod is not Ready before the
-          # databases exist.
+          # Not Ready until every database and role exists.
           readinessProbe:
             exec:
-              command: ["pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
+              command: ["/provision/provision.sh", "check"]
             periodSeconds: 5
             timeoutSeconds: 5
           resources:
@@ -69,11 +71,27 @@ spec:
           securityContext:
             allowPrivilegeEscalation: false
             capabilities: { drop: ["ALL"] }
+        - name: provision
+          image: {{ .Values.postgres.image | quote }}
+          imagePullPolicy: {{ .Values.postgres.imagePullPolicy }}
+          command: ["bash", "-ec", "/provision/provision.sh; trap 'exit 0' INT TERM; sleep infinity & wait"]
+          envFrom:
+            - secretRef:
+                name: datuplet-dev-postgres
+          volumeMounts:
+            - name: provision
+              mountPath: /provision
+              readOnly: true
+          resources:
+            requests: { cpu: 10m, memory: 16Mi }
+            limits:   { memory: 64Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: { drop: ["ALL"] }
       volumes:
-        - name: init
+        - name: provision
           configMap:
             name: datuplet-dev-postgres-init
-            # Executable, or the entrypoint sources it into its own shell.
             defaultMode: 0555
   volumeClaimTemplates:
     - metadata:

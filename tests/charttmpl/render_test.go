@@ -8,7 +8,7 @@
 // stanzas (the app-worker secret mounts, the enable-guard, probes, hardening,
 // PDB) rather than diffing whole-file golden renders — the fit the RFC 028 D1
 // brief asks for. When `helm` is not on PATH (e.g. a unit-test CI job without
-// it), or the charts' subchart tarballs are not built, each test skips (in CI
+// it), or the chart's subchart tarballs are not built, each test skips (in CI
 // both fail instead); the repo's per-chart `helm lint`/`helm template` smoke
 // job (.github/workflows/pr.yml) still exercises a full render there.
 package charttmpl
@@ -45,11 +45,17 @@ func chartsDir(t *testing.T) string {
 	return filepath.Clean(filepath.Join(filepath.Dir(thisFile), "..", "..", "charts"))
 }
 
+// subcharts lists the dependencies `helm template` needs built, per chart.
+var subcharts = map[string][]string{
+	"datuplet":     {"openfga", "lakekeeper"},
+	"datuplet-dev": {"minio"},
+}
+
 // helmOrSkip skips the test when the helm binary is unavailable, or when the
-// chart's subcharts have not been built: the tarballs are gitignored and
+// rendered chart's subcharts have not been built: the tarballs are gitignored and
 // helm refuses to render without them. CI builds them first, so there their
 // absence is a failure.
-func helmOrSkip(t *testing.T) string {
+func helmOrSkip(t *testing.T, chart string) string {
 	t.Helper()
 	path, err := exec.LookPath("helm")
 	if err != nil {
@@ -58,12 +64,11 @@ func helmOrSkip(t *testing.T) string {
 		}
 		t.Skip("helm not on PATH — skipping chart-render assertions")
 	}
-	for _, sub := range []string{"datuplet/charts/openfga", "datuplet/charts/lakekeeper", "datuplet-dev/charts/minio"} {
-		if m, _ := filepath.Glob(filepath.Join(chartsDir(t), sub+"-*.tgz")); len(m) > 0 {
+	for _, sub := range subcharts[chart] {
+		if m, _ := filepath.Glob(filepath.Join(chartsDir(t), chart, "charts", sub+"-*.tgz")); len(m) > 0 {
 			continue
 		}
-		chart, _, _ := strings.Cut(sub, "/")
-		msg := "subchart " + sub + " not built — run `helm dependency build charts/" + chart + "`"
+		msg := "subchart " + chart + "/" + sub + " not built — run `helm dependency build charts/" + chart + "`"
 		if os.Getenv("CI") != "" {
 			t.Fatal(msg)
 		}
@@ -76,7 +81,7 @@ func helmOrSkip(t *testing.T) string {
 // It fails the test on any helm error.
 func renderShowOnly(t *testing.T, showOnly string, extraSets ...string) string {
 	t.Helper()
-	helm := helmOrSkip(t)
+	helm := helmOrSkip(t, "datuplet")
 	args := []string{"template", chartDir(t),
 		"--set", "appWorker.enabled=true",
 		"--set", "queryWorker.enabled=true",
@@ -113,14 +118,14 @@ func TestAppWorkerChart_SecretsMountBothSides(t *testing.T) {
 		"name: DATUPLET_APPWORKER_COOKIE_KEY_FILE",
 		`value: "/var/run/secrets/datuplet-app-worker/cookie-hmac-key"`,
 		"name: DATUPLET_API_URL",
-		"secretName: datuplet-app-worker",
+		`secretName: "datuplet-app-worker"`,
 	)
 
 	api := renderShowOnly(t, "templates/pipeline-api/deployment.yaml")
 	mustContain(t, "pipeline-api deployment", api,
 		"name: DATUPLET_APPS_INTERNAL_TOKEN_FILE",
 		`value: "/var/run/secrets/datuplet-app-worker/service-token"`,
-		"secretName: datuplet-app-worker",
+		`secretName: "datuplet-app-worker"`,
 		"key: service-token", // only-key projection — pipeline-api never gets cookie-hmac-key
 	)
 	// pipeline-api must NOT project the cookie-hmac-key nor read it: check the
@@ -188,7 +193,7 @@ func TestAppWorkerChart_NetworkPolicyEgressIsScoped(t *testing.T) {
 // enabling appWorker without queryWorker aborts rendering with the contract
 // message (RFC 028 §8).
 func TestAppWorkerChart_FailsWithoutQueryWorker(t *testing.T) {
-	helm := helmOrSkip(t)
+	helm := helmOrSkip(t, "datuplet")
 	out, err := exec.Command(helm, "template", chartDir(t),
 		"--set", "appWorker.enabled=true",
 		"--set", "queryWorker.enabled=false",
@@ -206,7 +211,7 @@ func TestAppWorkerChart_FailsWithoutQueryWorker(t *testing.T) {
 // is rendered (all four app-worker resources + the pipeline-api mount appear
 // and disappear together).
 func TestAppWorkerChart_DisabledRendersNothing(t *testing.T) {
-	helm := helmOrSkip(t)
+	helm := helmOrSkip(t, "datuplet")
 	out, err := exec.Command(helm, "template", chartDir(t),
 		"--set", "appWorker.enabled=false",
 	).CombinedOutput()

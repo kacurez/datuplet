@@ -37,7 +37,7 @@ func (p pod) container(t *testing.T, name string) corev1.Container {
 // render templates a whole chart and returns its manifests.
 func render(t *testing.T, chart string, args ...string) []string {
 	t.Helper()
-	out, err := exec.Command(helmOrSkip(t),
+	out, err := exec.Command(helmOrSkip(t, chart),
 		append([]string{"template", chart, filepath.Join(chartsDir(t), chart), "--namespace", "ns"}, args...)...).CombinedOutput()
 	if err != nil {
 		t.Fatalf("helm template %s failed: %v\n%s", chart, err, out)
@@ -190,7 +190,7 @@ func TestKeygenOpenFGAKey(t *testing.T) {
 		t.Error("keygen generates the OpenFGA key although openfga.enabled=false")
 	}
 
-	out, err := exec.Command(helmOrSkip(t), "template", chartDir(t),
+	out, err := exec.Command(helmOrSkip(t, "datuplet"), "template", chartDir(t),
 		"--set", "global.datuplet.openfga.apiKeySecret=other").CombinedOutput()
 	if err == nil || !strings.Contains(string(out), "must name the same Secret") {
 		t.Errorf("mismatched OpenFGA key Secret names must fail rendering, got err=%v\n%s", err, out)
@@ -277,6 +277,96 @@ func TestDevBundleSuppliesPrerequisiteSecrets(t *testing.T) {
 	} {
 		if uris[secret] != want {
 			t.Errorf("%s uri = %q, want %q", secret, uris[secret], want)
+		}
+	}
+}
+
+func TestDevBundleRejectsUnsafeNames(t *testing.T) {
+	for value, name := range map[string]string{
+		"postgres.databases.openfga.user":        `o'brien`,
+		"postgres.databases.lakekeeper.database": "lake-keeper",
+		"postgres.databases.pipelineApi.user":    "1api",
+		"postgres.databases.openfga.database":    strings.Repeat("a", 64),
+	} {
+		out, err := exec.Command(helmOrSkip(t, "datuplet-dev"), "template", filepath.Join(chartsDir(t), "datuplet-dev"),
+			"--set-string", value+"="+name).CombinedOutput()
+		// helm's error quotes the name as %q wrote it.
+		if err == nil || !strings.Contains(string(out), value) || !strings.Contains(string(out), name) ||
+			!strings.Contains(string(out), "is not a valid name") {
+			t.Errorf("%s=%s: want a render error naming it, got err=%v\n%s", value, name, err, out)
+		}
+	}
+
+	docs := render(t, "datuplet-dev",
+		"--set-string", "postgres.databases.openfga.user=_fga2",
+		"--set-string", "postgres.databases.openfga.database="+strings.Repeat("a", 63),
+		"--set-string", "postgres.databases.openfga.password=p@ss w'rd+/")
+	want := "postgres://_fga2:p%40ss%20w%27rd%2B%2F@datuplet-dev-postgres.ns.svc.cluster.local:5432/" + strings.Repeat("a", 63) + "?sslmode=disable"
+	for _, s := range ofKind[corev1.Secret](t, docs, "Secret") {
+		if s.Name == "datuplet-pg-openfga" && s.StringData["uri"] != want {
+			t.Errorf("uri = %q, want %q", s.StringData["uri"], want)
+		}
+	}
+}
+
+// A Secret named like a number or a boolean must stay a string. The typed
+// decoding above would coerce it back, so this walks the raw documents.
+func TestSecretNamesAreStrings(t *testing.T) {
+	docs := render(t, "datuplet",
+		"--set-string", "postgres.pipelineApi.existingSecret=101",
+		"--set-string", "openfga.datastore.uriSecret=102",
+		"--set-string", "global.datuplet.postgres.lakekeeperSecret=103",
+		"--set-string", "global.datuplet.openfga.apiKeySecret=true",
+		"--set-string", "openfga.authn.preshared.keysSecret=true",
+		"--set-string", "pipelineApi.signingKey.existingSecret=104",
+		"--set-string", "appWorker.ingress.tls.secretName=105",
+		"--set", "appWorker.ingress.enabled=true",
+		"--set", "appWorker.ingress.host=apps.example.com",
+		"--set-string", "image.pullSecrets[0]=106")
+	var walk func(source string, v any)
+	walk = func(source string, v any) {
+		switch v := v.(type) {
+		case map[string]any:
+			for k, child := range v {
+				if k == "name" || k == "secretName" {
+					switch child.(type) {
+					case float64, bool:
+						t.Errorf("%s: %s: %v is not a string", source, k, child)
+					}
+				}
+				walk(source, child)
+			}
+		case []any:
+			for _, child := range v {
+				walk(source, child)
+			}
+		}
+	}
+	for _, doc := range docs {
+		// Subcharts render their own names.
+		source, _, _ := strings.Cut(strings.TrimSpace(doc), "\n")
+		if strings.HasPrefix(source, "# Source: datuplet/templates/") {
+			walk(source, decode[any](t, doc))
+		}
+	}
+}
+
+func TestOwnPodsUseImagePullSecrets(t *testing.T) {
+	var own []string
+	for _, doc := range render(t, "datuplet", "--set", "image.pullSecrets[0]=regcred") {
+		if strings.HasPrefix(strings.TrimSpace(doc), "# Source: datuplet/templates/") {
+			own = append(own, doc)
+		}
+	}
+	got := pods(t, own)
+	for _, owner := range []string{"Job/prerequisite-check", "Job/keygen", "Job/pipeline-api-migrate"} {
+		if _, ok := got[owner]; !ok {
+			t.Errorf("%s not rendered", owner)
+		}
+	}
+	for owner, p := range got {
+		if !slices.Equal(p.spec.ImagePullSecrets, []corev1.LocalObjectReference{{Name: "regcred"}}) {
+			t.Errorf("%s: imagePullSecrets = %v, want regcred", owner, p.spec.ImagePullSecrets)
 		}
 	}
 }

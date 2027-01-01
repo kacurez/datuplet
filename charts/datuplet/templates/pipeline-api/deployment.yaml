@@ -52,7 +52,7 @@ spec:
       {{- with .Values.image.pullSecrets }}
       imagePullSecrets:
         {{- range . }}
-        - name: {{ . }}
+        - name: {{ . | quote }}
         {{- end }}
       {{- end }}
       {{- with .Values.tolerations }}
@@ -178,7 +178,7 @@ spec:
             - name: OPENFGA_API_KEY
               valueFrom:
                 secretKeyRef:
-                  name: {{ include "datuplet.openfgaApiKeySecret" . }}
+                  name: {{ include "datuplet.openfgaApiKeySecret" . | quote }}
                   key: keys
             - name: OPENFGA_STORE_NAME
               value: {{ .Values.platform.openfgaStoreName | quote }}
@@ -217,11 +217,11 @@ spec:
       volumes:
         - name: signing-key
           secret:
-            secretName: {{ include "datuplet.signingKeySecret" . }}
+            secretName: {{ include "datuplet.signingKeySecret" . | quote }}
         {{- if .Values.appWorker.enabled }}
         - name: app-worker-service-token
           secret:
-            secretName: {{ include "datuplet.appWorkerSecret" . }}
+            secretName: {{ include "datuplet.appWorkerSecret" . | quote }}
             # Project ONLY the service-token key — pipeline-api must not receive
             # app-worker's viewer-cookie HMAC key (cookie-hmac-key).
             items:

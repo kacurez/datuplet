@@ -69,7 +69,7 @@ spec:
       {{- with .Values.image.pullSecrets }}
       imagePullSecrets:
         {{- range . }}
-        - name: {{ . }}
+        - name: {{ . | quote }}
         {{- end }}
       {{- end }}
       {{- with .Values.tolerations }}
@@ -197,7 +197,7 @@ spec:
       volumes:
         - name: app-worker-secrets
           secret:
-            secretName: {{ include "datuplet.appWorkerSecret" . }}
+            secretName: {{ include "datuplet.appWorkerSecret" . | quote }}
         # Writable /tmp for the read-only-rootfs container (see volumeMounts).
         - name: tmp
           emptyDir: {}
