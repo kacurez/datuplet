@@ -1,7 +1,8 @@
 {{- /*
 Renders nothing. Refuses combinations of bundled and external OpenFGA and
 Lakekeeper that cannot work (values.yaml describes them under `external`),
-unusable endpoint URLs, and Secret names that are not Kubernetes names.
+unusable endpoint URLs, bundled OpenFGA settings this chart cannot work with,
+and Secret names that are not Kubernetes names.
 */}}
 {{- /* Helm's dependency `condition` ignores anything but a boolean, and null
        removes the key: either way the subchart stays on while the templates
@@ -16,9 +17,36 @@ unusable endpoint URLs, and Secret names that are not Kubernetes names.
 {{- if hasKey $fga "storeName" }}
   {{- fail "external.openfga.storeName does not exist; set the store name, bundled or external, with platform.openfgaStoreName" }}
 {{- end }}
-{{- /* http(s):// and a host, optionally with userinfo, port and path. Only the
-     shape is checked, and a refusal never prints the value: it may hold credentials. */}}
-{{- $httpUrl := "^(?i:https?)://([^/?#@\\s]*@)?(\\[[^\\]\\s/?#]+\\]|[^/?#@:\\[\\]\\s]+)(:[0-9]+)?([/?#]\\S*)?$" }}
+{{- /* These URLs end up in pod specs, scripts and logs, so they hold no
+     credentials, query or fragment. A refusal never prints the value. */}}
+{{- range $value, $url := dict "external.openfga.httpUrl" $fga.httpUrl "external.openfga.grpcUrl" $fga.grpcUrl "external.lakekeeper.url" $lk.url }}
+  {{- if $url }}
+    {{- if regexMatch "^[^/?#]*//[^/?#]*@" (toString $url) }}
+      {{- fail (printf "%s must not contain credentials (user:password@host)" $value) }}
+    {{- end }}
+    {{- if regexMatch "[?#]" (toString $url) }}
+      {{- fail (printf "%s must not contain a query string or a fragment" $value) }}
+    {{- end }}
+  {{- end }}
+{{- end }}
+{{- /* http(s):// and a host, optionally with port and path. Only the shape is checked. */}}
+{{- $httpUrl := "^(?i:https?)://(\\[[^\\]\\s/?#]+\\]|[^/?#@:\\[\\]\\s]+)(:[0-9]+)?(/[^?#\\s]*)?$" }}
+{{- if not (trim (toString (.Values.platform.openfgaStoreName | default ""))) }}
+  {{- fail "platform.openfgaStoreName must not be empty: it names the OpenFGA store that Lakekeeper and pipeline-api use" }}
+{{- end }}
+{{- /* The chart hands every OpenFGA client a preshared key and a Postgres Secret,
+     and installs with helm --wait: other settings of the subchart do not work. */}}
+{{- if .Values.openfga.enabled }}
+  {{- if ne (toString .Values.openfga.authn.method) "preshared" }}
+    {{- fail "openfga.authn.method must be preshared: pipeline-api, the reaper and Lakekeeper authenticate to the bundled OpenFGA with the key in global.datuplet.openfga.apiKeySecret" }}
+  {{- end }}
+  {{- if ne (toString .Values.openfga.datastore.engine) "postgres" }}
+    {{- fail "openfga.datastore.engine must be postgres: the bundled OpenFGA reads its Postgres URL from openfga.datastore.uriSecret" }}
+  {{- end }}
+  {{- if and .Values.openfga.datastore.applyMigrations (ne (toString .Values.openfga.datastore.migrationType) "initContainer") }}
+    {{- fail "openfga.datastore.migrationType must be initContainer: with job, helm install --wait deadlocks on the post-install migration hook" }}
+  {{- end }}
+{{- end }}
 {{- if .Values.openfga.enabled }}
   {{- if not .Values.lakekeeper.enabled }}
     {{- fail "lakekeeper.enabled=false requires openfga.enabled=false: Datuplet writes its grants into the OpenFGA store Lakekeeper reads, and an external Lakekeeper does not use the bundled OpenFGA. Set openfga.enabled=false and external.openfga.httpUrl" }}

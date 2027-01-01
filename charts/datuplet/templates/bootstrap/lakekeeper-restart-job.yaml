@@ -1,0 +1,114 @@
+{{- /*
+Restarts the bundled Lakekeeper when the lakekeeper-config Secret changed.
+
+The catalog reads that Secret only at start, and the subchart puts no checksum
+of it on its Deployment (catalog.podAnnotations is not templated, and the
+subchart's templates cannot see the values the Secret is made from). So after an
+upgrade or a rollback this hook writes the checksum of the Secret's data into
+the pod template: the same data is a no-op patch, other data a rolling restart.
+The first upgrade of a release adds the annotation, so it restarts once. A new
+install needs nothing: its pods start with the current Secret.
+*/}}
+{{- if .Values.lakekeeper.enabled }}
+{{- $checksum := (include (print $.Template.BasePath "/lakekeeper/config-secret.yaml") . | fromYaml).stringData | toJson | sha256sum }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: lakekeeper-restart
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "datuplet.labels" . | nindent 4 }}
+  annotations:
+    "helm.sh/hook": post-upgrade,post-rollback
+    "helm.sh/hook-weight": "-10"
+    "helm.sh/hook-delete-policy": before-hook-creation
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: lakekeeper-restart
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "datuplet.labels" . | nindent 4 }}
+  annotations:
+    "helm.sh/hook": post-upgrade,post-rollback
+    "helm.sh/hook-weight": "-10"
+    "helm.sh/hook-delete-policy": before-hook-creation
+rules:
+  # list and watch are for `rollout status`, which selects the Deployment by name.
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    resourceNames: ["lakekeeper"]
+    verbs: ["get", "list", "watch", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: lakekeeper-restart
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "datuplet.labels" . | nindent 4 }}
+  annotations:
+    "helm.sh/hook": post-upgrade,post-rollback
+    "helm.sh/hook-weight": "-10"
+    "helm.sh/hook-delete-policy": before-hook-creation
+subjects:
+  - kind: ServiceAccount
+    name: lakekeeper-restart
+    namespace: {{ .Release.Namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: lakekeeper-restart
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: lakekeeper-restart
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "datuplet.labels" . | nindent 4 }}
+    app.kubernetes.io/component: bootstrap
+  annotations:
+    "helm.sh/hook": post-upgrade,post-rollback
+    "helm.sh/hook-weight": "0"
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: 1
+  template:
+    metadata:
+      labels:
+        {{- include "datuplet.selectorLabels" (dict "ctx" . "name" "lakekeeper-restart") | nindent 8 }}
+        app.kubernetes.io/component: bootstrap
+    spec:
+      serviceAccountName: lakekeeper-restart
+      restartPolicy: Never
+      {{- with .Values.image.pullSecrets }}
+      imagePullSecrets:
+        {{- range . }}
+        - name: {{ . | quote }}
+        {{- end }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: restart
+          image: {{ .Values.bootstrap.externalImages.kubectl | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["sh", "-c"]
+          args:
+            - |
+              set -euo pipefail
+              NS={{ .Release.Namespace | quote }}
+              kubectl patch deployment lakekeeper -n "$NS" \
+                -p '{"spec":{"template":{"metadata":{"annotations":{"datuplet.io/config-checksum":"{{ $checksum }}"}}}}}'
+              kubectl rollout status deployment/lakekeeper -n "$NS" --timeout=4m
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: { drop: ["ALL"] }
+            seccompProfile: { type: RuntimeDefault }
+          resources:
+            {{- toYaml .Values.bootstrap.resources | nindent 12 }}
+{{- end }}

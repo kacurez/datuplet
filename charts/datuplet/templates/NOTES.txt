@@ -1,11 +1,27 @@
 {{/* charts/datuplet/templates/NOTES.txt */}}
 Datuplet installed in namespace {{ .Release.Namespace }} as release {{ .Release.Name }}.
 
-Pipeline-api Service: NodePort {{ .Values.pipelineApi.service.nodePort }} (http://localhost:{{ .Values.pipelineApi.service.nodePort }}/ui/ on OrbStack).
+{{- with .Values.pipelineApi.service }}
+{{- if eq .type "NodePort" }}
+Pipeline-api Service: NodePort {{ .nodePort }}. The UI is at http://<node address>:{{ .nodePort }}/ui/
+(http://localhost:{{ .nodePort }}/ui/ on OrbStack).
+{{- else if eq .type "LoadBalancer" }}
+Pipeline-api Service: LoadBalancer, port 8081. The UI is at http://<external address>:8081/ui/;
+find the address with: kubectl get service -n {{ $.Release.Namespace }} pipeline-api
+{{- else }}
+Pipeline-api Service: {{ .type }}, port 8081. To reach the UI at http://localhost:8081/ui/ run:
+  kubectl port-forward -n {{ $.Release.Namespace }} service/pipeline-api 8081:8081
+{{- end }}
+{{- end }}
 
-To complete first-time setup (admin user, project, warehouse registration):
+To complete first-time setup (admin user, project, warehouse registration), unless
+scripts/install.sh is installing and runs this itself:
 
-  ./scripts/register.sh --namespace {{ .Release.Namespace }}
+  ./scripts/register.sh --namespace {{ .Release.Namespace }} --admin-email <email> --admin-password <password>
+
+With the development bundle (chart datuplet-dev) in this namespace, it finds the
+object store itself. With your own, add --s3-endpoint, --s3-region, --s3-bucket,
+--s3-access-key and --s3-secret-key, or for GCS --warehouse-type gcs --gcs-bucket.
 
 {{- if and .Values.queryWorker.enabled (not .Values.networkPolicy.objectStoreEgress) (not .Values.queryWorker.extraEgress) }}
 

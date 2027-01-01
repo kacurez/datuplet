@@ -80,7 +80,7 @@ func TestBundledAndExternalModes(t *testing.T) {
 	}{
 		"all bundled": {
 			args:             []string{"--set", "platform.openfgaStoreName=my-store"},
-			workloads:        []string{"Deployment/lakekeeper", "Deployment/openfga", "Job/lakekeeper-db-migration-1"},
+			workloads:        []string{"Deployment/lakekeeper", "Deployment/openfga", "Job/lakekeeper-db-migration-1", "Job/lakekeeper-restart"},
 			policies:         []string{"openfga-ingress"},
 			serviceAccounts:  []string{"lakekeeper", "openfga"},
 			openfgaURL:       "http://openfga.ns.svc.cluster.local:8080",
@@ -94,7 +94,7 @@ func TestBundledAndExternalModes(t *testing.T) {
 		},
 		"external OpenFGA": {
 			args:             append([]string{"--set", "platform.openfgaStoreName=my-store"}, externalOpenFGA...),
-			workloads:        []string{"Deployment/lakekeeper", "Job/lakekeeper-db-migration-1"},
+			workloads:        []string{"Deployment/lakekeeper", "Job/lakekeeper-db-migration-1", "Job/lakekeeper-restart"},
 			serviceAccounts:  []string{"lakekeeper"},
 			openfgaURL:       "https://fga.example.com",
 			catalogURL:       bundledCatalog,
@@ -474,7 +474,7 @@ func TestRefusedModes(t *testing.T) {
 
 func TestAcceptedExternalURLs(t *testing.T) {
 	for _, url := range []string{"http://fga", "http://fga.ns.svc:8081", "https://fga.example.com:443/base", "http://10.0.0.1:8080", "http://[fd00::1]:8080",
-		"HTTPS://fga.example.com", "http://[fe80::1%25eth0]:8080", "https://user:pw@fga.example.com"} {
+		"HTTPS://fga.example.com", "http://[fe80::1%25eth0]:8080"} {
 		render(t, "datuplet", append(slices.Clone(externalOpenFGA),
 			"--set", "external.openfga.httpUrl="+url, "--set", "external.openfga.grpcUrl="+url)...)
 		render(t, "datuplet", append(slices.Clone(bothExternal),
@@ -490,6 +490,11 @@ func TestRefusedURLIsNotPrinted(t *testing.T) {
 		append(slices.Clone(externalOpenFGA), "--set", "external.openfga.grpcUrl=https://admin:s3cretpw@fga:badport"),
 		append(slices.Clone(bothExternal), "--set", "external.lakekeeper.url=https://admin:s3cretpw@lk:badport/catalog"),
 		append(slices.Clone(bothExternal), "--set", "external.lakekeeper.url=https://admin:s3cretpw@lk/nope"),
+		append(slices.Clone(externalOpenFGA), "--set", "external.openfga.httpUrl=https://admin:s3cretpw@fga.example.com"),
+		append(slices.Clone(externalOpenFGA), "--set", "external.openfga.grpcUrl=https://admin:s3cretpw@fga.example.com"),
+		append(slices.Clone(bothExternal), "--set", "external.lakekeeper.url=https://admin:s3cretpw@lk.example.com/catalog"),
+		append(slices.Clone(externalOpenFGA), "--set", "external.openfga.httpUrl=https://fga.example.com?key=s3cretpw"),
+		append(slices.Clone(bothExternal), "--set", "external.lakekeeper.url=https://lk.example.com/catalog#s3cretpw"),
 	} {
 		out, err := exec.Command(helmOrSkip(t, "datuplet"),
 			append([]string{"template", chartDir(t)}, args...)...).CombinedOutput()

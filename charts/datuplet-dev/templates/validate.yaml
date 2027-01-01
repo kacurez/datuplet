@@ -1,0 +1,4 @@
+{{- /* Renders nothing. A quoted "false" is truthy, so the switch must be a boolean. */}}
+{{- if not (kindIs "bool" .Values.objectStore.enabled) }}
+  {{- fail "objectStore.enabled must be true or false" }}
+{{- end }}
