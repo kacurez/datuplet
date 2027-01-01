@@ -92,7 +92,7 @@ export async function render(ctx) {
 
 ## Limits
 
-Defaults as shipped in `charts/datuplet-app/values.yaml`'s `appWorker.render.*`
+Defaults as shipped in `charts/datuplet/values.yaml`'s `appWorker.render.*`
 block (mirrored in `pkg/appworker/config.go`'s `Default*`/`HardCap*`
 constants). Each `max*` sibling is itself clamped to the hard cap at
 app-worker boot — raising a values override past the cap is a no-op, not an

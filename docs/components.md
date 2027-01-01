@@ -25,7 +25,7 @@ chart's `components.tag` (the release version; `v0.12.1` in this release).
   component, next to the code that parses the config. Schema and parser are
   authored and updated together, in the same commit.
 - `make sync-component-schemas` copies each into
-  `charts/datuplet-app/files/component-schemas/<name>.json`; the
+  `charts/datuplet/files/component-schemas/<name>.json`; the
   ComponentDefinition templates read them via `.Files.Get` rather than
   embedding an inline blob (Helm can only read files inside the chart
   directory, hence the synced copy). CI runs the sync target and
@@ -603,6 +603,6 @@ contract.
 Write a `schema.json` next to your parser, following the Form Subset rules
 above, and register it as a `ComponentDefinition` with the appropriate `io`
 capability — see any built-in's chart template under
-`charts/datuplet-app/templates/components/` for the shape.
+`charts/datuplet/templates/components/` for the shape.
 
 See [`sdk/go/client.go`](../sdk/go/client.go) for the entry points.

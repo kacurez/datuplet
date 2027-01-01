@@ -8,7 +8,7 @@
 // # What is covered where
 //
 //   - ON → 200 (HERE): the e2e cluster is deployed with allowClientSideQuery=true
-//     (tests/e2e/values-app.yaml), so the real pipeline-api mints a real,
+//     (tests/e2e/values-datuplet.yaml), so the real pipeline-api mints a real,
 //     FGA-scoped query JWT for the authenticated principal. This proves the
 //     chart wiring (policy env → handler), the auth.WithUser gate, and the
 //     token's claim shape end to end against a live deploy.

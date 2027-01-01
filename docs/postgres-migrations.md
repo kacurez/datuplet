@@ -2,15 +2,19 @@
 
 Every Datuplet Postgres consumer (lakekeeper, openfga, pipeline-api) runs its migrations
 before its Pod becomes Ready. The invariant: by the time `helm install --wait --wait-for-jobs`
-returns for the owning layer, all three databases are at their current schema. Migrations are
+returns, all three databases are at their current schema. Migrations are
 idempotent and multi-replica-safe via DB-side advisory locks, so concurrent runners and Pod
 restarts are safe — the second runner just finds an up-to-date schema and exits 0.
+
+The databases themselves are a [prerequisite](install.md#postgres): the chart
+creates none. With an external OpenFGA or Lakekeeper, its migrations are yours to
+run.
 
 ## Library mechanisms per service
 
 | Service | Mechanism | Who runs it |
 |---|---|---|
-| pipeline-api | `pg_advisory_lock(20260419)` in `pipeline-api admin migrate`; chart pre-install hook Job `<release>-pipeline-api-migrate` | Chart-managed (our code) |
+| pipeline-api | `pg_advisory_lock(20260419)` in `pipeline-api admin migrate`; chart pre-install/pre-upgrade hook Job `pipeline-api-migrate` | Chart-managed (our code) |
 | openfga | golang-migrate; subchart's `datastore.migrationType: initContainer` (init container on the openfga Pod, before main container starts) | openfga subchart |
 | lakekeeper | sqlx + `_sqlx_migrations` table; upstream chart's revision-named migration Job + `check-db -dm` init container on the catalog Pod | lakekeeper-charts subchart |
 
@@ -55,5 +59,5 @@ functions correctly at runtime until the rolling upgrade terminates it.
 
 ## Further reading
 
-- `pkg/pipelineapi/store/migrations/` — migration SQL files and the advisory-lock wrapper.
+- `pkg/pipelineapi/db/migrations/` — migration SQL files and the advisory-lock wrapper.
 

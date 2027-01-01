@@ -21,7 +21,7 @@ runtimeDefaults:
   tolerations: []
 
 # tag "" resolves to the chart appVersion; local dev overrides via
-# tests/local/values-local-app.yaml.
+# tests/local/values-local-datuplet.yaml.
 image:
   # IfNotPresent is safe: image tags are pinned (default = chart appVersion).
   # Local dev with :latest overrides keeps working because the local image is
@@ -310,7 +310,7 @@ queryWorker:
   replicas: 1
 
   # tag "" resolves to the chart appVersion; local dev overrides via
-  # tests/local/values-local-app.yaml.
+  # tests/local/values-local-datuplet.yaml.
   image:
     # repository: image repository for the query-worker binary.
     repository: ghcr.io/kacurez/query-worker
@@ -442,7 +442,7 @@ appWorker:
 
   # tag "" resolves to the chart appVersion (RFC 024: charts are released as
   # committed; the release pipeline no longer rewrites values). Local dev / e2e
-  # override the image via tests/e2e/values-app.yaml.
+  # override the image via tests/e2e/values-datuplet.yaml.
   image:
     # repository: image repository for the app-worker binary.
     repository: ghcr.io/kacurez/app-worker

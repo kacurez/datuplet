@@ -2,7 +2,14 @@
 
 Deploy Datuplet on a real GKE cluster with a GCS bucket as the Iceberg warehouse.
 Plan for 30–45 minutes. This is the smoke-test path for v0.2; production use
-requires additional hardening (network policies, IAM tightening, CNPG backups).
+requires additional hardening (network policies, IAM tightening, and your own
+Postgres with backups).
+
+Postgres here comes from the development bundle (`--with-dev-deps`): one
+instance, fixed passwords, no backups. **For a real deployment bring your own
+Postgres** (Cloud SQL, or an operator), see
+[prerequisites](install.md#prerequisites). The GCS path below is not exercised by
+CI.
 
 ---
 
@@ -71,11 +78,11 @@ account via `iam.workloadIdentityUser`. No static key file is generated.
 The GKE cluster created in step 1 already has `--workload-pool` enabled.
 
 ```bash
-GSA="datuplet-lakekeeper-warehouse@${GCP_PROJECT}.iam.gserviceaccount.com"
+GSA="datuplet-warehouse@${GCP_PROJECT}.iam.gserviceaccount.com"
 
-gcloud iam service-accounts create datuplet-lakekeeper-warehouse \
+gcloud iam service-accounts create datuplet-warehouse \
   --project="${GCP_PROJECT}" \
-  --display-name="Datuplet Lakekeeper Warehouse Access"
+  --display-name="Datuplet Warehouse Access"
 
 gcloud storage buckets add-iam-policy-binding "gs://${GCS_BUCKET}" \
   --member="serviceAccount:${GSA}" \
@@ -92,10 +99,10 @@ Use this when you can't set up Workload Identity (non-GKE clusters,
 restricted-IAM environments, or you just want to deploy in one fewer step).
 
 ```bash
-gcloud iam service-accounts create datuplet-lakekeeper-warehouse \
+gcloud iam service-accounts create datuplet-warehouse \
   --project="${GCP_PROJECT}"
 
-GSA="datuplet-lakekeeper-warehouse@${GCP_PROJECT}.iam.gserviceaccount.com"
+GSA="datuplet-warehouse@${GCP_PROJECT}.iam.gserviceaccount.com"
 
 gcloud storage buckets add-iam-policy-binding "gs://${GCS_BUCKET}" \
   --member="serviceAccount:${GSA}" \
@@ -111,32 +118,30 @@ bootstrap, after which the file can be deleted.
 
 ---
 
-## 4. Install the four Helm charts
+## 4. Install Datuplet
 
-`install.sh` runs the four helm phases in order — preflight checks, dependency
-chart repo registration, `--wait`/`--wait-for-jobs` — described in full in
-[docs/install.md](install.md). Write the GKE-specific overrides to values
-files and pass them per chart; `--skip-register` stops after the four helm
-installs because `register.sh` only drives the S3/MinIO bootstrap flow — the
-GCS warehouse is bootstrapped manually in step 5 below.
+`install.sh` installs `datuplet-dev` (with `--with-dev-deps`), then `datuplet`,
+and then runs `register.sh`; see [docs/install.md](install.md). The images are
+the released ones of the chart's `appVersion`. Write the GKE-specific overrides
+to values files:
 
 ```bash
 cd datuplet  # repo root
 
-# Phase 2 — disable bundled MinIO; GCS is the warehouse.
-cat > /tmp/datuplet-gke-infra.yaml <<EOF
+# datuplet-dev: Postgres only; GCS is the warehouse, so no MinIO.
+cat > /tmp/datuplet-gke-dev.yaml <<EOF
 minio:
   enabled: false
 EOF
 
-# Phase 3 — point the control plane at the GCS bucket.
-cat > /tmp/datuplet-gke-app.yaml <<EOF
+# datuplet: point at the GCS bucket and open query-worker egress to it.
+cat > /tmp/datuplet-gke.yaml <<EOF
 warehouse:
   type: gcs
   gcs:
     bucket: "${GCS_BUCKET}"
-queryWorker:
-  extraEgress:
+networkPolicy:
+  objectStoreEgress:
     - to:
         - ipBlock:
             cidr: 0.0.0.0/0
@@ -149,8 +154,8 @@ queryWorker:
           port: 443
 EOF
 
-# Phase 4, Mode A (Workload Identity) — GSA was set in step 3 above.
-cat > /tmp/datuplet-gke-lakekeeper.yaml <<EOF
+# Mode A only (Workload Identity); GSA was set in step 3 above.
+cat > /tmp/datuplet-gke-wif.yaml <<EOF
 workloadIdentity:
   enabled: true
   gcpServiceAccount: "${GSA}"
@@ -158,133 +163,73 @@ platform:
   enableGcpSystemCredentials: true
 EOF
 
-# Mode A:
-./scripts/install.sh --namespace datuplet --skip-register \
-  -f-infra /tmp/datuplet-gke-infra.yaml \
-  -f-app /tmp/datuplet-gke-app.yaml \
-  -f-lakekeeper /tmp/datuplet-gke-lakekeeper.yaml
-
-# Mode B (static service-account key) — no lakekeeper values file needed,
-# so drop -f-lakekeeper entirely:
-./scripts/install.sh --namespace datuplet --skip-register \
-  -f-infra /tmp/datuplet-gke-infra.yaml \
-  -f-app /tmp/datuplet-gke-app.yaml
+export ADMIN_PASSWORD='replace-with-a-strong-password'
 ```
 
-The app values explicitly allow query-worker public IPv4 HTTPS reads for both
+Run **one** of the two invocations, matching the access mode you chose in step 3.
+
+Mode A — `register.sh` runs as the last step:
+
+```bash
+./scripts/install.sh --namespace datuplet --with-dev-deps \
+  -f-dev /tmp/datuplet-gke-dev.yaml \
+  -f-datuplet /tmp/datuplet-gke.yaml \
+  -f-datuplet /tmp/datuplet-gke-wif.yaml \
+  -- --warehouse-type gcs --gcs-bucket "${GCS_BUCKET}" \
+  --admin-email admin@example.com --admin-password "${ADMIN_PASSWORD}"
+```
+
+Mode B — stop before registration, which needs the key file in the pod:
+
+```bash
+./scripts/install.sh --namespace datuplet --with-dev-deps --skip-register \
+  -f-dev /tmp/datuplet-gke-dev.yaml \
+  -f-datuplet /tmp/datuplet-gke.yaml
+```
+
+The values explicitly allow query-worker public IPv4 HTTPS reads for both
 GCS credential modes. **This is broader than GCS hostname access:** standard
 NetworkPolicy cannot filter by hostname, so the rule permits TCP 443 to every
 IPv4 destination outside the three excluded private ranges. Use narrower
 endpoint CIDRs or a hostname-aware egress gateway for stricter isolation; see
 [query-worker egress for external storage](warehouse-setup.md#query-worker-egress-for-external-storage).
-Without an explicit rule, the default policy allows only in-cluster MinIO
-storage reads, so GCS sample/SQL requests can time out on enforcing clusters.
+Without a rule, the policy allows no storage reads, so GCS sample/SQL requests
+can time out on enforcing clusters. Pass `--with-dev-deps` and the same values
+files on every later `install.sh` or `upgrade.sh` run.
 
-Run **one** of the two `install.sh` invocations above, matching the GCS
-access mode you chose in step 3. Phase 2 provisions a CNPG Postgres cluster
-(30–60 s on first install). If it times out, check: `kubectl get pods -n datuplet`.
+If the install times out, check: `kubectl get pods -n datuplet`.
 
 ---
 
-## 5. Bootstrap the GCS warehouse
+## 5. Register the warehouse (Mode B only)
 
-The order matters: **create the Datuplet project first**, capture its
-`lakekeeper_project_id`, **then** run `lakekeeper-bootstrap` targeting that
-project. Otherwise the warehouse lands on lakekeeper's default project and
-the Datuplet project sees no warehouses at run time.
-
-```bash
-POD=$(kubectl get pods -n datuplet -l app.kubernetes.io/name=pipeline-api \
-  --field-selector=status.phase=Running -o jsonpath='{.items[0].metadata.name}')
-
-LK_URL=http://lakekeeper.datuplet.svc.cluster.local:8181
-SIGNING_KEY=/var/run/secrets/datuplet-signing-key/signing-key.pem
-OFGA_URL=http://openfga.datuplet.svc.cluster.local:8080
-
-# 1. Admin user
-kubectl exec -n datuplet "${POD}" -- \
-  /usr/local/bin/pipeline-api admin create-user \
-    --email=admin@example.com --password='replace-with-a-strong-password'
-
-# 2. Project (allocates a fresh lakekeeper project ID)
-kubectl exec -n datuplet "${POD}" -- \
-  /usr/local/bin/pipeline-api admin create-project \
-    --name=default \
-    --creator-email=admin@example.com \
-    --lakekeeper-url=$LK_URL \
-    --signing-key-file=$SIGNING_KEY \
-    --openfga-url=$OFGA_URL
-
-# 3. Capture the project's lakekeeper_project_id from Postgres
-PG_PW=$(kubectl -n datuplet get secret pg-pipeline-api-pw -o jsonpath='{.data.password}' | base64 -d)
-LK_PROJECT_ID=$(kubectl -n datuplet exec pg-1 -c postgres -- \
-  env PGPASSWORD="$PG_PW" psql -h 127.0.0.1 -U pipeline_api_user -d pipeline_api -t -A \
-    -c "SELECT lakekeeper_project_id FROM projects WHERE name = 'default';")
-echo "Datuplet project lakekeeper_project_id: $LK_PROJECT_ID"
-```
-
-### Step 4 onwards — Mode A (Workload Identity)
-
-No key file to copy. Run bootstrap with `--gcs-credential-type=system-identity`:
+`register.sh` passes `--gcs-sa-key-file` through to the command it runs
+**inside** the pipeline-api pod
+([limitation](known-limitations.md#registration)). So copy the key to the same
+path in every pipeline-api pod, and give that path:
 
 ```bash
-# 4. Bootstrap — Mode A (system-identity, recommended)
-kubectl exec -n datuplet "${POD}" -- \
-  /usr/local/bin/pipeline-api admin lakekeeper-bootstrap \
-    --type=gcs \
-    --gcs-bucket="${GCS_BUCKET}" \
-    --gcs-credential-type=system-identity \
-    --warehouse-name=datuplet \
-    --lakekeeper-project-id="${LK_PROJECT_ID}" \
-    --lakekeeper-url="${LK_URL}" \
-    --signing-key-file="${SIGNING_KEY}"
-```
+PODS=$(kubectl get pods -n datuplet -o name \
+  -l 'app.kubernetes.io/name=pipeline-api,!job-name')
+for pod in $PODS; do
+  kubectl cp datuplet-sa.json "datuplet/${pod#pod/}":/tmp/datuplet-sa.json -c pipeline-api
+done
 
-### Step 4 onwards — Mode B (static service-account key)
+./scripts/register.sh --namespace datuplet \
+  --warehouse-type gcs --gcs-bucket "${GCS_BUCKET}" \
+  --gcs-credential-type service-account-key \
+  --gcs-sa-key-file /tmp/datuplet-sa.json \
+  --admin-email admin@example.com --admin-password "${ADMIN_PASSWORD}"
 
-```bash
-# 4. Copy the GCS SA key into the pod
-kubectl cp datuplet-sa.json datuplet/"${POD}":/tmp/datuplet-sa.json
-
-# 5. Bootstrap — Mode B (service-account-key)
-kubectl exec -n datuplet "${POD}" -- \
-  /usr/local/bin/pipeline-api admin lakekeeper-bootstrap \
-    --type=gcs \
-    --gcs-bucket="${GCS_BUCKET}" \
-    --gcs-credential-type=service-account-key \
-    --gcs-sa-key-file=/tmp/datuplet-sa.json \
-    --warehouse-name=datuplet \
-    --lakekeeper-project-id="${LK_PROJECT_ID}" \
-    --lakekeeper-url="${LK_URL}" \
-    --signing-key-file="${SIGNING_KEY}"
-
-# Cleanup: remove the SA key from the pod and local disk
-kubectl exec -n datuplet "${POD}" -- rm /tmp/datuplet-sa.json
+# Cleanup: remove the SA key from the pods and local disk
+for pod in $PODS; do
+  kubectl exec -n datuplet "${pod}" -c pipeline-api -- rm /tmp/datuplet-sa.json
+done
 rm datuplet-sa.json
 ```
 
-### Final step (both modes)
-
-```bash
-# Grant the admin role on the project
-kubectl exec -n datuplet "${POD}" -- \
-  /usr/local/bin/pipeline-api admin grant \
-    --user=admin@example.com \
-    --project=default \
-    --role=admin \
-    --lakekeeper-url="${LK_URL}" \
-    --signing-key-file="${SIGNING_KEY}" \
-    --openfga-url="${OFGA_URL}"
-```
-
-Notes:
-
-- `register.sh` automates the S3 / MinIO flow but does not yet drive
-  `lakekeeper-bootstrap --type=gcs`. The manual `kubectl exec` steps above
-  reproduce what the script does for S3.
-- The `--lakekeeper-project-id` flag tells bootstrap which lakekeeper project
-  to create the warehouse in. Without it, the warehouse defaults to
-  lakekeeper's `00000000-...0` project and pipeline-api can't find it.
+`register.sh` creates the project and attaches the warehouse to it. This
+workaround needs the default `exec` mode.
 
 ---
 
@@ -297,7 +242,7 @@ configuration is left to the operator.
 kubectl port-forward -n datuplet svc/pipeline-api 8080:8081
 ```
 
-Open `http://localhost:8080/ui/` and log in with the admin credentials from step 5.
+Open `http://localhost:8080/ui/` and log in with the admin email and password you registered.
 
 ---
 
@@ -313,7 +258,7 @@ curl -fsSL https://raw.githubusercontent.com/kacurez/datuplet/main/scripts/insta
 # If the installer printed a path under ~/.local/bin, use that absolute path (or add it to PATH).
 
 export DATUPLET_REMOTE=http://localhost:8080
-echo 'replace-with-a-strong-password' | datuplet login --remote $DATUPLET_REMOTE \
+echo "${ADMIN_PASSWORD}" | datuplet login --remote $DATUPLET_REMOTE \
   --email admin@example.com --password-stdin
 
 datuplet pipeline put -f examples/pipelines/simple-http-extract.yaml
@@ -351,7 +296,7 @@ gcloud container clusters delete datuplet \
   --region="${GCP_REGION}" --project="${GCP_PROJECT}" --quiet
 
 gcloud storage rm --recursive "gs://${GCS_BUCKET}/"
-gcloud iam service-accounts delete "datuplet-lakekeeper-warehouse@${GCP_PROJECT}.iam.gserviceaccount.com" \
+gcloud iam service-accounts delete "datuplet-warehouse@${GCP_PROJECT}.iam.gserviceaccount.com" \
   --project="${GCP_PROJECT}" --quiet
 ```
 
@@ -359,7 +304,8 @@ gcloud iam service-accounts delete "datuplet-lakekeeper-warehouse@${GCP_PROJECT}
 
 ## Known limitations on GKE
 
-- CNPG has no backup configuration. Enable WAL archival before any production use.
+- The development bundle's Postgres has no backups. Bring your own Postgres for
+  any production use.
 - No NetworkPolicy restricting DG sidecar egress. Add policies for production.
 - EKS and AKS quickstarts are not yet validated.
 - No LoadBalancer / Ingress shipped; use port-forward for access.

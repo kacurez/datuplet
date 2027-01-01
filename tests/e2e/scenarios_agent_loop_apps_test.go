@@ -175,7 +175,7 @@ func TestAgentLoop_UserApps(t *testing.T) {
 	// does not need multi-replica coverage, so want=1 suffices.
 	ready := appsWaitDeploymentReady(ctx, t, 1, 90*time.Second)
 	if ready < 0 {
-		framework.SkipOrFail(t, "app-worker Deployment not found — appWorker.enabled + values-app.yaml override + image built? (make docker-build-app-worker)")
+		framework.SkipOrFail(t, "app-worker Deployment not found — appWorker.enabled + values-datuplet.yaml override + image built? (make docker-build-app-worker)")
 	}
 	if ready < 1 {
 		t.Fatalf("app-worker has 0 ready replicas — cannot drive the agent loop's render/viewer steps")

@@ -45,13 +45,13 @@ for img in \
   datuplet/pipeline-api:latest datuplet/pipeline-observer:latest \
   datuplet/pipeline-operator:latest datuplet/gateway:latest datuplet/query-worker:latest \
   "datuplet/data-generator:$CTAG" "datuplet/sql-transform:$CTAG" \
-  "datuplet/http-json-extractor:$CTAG" \
+  "datuplet/http-json-extractor:$CTAG" "datuplet/iceberg-maintenance:$CTAG" \
 ; do kind load docker-image --name datuplet "$img"; done
 
 # 4. Install a throwaway Postgres + MinIO (--with-dev-deps, development only),
 #    then Datuplet, then bootstrap warehouse/admin user (register.sh runs last)
 ./scripts/install.sh --namespace datuplet --with-dev-deps \
-  -f-datuplet tests/local/values-local-app.yaml
+  -f-datuplet tests/local/values-local-datuplet.yaml
 
 # 5. Open the UI
 open http://localhost:8080/ui/
@@ -98,7 +98,7 @@ using a real GKE cluster and a GCS bucket as the Iceberg warehouse.
   No long-lived warehouse credentials on any Datuplet Deployment.
 - OpenFGA fine-grained authorization per project, run, and table.
 - Built-in component images: `data-generator`, `http-json-extractor`,
-  `sql-transform` (embedded DuckDB).
+  `sql-transform` (embedded DuckDB), `iceberg-maintenance`.
 
 ---
 
@@ -121,7 +121,7 @@ Full diagram and component descriptions: [docs/architecture.md](docs/architectur
 |---|---|
 | [docs/quickstart-kind.md](docs/quickstart-kind.md) | 10-minute install on a local kind cluster |
 | [docs/quickstart-gke.md](docs/quickstart-gke.md) | GKE + GCS deployment |
-| [docs/install.md](docs/install.md) | Full install guide (all clusters) |
+| [docs/install.md](docs/install.md) | Full install guide: prerequisites, external OpenFGA/Lakekeeper, registration |
 | [docs/architecture.md](docs/architecture.md) | System overview, data flow, auth |
 | [docs/components.md](docs/components.md) | Built-in component catalog + config-schema authoring guide |
 | [docs/warehouse-setup.md](docs/warehouse-setup.md) | S3 / GCS / MinIO warehouse prep |

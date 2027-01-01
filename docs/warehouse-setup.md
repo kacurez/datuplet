@@ -1,6 +1,6 @@
 # Warehouse Setup
 
-This guide covers how to prepare an S3 or GCS bucket for Datuplet warehouse use, then wire the prepared infrastructure into Helm values.
+This guide covers how to prepare an S3 or GCS bucket for Datuplet warehouse use, then register it. The object store is a prerequisite: the chart installs none and takes no storage credentials. `scripts/register.sh` hands them to Lakekeeper as a warehouse.
 
 For chart install steps, see [docs/install.md](install.md). For an end-to-end
 GKE + GCS deployment walkthrough, see [docs/quickstart-gke.md](quickstart-gke.md).
@@ -25,12 +25,12 @@ aws s3api create-bucket \
 > Note: `--create-bucket-configuration` is required for every region except `us-east-1`.
 > For `us-east-1` omit the flag entirely.
 
-**MinIO (already provisioned by chart when `minio.enabled: true`)** — no action needed; skip to [Part 1 step 5](#5-wire-the-values).
+**Development bundle (`datuplet-dev`)** — its MinIO already has the bucket `datuplet`, and `register.sh` reads its credentials from the Secret `minio`. No action needed.
 
 ### 2. IAM policy (AWS only)
 
 Lakekeeper needs object-level access plus the ability to call `sts:AssumeRole` when
-STS-vended credentials are enabled (the default — `warehouse.s3.stsEnabled: true`).
+STS-vended credentials are enabled (the warehouse is registered with them enabled).
 
 Create a policy document and attach it to an IAM user or role:
 
@@ -94,9 +94,7 @@ aws s3api put-bucket-versioning \
   --versioning-configuration Status=Enabled
 ```
 
-### 4. Create the K8s Secret
-
-**Skip if `minio.enabled: true`** — the chart auto-wires MinIO credentials.
+### 4. Create an access key
 
 For AWS, generate an access key for the IAM user:
 
@@ -104,43 +102,39 @@ For AWS, generate an access key for the IAM user:
 aws iam create-access-key --user-name datuplet-warehouse
 ```
 
-Then create the K8s Secret in the chart's target namespace:
+No Kubernetes Secret is needed: the key goes to `register.sh`.
+
+### 5. Register the warehouse
 
 ```bash
-kubectl -n datuplet create secret generic my-s3-creds \
-  --from-literal=accessKey=<access-key-id> \
-  --from-literal=secretKey=<secret-access-key>
+./scripts/register.sh --namespace datuplet \
+  --warehouse-name datuplet \
+  --s3-endpoint https://s3.example.com \
+  --s3-bucket my-org-datuplet \
+  --s3-region us-east-1 \
+  --s3-access-key "$S3_ACCESS_KEY" \
+  --s3-secret-key "$S3_SECRET_KEY" \
+  --admin-email you@example.com --admin-password "$ADMIN_PASSWORD"
 ```
 
-### 5. Wire the values
+`--s3-endpoint` defaults to the development bundle's MinIO and `--s3-region` to
+`local-01`, so pass both. `install.sh` forwards the same flags after `--`.
 
-```yaml
-# values.prod.yaml
-minio:
-  enabled: false
+The warehouse is registered as S3-compatible with path-style addressing and
+STS-vended credentials; `--no-path-style` and `--no-sts` currently have no effect
+([limitation](known-limitations.md#registration)). This is tested with MinIO.
+Registration against AWS S3 itself is not verified.
 
-warehouse:
-  type: s3
-  name: datuplet
-  s3:
-    bucket: my-org-datuplet
-    region: us-east-1
-    endpoint: https://s3.us-east-1.amazonaws.com
-    pathStyleAccess: false      # false for AWS native; true for MinIO / most S3-compat stores
-    stsEnabled: true
-    existingSecret: my-s3-creds
-```
-
-`helm install` registers the warehouse with Lakekeeper using these credentials.  The
-`warehouse.name` value must be stable after first install — Lakekeeper persists warehouse
-state in Postgres tied to this name.
+The warehouse name must be stable after the first registration — Lakekeeper
+persists warehouse state in Postgres tied to this name, and a re-run leaves an
+existing warehouse unchanged.
 
 ---
 
 ## Part 2 — GCS
 
-Lakekeeper supports two credential modes for GCS warehouses, both fully
-supported and equally tested in v0.2.
+Lakekeeper supports two credential modes for GCS warehouses. Neither is
+exercised by CI.
 
 ### 1. Create the bucket (both modes)
 
@@ -165,10 +159,10 @@ clusters can be retrofitted via the GKE console or
 **GSA + WIF binding (3 gcloud commands):**
 
 ```bash
-GSA="datuplet-lakekeeper-warehouse@${GCP_PROJECT}.iam.gserviceaccount.com"
+GSA="datuplet-warehouse@${GCP_PROJECT}.iam.gserviceaccount.com"
 
 # 1. Create the GSA (skip if exists).
-gcloud iam service-accounts create datuplet-lakekeeper-warehouse \
+gcloud iam service-accounts create datuplet-warehouse \
   --project="${GCP_PROJECT}"
 
 # 2. Grant the GSA write access to the bucket.
@@ -183,26 +177,29 @@ gcloud iam service-accounts add-iam-policy-binding "${GSA}" \
   --member="serviceAccount:${GCP_PROJECT}.svc.id.goog[datuplet/lakekeeper]"
 ```
 
-**Chart values** (`charts/datuplet-lakekeeper` install):
+**Chart values** (chart `datuplet`, bundled Lakekeeper):
 
-```bash
-helm upgrade --install datuplet-lakekeeper charts/datuplet-lakekeeper \
-  -n datuplet --wait --wait-for-jobs --timeout 10m \
-  --set workloadIdentity.enabled=true \
-  --set workloadIdentity.gcpServiceAccount="${GSA}" \
-  --set platform.enableGcpSystemCredentials=true
+```yaml
+# values.gcs-wif.yaml
+workloadIdentity:
+  enabled: true
+  gcpServiceAccount: <GSA email>
+platform:
+  enableGcpSystemCredentials: true
 ```
 
-**Bootstrap invocation:**
+Pass them with `-f-datuplet values.gcs-wif.yaml` to `scripts/install.sh`. An
+external Lakekeeper is configured on its side instead.
+
+**Registration:**
 
 ```bash
-pipeline-api admin lakekeeper-bootstrap \
-  --type=gcs --gcs-bucket="${GCS_BUCKET}" \
-  --gcs-credential-type=system-identity \
-  --lakekeeper-project-id="${LK_PROJECT_ID}" \
-  --lakekeeper-url="${LK_URL}" \
-  --signing-key-file="${SIGNING_KEY}"
+./scripts/register.sh --namespace datuplet \
+  --warehouse-type gcs --gcs-bucket "${GCS_BUCKET}" \
+  --admin-email you@example.com --admin-password "$ADMIN_PASSWORD"
 ```
+
+`--gcs-credential-type` defaults to `system-identity`.
 
 **Troubleshooting:**
 
@@ -220,10 +217,10 @@ pipeline-api admin lakekeeper-bootstrap \
 **Create the SA + key:**
 
 ```bash
-gcloud iam service-accounts create datuplet-lakekeeper-warehouse \
+gcloud iam service-accounts create datuplet-warehouse \
   --project="${GCP_PROJECT}"
 
-GSA="datuplet-lakekeeper-warehouse@${GCP_PROJECT}.iam.gserviceaccount.com"
+GSA="datuplet-warehouse@${GCP_PROJECT}.iam.gserviceaccount.com"
 
 gcloud storage buckets add-iam-policy-binding "gs://${GCS_BUCKET}" \
   --member="serviceAccount:${GSA}" \
@@ -234,80 +231,72 @@ gcloud iam service-accounts keys create /tmp/datuplet-sa.json \
   --project="${GCP_PROJECT}"
 ```
 
-**Chart values** — no WIF flags needed:
+**Chart values** — no WIF values needed.
+
+**Registration:** `register.sh` passes `--gcs-sa-key-file` through to the command
+it runs inside the pipeline-api pod, so copy the key to the same path in every
+pipeline-api pod first
+([limitation](known-limitations.md#registration)):
 
 ```bash
-helm upgrade --install datuplet-lakekeeper charts/datuplet-lakekeeper \
-  -n datuplet --wait --wait-for-jobs --timeout 10m
+PODS=$(kubectl get pods -n datuplet -o name \
+  -l 'app.kubernetes.io/name=pipeline-api,!job-name')
+for pod in $PODS; do
+  kubectl cp /tmp/datuplet-sa.json "datuplet/${pod#pod/}":/tmp/datuplet-sa.json -c pipeline-api
+done
+
+./scripts/register.sh --namespace datuplet \
+  --warehouse-type gcs --gcs-bucket "${GCS_BUCKET}" \
+  --gcs-credential-type service-account-key \
+  --gcs-sa-key-file /tmp/datuplet-sa.json \
+  --admin-email you@example.com --admin-password "$ADMIN_PASSWORD"
 ```
 
-**Bootstrap:**
+**Cleanup:** delete `/tmp/datuplet-sa.json`, locally and in the pods, after
+registration — Lakekeeper has the key persisted internally.
 
-```bash
-pipeline-api admin lakekeeper-bootstrap \
-  --type=gcs --gcs-bucket="${GCS_BUCKET}" \
-  --gcs-credential-type=service-account-key \
-  --gcs-sa-key-file=/tmp/datuplet-sa.json \
-  --lakekeeper-project-id="${LK_PROJECT_ID}" \
-  --lakekeeper-url="${LK_URL}" \
-  --signing-key-file="${SIGNING_KEY}"
-```
-
-**Cleanup:** delete `/tmp/datuplet-sa.json` after bootstrap — Lakekeeper has
-the key persisted internally.
-
-**Rotation:** to rotate the key, generate a new one + re-bootstrap with the
-same `--gcs-credential-type=service-account-key`. Lakekeeper replaces the
-stored credential.
+**Rotation:** registration leaves an existing warehouse unchanged, so re-running
+`register.sh` does not replace the stored key. Update the warehouse's storage
+credential through Lakekeeper's management API.
 
 ---
 
-### Manual smoke test (optional, both modes)
+### Manual smoke test
 
-```bash
-GCS_BUCKET=my-org-datuplet \
-GCS_SA_KEY_FILE=path/to/sa-key.json \
-./tests/helm/gcs-smoke.sh
-```
-
-See `tests/helm/gcs-smoke.sh` for details.
+The GCS scenario under `tests/e2e/scenarios/gcs-pipeline-k8s/` is a skeleton and
+currently skips; GCS registration is not exercised by CI.
 
 ---
 
 ## Multi-tenant note
 
-The chart provisions one warehouse via `warehouse.name` (default: `datuplet`).
-Multi-warehouse installs are out of scope for v0.1.  To run a second independent warehouse,
-install the chart in a second namespace with a distinct `warehouse.name`:
-
-```bash
-helm install datuplet-staging ./charts/datuplet-app \
-  --namespace datuplet-staging --create-namespace \
-  --set warehouse.name=staging \
-  -f values.staging.yaml
-```
+`register.sh` registers one warehouse, named by `--warehouse-name` (default:
+`datuplet`). Multi-warehouse installs are out of scope for v0.1.
 
 ## Query-worker egress for external storage
 
-The `datuplet-app` chart's query-worker NetworkPolicy permits DNS, Lakekeeper,
-in-cluster MinIO TCP 9000, and pipeline-api JWKS by default. It does **not**
-permit external GCS or S3 reads. On clusters that enforce policies, storage
+The chart's query-worker NetworkPolicy permits DNS, the bundled Lakekeeper and
+pipeline-api JWKS by default. It permits **no object-store reads** until you set
+`networkPolicy.objectStoreEgress` (the development bundle's values file sets it
+for its MinIO). On clusters that enforce policies, storage
 sample and SQL queries can time out even when warehouse registration and
 pipeline writes succeed. This applies to both GCS credential modes and to
 policy-capable development clusters, including kindnet versions with nftables
 enforcement.
 
-Set `queryWorker.extraEgress` in the **app chart values** (`-f-app` with
-`scripts/install.sh` or `scripts/upgrade.sh`). It is a list of native Kubernetes
-NetworkPolicy egress rules, appended without replacing the built-in rules.
-The default `[]` adds no access; disabling query-worker renders no worker policy.
+Set `networkPolicy.objectStoreEgress` in the values of the `datuplet` chart
+(`-f-datuplet` with `scripts/install.sh` or `scripts/upgrade.sh`). It is a list
+of native Kubernetes NetworkPolicy egress rules. The default `[]` adds no
+access; disabling query-worker renders no worker policy. An external Lakekeeper
+has its own list, `networkPolicy.catalogEgress`. `queryWorker.extraEgress`
+remains for any other destination.
 
 For GCS or AWS S3 over public IPv4 HTTPS, an explicit opt-in example is:
 
 ```yaml
-# values.external-storage-app.yaml (datuplet-app)
-queryWorker:
-  extraEgress:
+# values.external-storage.yaml
+networkPolicy:
+  objectStoreEgress:
     - to:
         - ipBlock:
             cidr: 0.0.0.0/0
@@ -331,8 +320,8 @@ For an S3-compatible endpoint with a fixed address and custom port, replace
 the broad rule with a narrow rule (substitute your actual endpoint CIDR/port):
 
 ```yaml
-queryWorker:
-  extraEgress:
+networkPolicy:
+  objectStoreEgress:
     - to:
         - ipBlock:
             cidr: 203.0.113.10/32 # documentation address; replace before use
@@ -347,16 +336,11 @@ rule (`{}`), or omitted destination/ports, can grant much broader access.
 
 ## Switching between S3 and GCS
 
-The chart's `values.schema.json` enforces:
+`warehouse.type`, `warehouse.s3.*` and `warehouse.gcs.bucket` in the chart values
+are informational; the warehouse registered with `register.sh` decides the
+storage.
 
-- `warehouse.type: gcs` requires `minio.enabled: false`
-- `warehouse.type: s3` with `minio.enabled: false` requires `warehouse.s3.endpoint` to be set
-
-Switching storage backends on an existing install is **not supported** — Lakekeeper persists
-the warehouse storage profile in Postgres and cannot migrate data between backends.
-
-To switch:
-
-1. `helm uninstall datuplet -n datuplet` (preserves PVCs and chart-managed Secrets)
-2. Delete the `lakekeeper-pgkey` Secret if a fresh Lakekeeper state is needed
-3. Reinstall with the new warehouse values
+Switching the storage backend of an existing warehouse is **not supported** —
+Lakekeeper persists the warehouse storage profile in Postgres and cannot migrate
+data between backends. To switch, [uninstall](install.md#uninstall), start with
+empty databases, and register the new warehouse.
