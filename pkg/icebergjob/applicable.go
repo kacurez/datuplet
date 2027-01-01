@@ -169,6 +169,12 @@ var s3Schemes = []string{"s3", "s3a", "s3n", "oss"}
 // deleted: path is in another bucket, has no key or one that gocloud writes in
 // another way, or is an S3 path of an IO that is not iceberg-go's.
 func s3Object(ctx context.Context, fsys iceio.IO, path string) (client *s3.Client, bucket, key string, err error) {
+	return s3ObjectIn(ctx, fsys, "", path)
+}
+
+// s3ObjectIn is s3Object for a caller that has the bucket from an earlier call
+// with the same fsys. Without it, "", it looks the bucket up.
+func s3ObjectIn(ctx context.Context, fsys iceio.IO, known, path string) (client *s3.Client, bucket, key string, err error) {
 	blobs, ok := fsys.(*blobfs.FileIO)
 	if !ok || !blobs.As(&client) {
 		if scheme, _, _ := strings.Cut(path, "://"); slices.Contains(s3Schemes, scheme) {
@@ -176,8 +182,10 @@ func s3Object(ctx context.Context, fsys iceio.IO, path string) (client *s3.Clien
 		}
 		return nil, "", "", errNotS3
 	}
-	if bucket, _, err = s3Request(ctx, blobs, "key"); err != nil {
-		return nil, "", "", err
+	if bucket = known; bucket == "" {
+		if bucket, _, err = s3Request(ctx, blobs, "key"); err != nil {
+			return nil, "", "", err
+		}
 	}
 	// The extractor of iceberg-go's S3 IO. It refuses another bucket.
 	location, err := blobfs.DefaultObjectLocationExtractor(bucket, s3Schemes...)(path)
@@ -191,6 +199,24 @@ func s3Object(ctx context.Context, fsys iceio.IO, path string) (client *s3.Clien
 		return nil, "", "", fmt.Errorf("icebergjob: the object of %q has another name: %q", path, sent)
 	}
 	return client, bucket, key, nil
+}
+
+// objectNames returns a function that names the object at a path of fsys, to tell
+// whether two paths are the same file. On S3 the name is the key of s3Object,
+// the same for every spelling that fsys takes, and an error means "cannot tell".
+// Elsewhere it is the path as it is. The function is not for concurrent use.
+func objectNames(ctx context.Context, fsys iceio.IO) func(path string) (string, error) {
+	var bucket string
+	return func(path string) (string, error) {
+		_, b, key, err := s3ObjectIn(ctx, fsys, bucket, path)
+		if errors.Is(err, errNotS3) {
+			return path, nil
+		}
+		if err == nil {
+			bucket = b
+		}
+		return key, err
+	}
 }
 
 // s3Request returns the bucket and the key that blobs asks S3 for to read key. It
@@ -239,7 +265,7 @@ func isListed(ctx context.Context, fsys iceio.IO, path string) (bool, error) {
 		if slices.ContainsFunc(page.Contents, func(o types.Object) bool { return aws.ToString(o.Key) == key }) {
 			return true, nil
 		}
-		if !isPageOf(page, bucket, key) {
+		if !isPageOf(page, bucket, key, aws.ToString(in.ContinuationToken)) {
 			return false, fmt.Errorf("icebergjob: the answer is not a listing of %s", path)
 		}
 		next := aws.ToString(page.NextContinuationToken)
@@ -258,12 +284,15 @@ func isListed(ctx context.Context, fsys iceio.IO, path string) (bool, error) {
 	return false, fmt.Errorf("icebergjob: the listing of %s has more than %d pages", path, maxListPages)
 }
 
-// isPageOf reports whether page is one of a listing of bucket with only the
-// prefix key. Name, Prefix, KeyCount and IsTruncated must be there. MaxKeys need
+// isPageOf reports whether page is the one that was asked for with token, "" for
+// the first, of a listing of bucket with only the prefix key. S3 repeats the token
+// of the request: a page with another one, or a first page with any, leaves out
+// the keys before it. Name, Prefix, KeyCount and IsTruncated must be there. MaxKeys need
 // not, but a listing of at most 0 keys is empty and complete whatever there is.
 // The others are echoes of parameters that were not sent.
-func isPageOf(page *s3.ListObjectsV2Output, bucket, key string) bool {
+func isPageOf(page *s3.ListObjectsV2Output, bucket, key, token string) bool {
 	return aws.ToString(page.Name) == bucket && aws.ToString(page.Prefix) == key && page.IsTruncated != nil &&
+		aws.ToString(page.ContinuationToken) == token &&
 		page.KeyCount != nil && int(*page.KeyCount) == len(page.Contents) &&
 		(page.MaxKeys == nil || *page.MaxKeys > 0) &&
 		len(page.CommonPrefixes) == 0 && aws.ToString(page.Delimiter) == "" &&

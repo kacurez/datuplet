@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/apache/iceberg-go"
+	"github.com/apache/iceberg-go/catalog"
 	iceio "github.com/apache/iceberg-go/io"
 	"github.com/apache/iceberg-go/io/gocloud/blobfs"
 	icebergtable "github.com/apache/iceberg-go/table"
@@ -69,6 +70,9 @@ const (
 	withEncoding                        // a listing of encoded keys, the same
 	tokenCycle                          // pages that name each other as the next one
 	endless                             // every page names a new next one
+	laterPage                           // the first answer is a page of a later part of the listing
+	otherPage                           // the second answer is the page of another token
+	noEcho                              // the second answer does not say of which token it is the page
 	onSecondPage                        // no fault: the keys are on a second page
 )
 
@@ -119,7 +123,8 @@ func (s *s3Answers) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			Delimiter             string `xml:",omitempty"`
 			StartAfter            string `xml:",omitempty"`
 			EncodingType          string `xml:",omitempty"`
-		}{Name: "b", Prefix: prefix, KeyCount: new(int), MaxKeys: 1000, IsTruncated: new(bool)}
+			ContinuationToken     string `xml:",omitempty"`
+		}{Name: "b", Prefix: prefix, KeyCount: new(int), MaxKeys: 1000, IsTruncated: new(bool), ContinuationToken: q.Get("continuation-token")}
 		for _, k := range s.listed {
 			if strings.HasPrefix(k, prefix) && (fault != onSecondPage || next) {
 				page.Contents = append(page.Contents, object{Key: k, LastModified: "2026-01-01T00:00:00.000Z", Size: 1})
@@ -138,6 +143,14 @@ func (s *s3Answers) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		case onSecondPage:
 			if !next {
 				*page.IsTruncated, page.NextContinuationToken = true, "next"
+			}
+		case laterPage:
+			page.ContinuationToken = "later"
+		case otherPage, noEcho:
+			if !next {
+				*page.IsTruncated, page.NextContinuationToken = true, "next"
+			} else if page.ContinuationToken = "later"; fault == noEcho {
+				page.ContinuationToken = ""
 			}
 		case noToken:
 			*page.IsTruncated = true
@@ -362,6 +375,9 @@ func TestUnprovenIsNotGone(t *testing.T) {
 		"a delimiter":              {fault: withDelimiter},
 		"only later keys":          {fault: withStartAfter},
 		"encoded keys":             {fault: withEncoding},
+		"a later page first":       {fault: laterPage},
+		"another page second":      {fault: otherPage},
+		"a second page of nothing": {fault: noEcho},
 		"server error":             {listStatus: 500},
 		"server error, id has 301": {listStatus: 500, requestID: "7301A"},
 		"denied, id has 301":       {listStatus: 403, requestID: "7301A"},
@@ -692,5 +708,159 @@ func TestDeleteWrittenKeepsSlashObject(t *testing.T) {
 		{NewDataFiles: []iceberg.DataFile{newManifestFixture(t).dataFile("s3://b/t/a.parquet", 5)}}})
 	if want := []string{"t/a.parquet"}; !slices.Equal(s.deletes, want) {
 		t.Errorf("DELETE of %q, want %q", s.deletes, want)
+	}
+}
+
+// s3Snapshot stores a snapshot in s, whose one manifest has files.
+func s3Snapshot(t *testing.T, s *s3Answers, id int64, files ...string) icebergtable.Snapshot {
+	t.Helper()
+	f := newManifestFixture(t)
+	var entries []iceberg.ManifestEntry
+	for _, path := range files {
+		entries = append(entries, entry(iceberg.EntryStatusADDED, id, f.dataFile(path, 5)))
+	}
+	var m, l bytes.Buffer
+	manifest, list := fmt.Sprintf("t/metadata/m%d.avro", id), fmt.Sprintf("t/metadata/l%d.avro", id)
+	mf, err := iceberg.WriteManifest("s3://b/"+manifest, &m, 2, *iceberg.UnpartitionedSpec, f.sch, id, entries)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := iceberg.WriteManifestList(2, &l, id, nil, &id, 0, []iceberg.ManifestFile{mf}); err != nil {
+		t.Fatal(err)
+	}
+	if s.bodies == nil {
+		s.bodies, s.objects = map[string][]byte{}, map[string]int{}
+	}
+	s.bodies[manifest], s.bodies[list] = m.Bytes(), l.Bytes()
+	s.objects[manifest], s.objects[list] = http.StatusOK, http.StatusOK
+	return icebergtable.Snapshot{SnapshotID: id, SequenceNumber: id, TimestampMs: testNow, ManifestList: "s3://b/" + list,
+		Summary: &icebergtable.Summary{Operation: icebergtable.OpAppend}}
+}
+
+// Two spellings of a path are one file: the expiry of one keeps the file that a
+// retained snapshot has under the other. Without the name of a retained file
+// nothing is deleted; an expired one without a name is only left itself.
+func TestExpiryComparesObjects(t *testing.T) {
+	const kept = "t/a.parquet"
+	for name, tc := range map[string]struct {
+		expired, retained string
+		err               bool
+		left              int
+	}{
+		"bucket/key expired":      {expired: "b/" + kept, retained: "s3://b/" + kept},
+		"bare key expired":        {expired: kept, retained: "s3://b/" + kept},
+		"another scheme expired":  {expired: "s3a://b/" + kept, retained: "s3://b/" + kept},
+		"bucket/key retained":     {expired: "s3://b/" + kept, retained: "b/" + kept},
+		"retained without a name": {expired: "s3://b/" + kept, retained: "s3://other/" + kept, err: true},
+		"expired without a name":  {expired: "s3://other/" + kept, retained: "s3://b/" + kept, left: 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			s := &s3Answers{listStatus: 200, listed: []string{kept}}
+			expired, retained := s3Snapshot(t, s, 1, tc.expired, "s3://b/t/old.parquet"), s3Snapshot(t, s, 2, tc.retained)
+			s.objects[kept], s.objects["t/old.parquet"] = 200, 200
+			fsys := s.open(t)
+			paths, sizes, err := expireDeletionSet(ctx, fsys, []icebergtable.Snapshot{retained}, []icebergtable.Snapshot{expired})
+			if (err != nil) != tc.err || tc.err && len(paths) != 0 {
+				t.Fatalf("deletion set = %q, %v; want an error and no files: %v", paths, err, tc.err)
+			}
+			want := []string{"t/metadata/l1.avro", "t/metadata/m1.avro", "t/old.parquet"}
+			if tc.err {
+				want = nil
+			}
+			if deleted, left, _ := deleteFiles(ctx, fsys, paths, sizes); deleted != len(want) || left != tc.left {
+				t.Errorf("deleted %d, left %d; want %d, %d", deleted, left, len(want), tc.left)
+			}
+			if slices.Sort(s.deletes); !slices.Equal(s.deletes, want) || len(s.foreign) != 0 {
+				t.Errorf("DELETE of %q, want %q; requests for other buckets: %q", s.deletes, want, s.foreign)
+			}
+			if listed, err := isListed(ctx, fsys, "s3://b/"+kept); !listed || err != nil {
+				t.Errorf("the kept file is listed = %v, %v", listed, err)
+			}
+		})
+	}
+}
+
+// The same for an orphan cleanup, whose plan comes from a listing.
+func TestOrphanCleanupComparesObjects(t *testing.T) {
+	const kept = "t/a.parquet"
+	for name, tc := range map[string]struct {
+		referenced string
+		refused    bool
+	}{
+		"bucket/key":     {"b/" + kept, true},
+		"without a name": {"s3://other/t/b.parquet", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			s := &s3Answers{listStatus: 200, listed: []string{kept, "t/orphan.parquet"}}
+			snap := s3Snapshot(t, s, 1, tc.referenced)
+			s.objects[kept], s.objects["t/orphan.parquet"] = 200, 200
+			fsys := s.open(t)
+			b, err := icebergtable.MetadataBuilderFromBase(deniedTable(t, fsys).Metadata(), "s3://b/t/m.json")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := b.AddSnapshot(&snap); err != nil {
+				t.Fatal(err)
+			}
+			md, err := b.Build()
+			if err != nil {
+				t.Fatal(err)
+			}
+			tbl := icebergtable.New(icebergtable.Identifier{"ns", "t"}, md, "s3://b/t/m.json",
+				func(context.Context) (iceio.IO, error) { return fsys, nil }, nil)
+			res, err := DeleteOrphansOnTable(ctx, tbl, OrphanOpts{OlderThan: time.Hour, MaxFiles: 10})
+			if err == nil || errors.Is(err, ErrRefused) != tc.refused {
+				t.Errorf("orphan cleanup = %+v, %v; want an error, refused = %v", res, err, tc.refused)
+			}
+			if len(s.deletes) != 0 || len(s.foreign) != 0 {
+				t.Errorf("DELETE of %q, requests for other buckets: %q; want none", s.deletes, s.foreign)
+			}
+			if listed, err := isListed(ctx, fsys, "s3://b/"+kept); !listed || err != nil {
+				t.Errorf("the kept file is listed = %v, %v", listed, err)
+			}
+		})
+	}
+}
+
+// tableCatalog has only the table tbl.
+type tableCatalog struct {
+	catalog.Catalog
+	tbl *icebergtable.Table
+}
+
+func (c tableCatalog) LoadTable(context.Context, icebergtable.Identifier) (*icebergtable.Table, error) {
+	return c.tbl, nil
+}
+
+// A files.json that is there but cannot be read fails the commit, also when its
+// error is misread as "not found". One that is gone means that there is nothing
+// to commit.
+func TestCommitTableMisreadManifest(t *testing.T) {
+	t.Setenv("AWS_MAX_ATTEMPTS", "1")
+	ctx := context.Background()
+	const path = "s3://b/t/files.json"
+	for name, tc := range map[string]struct {
+		s    *s3Answers
+		gone bool
+	}{
+		"500, id has 301": {&s3Answers{objects: map[string]int{"t/files.json": 500}, listStatus: 200, listed: []string{"t/files.json"}, requestID: "7301A"}, false},
+		"404, not listed": {&s3Answers{listStatus: 200}, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fsys := tc.s.open(t)
+			if _, err := fsys.Open(path); !isNotFoundErr(err) {
+				t.Fatalf("open = %v, which is not taken for not found", err)
+			}
+			tbl := deniedTable(t, fsys)
+			if _, err := readManifestFromTableFS(ctx, tbl, path); err == nil || errors.Is(err, ErrManifestMissing) != tc.gone {
+				t.Errorf("read = %v, want ErrManifestMissing = %v", err, tc.gone)
+			}
+			res, err := CommitTable(ctx, tableCatalog{tbl: tbl}, tbl.Identifier(), path, WriteModeAppend, nil)
+			if (err == nil) != tc.gone || (res != nil) != tc.gone {
+				t.Errorf("CommitTable = %+v, %v; want success without files = %v", res, err, tc.gone)
+			}
+		})
 	}
 }

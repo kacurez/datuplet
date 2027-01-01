@@ -5,11 +5,14 @@ package icebergjob
 import (
 	"context"
 	"os/exec"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	iceio "github.com/apache/iceberg-go/io"
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"
 )
@@ -94,4 +97,43 @@ func TestIntegrationDeniedObject(t *testing.T) {
 			}
 		})
 	}
+
+	// The pages of a listing repeat the token they were asked for with, as
+	// isPageOf requires.
+	t.Run("pages", func(t *testing.T) {
+		fsys, err := iceio.LoadFS(ctx, map[string]string{
+			iceio.S3EndpointURL: endpoint, iceio.S3Region: "local-01", iceio.S3ForceVirtualAddressing: "false",
+			iceio.S3AccessKeyID: storeRootUser, iceio.S3SecretAccessKey: storeRootPassword,
+		}, "s3://"+bucket+"/t")
+		if err != nil {
+			t.Fatal(err)
+		}
+		client, _, _, err := s3Object(ctx, fsys, "t/there")
+		if err != nil {
+			t.Fatal(err)
+		}
+		in := &s3.ListObjectsV2Input{Bucket: aws.String(bucket), Prefix: aws.String("t/"), MaxKeys: aws.Int32(1)}
+		for i, key := range []string{"t/gone.tmp", "t/there"} {
+			page, err := client.ListObjectsV2(ctx, in)
+			if err != nil {
+				t.Fatal(err)
+			}
+			quote := func(s *string) string {
+				if s == nil {
+					return "absent"
+				}
+				return strconv.Quote(*s)
+			}
+			t.Logf("page %d: ContinuationToken %s (asked for with %s), NextContinuationToken %s, IsTruncated %v, KeyCount %d, MaxKeys %d", i+1,
+				quote(page.ContinuationToken), quote(in.ContinuationToken), quote(page.NextContinuationToken),
+				aws.ToBool(page.IsTruncated), aws.ToInt32(page.KeyCount), aws.ToInt32(page.MaxKeys))
+			if !isPageOf(page, bucket, "t/", aws.ToString(in.ContinuationToken)) || len(page.Contents) != 1 || aws.ToString(page.Contents[0].Key) != key {
+				t.Errorf("page %d is not the one of %s: %+v", i+1, key, page)
+			}
+			if more := i == 0; aws.ToBool(page.IsTruncated) != more || (aws.ToString(page.NextContinuationToken) != "") != more {
+				t.Errorf("page %d: more pages, want %v", i+1, more)
+			}
+			in.ContinuationToken = page.NextContinuationToken
+		}
+	})
 }

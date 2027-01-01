@@ -45,7 +45,8 @@ func DeleteTableOrphanFiles(ctx context.Context, cat catalog.Catalog, ident iceb
 // more than opts.MaxFiles files (ErrRefused with the count); a planned path is
 // not literally under the table location (prefix check, ErrRefused); a planned
 // path is referenced by table metadata, compared by object key (live-file
-// guard, ErrRefused); opts.DryRun is set (DRY_RUN); or ctx is done before the
+// guard, ErrRefused); the S3 object of a planned or a referenced path cannot be
+// told (objectNames); opts.DryRun is set (DRY_RUN); or ctx is done before the
 // delete. iceberg-go plans with PrefixMismatchError, and the delete runs
 // exactly that plan. A partial delete returns an error carrying the counts;
 // re-running is safe.
@@ -78,9 +79,20 @@ func DeleteOrphansOnTable(ctx context.Context, tbl *icebergtable.Table, opts Orp
 	}
 	live, err := liveFiles(ctx, tbl)
 	if err != nil {
-		return nil, fmt.Errorf("live files: %w", err)
+		return nil, fmt.Errorf("deleted 0 of %d orphan files: live files: %w", len(planned), err)
 	}
-	if err := liveFileGuard(planned, live); err != nil {
+	fsys, err := tbl.FS(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("table io: %w", err)
+	}
+	nameOf := objectNames(ctx, fsys)
+	names := make([]string, len(planned))
+	for i, p := range planned {
+		if names[i], err = nameOf(p); err != nil {
+			return nil, fmt.Errorf("deleted 0 of %d orphan files: planned orphan %s: %w", len(planned), p, err)
+		}
+	}
+	if err := liveFileGuard(names, live); err != nil {
 		return nil, err
 	}
 
@@ -93,10 +105,6 @@ func DeleteOrphansOnTable(ctx context.Context, tbl *icebergtable.Table, opts Orp
 		return nil, fmt.Errorf("cancelled before deleting %d orphan files: %w", len(planned), err)
 	}
 
-	fsys, err := tbl.FS(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("table io: %w", err)
-	}
 	var deleted atomic.Int64
 	_, err = tbl.ExecuteOrphanCleanup(ctx, plan,
 		icebergtable.WithCleanupMaxConcurrency(orphanDeleteConcurrency),
@@ -152,35 +160,32 @@ func objectKey(p string) string {
 // every file the table metadata references: the current metadata file, every
 // metadata-log entry, statistics and partition-statistics files, and for
 // every retained snapshot its manifest list, its manifests and every
-// non-DELETED entry (data and delete files).
+// non-DELETED entry (data and delete files). It is an error when the object of
+// one of them cannot be told (objectNames).
 func liveFiles(ctx context.Context, tbl *icebergtable.Table) (map[string]struct{}, error) {
 	md := tbl.Metadata()
-	live := map[string]struct{}{objectKey(tbl.MetadataLocation()): {}}
-	for e := range md.PreviousFiles() {
-		live[objectKey(e.MetadataFile)] = struct{}{}
-	}
-	for sf := range md.Statistics() {
-		if sf.StatisticsPath != "" {
-			live[objectKey(sf.StatisticsPath)] = struct{}{}
-		}
-	}
-	for sf := range md.PartitionStatistics() {
-		if sf.StatisticsPath != "" {
-			live[objectKey(sf.StatisticsPath)] = struct{}{}
-		}
-	}
-	snaps := md.Snapshots()
-	if len(snaps) == 0 {
-		return live, nil
-	}
 	fsys, err := tbl.FS(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("table io: %w", err)
 	}
+	paths := map[string]struct{}{tbl.MetadataLocation(): {}}
+	for e := range md.PreviousFiles() {
+		paths[e.MetadataFile] = struct{}{}
+	}
+	for sf := range md.Statistics() {
+		if sf.StatisticsPath != "" {
+			paths[sf.StatisticsPath] = struct{}{}
+		}
+	}
+	for sf := range md.PartitionStatistics() {
+		if sf.StatisticsPath != "" {
+			paths[sf.StatisticsPath] = struct{}{}
+		}
+	}
 	seen := map[string]struct{}{}
-	for _, snap := range snaps {
+	for _, snap := range md.Snapshots() {
 		if snap.ManifestList != "" {
-			live[objectKey(snap.ManifestList)] = struct{}{}
+			paths[snap.ManifestList] = struct{}{}
 		}
 		mfs, err := snap.Manifests(fsys)
 		if err != nil {
@@ -191,16 +196,25 @@ func liveFiles(ctx context.Context, tbl *icebergtable.Table) (map[string]struct{
 				continue
 			}
 			seen[m.FilePath()] = struct{}{}
-			live[objectKey(m.FilePath())] = struct{}{}
+			paths[m.FilePath()] = struct{}{}
 			for e, err := range m.Entries(fsys, false) {
 				if err != nil {
 					return nil, fmt.Errorf("read manifest %s: %w", m.FilePath(), err)
 				}
 				if e.Status() != iceberg.EntryStatusDELETED {
-					live[objectKey(e.DataFile().FilePath())] = struct{}{}
+					paths[e.DataFile().FilePath()] = struct{}{}
 				}
 			}
 		}
+	}
+	nameOf := objectNames(ctx, fsys)
+	live := make(map[string]struct{}, len(paths))
+	for p := range paths {
+		name, err := nameOf(p)
+		if err != nil {
+			return nil, fmt.Errorf("referenced file %s: %w", p, err)
+		}
+		live[objectKey(name)] = struct{}{}
 	}
 	return live, nil
 }
@@ -209,8 +223,9 @@ func liveFiles(ctx context.Context, tbl *icebergtable.Table) (map[string]struct{
 // with the table location plus "/". Listings that respell paths (bare keys,
 // bucket/key, another scheme, percent-encoding, interior "//") or reach a
 // sibling table whose location shares the prefix string all fail here.
-// This check is the only defence against `bucket/key` spellings, which
-// objectKey does not normalise. Do not relax it without extending objectKey.
+// Outside S3, where objectNames resolves them, this check is the only defence
+// against `bucket/key` spellings, which objectKey does not normalise. Do not
+// relax it without extending objectKey.
 func prefixCheck(planned []string, location string) error {
 	prefix := strings.TrimSuffix(location, "/") + "/"
 	for _, p := range planned {
@@ -222,7 +237,7 @@ func prefixCheck(planned []string, location string) error {
 }
 
 // liveFileGuard refuses a plan that names any live file, compared by object
-// key.
+// key. On S3 planned must have the names of objectNames, as live has.
 func liveFileGuard(planned []string, live map[string]struct{}) error {
 	for _, p := range planned {
 		if _, ok := live[objectKey(p)]; ok {
