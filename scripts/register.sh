@@ -15,16 +15,22 @@
 # flags here.
 #
 # Execution modes:
-#   --mode=exec (default): kubectl exec into the pipeline-api Pod.
-#   --mode=job:            spawn ephemeral one-shot Jobs. Use for CI/CD
+#   --mode exec (default): kubectl exec into the pipeline-api Pod.
+#   --mode job:            spawn ephemeral one-shot Jobs. Use for CI/CD
 #                          environments without exec privileges. It creates a
 #                          short-lived Secret for the admin password and the S3
-#                          keys, so that no Job spec holds them. On failure or
-#                          interruption it deletes the running Job, then the
-#                          Secret.
+#                          keys, so that no Job spec holds them, and deletes it
+#                          at the end. On failure or interruption it deletes
+#                          the run's Jobs, then the Secret, by the label
+#                          datuplet.io/register-run. The Secret is owned by the
+#                          run's first Job, so Kubernetes removes it with that
+#                          Job even when this script is killed.
 #
 # Usage:
 #   scripts/register.sh [OPTIONS]
+#
+# Every option that takes a value accepts `--flag value` and `--flag=value`.
+# No URL may contain credentials (user:password@), a query or a fragment.
 #
 # Required (or defaulted for POC):
 #   --namespace        NS        Kubernetes namespace        (default: datuplet)
@@ -50,9 +56,8 @@
 #   --s3-secret-key  SECRET    S3 secret key
 #                              (default: key 'secretKey' of Secret datuplet-dev-object-store)
 #   --s3-region      REGION    S3 region                    (default: local-01)
-#   --path-style               Enable S3 path-style         (default: true)
-#   --no-sts                   Disable STS-vended creds     (default: sts enabled,
-#                              REQUIRED for --warehouse-type=gcs + --gcs-credential-type=system-identity)
+#   --path-style               S3 path-style addressing     (default)
+#   --no-path-style            S3 virtual-hosted-style addressing
 #
 # GCS options (for --warehouse-type=gcs):
 #   --gcs-bucket            BUCKET   GCS bucket name (required)
@@ -60,6 +65,10 @@
 #   --gcs-credential-type   TYPE     system-identity (default; WIF) | service-account-key
 #   --gcs-sa-key-file       PATH     Path to a Google SA JSON key file
 #                                    (required iff --gcs-credential-type=service-account-key)
+#   --no-sts                         Disable STS-vended credentials; only with
+#                                    --gcs-credential-type=service-account-key.
+#                                    Refused for S3: attach-warehouse always
+#                                    registers S3 warehouses with STS.
 #
 # Misc:
 #   --mode exec|job            Execution mode               (default: exec)
@@ -99,6 +108,14 @@ DRY_RUN="false"
 
 # ─── Argument parsing ──────────────────────────────────────────────────────────
 while [[ $# -gt 0 ]]; do
+  # --flag=value is read as --flag value.
+  if [[ "$1" == --*=* ]]; then
+    case "${1%%=*}" in
+      --path-style|--no-path-style|--no-sts|--dry-run|--help)
+        echo "ERROR: ${1%%=*} takes no value" >&2; exit 1 ;;
+    esac
+    set -- "${1%%=*}" "${1#*=}" "${@:2}"
+  fi
   case "$1" in
     --namespace)        NAMESPACE="$2";        shift 2 ;;
     --admin-email)      ADMIN_EMAIL="$2";      shift 2 ;;
@@ -128,6 +145,20 @@ while [[ $# -gt 0 ]]; do
     *) echo "Unknown option: $1" >&2; exit 1 ;;
   esac
 done
+
+# A URL ends up in Job specs, command lines and this script's output. The value
+# is never printed: it may hold the credentials it is refused for.
+check_url() {  # $1 = where the URL came from, $2 = the URL
+  if [[ "$2" == *@* ]]; then
+    echo "ERROR: $1 must not contain credentials (user:password@host)" >&2
+    exit 1
+  fi
+  if [[ "$2" == *[?#]* ]]; then
+    echo "ERROR: $1 must not contain a query string or a fragment" >&2
+    exit 1
+  fi
+}
+check_url --s3-endpoint "$S3_ENDPOINT"
 
 # ─── Validate mode ────────────────────────────────────────────────────────────
 if [[ "$MODE" != "exec" && "$MODE" != "job" ]]; then
@@ -162,19 +193,18 @@ if [[ "$WAREHOUSE_TYPE" == "gcs" ]]; then
   fi
 fi
 
+# pipeline-api's attach-warehouse, which creates the project's warehouse, turns
+# STS on for S3 whatever it is told.
+if [[ "$WAREHOUSE_TYPE" == "s3" && "$STS_ENABLED" != "true" ]]; then
+  echo "ERROR: --no-sts does not work for S3: attach-warehouse registers the project's warehouse with STS-vended credentials. Remove the flag." >&2
+  exit 1
+fi
+
 # ─── kubectl wrapper ──────────────────────────────────────────────────────────
 KUBECTL="kubectl"
 if [[ -n "$KUBECTL_CONTEXT" ]]; then
   KUBECTL="kubectl --context=${KUBECTL_CONTEXT}"
 fi
-
-kube() {
-  if [[ "$DRY_RUN" == "true" ]]; then
-    echo "[dry-run] kubectl $*"
-  else
-    $KUBECTL "$@"
-  fi
-}
 
 # ─── Resolve the S3 credentials, bucket and endpoint ──────────────────────────
 # charts/datuplet-dev names its object store's Secret and Service so. We use them
@@ -257,6 +287,10 @@ read_deployment() {
   local catalog_url
   catalog_url=$(env_value DATUPLET_LAKEKEEPER_URL);    require "env DATUPLET_LAKEKEEPER_URL" "$catalog_url"
   OPENFGA_URL=$(env_value OPENFGA_URL);                require "env OPENFGA_URL" "$OPENFGA_URL"
+  PUBLIC_URL=$(env_value PIPELINE_API_PUBLIC_URL)
+  check_url "env DATUPLET_LAKEKEEPER_URL of Deployment pipeline-api" "$catalog_url"
+  check_url "env OPENFGA_URL of Deployment pipeline-api" "$OPENFGA_URL"
+  check_url "env PIPELINE_API_PUBLIC_URL of Deployment pipeline-api" "$PUBLIC_URL"
   # The management API is at the root. `admin lakekeeper-bootstrap` uses the URL
   # as it is, so it gets it without /catalog. The provisioning subcommands strip
   # one /catalog themselves (lakekeeper.New), so they get the catalog URL.
@@ -333,14 +367,20 @@ exec_admin() {
 # Spawns an ephemeral Job using the pipeline-api image from the Deployment,
 # runs the admin subcommand inside, then waits for completion.
 
-# The bundled openfga-ingress NetworkPolicy admits Pods by these labels.
-JOB_LABELS='{"app.kubernetes.io/name":"datuplet-register","app.kubernetes.io/part-of":"datuplet"}'
 ADMIN_WAIT_SECONDS=120
-# Names what this run creates, so that concurrent runs do not collide.
+# Names and labels what this run creates, so that concurrent runs do not collide
+# and cleanup finds its own, also after a create whose outcome is unknown.
 RUN_ID=$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')
-# Set only once this run has created the resource: cleanup deletes nothing else.
+RUN_LABEL="datuplet.io/register-run"
+RUN_SELECTOR="${RUN_LABEL}=${RUN_ID}"
+# The bundled openfga-ingress NetworkPolicy admits Pods by the first two.
+JOB_LABELS="{\"app.kubernetes.io/name\":\"datuplet-register\",\"app.kubernetes.io/part-of\":\"datuplet\",\"${RUN_LABEL}\":\"${RUN_ID}\"}"
+# How long the Job that owns the Secret stays after it finishes. It must cover
+# the admin Jobs that follow it: five, of at most 150 s each.
+OWNER_TTL_SECONDS=1200
+# Set before the first create: until then there is nothing to clean up.
+CREATING=""
 CREDS_SECRET=""
-ACTIVE_JOB=""
 
 json_string() {  # $1 → a quoted JSON string
   local s=${1//\\/\\\\}
@@ -356,19 +396,20 @@ value_env() {  # $1 = env name, $2 = value
   printf '{"name":%s,"value":%s}' "$(json_string "$1")" "$(json_string "$2")"
 }
 
-# The Job goes first: its Pods read the Secret.
+# On failure the Jobs go first, as their Pods read the Secret. On success they
+# are left to their TTLs, so that their logs can still be read.
 cleanup() {
+  local status=$?
   trap '' INT TERM
-  if [[ -n "$ACTIVE_JOB" ]]; then
-    $KUBECTL delete job -n "$NAMESPACE" "$ACTIVE_JOB" --ignore-not-found \
+  [[ -n "$CREATING" ]] || return 0
+  if [[ "$status" != 0 ]]; then
+    $KUBECTL delete jobs -n "$NAMESPACE" -l "$RUN_SELECTOR" --ignore-not-found \
       --cascade=foreground --timeout=60s >/dev/null \
-      || echo "WARNING: delete Job ${ACTIVE_JOB} in namespace ${NAMESPACE} by hand" >&2
+      || echo "WARNING: delete the Jobs labelled ${RUN_SELECTOR} in namespace ${NAMESPACE} by hand" >&2
   fi
-  if [[ -n "$CREDS_SECRET" ]]; then
-    $KUBECTL delete secret -n "$NAMESPACE" "$CREDS_SECRET" --ignore-not-found \
-      --request-timeout=30s >/dev/null \
-      || echo "WARNING: delete Secret ${CREDS_SECRET} in namespace ${NAMESPACE} by hand" >&2
-  fi
+  $KUBECTL delete secrets -n "$NAMESPACE" -l "$RUN_SELECTOR" --ignore-not-found \
+    --wait=false --request-timeout=30s >/dev/null \
+    || echo "WARNING: delete the Secrets labelled ${RUN_SELECTOR} in namespace ${NAMESPACE} by hand" >&2
 }
 
 exit_on_signals() {
@@ -399,12 +440,18 @@ created() {  # ends the hold that create_owned started
 b64() { printf '%s' "$1" | base64 | tr -d '\n'; }
 
 # A Job's args are readable by anyone who can read Jobs, so the values go into a
-# Secret that lives as long as this script and the args name env vars, which
-# Kubernetes expands. The manifest goes through stdin to stay out of `ps`.
-create_creds_secret() {
-  local name="register-credentials-${RUN_ID}" manifest
-  manifest=$(printf '{"apiVersion":"v1","kind":"Secret","metadata":{"name":"%s","labels":%s},"data":{"admin-password":"%s","s3-access-key":"%s","s3-secret-key":"%s"}}' \
-    "$name" "$JOB_LABELS" \
+# Secret and the args name env vars, which Kubernetes expands. The manifest goes
+# through stdin to stay out of `ps`. The Secret's owner is a Job with a deadline
+# and a TTL: Kubernetes deletes the Secret with it if this script never does.
+create_creds_secret() {  # $1 = the owner Job
+  local name="register-credentials-${RUN_ID}" manifest uid
+  uid=$($KUBECTL get job -n "$NAMESPACE" "$1" -o jsonpath='{.metadata.uid}')
+  if [[ -z "$uid" ]]; then
+    echo "ERROR: Job $1 in namespace ${NAMESPACE} has no uid" >&2
+    exit 1
+  fi
+  manifest=$(printf '{"apiVersion":"v1","kind":"Secret","metadata":{"name":"%s","labels":%s,"ownerReferences":[{"apiVersion":"batch/v1","kind":"Job","name":"%s","uid":"%s"}]},"data":{"admin-password":"%s","s3-access-key":"%s","s3-secret-key":"%s"}}' \
+    "$name" "$JOB_LABELS" "$1" "$uid" \
     "$(b64 "$ADMIN_PASSWORD")" "$(b64 "$S3_ACCESS_KEY")" "$(b64 "$S3_SECRET_KEY")")
   if create_owned "$manifest" >/dev/null; then
     CREDS_SECRET="$name"
@@ -424,7 +471,8 @@ create_creds_secret() {
 create_job() {
   local name="$1" extra="$2"; shift 2
   local ops
-  ops="{\"op\":\"add\",\"path\":\"/spec/template/metadata\",\"value\":{\"labels\":${JOB_LABELS}}}"
+  ops="{\"op\":\"add\",\"path\":\"/metadata/labels\",\"value\":${JOB_LABELS}}"
+  ops+=",{\"op\":\"add\",\"path\":\"/spec/template/metadata\",\"value\":{\"labels\":${JOB_LABELS}}}"
   if [[ -n "$IMAGE_PULL_POLICY" ]]; then
     ops+=",{\"op\":\"add\",\"path\":\"/spec/template/spec/containers/0/imagePullPolicy\",\"value\":$(json_string "$IMAGE_PULL_POLICY")}"
   fi
@@ -441,9 +489,8 @@ create_job() {
   manifest=$($KUBECTL create job -n "$NAMESPACE" "$name" \
     --image="$IMAGE" --dry-run=client -o json -- "$@" \
   | $KUBECTL patch --local -f - -o json --type=json -p="[${ops}]")
-  if create_owned "$manifest"; then
-    ACTIVE_JOB="$name"
-  else
+  CREATING="true"
+  if ! create_owned "$manifest"; then
     created
     echo "ERROR: cannot create Job ${name} in namespace ${NAMESPACE}" >&2
     exit 1
@@ -505,7 +552,6 @@ job_admin() {
     $KUBECTL logs -n "$NAMESPACE" "job/${job_name}" >&2 || true
     exit 1
   fi
-  ACTIVE_JOB=""
   echo "  Job ${job_name} succeeded."
 }
 
@@ -546,17 +592,16 @@ done"
     job_name="register-wait-authz-${RUN_ID}"
     ops='{"op":"add","path":"/spec/backoffLimit","value":0}'
     ops+=",{\"op\":\"add\",\"path\":\"/spec/activeDeadlineSeconds\",\"value\":$((AUTHZ_WAIT_SECONDS + 60))}"
-    ops+=',{"op":"add","path":"/spec/ttlSecondsAfterFinished","value":600}'
+    ops+=",{\"op\":\"add\",\"path\":\"/spec/ttlSecondsAfterFinished\",\"value\":${OWNER_TTL_SECONDS}}"
     create_job "$job_name" "$ops" sh -c "$probe"
+    create_creds_secret "$job_name"
     local conditions="" end=$(($(date +%s) + AUTHZ_WAIT_SECONDS + 90))
     until [[ "$conditions" == *Complete* || "$conditions" == *Failed* || $(date +%s) -ge $end ]]; do
       sleep 2
       conditions=$($KUBECTL get job -n "$NAMESPACE" "$job_name" \
         -o jsonpath='{.status.conditions[?(@.status=="True")].type}' || true)
     done
-    if [[ "$conditions" == *Complete* ]]; then
-      ACTIVE_JOB=""
-    else
+    if [[ "$conditions" != *Complete* ]]; then
       $KUBECTL logs -n "$NAMESPACE" "job/${job_name}" >&2 || true
       ok="false"
     fi
@@ -619,10 +664,6 @@ elif [[ "$WAREHOUSE_TYPE" == "s3" ]] && [[ "$DRY_RUN" == "true" ]]; then
   S3_ENDPOINT="${S3_ENDPOINT:-http://${DEV_OBJECT_STORE}.${NAMESPACE}.svc.cluster.local:9000}"
 fi
 
-if [[ "$MODE" == "job" && "$DRY_RUN" != "true" ]]; then
-  create_creds_secret
-fi
-
 # ─── Shared flags for lakekeeper+openfga connectivity ────────────────────────
 # These are injected via env vars in exec mode (the Pod env already has them).
 # In job mode they're passed explicitly; exec mode also accepts them as flags
@@ -651,12 +692,13 @@ if [[ "$WAREHOUSE_TYPE" == "s3" ]]; then
     "--s3-access-key=${S3_ACCESS_KEY}"
     "--s3-secret-key=${S3_SECRET_KEY}"
   )
+  # The subcommands default both to on, so off has to be said.
   if [[ "$PATH_STYLE" == "true" ]]; then
     S3_FLAGS+=("--path-style")
+  else
+    S3_FLAGS+=("--path-style=false")
   fi
-  if [[ "$STS_ENABLED" == "true" ]]; then
-    S3_FLAGS+=("--sts-enabled")
-  fi
+  S3_FLAGS+=("--sts-enabled")
 elif [[ "$WAREHOUSE_TYPE" == "gcs" ]]; then
   GCS_FLAGS=(
     "--type=gcs"
@@ -671,6 +713,8 @@ elif [[ "$WAREHOUSE_TYPE" == "gcs" ]]; then
   fi
   if [[ "$STS_ENABLED" == "true" ]]; then
     GCS_FLAGS+=("--sts-enabled")
+  else
+    GCS_FLAGS+=("--sts-enabled=false")
   fi
 fi
 
@@ -747,11 +791,10 @@ run_admin grant \
 
 echo ""
 echo "=== register.sh complete ==="
-public_url=$(env_value PIPELINE_API_PUBLIC_URL)
 node_port=$($KUBECTL get service -n "$NAMESPACE" pipeline-api \
   -o jsonpath='{.spec.ports[0].nodePort}' 2>/dev/null || true)
-if [[ -n "$public_url" && "$public_url" != *.svc.cluster.local:* ]]; then
-  echo "  Login at: ${public_url%/}/ui/login"
+if [[ -n "$PUBLIC_URL" && "$PUBLIC_URL" != *.svc.cluster.local:* ]]; then
+  echo "  Login at: ${PUBLIC_URL%/}/ui/login"
 elif [[ -n "$node_port" ]]; then
   echo "  Login at: http://localhost:${node_port}/ui/login"
 else

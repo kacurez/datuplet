@@ -24,7 +24,9 @@
 # as on CI kind (where nothing is bound and all four get forwarded).
 set -euo pipefail
 
-NS="${1:-datuplet-e2e}"
+NS="${1:-${DATUPLET_E2E_NAMESPACE:-datuplet-e2e}}"
+# The framework looks up resources in this namespace, not only the forwards.
+export DATUPLET_E2E_NAMESPACE="$NS"
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 
 declare -a PF_PIDS=()

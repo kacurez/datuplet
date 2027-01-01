@@ -1,6 +1,8 @@
 // Package register runs scripts/register.sh against a stub kubectl whose
 // Deployment and Service come from `helm template` of the datuplet chart, and
-// asserts what the script would exec and apply.
+// asserts what the script would exec and apply. The stub keeps the Jobs and
+// Secrets it was given, deletes them by label selector as the API server does, and
+// deletes with a Job what that Job owns.
 //
 // The stub is this test binary: TestMain acts as kubectl when stubDir is set.
 // Like tests/charttmpl, the tests skip without helm or the built subcharts,
@@ -17,6 +19,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"strconv"
@@ -31,13 +34,16 @@ import (
 	networkingv1 "k8s.io/api/networking/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/jsonpath"
 	"sigs.k8s.io/yaml"
 )
 
 const (
 	stubDir = "REGISTER_STUB_DIR"
-	// stubFault is "<wait|create>:<part of the object name>:<fail|INT|TERM>".
+	// stubFault is "<wait|create>:<part of the object name>:<fail|lost|INT|TERM|
+	// GROUPTERM|KILL>". A failed create leaves no object; a lost one does, although
+	// kubectl reports an error.
 	stubFault = "REGISTER_STUB_FAULT"
 	// stubBucket is the key "bucket" of the dev object store's Secret, which has
 	// none when it is empty.
@@ -142,18 +148,50 @@ func stubKubectl(dir string, args []string) error {
 		if err := record(dir, args, in); err != nil {
 			return err
 		}
-		var obj struct{ Metadata struct{ Name string } }
+		var obj struct {
+			Kind     string
+			Metadata metav1.ObjectMeta
+		}
 		if err := json.Unmarshal(in, &obj); err != nil {
 			return err
 		}
-		return fault("create", obj.Metadata.Name)
+		name := obj.Metadata.Name
+		if !faulted("create", name, "fail") {
+			o := object{Kind: obj.Kind, Name: name, Labels: obj.Metadata.Labels, UID: "uid-" + name}
+			for _, ref := range obj.Metadata.OwnerReferences {
+				o.Owners = append(o.Owners, string(ref.UID))
+			}
+			objects, err := readObjects(dir)
+			if err != nil {
+				return err
+			}
+			if err := writeObjects(dir, append(objects, o)); err != nil {
+				return err
+			}
+		}
+		return fault("create", name)
 	case strings.HasPrefix(joined, "wait job "):
 		if err := record(dir, args, nil); err != nil {
 			return err
 		}
 		return fault("wait", args[4])
-	case strings.HasPrefix(joined, "delete secret "), strings.HasPrefix(joined, "delete job "):
-		return record(dir, args, nil)
+	case strings.HasPrefix(joined, "delete secrets -n "+namespace+" -l "), strings.HasPrefix(joined, "delete jobs -n "+namespace+" -l "):
+		if err := record(dir, args, nil); err != nil {
+			return err
+		}
+		return deleteBySelector(dir, map[string]string{"secrets": "Secret", "jobs": "Job"}[args[1]], args[5])
+	case strings.HasPrefix(joined, "get job ") && flagValue(args, "jsonpath=") == "{.metadata.uid}":
+		objects, err := readObjects(dir)
+		if err != nil {
+			return err
+		}
+		for _, o := range objects {
+			if o.Kind == "Job" && o.Name == args[4] {
+				fmt.Print(o.UID)
+				return nil
+			}
+		}
+		return fmt.Errorf("jobs %q not found", args[4])
 	case strings.HasPrefix(joined, "get job "):
 		if os.Getenv("REGISTER_STUB_AUTHZ_FAILS") != "" {
 			fmt.Print("Failed")
@@ -167,6 +205,64 @@ func stubKubectl(dir string, args []string) error {
 	return fmt.Errorf("unexpected call: %s", joined)
 }
 
+// object is a Job or a Secret the stub holds.
+type object struct {
+	Kind, Name, UID string
+	Labels          map[string]string
+	Owners          []string // UIDs
+}
+
+func readObjects(dir string) ([]object, error) {
+	raw, err := os.ReadFile(filepath.Join(dir, "objects.json"))
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var objects []object
+	return objects, json.Unmarshal(raw, &objects)
+}
+
+func writeObjects(dir string, objects []object) error {
+	raw, err := json.Marshal(objects)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(dir, "objects.json"), raw, 0o600)
+}
+
+// deleteBySelector deletes the matching objects of one kind, and as the garbage
+// collector does, whatever they own.
+func deleteBySelector(dir, kind, selector string) error {
+	sel, err := labels.Parse(selector)
+	if err != nil {
+		return err
+	}
+	if sel.Empty() {
+		return fmt.Errorf("delete with an empty selector")
+	}
+	objects, err := readObjects(dir)
+	if err != nil {
+		return err
+	}
+	gone := map[string]bool{}
+	for _, o := range objects {
+		if o.Kind == kind && sel.Matches(labels.Set(o.Labels)) {
+			gone[o.UID] = true
+		}
+	}
+	return writeObjects(dir, slices.DeleteFunc(objects, func(o object) bool {
+		return gone[o.UID] || slices.ContainsFunc(o.Owners, func(uid string) bool { return gone[uid] })
+	}))
+}
+
+// faulted reports whether the injected fault is this one.
+func faulted(op, name, how string) bool {
+	f := strings.Split(os.Getenv(stubFault), ":")
+	return len(f) == 3 && f[0] == op && strings.Contains(name, f[1]) && f[2] == how
+}
+
 // fault fails the call, or signals the script that is waiting for it. A signalled
 // create still succeeds; a signalled wait does not.
 func fault(op, name string) error {
@@ -174,8 +270,8 @@ func fault(op, name string) error {
 	if len(f) != 3 || f[0] != op || !strings.Contains(name, f[1]) {
 		return nil
 	}
-	if f[2] != "fail" {
-		sig := map[string]syscall.Signal{"INT": syscall.SIGINT, "TERM": syscall.SIGTERM, "GROUPTERM": syscall.SIGTERM}[f[2]]
+	if f[2] != "fail" && f[2] != "lost" {
+		sig := map[string]syscall.Signal{"INT": syscall.SIGINT, "TERM": syscall.SIGTERM, "GROUPTERM": syscall.SIGTERM, "KILL": syscall.SIGKILL}[f[2]]
 		script := scriptPid()
 		if script <= 1 {
 			return fmt.Errorf("stub: register.sh is not an ancestor")
@@ -716,8 +812,8 @@ func TestJobMode(t *testing.T) {
 			deleted := ""
 			for _, c := range calls {
 				switch {
-				case c.Args[0] == "delete" && c.Args[1] == "secret":
-					deleted = c.Args[4]
+				case c.Args[0] == "delete" && c.Args[1] == "secrets":
+					deleted = c.Args[5]
 				case c.Args[0] == "delete":
 					t.Errorf("a successful run deletes %v", c.Args)
 				case c.Args[0] == "exec":
@@ -742,12 +838,24 @@ func TestJobMode(t *testing.T) {
 			if string(creds.Data["s3-access-key"]) != s3AccessKey || string(creds.Data["s3-secret-key"]) != s3SecretKey {
 				t.Errorf("Secret S3 keys = %q", creds.Data)
 			}
-			if deleted == "" || deleted != creds.Name {
-				t.Errorf("Secret %q not deleted (deleted %q)", creds.Name, deleted)
+			run := creds.Labels[runLabel]
+			if run == "" || deleted != runLabel+"="+run {
+				t.Errorf("Secret labels %v, deleted by %q", creds.Labels, deleted)
 			}
 			if len(jobs) != 1+len(subcommands) {
 				t.Fatalf("%d Jobs\n%s", len(jobs), out)
 			}
+			for _, job := range jobs {
+				if job.Labels[runLabel] != run || job.Spec.Template.Labels[runLabel] != run {
+					t.Errorf("%s: labels %v, pod labels %v, want run %q", job.Name, job.Labels, job.Spec.Template.Labels, run)
+				}
+			}
+			for _, o := range objectsLeft(t, f.dir) {
+				if o.Kind == "Secret" {
+					t.Errorf("Secret %s is left", o.Name)
+				}
+			}
+			checkOwner(t, creds, jobs[0])
 
 			image := f.deployment.Spec.Template.Spec.Containers[0].Image
 			var ran []string
@@ -901,7 +1009,7 @@ func (r jobRun) after() []string {
 		case "logs":
 			out = append(out, "logs "+c.Args[3])
 		case "delete":
-			out = append(out, "delete "+c.Args[1]+"/"+c.Args[4])
+			out = append(out, "delete "+c.Args[1])
 		}
 	}
 	return out
@@ -980,28 +1088,78 @@ func TestRunsDoNotShareNames(t *testing.T) {
 	}
 }
 
+const runLabel = "datuplet.io/register-run"
+
+// others are objects of another run, and one of nobody's: no run may delete them.
+var others = []object{
+	{Kind: "Job", Name: "register-grant-other", UID: "o1", Labels: map[string]string{runLabel: "other"}},
+	{Kind: "Secret", Name: "register-credentials-other", UID: "o2", Labels: map[string]string{runLabel: "other"}, Owners: []string{"o1"}},
+	{Kind: "Secret", Name: "datuplet-pg-pipeline-api", UID: "o3"},
+	{Kind: "Job", Name: "pipeline-api-migrate", UID: "o4", Labels: map[string]string{"app.kubernetes.io/part-of": "datuplet"}},
+}
+
+func objectsLeft(t *testing.T, dir string) []object {
+	t.Helper()
+	objects, err := readObjects(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return objects
+}
+
+func names(objects []object) []string {
+	var got []string
+	for _, o := range objects {
+		got = append(got, o.Kind+"/"+o.Name)
+	}
+	return got
+}
+
+// checkOwner asserts that the Secret goes with a Job that ends and is removed on
+// its own, and not before the admin Jobs could have started.
+func checkOwner(t *testing.T, creds corev1.Secret, owner batchv1.Job) {
+	t.Helper()
+	want := []metav1.OwnerReference{{APIVersion: "batch/v1", Kind: "Job", Name: owner.Name, UID: types.UID("uid-" + owner.Name)}}
+	if !reflect.DeepEqual(creds.OwnerReferences, want) {
+		t.Errorf("ownerReferences = %+v, want %+v", creds.OwnerReferences, want)
+	}
+	if owner.Spec.ActiveDeadlineSeconds == nil || owner.Spec.TTLSecondsAfterFinished == nil {
+		t.Fatalf("owner %s has no deadline or TTL", owner.Name)
+	}
+	// Five admin Jobs, each up to 30 s to create and 120 s to finish.
+	if ttl := *owner.Spec.TTLSecondsAfterFinished; ttl < 5*150 || ttl > 3600 {
+		t.Errorf("owner %s: TTL %d", owner.Name, ttl)
+	}
+}
+
 func TestJobCleanup(t *testing.T) {
 	f := render(t, modes["bundled"])
 	for _, tc := range []struct {
 		name, fault string
 		exit        int
-		jobs        int  // Jobs created
+		jobs        int  // Jobs the script asked for
+		secrets     int  // Secrets the script asked for
 		logs        bool // the failed Job's log is printed first
-		deleteJob   bool // the last Job created is deleted
-		secret      bool // the Secret is deleted
 	}{
-		{"first wait fails", "wait:lakekeeper-bootstrap:fail", 1, 2, true, true, true},
-		{"last wait fails", "wait:register-grant:fail", 1, 6, true, true, true},
-		{"INT while waiting", "wait:create-user:INT", 130, 3, false, true, true},
-		{"TERM while waiting", "wait:create-user:TERM", 143, 3, false, true, true},
-		{"INT while creating a Job", "create:create-project:INT", 130, 4, false, true, true},
-		{"TERM while creating the Secret", "create:register-credentials:TERM", 143, 0, false, false, true},
-		{"group TERM while creating the Secret", "create:register-credentials:GROUPTERM", 143, 0, false, false, true},
-		{"group TERM while creating a Job", "create:create-project:GROUPTERM", 143, 4, false, true, true},
-		{"Job not created", "create:create-user:fail", 1, 3, false, false, true},
-		{"Secret not created", "create:register-credentials:fail", 1, 0, false, false, false},
+		{"first wait fails", "wait:lakekeeper-bootstrap:fail", 1, 2, 1, true},
+		{"last wait fails", "wait:register-grant:fail", 1, 6, 1, true},
+		{"INT while waiting", "wait:create-user:INT", 130, 3, 1, false},
+		{"TERM while waiting", "wait:create-user:TERM", 143, 3, 1, false},
+		{"INT while creating a Job", "create:create-project:INT", 130, 4, 1, false},
+		{"TERM while creating the Secret", "create:register-credentials:TERM", 143, 1, 1, false},
+		{"group TERM while creating the Secret", "create:register-credentials:GROUPTERM", 143, 1, 1, false},
+		{"group TERM while creating a Job", "create:create-project:GROUPTERM", 143, 4, 1, false},
+		{"owner Job not created", "create:register-wait-authz:fail", 1, 1, 0, false},
+		{"owner Job created, client error", "create:register-wait-authz:lost", 1, 1, 0, false},
+		{"Job not created", "create:create-user:fail", 1, 3, 1, false},
+		{"Job created, client error", "create:create-user:lost", 1, 3, 1, false},
+		{"Secret not created", "create:register-credentials:fail", 1, 1, 1, false},
+		{"Secret created, client error", "create:register-credentials:lost", 1, 1, 1, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			if err := writeObjects(f.dir, others); err != nil {
+				t.Fatal(err)
+			}
 			out, calls, err := register(t, f.dir, []string{stubFault + "=" + tc.fault}, "--mode", "job")
 			var ee *exec.ExitError
 			if !errors.As(err, &ee) || ee.ExitCode() != tc.exit {
@@ -1009,41 +1167,219 @@ func TestJobCleanup(t *testing.T) {
 			}
 			noSecrets(t, "stdout", out)
 			r := parseJobRun(t, calls)
-			if len(r.jobs) != tc.jobs || len(r.secrets) != 1 {
+			if len(r.jobs) != tc.jobs || len(r.secrets) != tc.secrets {
 				t.Fatalf("created Jobs %v, Secrets %v\n%s", r.jobs, r.secrets, out)
 			}
 			var want []string
 			if tc.logs {
 				want = append(want, "logs job/"+r.jobs[len(r.jobs)-1])
 			}
-			if tc.deleteJob {
-				want = append(want, "delete job/"+r.jobs[len(r.jobs)-1])
-			}
-			if tc.secret {
-				want = append(want, "delete secret/"+r.secrets[0])
-			}
+			// The Jobs go before the Secret their Pods read.
+			want = append(want, "delete jobs", "delete secrets")
 			if got := r.after(); !slices.Equal(got, want) {
 				t.Errorf("got %v, want %v\n%s", got, want, out)
 			}
 			for _, c := range calls {
-				if c.Args[0] == "delete" && c.Args[1] == "job" &&
+				if c.Args[0] == "delete" && c.Args[1] == "jobs" &&
 					(!slices.Contains(c.Args, "--cascade=foreground") || flagValue(c.Args, "--timeout=") == "") {
 					t.Errorf("Job deletion is not a bounded foreground one: %v", c.Args)
 				}
 			}
+			if got := names(objectsLeft(t, f.dir)); !slices.Equal(got, names(others)) {
+				t.Errorf("left %v, want %v\n%s", got, names(others), out)
+			}
 		})
 	}
 	t.Run("authz wait fails", func(t *testing.T) {
+		if err := writeObjects(f.dir, others); err != nil {
+			t.Fatal(err)
+		}
 		out, calls, err := register(t, f.dir, []string{"REGISTER_STUB_AUTHZ_FAILS=1"}, "--mode", "job")
 		if err == nil {
 			t.Fatalf("register.sh passed\n%s", out)
 		}
 		r := parseJobRun(t, calls)
-		want := []string{"logs job/" + r.jobs[0], "delete job/" + r.jobs[0], "delete secret/" + r.secrets[0]}
+		want := []string{"logs job/" + r.jobs[0], "delete jobs", "delete secrets"}
 		if got := r.after(); !slices.Equal(got, want) {
 			t.Errorf("got %v, want %v", got, want)
 		}
+		if got := names(objectsLeft(t, f.dir)); !slices.Equal(got, names(others)) {
+			t.Errorf("left %v, want %v", got, names(others))
+		}
 	})
+	// No trap runs: the Secret stays, owned by a Job that Kubernetes removes.
+	t.Run("killed", func(t *testing.T) {
+		if err := writeObjects(f.dir, nil); err != nil {
+			t.Fatal(err)
+		}
+		out, calls, err := register(t, f.dir, []string{stubFault + "=wait:create-user:KILL"}, "--mode", "job")
+		if err == nil {
+			t.Fatalf("register.sh passed\n%s", out)
+		}
+		r := parseJobRun(t, calls)
+		if got := r.after(); len(got) != 0 {
+			t.Errorf("a killed script ran %v", got)
+		}
+		var owner batchv1.Job
+		var creds corev1.Secret
+		for _, c := range calls {
+			switch {
+			case c.Args[0] != "create":
+			case strings.Contains(c.Stdin, `"kind":"Secret"`):
+				if err := json.Unmarshal([]byte(c.Stdin), &creds); err != nil {
+					t.Fatal(err)
+				}
+			case owner.Name == "":
+				if err := json.Unmarshal([]byte(c.Stdin), &owner); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		checkOwner(t, creds, owner)
+		if err := deleteBySelector(f.dir, "Job", runLabel+"="+creds.Labels[runLabel]); err != nil {
+			t.Fatal(err)
+		}
+		if got := names(objectsLeft(t, f.dir)); len(got) != 0 {
+			t.Errorf("left %v after the owner went", got)
+		}
+	})
+}
+
+func TestFlagEqualsValue(t *testing.T) {
+	f := render(t, modes["bundled"])
+	out, calls, err := register(t, f.dir, nil, "--mode=exec", "--namespace="+namespace,
+		"--admin-password=a=b c", "--project-name=p=q", "--warehouse-name=wh",
+		"--s3-access-key=ak", "--s3-secret-key=sk", "--s3-bucket=bk", "--s3-endpoint=http://s3:9000")
+	if err != nil {
+		t.Fatalf("register.sh: %v\n%s", err, out)
+	}
+	var all []string
+	for _, c := range calls {
+		all = append(all, c.Args...)
+	}
+	for _, want := range []string{"--password=a=b c", "--name=p=q", "--warehouse=wh", "--s3-access-key=ak", "--bucket=bk", "--s3-endpoint=http://s3:9000"} {
+		if !slices.Contains(all, want) {
+			t.Errorf("no %q in %q", want, all)
+		}
+	}
+	for _, flag := range []string{"--dry-run", "--no-sts", "--no-path-style", "--path-style", "--help"} {
+		out, calls, err := register(t, f.dir, nil, flag+"=false")
+		if err == nil || len(calls) != 0 || !strings.Contains(out, "ERROR: "+flag+" takes no value") {
+			t.Errorf("%s=false: err=%v calls=%v\n%s", flag, err, calls, out)
+		}
+	}
+	// A mistyped flag may carry a secret: only its name is printed.
+	out, _, err = register(t, f.dir, nil, "--s3-secrte-key=sentinel")
+	if err == nil || !strings.Contains(out, "Unknown option: --s3-secrte-key\n") || strings.Contains(out, "sentinel") {
+		t.Errorf("err=%v\n%s", err, out)
+	}
+}
+
+func TestStorageSwitches(t *testing.T) {
+	f := render(t, modes["bundled"])
+	gcs := []string{"--warehouse-type", "gcs", "--gcs-bucket", "b",
+		"--gcs-credential-type", "service-account-key", "--gcs-sa-key-file", "/tmp/k.json"}
+	for name, tc := range map[string]struct {
+		args, want []string
+	}{
+		"S3 defaults":        {nil, []string{"--path-style", "--sts-enabled"}},
+		"S3 no path style":   {[]string{"--no-path-style"}, []string{"--path-style=false", "--sts-enabled"}},
+		"GCS defaults":       {gcs, []string{"--sts-enabled"}},
+		"GCS without STS":    {append(slices.Clone(gcs), "--no-sts"), []string{"--sts-enabled=false"}},
+		"S3 path style last": {[]string{"--no-path-style", "--path-style"}, []string{"--path-style", "--sts-enabled"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			out, calls, err := register(t, f.dir, nil, tc.args...)
+			if err != nil {
+				t.Fatalf("register.sh: %v\n%s", err, out)
+			}
+			seen := 0
+			for _, c := range calls {
+				if !slices.Contains(c.Args, "lakekeeper-bootstrap") && !slices.Contains(c.Args, "attach-warehouse") {
+					continue
+				}
+				seen++
+				var got []string
+				for _, a := range c.Args {
+					if strings.HasPrefix(a, "--path-style") || strings.HasPrefix(a, "--sts-enabled") {
+						got = append(got, a)
+					}
+				}
+				if !slices.Equal(got, tc.want) {
+					t.Errorf("switches = %v, want %v", got, tc.want)
+				}
+			}
+			if seen != 2 {
+				t.Errorf("%d subcommands with a warehouse, want 2\n%s", seen, out)
+			}
+		})
+	}
+	out, calls, err := register(t, f.dir, nil, "--no-sts")
+	if err == nil || len(calls) != 0 || !strings.Contains(out, "ERROR: --no-sts does not work for S3") {
+		t.Errorf("err=%v calls=%v\n%s", err, calls, out)
+	}
+}
+
+func TestRefusedURLs(t *testing.T) {
+	const creds = " must not contain credentials (user:password@host)"
+	const query = " must not contain a query string or a fragment"
+	f := render(t, modes["bundled"])
+	for url, want := range map[string]string{
+		"http://u:sentinel@s3:9000": creds,
+		"u:sentinel@s3:9000":        creds,
+		"http://u:sentinel/x@s3":    creds,
+		"http://s3:9000?k=sentinel": query,
+		"http://s3:9000/#sentinel":  query,
+	} {
+		for _, args := range [][]string{{"--s3-endpoint", url}, {"--s3-endpoint=" + url}} {
+			for _, how := range []string{"exec", "job"} {
+				out, calls, err := register(t, f.dir, nil, append([]string{"--mode", how}, args...)...)
+				if err == nil || len(calls) != 0 || !strings.Contains(out, "ERROR: --s3-endpoint"+want) {
+					t.Errorf("%s %v: err=%v calls=%v\n%s", how, args, err, calls, out)
+				}
+				noSecrets(t, "stdout", out)
+			}
+		}
+	}
+
+	path := filepath.Join(f.dir, "deployment.json")
+	original, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for env, value := range map[string]string{
+		"DATUPLET_LAKEKEEPER_URL": "http://lakekeeper.ns.svc.cluster.local:8181/catalog",
+		"OPENFGA_URL":             "http://openfga.ns.svc.cluster.local:8080",
+		"PIPELINE_API_PUBLIC_URL": "http://pipeline-api.ns.svc.cluster.local:8081",
+	} {
+		for bad, want := range map[string]string{
+			strings.Replace(value, "//", "//u:sentinel@", 1): creds,
+			value + "?k=sentinel":                            query,
+		} {
+			var d appsv1.Deployment
+			if err := json.Unmarshal(original, &d); err != nil {
+				t.Fatal(err)
+			}
+			vars := d.Spec.Template.Spec.Containers[0].Env
+			i := slices.IndexFunc(vars, func(e corev1.EnvVar) bool { return e.Name == env })
+			if i < 0 || vars[i].Value != value {
+				t.Fatalf("env %s is not %q", env, value)
+			}
+			vars[i].Value = bad
+			raw, err := json.Marshal(d)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, raw, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			out, calls, err := register(t, f.dir, nil)
+			if err == nil || len(calls) != 0 || !strings.Contains(out, "ERROR: env "+env+" of Deployment pipeline-api"+want) {
+				t.Errorf("%s: err=%v calls=%v\n%s", env, err, calls, out)
+			}
+			noSecrets(t, "stdout", out)
+		}
+	}
 }
 
 func TestNoReadyPod(t *testing.T) {
