@@ -101,7 +101,7 @@ func TestQueryWorkerChart_DisabledRendersNoPolicy(t *testing.T) {
 	if err != nil {
 		t.Fatalf("helm template failed: %v\n%s", err, out)
 	}
-	if strings.Contains(string(out), "# Source: datuplet-app/"+queryWorkerPolicyTemplate) {
+	if strings.Contains(string(out), "# Source: datuplet/"+queryWorkerPolicyTemplate) {
 		t.Fatal("disabled query-worker still renders its NetworkPolicy")
 	}
 }

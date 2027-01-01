@@ -111,7 +111,7 @@ type FGABootstrapConfig struct {
 	// OpenFGAModelVersion is the collaboration model version label
 	// (e.g. "4.15"). The bootstrap reads the version-pin tuple to
 	// resolve this to a model ID. Default kept in lockstep with the
-	// datuplet-app chart's fgaModel.version.
+	// datuplet chart's fgaModel.version.
 	OpenFGAModelVersion string
 
 	// LakekeeperURL is the management base URL
@@ -166,7 +166,7 @@ func (c FGABootstrapConfig) Defaults() FGABootstrapConfig {
 		out.OpenFGAStoreName = "datuplet"
 	}
 	if out.OpenFGAModelVersion == "" {
-		// Default matches the datuplet-app chart's fgaModel.version.
+		// Default matches the datuplet chart's fgaModel.version.
 		// Override via the test config if a future bump lands.
 		out.OpenFGAModelVersion = "4.15"
 	}

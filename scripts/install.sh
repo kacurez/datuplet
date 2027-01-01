@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # scripts/install.sh — RFC 024 W1: the single tested install entrypoint.
 #
-# 5-phase install: datuplet-operators → datuplet-infra → datuplet-app →
-# datuplet-lakekeeper → register.sh. Idempotent: helm upgrade --install
-# throughout; register.sh subcommands are idempotent by design.
+# Install order: datuplet-operators → datuplet-infra → datuplet (with OpenFGA
+# and Lakekeeper as subcharts) → register.sh. Idempotent: helm upgrade
+# --install throughout; register.sh subcommands are idempotent by design.
 #
 # From a repo checkout (default):   scripts/install.sh --namespace datuplet
 # From the published helm repo:     scripts/install.sh --from-repo --version v0.8.0
@@ -12,7 +12,7 @@ set -euo pipefail
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 REPO_ROOT=$(cd "$SCRIPT_DIR/.." && pwd)
 HELM_REPO_URL="${DATUPLET_HELM_REPO:-https://kacurez.github.io/datuplet}"
-CHARTS="datuplet-operators datuplet-infra datuplet-app datuplet-lakekeeper"
+CHARTS="datuplet-operators datuplet-infra datuplet"
 
 NAMESPACE=datuplet
 MODE=from-source
@@ -21,7 +21,7 @@ REGISTER_MODE=exec
 SKIP_REGISTER=false
 PREFLIGHT_ONLY=false
 DRY_RUN=false
-COMMON_VALUES=() OPERATORS_VALUES=() INFRA_VALUES=() APP_VALUES=() LAKEKEEPER_VALUES=()
+COMMON_VALUES=() OPERATORS_VALUES=() INFRA_VALUES=() APP_VALUES=()
 REGISTER_ARGS=()
 
 usage() { sed -n '3,9p' "$0"; cat <<'EOF'
@@ -34,10 +34,9 @@ Options:
   -f FILE                 Values file applied to every chart (repeatable)
   -f-operators FILE       Values for datuplet-operators only (repeatable)
   -f-infra FILE           Values for datuplet-infra only (repeatable)
-  -f-app FILE             Values for datuplet-app only (repeatable)
-  -f-lakekeeper FILE      Values for datuplet-lakekeeper only (repeatable)
+  -f-app FILE             Values for datuplet only, subcharts included (repeatable)
   --register-mode M       exec|job — forwarded to register.sh --mode (default: exec)
-  --skip-register         Stop after the four helm installs
+  --skip-register         Stop after the three helm installs
   --preflight-only        Run preflight checks, then exit 0
   --dry-run               Print every mutating command instead of executing
   -- ARGS...              Everything after -- is forwarded to register.sh
@@ -57,7 +56,6 @@ while [ $# -gt 0 ]; do
     -f-operators)    OPERATORS_VALUES+=("$2"); shift 2 ;;
     -f-infra)        INFRA_VALUES+=("$2"); shift 2 ;;
     -f-app)          APP_VALUES+=("$2"); shift 2 ;;
-    -f-lakekeeper)   LAKEKEEPER_VALUES+=("$2"); shift 2 ;;
     --register-mode) REGISTER_MODE=$2; shift 2 ;;
     --skip-register) SKIP_REGISTER=true; shift ;;
     --preflight-only) PREFLIGHT_ONLY=true; shift ;;
@@ -117,8 +115,7 @@ chart_values() {  # $1 = chart name → echoes -f args (common first, then per-c
   case "$1" in
     datuplet-operators)  for f in ${OPERATORS_VALUES[@]+"${OPERATORS_VALUES[@]}"};  do printf -- '-f\n%s\n' "$f"; done ;;
     datuplet-infra)      for f in ${INFRA_VALUES[@]+"${INFRA_VALUES[@]}"};          do printf -- '-f\n%s\n' "$f"; done ;;
-    datuplet-app)        for f in ${APP_VALUES[@]+"${APP_VALUES[@]}"};              do printf -- '-f\n%s\n' "$f"; done ;;
-    datuplet-lakekeeper) for f in ${LAKEKEEPER_VALUES[@]+"${LAKEKEEPER_VALUES[@]}"};do printf -- '-f\n%s\n' "$f"; done ;;
+    datuplet)            for f in ${APP_VALUES[@]+"${APP_VALUES[@]}"};              do printf -- '-f\n%s\n' "$f"; done ;;
   esac
 }
 
@@ -144,7 +141,7 @@ fi
 # every subsequent upgrade; install.sh uses `helm upgrade --install`, so on a
 # reused cluster (local re-deploy, or a CRD schema bump) the CRDs would go
 # stale. Apply them explicitly first — mirrors the current Makefile's
-# `kubectl apply -f charts/datuplet-app/crds/` step (which the Makefile
+# `kubectl apply -f charts/datuplet/crds/` step (which the Makefile
 # wrappers dropped when they moved to install.sh — F1 of the 2026-07-11 codex
 # review). Same source logic as install_chart.
 apply_crds() {
@@ -160,15 +157,18 @@ apply_crds() {
   fi
 }
 
-# RFC 015 5-phase install; strict order (see docs/install.md phase table).
-# CRD-bearing charts (operators = CNPG CRDs, app = Pipeline/PipelineRun/
-# ComponentDefinition) get an explicit CRD apply before their helm step.
+# Strict order. CRD-bearing charts (operators = CNPG CRDs, datuplet =
+# Pipeline/PipelineRun/ComponentDefinition) get an explicit CRD apply before
+# their helm step.
 apply_crds datuplet-operators
 install_chart datuplet-operators  --create-namespace --wait --timeout 5m
 install_chart datuplet-infra      --wait --wait-for-jobs --timeout 10m
-apply_crds datuplet-app
-install_chart datuplet-app        --wait --wait-for-jobs --timeout 10m
-install_chart datuplet-lakekeeper --wait --wait-for-jobs --timeout 10m
+apply_crds datuplet
+# 15m, not 10m: one wait now covers pipeline-api, OpenFGA (image pull and
+# migration) and Lakekeeper, whose db-migration Job retries with back-off
+# until OpenFGA answers. --wait-for-jobs is what makes a failed or unfinished
+# Lakekeeper migration fail this step.
+install_chart datuplet            --wait --wait-for-jobs --timeout 15m
 
 if ! $SKIP_REGISTER; then
   run "$SCRIPT_DIR/register.sh" --namespace "$NAMESPACE" --mode "$REGISTER_MODE" \

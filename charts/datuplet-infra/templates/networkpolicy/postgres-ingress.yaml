@@ -5,7 +5,7 @@ postgres-ingress NetworkPolicy.
 Allows port 5432 only from named-component Pods. The selectors below
 match what each chart actually emits:
   - lakekeeper (main Deployment) emits part-of=datuplet (the
-    datuplet-lakekeeper chart overlays part-of, last-key-wins over the
+    datuplet chart overlays part-of, last-key-wins over the
     subchart default — so part-of=lakekeeper would match no pods)
   - openfga emits part-of=openfga
   - our Jobs + pipeline-api emit part-of=datuplet

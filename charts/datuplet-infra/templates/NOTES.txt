@@ -1,13 +1,13 @@
 {{/* charts/datuplet-infra/templates/NOTES.txt */}}
 Datuplet platform installed in namespace {{ .Release.Namespace }} as release {{ .Release.Name }}.
 
-Datuplet infrastructure layer installed. To complete a working install, you must also install the datuplet-app chart:
+Datuplet infrastructure layer installed. To complete a working install, you must also install the datuplet chart:
 
-  helm install datuplet-app charts/datuplet-app \
+  helm install datuplet charts/datuplet \
     -n {{ .Release.Namespace }} \
-    --wait --wait-for-jobs
+    --wait --wait-for-jobs --timeout 15m
 
-After Layer 2 is installed, run the one-time business setup:
+After that, run the one-time business setup:
 
   ./scripts/register.sh --namespace {{ .Release.Namespace }}
 

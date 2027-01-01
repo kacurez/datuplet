@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # scripts/register.sh — RFC 014.9.3 post-install business-state bootstrap.
 #
-# Runs AFTER `helm install datuplet-infra` (Layer 1) and
-# `helm install datuplet-app` (Layer 2) are complete.
+# Runs AFTER `helm install datuplet-infra` and `helm install datuplet` are
+# complete.
 #
 # Performs five idempotent steps in sequence:
 #   1. pipeline-api admin lakekeeper-bootstrap  (warehouse + server-admin FGA tuple)
@@ -355,7 +355,7 @@ while :; do
   case \"\$(wget -q -T 5 -O - ${url})\" in
     *'\"authz\":\"ready\"'*) exit 0 ;;
     *'\"authz\":\"disabled\"'*)
-      echo 'ERROR: pipeline-api runs with authorization disabled; set fgaModel.version on datuplet-app' >&2
+      echo 'ERROR: pipeline-api runs with authorization disabled; set fgaModel.version on the datuplet chart' >&2
       exit 2 ;;
   esac
   [ \$(date +%s) -lt \$end ] || exit 1
@@ -397,7 +397,8 @@ done"
   fi
   if [[ "$ok" != "true" ]]; then
     echo "ERROR: pipeline-api authorization not ready (waited up to ${AUTHZ_WAIT_SECONDS}s)" >&2
-    echo "  Is datuplet-lakekeeper installed and its db-migration Job complete?" >&2
+    echo "  Did the lakekeeper-db-migration Job complete?" >&2
+    echo "  Check: kubectl get jobs -n ${NAMESPACE} -l app.kubernetes.io/component=db-migration" >&2
     echo "  Check: kubectl logs -n ${NAMESPACE} deployment/pipeline-api" >&2
     exit 1
   fi

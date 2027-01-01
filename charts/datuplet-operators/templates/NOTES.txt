@@ -8,6 +8,6 @@ has endpoints. Proceed to the infrastructure layer:
     -n {{ .Release.Namespace }} \
     --wait --wait-for-jobs
 
-then Layer 2 (datuplet-app), then scripts/register.sh.
+then the datuplet chart, then scripts/register.sh.
 
 See docs/install.md.

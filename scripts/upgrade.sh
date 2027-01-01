@@ -7,7 +7,7 @@
 # applies and DB migrations sit outside helm's rollback scope). Recovery
 # from a mid-flight failure: fix the cause, re-run the same command.
 #
-#   scripts/upgrade.sh                             # common case: app phase, from source
+#   scripts/upgrade.sh                             # common case: datuplet chart only, from source
 #   scripts/upgrade.sh --phase all --from-repo --version v0.9.0
 set -euo pipefail
 
@@ -21,21 +21,21 @@ PHASE=app
 MODE=from-source
 VERSION=""
 DRY_RUN=false
-COMMON_VALUES=() OPERATORS_VALUES=() INFRA_VALUES=() APP_VALUES=() LAKEKEEPER_VALUES=()
+COMMON_VALUES=() OPERATORS_VALUES=() INFRA_VALUES=() APP_VALUES=()
 
 usage() { sed -n '3,11p' "$0"; cat <<'EOF'
 
 Options:
   --namespace NS       Target namespace (default: datuplet)
-  --phase P            operators|infra|app|lakekeeper|all (default: app)
+  --phase P            operators|infra|app|all (default: app; app = the
+                       datuplet chart with OpenFGA and Lakekeeper)
   --from-source        Upgrade from ./charts in this checkout (default)
   --from-repo          Upgrade from the published helm repo
   --version X.Y.Z      Chart version (required with --from-repo; leading v stripped)
   -f FILE              Values file applied to every upgraded chart (repeatable)
   -f-operators FILE    Values for datuplet-operators only (repeatable)
   -f-infra FILE        Values for datuplet-infra only (repeatable)
-  -f-app FILE          Values for datuplet-app only (repeatable)
-  -f-lakekeeper FILE   Values for datuplet-lakekeeper only (repeatable)
+  -f-app FILE          Values for datuplet only, subcharts included (repeatable)
   --dry-run            Print every mutating command instead of executing
 EOF
 }
@@ -54,14 +54,13 @@ while [ $# -gt 0 ]; do
     -f-operators)  OPERATORS_VALUES+=("$2"); shift 2 ;;
     -f-infra)      INFRA_VALUES+=("$2"); shift 2 ;;
     -f-app)        APP_VALUES+=("$2"); shift 2 ;;
-    -f-lakekeeper) LAKEKEEPER_VALUES+=("$2"); shift 2 ;;
     --dry-run)     DRY_RUN=true; shift ;;
     -h|--help)     usage; exit 0 ;;
     *)             usage >&2; die "unknown flag: $1" ;;
   esac
 done
 
-case "$PHASE" in operators|infra|app|lakekeeper|all) : ;; *) die "invalid --phase: $PHASE" ;; esac
+case "$PHASE" in operators|infra|app|all) : ;; *) die "invalid --phase: $PHASE" ;; esac
 if [ "$MODE" = from-repo ]; then
   [ -n "$VERSION" ] || die "--from-repo requires --version"
   run helm repo add datuplet "$HELM_REPO_URL" --force-update
@@ -96,8 +95,7 @@ chart_values() {  # $1 = chart name → echoes -f args, one per line
   case "$1" in
     datuplet-operators)  for f in ${OPERATORS_VALUES[@]+"${OPERATORS_VALUES[@]}"};  do printf -- '-f\n%s\n' "$f"; done ;;
     datuplet-infra)      for f in ${INFRA_VALUES[@]+"${INFRA_VALUES[@]}"};          do printf -- '-f\n%s\n' "$f"; done ;;
-    datuplet-app)        for f in ${APP_VALUES[@]+"${APP_VALUES[@]}"};              do printf -- '-f\n%s\n' "$f"; done ;;
-    datuplet-lakekeeper) for f in ${LAKEKEEPER_VALUES[@]+"${LAKEKEEPER_VALUES[@]}"};do printf -- '-f\n%s\n' "$f"; done ;;
+    datuplet)            for f in ${APP_VALUES[@]+"${APP_VALUES[@]}"};              do printf -- '-f\n%s\n' "$f"; done ;;
   esac
 }
 
@@ -120,14 +118,13 @@ do_phase() {
     operators)  apply_crds datuplet-operators
                 upgrade_release datuplet-operators --wait --timeout 5m ;;
     infra)      upgrade_release datuplet-infra --wait --wait-for-jobs --timeout 10m ;;
-    app)        apply_crds datuplet-app
-                upgrade_release datuplet-app --wait --wait-for-jobs --timeout 10m ;;
-    lakekeeper) upgrade_release datuplet-lakekeeper --wait --wait-for-jobs --timeout 10m ;;
+    app)        apply_crds datuplet
+                upgrade_release datuplet --wait --wait-for-jobs --timeout 15m ;;
   esac
 }
 
 if [ "$PHASE" = all ]; then
-  for p in operators infra app lakekeeper; do do_phase "$p"; done
+  for p in operators infra app; do do_phase "$p"; done
 else
   do_phase "$PHASE"
 fi

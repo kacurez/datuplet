@@ -39,7 +39,7 @@ jobs:
           esac
           if [ -z "$V" ]; then
             V=$(curl -fsSL "$HELM_REPO_URL/index.yaml" \
-              | yq '.entries.datuplet-app[].version' | sort -V | tail -1)
+              | yq '.entries.datuplet[].version' | sort -V | tail -1)
           fi
           [ -n "$V" ] && [ "$V" != "null" ] \
             || { echo "::error::could not resolve a version to verify (empty index.yaml or yq/curl failure)"; exit 1; }

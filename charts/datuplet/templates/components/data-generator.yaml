@@ -1,0 +1,45 @@
+{{- if .Values.components.builtins }}
+{{- /*
+ComponentDefinition CR for the built-in data-generator component (RFC 026
+Task R10). ComponentDefinition is cluster-scoped and shared across all
+pipelines (see pkg/k8s/api/v1/component_types.go) — metadata.name is the
+literal component-reference string pipelines use, so it is NOT prefixed
+with the release namespace the way this chart's ClusterRoles are.
+
+configSchema derived from docs/components.md ("data-generator" section) and
+components/data-generator/config.go (Table/RandomSpec/LiteralSpec/Limit).
+*/ -}}
+---
+apiVersion: datuplet.io/v1
+kind: ComponentDefinition
+metadata:
+  name: data-generator
+  labels:
+    {{- include "datuplet.labels" . | nindent 4 }}
+    app.kubernetes.io/name: data-generator
+spec:
+  displayName: Data Generator
+  description: Generates random or literal rows inline from pipeline YAML — useful for testing pipelines without an external data source.
+  maintainer: datuplet
+  io:
+    inputs: none
+    outputs: required
+  defaultVersion: {{ .Values.components.tag }}
+  versions:
+    - version: {{ .Values.components.tag }}
+      image: "{{ .Values.components.registry }}/data-generator:{{ .Values.components.tag }}"
+      configSchema: |
+{{ .Files.Get (printf "files/component-schemas/%s.json" "data-generator") | indent 8 }}
+      resources:
+        default:
+          requests:
+            cpu: 100m
+            memory: 128Mi
+          limits:
+            cpu: 500m
+            memory: 512Mi
+        max:
+          cpu: "2"
+          memory: 2Gi
+          ephemeral-storage: 10Gi
+{{- end }}

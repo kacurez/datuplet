@@ -1,7 +1,7 @@
 # charts/datuplet-infra/Chart.yaml
 apiVersion: v2
 name: datuplet-infra
-description: Datuplet infrastructure layer — CNPG Postgres Cluster, OpenFGA, MinIO, and NetworkPolicies. Requires datuplet-operators to be installed first.
+description: Datuplet infrastructure layer — CNPG Postgres Cluster, MinIO, generated Secrets, and the Postgres NetworkPolicy. Requires datuplet-operators to be installed first.
 type: application
 version: 0.21.0
 appVersion: "0.21.0"
@@ -13,10 +13,6 @@ maintainers:
     email: tomas.kacur@keboola.com
 
 dependencies:
-  - name: openfga
-    version: "0.3.19"
-    repository: https://openfga.github.io/helm-charts
-    condition: openfga.enabled
   - name: minio
     version: "5.4.0"
     repository: https://charts.min.io/

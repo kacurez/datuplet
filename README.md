@@ -40,7 +40,7 @@ git clone https://github.com/kacurez/datuplet && cd datuplet
 make docker-build-k8s build-components-local
 # component images are tagged with the chart's components.tag (a stable vX.Y.Z);
 # derive it so this stays correct across release bumps
-CTAG=$(sed -n 's/^  tag: *//p' charts/datuplet-app/values.yaml | tail -1)
+CTAG=$(sed -n 's/^  tag: *//p' charts/datuplet/values.yaml | tail -1)
 for img in \
   datuplet/pipeline-api:latest datuplet/pipeline-observer:latest \
   datuplet/pipeline-operator:latest datuplet/gateway:latest datuplet/query-worker:latest \
@@ -48,7 +48,7 @@ for img in \
   "datuplet/http-json-extractor:$CTAG" \
 ; do kind load docker-image --name datuplet "$img"; done
 
-# 4. Install the four charts + bootstrap warehouse/admin user (register.sh runs last)
+# 4. Install the three charts + bootstrap warehouse/admin user (register.sh runs last)
 ./scripts/install.sh --namespace datuplet \
   -f-infra tests/local/values-local-infra.yaml \
   -f-app tests/local/values-local-app.yaml
@@ -83,8 +83,8 @@ using a real GKE cluster and a GCS bucket as the Iceberg warehouse.
 
 ## What's in the box
 
-- Four-chart Helm install: `datuplet-operators`, `datuplet-infra`, `datuplet-app`,
-  `datuplet-lakekeeper` — each with its own upgrade cadence.
+- Three-chart Helm install: `datuplet-operators`, `datuplet-infra`, and `datuplet`
+  (with OpenFGA and Lakekeeper as subcharts).
 - Streaming ETL via a Data Gateway sidecar (gRPC control + HTTP data) with
   a thin Go SDK.
 - Apache Iceberg table format on top of S3 / GCS / bundled MinIO.

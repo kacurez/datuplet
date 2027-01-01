@@ -31,7 +31,7 @@ help: ## Show this help
 # =============================================================================
 
 BUILDINFO_PKG := github.com/datuplet/datuplet/pkg/buildinfo
-LDFLAGS := -X $(BUILDINFO_PKG).Version=$(shell sed -n 's/^version: *//p' charts/datuplet-app/Chart.yaml) \
+LDFLAGS := -X $(BUILDINFO_PKG).Version=$(shell sed -n 's/^version: *//p' charts/datuplet/Chart.yaml) \
 	-X $(BUILDINFO_PKG).Commit=$(shell git rev-parse --short HEAD 2>/dev/null || echo none) \
 	-X $(BUILDINFO_PKG).Date=$(shell date -u +%Y-%m-%dT%H:%M:%SZ)
 
@@ -92,7 +92,7 @@ build-component-datuplet-query: ## Build datuplet-query image (RFC 022, BYO-loca
 build-component-data-generator: ## Build data-generator component image
 	docker build -t datuplet/data-generator:latest -f components/data-generator/Dockerfile .
 
-# Built-in component images for a LOCAL OrbStack deploy. The datuplet-app chart
+# Built-in component images for a LOCAL OrbStack deploy. The datuplet chart
 # ships ComponentDefinition CRs whose image is
 # `<components.registry>/<name>:<components.tag>` — for production this is
 # ghcr.io/kacurez + the chart's components.tag (the release version, kept in
@@ -228,19 +228,18 @@ e2e-k8s-deploy: ## Deploy + test + teardown (images must already be present on t
 	# then fails strict decoding on the new fields. kubectl apply updates
 	# the schema in place; a no-op on a fresh cluster the first helm install
 	# would populate anyway.
-	kubectl apply -f charts/datuplet-app/crds/
-	# Five-phase install (operators → infra → app → lakekeeper → register),
-	# driven by the RFC 024 W1 single tested install entrypoint below.
-	# Phases 2-4 are strict order:
-	#   - infra owns CNPG + OpenFGA + MinIO + keygen (no Datuplet code)
-	#   - app owns pipeline-api/observer/operator (authz not ready yet)
-	#   - lakekeeper installs after app (its migrate creates the FGA store,
-	#     model and pin; register.sh waits for pipeline-api to resolve them)
+	kubectl apply -f charts/datuplet/crds/
+	# Install (operators → infra → datuplet → register), driven by the RFC 024
+	# W1 single tested install entrypoint below. Strict order:
+	#   - infra owns CNPG Postgres + MinIO + keygen (no Datuplet code)
+	#   - datuplet owns the Datuplet workloads, OpenFGA and Lakekeeper. Its
+	#     migration Job creates the FGA store, model and pin; the install
+	#     fails unless that Job completes (--wait-for-jobs)
+	#   - register.sh fails unless GET /healthz/authz reports "ready"
 	./scripts/install.sh --namespace datuplet-e2e --from-source \
 	  -f-operators tests/e2e/values-operators.yaml \
 	  -f-infra tests/e2e/values-infra.yaml \
-	  -f-app tests/e2e/values-app.yaml \
-	  -f-lakekeeper tests/e2e/values-lakekeeper.yaml
+	  -f-app tests/e2e/values-app.yaml
 	# Hermetic in-cluster HTTP fixture (RFC 024 W7 T7.4) — replaces the
 	# external jsonplaceholder.typicode.com dependency so the e2e data path
 	# has zero outbound network. nginx serves the committed posts.json /
@@ -258,8 +257,7 @@ e2e-k8s-deploy: ## Deploy + test + teardown (images must already be present on t
 	# NodePorts are already bound. Without this the FGA bootstrap can't
 	# reach OpenFGA and every K8s scenario silently SKIPs.
 	./scripts/e2e-port-forward.sh datuplet-e2e
-	helm uninstall datuplet-lakekeeper -n datuplet-e2e || true
-	helm uninstall datuplet-app -n datuplet-e2e || true
+	helm uninstall datuplet -n datuplet-e2e || true
 	helm uninstall datuplet-infra -n datuplet-e2e || true
 	helm uninstall datuplet-operators -n datuplet-e2e || true
 	# Cluster-scoped ComponentDefinitions created by the e2e bootstrap
@@ -279,7 +277,7 @@ e2e-k8s-gcs: ## Run the GCS e2e scenario against fake-gcs-server (skips when no 
 # =============================================================================
 
 .PHONY: deploy-local deploy-local-helm undeploy-local
-deploy-local: docker-build-k8s build-components-local deploy-local-helm ## Build images + helm install all 4 charts + register.sh
+deploy-local: docker-build-k8s build-components-local deploy-local-helm ## Build images + helm install all 3 charts + register.sh
 
 # Helm-only deploy — skips image rebuild. Use this when images already exist
 # in the local Docker daemon (OrbStack shares its image cache with K8s, so
@@ -288,19 +286,18 @@ deploy-local: docker-build-k8s build-components-local deploy-local-helm ## Build
 # tests/local/values-local-{infra,app}.yaml carry the local-dev image
 # overrides (infra keygen image; app pullPolicy + components.registry) that
 # used to be --set flags here.
-deploy-local-helm: ## Install/upgrade all 4 charts + register.sh via scripts/install.sh (no docker build)
+deploy-local-helm: ## Install/upgrade all 3 charts + register.sh via scripts/install.sh (no docker build)
 	./scripts/install.sh --namespace datuplet --from-source \
 	  -f-infra tests/local/values-local-infra.yaml \
 	  -f-app tests/local/values-local-app.yaml
 
 # Symmetric tear-down for deploy-local-helm. Uninstalls in reverse install
-# order (lakekeeper → app → infra → operators) so dependents are gone
+# order (datuplet → infra → operators) so dependents are gone
 # before their dependencies. Deletes the namespace last to clean up any
 # lingering PVCs, kept Secrets (helm.sh/resource-policy: keep), and CRD
 # instances. Idempotent — `-` prefix swallows "not found" errors on re-runs.
-undeploy-local: ## Helm uninstall all 4 charts + delete datuplet namespace
-	-helm uninstall datuplet-lakekeeper -n datuplet
-	-helm uninstall datuplet-app -n datuplet
+undeploy-local: ## Helm uninstall all 3 charts + delete datuplet namespace
+	-helm uninstall datuplet -n datuplet
 	-helm uninstall datuplet-infra -n datuplet
 	-helm uninstall datuplet-operators -n datuplet
 	# ComponentDefinitions are cluster-scoped — the namespace delete below does
@@ -315,9 +312,9 @@ undeploy-local: ## Helm uninstall all 4 charts + delete datuplet namespace
 # =============================================================================
 
 k8s-reload-crds: ## Apply the chart's CRD manifests to the cluster
-	@echo "Reloading CRDs from charts/datuplet-app/crds/ ..."
+	@echo "Reloading CRDs from charts/datuplet/crds/ ..."
 	kubectl apply --server-side --force-conflicts \
-	  --field-manager=datuplet-dev -f charts/datuplet-app/crds/
+	  --field-manager=datuplet-dev -f charts/datuplet/crds/
 	@echo "CRDs reloaded successfully"
 
 k8s-rebuild-operators: docker-build-operators k8s-reload-crds ## Rebuild operator image + reload CRDs + rollout restart
@@ -387,10 +384,10 @@ tidy: ## Run go mod tidy across every go.mod in the monorepo
 # .Files.Get (Helm can only read files inside the chart directory). CI runs
 # this target then `git diff --exit-code charts/` to catch drift.
 sync-component-schemas: ## Copy components/*/schema.json into the app chart
-	@mkdir -p charts/datuplet-app/files/component-schemas
+	@mkdir -p charts/datuplet/files/component-schemas
 	@for f in components/*/schema.json; do \
 		name=$$(basename $$(dirname $$f)); \
-		cp "$$f" "charts/datuplet-app/files/component-schemas/$$name.json"; \
+		cp "$$f" "charts/datuplet/files/component-schemas/$$name.json"; \
 	done
 
 # RFC 028 spec §6.4 / V0 "Shared Vega schema": pkg/appengine/vegaspec/schema.json
@@ -412,21 +409,30 @@ lint: chart-render-check ## Run go vet + deadcode + chart golden-render diff
 	@echo "Running deadcode analysis..."
 	go run golang.org/x/tools/cmd/deadcode@latest -test ./...
 
-chart-render-check: ## Diff helm template output against golden renders in charts/datuplet-lakekeeper/_render/
-	@# Pin encryptionKeySecret to suppress the randAlphaNum-generated Secret
-	@# that would produce a different key on every run and cause false diffs.
-	@helm template charts/datuplet-lakekeeper \
+# Golden renders cover everything Lakekeeper: the subchart's resources plus the
+# config Secret and ServiceAccount this chart renders for it. The globs pick up
+# templates a subchart upgrade adds; the rest of the chart is asserted by
+# tests/charttmpl.
+LAKEKEEPER_RENDER = helm template charts/datuplet \
+	-s 'templates/lakekeeper/*.yaml' \
+	-s 'charts/lakekeeper/templates/*.yaml' \
+	-s 'charts/lakekeeper/templates/*/*.yaml' \
+	--set lakekeeper.secretBackend.postgres.encryptionKeySecret=golden-render
+
+chart-render-check: ## Diff the Lakekeeper part of helm template against golden renders in charts/datuplet/_render/
+	@# LAKEKEEPER_RENDER pins encryptionKeySecret to suppress the
+	@# randAlphaNum-generated Secret that would produce a different key on
+	@# every run and cause false diffs.
+	@$(LAKEKEEPER_RENDER) \
 	  --set workloadIdentity.enabled=true \
 	  --set workloadIdentity.gcpServiceAccount=test@example.iam.gserviceaccount.com \
 	  --set platform.enableGcpSystemCredentials=true \
-	  --set lakekeeper.secretBackend.postgres.encryptionKeySecret=golden-render \
 	  > /tmp/datuplet-lakekeeper-wif-on.yaml && \
-	diff -u charts/datuplet-lakekeeper/_render/wif-on.golden.yaml /tmp/datuplet-lakekeeper-wif-on.yaml \
+	diff -u charts/datuplet/_render/wif-on.golden.yaml /tmp/datuplet-lakekeeper-wif-on.yaml \
 	  || { echo "chart drift on wif-on"; exit 1; }
-	@helm template charts/datuplet-lakekeeper \
-	  --set lakekeeper.secretBackend.postgres.encryptionKeySecret=golden-render \
+	@$(LAKEKEEPER_RENDER) \
 	  > /tmp/datuplet-lakekeeper-wif-off.yaml && \
-	diff -u charts/datuplet-lakekeeper/_render/wif-off.golden.yaml /tmp/datuplet-lakekeeper-wif-off.yaml \
+	diff -u charts/datuplet/_render/wif-off.golden.yaml /tmp/datuplet-lakekeeper-wif-off.yaml \
 	  || { echo "chart drift on wif-off"; exit 1; }
 	@echo "✓ all chart renders match golden"
 
@@ -438,21 +444,21 @@ all: tidy build test ## Tidy + build + test (all-in-one)
 # =============================================================================
 
 .PHONY: bump-version
-bump-version: ## Set version+appVersion in all four charts + component tag (make bump-version VERSION=0.8.0)
+bump-version: ## Set version+appVersion in all three charts + component tag (make bump-version VERSION=0.8.0)
 ifndef VERSION
 	$(error VERSION is required, e.g. make bump-version VERSION=0.8.0)
 endif
-	@for c in datuplet-operators datuplet-infra datuplet-app datuplet-lakekeeper; do \
+	@for c in datuplet-operators datuplet-infra datuplet; do \
 	  perl -pi -e 's/^version: .*/version: $(VERSION)/; s/^appVersion: .*/appVersion: "$(VERSION)"/' charts/$$c/Chart.yaml; \
 	done
 	@# RFC 024 T6.3: keep the built-in component image tag in lockstep with the
 	@# release version (Option A) — components.tag must stay vX.Y.Z-shaped (the
 	@# ComponentDefinition stable-version CEL rule), and COMPONENT_TAG (the local
 	@# build-components-local/-e2e default) must match it so deploy-local resolves.
-	@perl -pi -e 's/^  tag: v[0-9]+\.[0-9]+\.[0-9]+$$/  tag: v$(VERSION)/' charts/datuplet-app/values.yaml
+	@perl -pi -e 's/^  tag: v[0-9]+\.[0-9]+\.[0-9]+$$/  tag: v$(VERSION)/' charts/datuplet/values.yaml
 	@perl -pi -e 's/^COMPONENT_TAG \?= v[0-9]+\.[0-9]+\.[0-9]+$$/COMPONENT_TAG ?= v$(VERSION)/' Makefile
 	@grep -H -E '^(version|appVersion):' charts/*/Chart.yaml
-	@grep -H -E '^  tag: v' charts/datuplet-app/values.yaml
+	@grep -H -E '^  tag: v' charts/datuplet/values.yaml
 	@grep -H -E '^COMPONENT_TAG' Makefile
 
 prune-images: ## Prune unused Docker images and system volumes

@@ -9,7 +9,7 @@ command -v helm >/dev/null || { echo "FATAL: helm required"; exit 2; }
 fail=0
 err() { echo "FAIL: $*" >&2; fail=1; }
 ALLOW="${VERIFY_IMAGE_ALLOWLIST:-^$}"
-CHARTS="datuplet-operators datuplet-infra datuplet-app datuplet-lakekeeper"
+CHARTS="datuplet-operators datuplet-infra datuplet"
 
 # helm dependency build (used below) needs each dependency repo locally
 # registered — unlike `update` it won't auto-fetch "unmanaged" repos. Register
@@ -64,9 +64,9 @@ done
 # (what build-components-local tags local images) must equal it, or deploy-local
 # built-ins resolve to an image that was never built. (appVersion sync
 # is a RELEASE-time concern — release.yml verify-tag enforces components.tag=v<tag>.)
-ct=$(yq '.components.tag' charts/datuplet-app/values.yaml)
+ct=$(yq '.components.tag' charts/datuplet/values.yaml)
 [[ "$ct" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] \
-  || err "charts/datuplet-app components.tag=$ct is not a stable vX.Y.Z version (built-in ComponentDefinitions require ^v\\d+\\.\\d+\\.\\d+\$)"
+  || err "charts/datuplet components.tag=$ct is not a stable vX.Y.Z version (built-in ComponentDefinitions require ^v\\d+\\.\\d+\\.\\d+\$)"
 mct=$(sed -n 's/^COMPONENT_TAG *?*= *//p' Makefile | tail -1)
 [ "$ct" = "$mct" ] || err "components.tag=$ct != Makefile COMPONENT_TAG=$mct (local/e2e built-in images would not resolve)"
 

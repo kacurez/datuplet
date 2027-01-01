@@ -24,7 +24,7 @@ Each line is a bug class that has shipped or nearly shipped here.
   added to the ingress/egress rules. This crashlooped pipeline-observer
   and left runs stuck Pending; e2e on OrbStack is the only thing that
   catches it.
-- **Authorization** (`pkg/pipelineapi/authz/`, `charts/datuplet-lakekeeper/`):
+- **Authorization** (`pkg/pipelineapi/authz/`, `charts/datuplet/templates/lakekeeper/`):
   a new relation missing from `authz.RequiredRelations`; a grant path without
   `RevokeSubject` cleanup; a grant wider than the warehouse; a Lakekeeper image
   bump without checking `fgaModel.version`.
@@ -53,8 +53,8 @@ Each line is a bug class that has shipped or nearly shipped here.
 Generated or synced; review the source instead.
 
 - `**/*.pb.go`, `**/*_pb2.py`
-- `charts/datuplet-lakekeeper/_render/*.golden.yaml`
-- `charts/datuplet-app/files/component-schemas/` (copies of
+- `charts/datuplet/_render/*.golden.yaml`
+- `charts/datuplet/files/component-schemas/` (copies of
   `components/*/schema.json`)
 - `ui/appshell/vegaspec.schema.json` (copy of `pkg/appengine/vegaspec/`)
 - `pkg/appengine/embed/engine.wasm`
@@ -83,7 +83,7 @@ The tier follows the paths touched, not the author.
 |------|-------|--------------|
 | **Low** | `docs/`, `examples/`, `README.md`, `CHANGELOG.md`, UI copy, an additive chart value that defaults off | Green PR CI. |
 | **Medium** | Everything else | Green PR CI, one local `/code-review` pass, Codex review, maintainer reads the diff. |
-| **High** | Any path in [`.github/CODEOWNERS`](.github/CODEOWNERS), plus `pkg/k8s/api/v1/`, `charts/*/crds/`, `pkg/pipelineapi/authz/`, `charts/datuplet-lakekeeper/`, NetworkPolicy templates | Medium, plus `/code-review max`, `/security-review` for auth and token paths, `make lint`, and `make e2e-k8s` on OrbStack. |
+| **High** | Any path in [`.github/CODEOWNERS`](.github/CODEOWNERS), plus `pkg/k8s/api/v1/`, `charts/*/crds/`, `pkg/pipelineapi/authz/`, `charts/datuplet/templates/lakekeeper/`, NetworkPolicy templates | Medium, plus `/code-review max`, `/security-review` for auth and token paths, `make lint`, and `make e2e-k8s` on OrbStack. |
 
 A PR that mixes tiers is reviewed at the highest one. Split it if that
 is disproportionate.

@@ -639,7 +639,7 @@ Usage:
   pipeline-api admin <command>               Admin operations
   pipeline-api reap-once [--max-age 24h]     Run the reaper once, then exit
                                              (used by the CronJob — see
-                                             charts/datuplet-app/templates/reaper/cronjob.yaml)
+                                             charts/datuplet/templates/reaper/cronjob.yaml)
 
 Env:
   PIPELINE_API_ADDR           HTTP listen address (default :8081)

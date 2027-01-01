@@ -80,10 +80,10 @@ Then, in order:
       or the CI drift check) — every property typed + described, no forbidden
       keywords, only known `x-datuplet-*` annotations.
 - [ ] A `ComponentDefinition` template exists at
-      `charts/datuplet-app/templates/components/<name>.yaml` with the right `io`,
+      `charts/datuplet/templates/components/<name>.yaml` with the right `io`,
       a **semver** version (`vX.Y.Z`), the image ref, and the synced `configSchema`.
 - [ ] `make sync-component-schemas` run (schema copied into
-      `charts/datuplet-app/files/component-schemas/<name>.json`); no CI drift.
+      `charts/datuplet/files/component-schemas/<name>.json`); no CI drift.
 - [ ] Image builds (`make build-components` or the component's Dockerfile) and is
       published to the registry the chart's `components.registry`/`tag` point at.
 - [ ] Exercised end-to-end: a pipeline referencing the component runs `Succeeded`

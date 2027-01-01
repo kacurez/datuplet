@@ -17,7 +17,7 @@ import (
 	"sigs.k8s.io/yaml"
 )
 
-const crdPath = "../../../charts/datuplet-app/crds/datuplet.io_pipelines.yaml"
+const crdPath = "../../../charts/datuplet/crds/datuplet.io_pipelines.yaml"
 
 // crdEntry returns the schema of an entry of the given list ("inputs",
 // "outputs") in the Pipeline CRD.

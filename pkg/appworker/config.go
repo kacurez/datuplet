@@ -44,7 +44,7 @@ const (
 )
 
 // Defaults + hard caps: spec §7 limits table, verbatim. Also mirrored in
-// charts/datuplet-app/values.yaml's appWorker.render.* block (Part 7):
+// charts/datuplet/values.yaml's appWorker.render.* block (Part 7):
 //
 //	render: {timeoutS: 10, maxTimeoutS: 30, memoryMiB: 128, maxMemoryMiB: 256,
 //	  queriesPerRender: 10, maxQueriesPerRender: 25, outputDocMaxBytes: 2097152,

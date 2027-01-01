@@ -1,6 +1,6 @@
 // Package charttmpl holds `helm template` content-assertion tests for the
-// datuplet-app chart. It is a test-only package in the root Go module (there
-// is no non-test source here) and lives OUTSIDE charts/datuplet-app/ on
+// datuplet chart. It is a test-only package in the root Go module (there
+// is no non-test source here) and lives OUTSIDE charts/datuplet/ on
 // purpose: the chart's .helmignore does not exclude *.go, so a test file under
 // the chart dir would be packaged into the released .tgz.
 //
@@ -8,11 +8,13 @@
 // stanzas (the app-worker secret mounts, the enable-guard, probes, hardening,
 // PDB) rather than diffing whole-file golden renders — the fit the RFC 028 D1
 // brief asks for. When `helm` is not on PATH (e.g. a unit-test CI job without
-// it) each test skips; the repo's per-chart `helm lint`/`helm template` smoke
+// it), or the chart's subchart tarballs are not built, each test skips (in CI
+// missing tarballs fail instead); the repo's per-chart `helm lint`/`helm template` smoke
 // job (.github/workflows/pr.yml) still exercises a full render there.
 package charttmpl
 
 import (
+	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
@@ -20,7 +22,7 @@ import (
 	"testing"
 )
 
-// chartDir returns the absolute path to charts/datuplet-app, resolved from this
+// chartDir returns the absolute path to charts/datuplet, resolved from this
 // test file's location so it is independent of the test's working directory.
 func chartDir(t *testing.T) string {
 	t.Helper()
@@ -29,15 +31,28 @@ func chartDir(t *testing.T) string {
 		t.Fatal("runtime.Caller failed")
 	}
 	// thisFile = <repo>/tests/charttmpl/render_test.go
-	return filepath.Clean(filepath.Join(filepath.Dir(thisFile), "..", "..", "charts", "datuplet-app"))
+	return filepath.Clean(filepath.Join(filepath.Dir(thisFile), "..", "..", "charts", "datuplet"))
 }
 
-// helmOrSkip skips the test when the helm binary is unavailable.
+// helmOrSkip skips the test when the helm binary is unavailable, or when the
+// chart's subcharts have not been built: the tarballs are gitignored and
+// helm refuses to render without them. CI builds them first, so there their
+// absence is a failure.
 func helmOrSkip(t *testing.T) string {
 	t.Helper()
 	path, err := exec.LookPath("helm")
 	if err != nil {
 		t.Skip("helm not on PATH — skipping chart-render assertions")
+	}
+	for _, sub := range []string{"openfga", "lakekeeper"} {
+		if m, _ := filepath.Glob(filepath.Join(chartDir(t), "charts", sub+"-*.tgz")); len(m) > 0 {
+			continue
+		}
+		msg := "subchart " + sub + " not built — run `helm dependency build charts/datuplet`"
+		if os.Getenv("CI") != "" {
+			t.Fatal(msg)
+		}
+		t.Skip(msg)
 	}
 	return path
 }

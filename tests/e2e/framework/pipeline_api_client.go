@@ -22,7 +22,7 @@ import (
 
 const (
 	// pipelineAPINodePort is the OrbStack NodePort for pipeline-api.
-	// Matches the datuplet-app chart's pipeline-api NodePort (pipelineApi.service.nodePort).
+	// Matches the datuplet chart's pipeline-api NodePort (pipelineApi.service.nodePort).
 	pipelineAPINodePort = "30081"
 	pipelineAPIAddress  = "localhost:" + pipelineAPINodePort
 )

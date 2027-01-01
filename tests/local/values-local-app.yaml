@@ -1,4 +1,4 @@
-# Local-development overrides for charts/datuplet-app (OrbStack / kind).
+# Local-development overrides for charts/datuplet (OrbStack / kind).
 # Images are built locally (make docker-build-k8s) and already present on
 # the node; Always would pull from a registry and fail/timeout.
 # Passed automatically by `make deploy-local` / `deploy-local-helm`.

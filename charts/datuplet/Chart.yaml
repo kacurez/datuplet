@@ -1,0 +1,23 @@
+# charts/datuplet/Chart.yaml
+apiVersion: v2
+name: datuplet
+description: Datuplet — pipeline-api, pipeline-operator, CRDs, pipeline-observer, query-worker, app-worker and reaper, with OpenFGA and the Lakekeeper Iceberg REST catalog as subcharts. Requires datuplet-infra installed first.
+type: application
+version: 0.21.0
+appVersion: "0.21.0"
+home: https://github.com/kacurez/datuplet
+sources:
+  - https://github.com/kacurez/datuplet
+maintainers:
+  - name: kacurez
+    email: tomas.kacur@keboola.com
+
+dependencies:
+  - name: openfga
+    version: "0.3.19"
+    repository: https://openfga.github.io/helm-charts
+    condition: openfga.enabled
+  - name: lakekeeper
+    version: "0.16.0"
+    repository: https://lakekeeper.github.io/lakekeeper-charts
+    condition: lakekeeper.enabled

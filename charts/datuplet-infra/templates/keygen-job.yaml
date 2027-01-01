@@ -136,7 +136,7 @@ spec:
               #     (DATUPLET_APPWORKER_SERVICE_TOKEN_FILE) and pipeline-api
               #     (DATUPLET_APPS_INTERNAL_TOKEN_FILE) — one shared secret.
               #   cookie-hmac-key — signs viewer session cookies; app-worker only.
-              # Named datuplet-app-worker (matches datuplet-app.appWorkerSecret);
+              # Named datuplet-app-worker (matches datuplet.appWorkerSecret);
               # consumed cross-chart by bare name (empty prefix convention).
               if ! kubectl get secret -n "$NS" "${PREFIX}datuplet-app-worker" >/dev/null 2>&1; then
                 APPWORKER_SERVICE_TOKEN=$(gen_hex)
