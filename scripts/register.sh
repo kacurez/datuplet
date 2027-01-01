@@ -19,7 +19,9 @@
 #   --mode=job:            spawn ephemeral one-shot Jobs. Use for CI/CD
 #                          environments without exec privileges. It creates a
 #                          short-lived Secret for the admin password and the S3
-#                          keys, so that no Job spec holds them.
+#                          keys, so that no Job spec holds them. On failure or
+#                          interruption it deletes the running Job, then the
+#                          Secret.
 #
 # Usage:
 #   scripts/register.sh [OPTIONS]
@@ -242,10 +244,12 @@ read_deployment() {
   local catalog_url
   catalog_url=$(env_value DATUPLET_LAKEKEEPER_URL);    require "env DATUPLET_LAKEKEEPER_URL" "$catalog_url"
   OPENFGA_URL=$(env_value OPENFGA_URL);                require "env OPENFGA_URL" "$OPENFGA_URL"
-  # The management API is at the root. `admin lakekeeper-bootstrap` takes the
-  # URL as it is; the other subcommands would strip /catalog themselves.
-  LAKEKEEPER_URL="${catalog_url%/}"
-  LAKEKEEPER_URL="${LAKEKEEPER_URL%/catalog}"
+  # The management API is at the root. `admin lakekeeper-bootstrap` uses the URL
+  # as it is, so it gets it without /catalog. The provisioning subcommands strip
+  # one /catalog themselves (lakekeeper.New), so they get the catalog URL.
+  CATALOG_URL="$catalog_url"
+  MANAGEMENT_URL="${catalog_url%/}"
+  MANAGEMENT_URL="${MANAGEMENT_URL%/catalog}"
   LAKEKEEPER_BUNDLED="false"
   if [[ "$catalog_url" == "http://lakekeeper.${NAMESPACE}.svc.cluster.local:8181/catalog" ]]; then
     LAKEKEEPER_BUNDLED="true"
@@ -267,24 +271,23 @@ read_deployment() {
 }
 
 # ─── Resolve pipeline-api Pod name ───────────────────────────────────────────
+# The pipeline-api-migrate Job's Pod carries the Deployment's labels too (the
+# NetworkPolicies select by them), so Job Pods are excluded by their job-name
+# labels. Of the rest, take a Ready one that is not being deleted.
 resolve_pipeline_api_pod() {
-  local pod
-  # Filter by phase=Running — both the main Deployment and the
-  # pipeline-api-migrate Job carry app.kubernetes.io/name=pipeline-api
-  # (intentional for NetworkPolicy selectors). The migrate Pod ends up
-  # in Succeeded phase post-install, so without the filter we sometimes
-  # pick it up and `kubectl exec` fails with "cannot exec into a
-  # completed pod; current phase is Succeeded".
-  pod=$($KUBECTL get pods -n "$NAMESPACE" \
-    -l "app.kubernetes.io/name=pipeline-api" \
+  local selector='app.kubernetes.io/name=pipeline-api,!job-name,!batch.kubernetes.io/job-name'
+  local name deleting ready
+  while IFS='|' read -r name deleting ready; do
+    if [[ -n "$name" && -z "$deleting" && "$ready" == "True" ]]; then
+      echo "$name"
+      return 0
+    fi
+  done < <($KUBECTL get pods -n "$NAMESPACE" -l "$selector" \
     --field-selector=status.phase=Running \
-    -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)
-  if [[ -z "$pod" ]]; then
-    echo "ERROR: No pipeline-api Pod found in namespace ${NAMESPACE}" >&2
-    echo "  Check: kubectl get pods -n ${NAMESPACE} -l app.kubernetes.io/name=pipeline-api" >&2
-    exit 1
-  fi
-  echo "$pod"
+    -o jsonpath='{range .items[*]}{.metadata.name}|{.metadata.deletionTimestamp}|{.status.conditions[?(@.type=="Ready")].status}{"\n"}{end}')
+  echo "ERROR: No Ready pipeline-api Pod found in namespace ${NAMESPACE}" >&2
+  echo "  Check: kubectl get pods -n ${NAMESPACE} -l app.kubernetes.io/name=pipeline-api" >&2
+  exit 1
 }
 
 # Arguments as they are safe to print.
@@ -308,7 +311,7 @@ exec_admin() {
   local subcommand="$1"; shift
   echo "  kubectl exec ${pod}: pipeline-api admin ${subcommand} $(redacted "$@")"
   if [[ "$DRY_RUN" != "true" ]]; then
-    $KUBECTL exec -n "$NAMESPACE" "$pod" -- \
+    $KUBECTL exec -n "$NAMESPACE" "$pod" -c pipeline-api -- \
       /usr/local/bin/pipeline-api admin "$subcommand" "$@"
   fi
 }
@@ -319,7 +322,12 @@ exec_admin() {
 
 # The bundled openfga-ingress NetworkPolicy admits Pods by these labels.
 JOB_LABELS='{"app.kubernetes.io/name":"datuplet-register","app.kubernetes.io/part-of":"datuplet"}'
+ADMIN_WAIT_SECONDS=120
+# Names what this run creates, so that concurrent runs do not collide.
+RUN_ID=$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')
+# Set only once this run has created the resource: cleanup deletes nothing else.
 CREDS_SECRET=""
+ACTIVE_JOB=""
 
 json_string() {  # $1 → a quoted JSON string
   local s=${1//\\/\\\\}
@@ -335,10 +343,41 @@ value_env() {  # $1 = env name, $2 = value
   printf '{"name":%s,"value":%s}' "$(json_string "$1")" "$(json_string "$2")"
 }
 
-delete_creds_secret() {
+# The Job goes first: its Pods read the Secret.
+cleanup() {
+  trap '' INT TERM
+  if [[ -n "$ACTIVE_JOB" ]]; then
+    $KUBECTL delete job -n "$NAMESPACE" "$ACTIVE_JOB" --ignore-not-found \
+      --cascade=foreground --timeout=60s >/dev/null \
+      || echo "WARNING: delete Job ${ACTIVE_JOB} in namespace ${NAMESPACE} by hand" >&2
+  fi
   if [[ -n "$CREDS_SECRET" ]]; then
-    $KUBECTL delete secret -n "$NAMESPACE" "$CREDS_SECRET" --ignore-not-found >/dev/null \
+    $KUBECTL delete secret -n "$NAMESPACE" "$CREDS_SECRET" --ignore-not-found \
+      --request-timeout=30s >/dev/null \
       || echo "WARNING: delete Secret ${CREDS_SECRET} in namespace ${NAMESPACE} by hand" >&2
+  fi
+}
+
+exit_on_signals() {
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+}
+trap cleanup EXIT
+exit_on_signals
+
+# create_owned <manifest> — `kubectl create`, with INT and TERM held back so that
+# the caller can record what was created before the script exits. kubectl itself
+# ignores the terminal's Ctrl-C, hence the request timeout.
+PENDING_EXIT=0
+create_owned() {
+  trap 'PENDING_EXIT=130' INT
+  trap 'PENDING_EXIT=143' TERM
+  printf '%s' "$1" | (trap '' INT; exec $KUBECTL create -n "$NAMESPACE" --request-timeout=30s -f -)
+}
+created() {  # ends the hold that create_owned started
+  exit_on_signals
+  if [[ "$PENDING_EXIT" != 0 ]]; then
+    exit "$PENDING_EXIT"
   fi
 }
 
@@ -348,12 +387,18 @@ b64() { printf '%s' "$1" | base64 | tr -d '\n'; }
 # Secret that lives as long as this script and the args name env vars, which
 # Kubernetes expands. The manifest goes through stdin to stay out of `ps`.
 create_creds_secret() {
-  CREDS_SECRET="register-credentials-$(date +%s)-$$"
-  trap delete_creds_secret EXIT
-  printf '{"apiVersion":"v1","kind":"Secret","metadata":{"name":"%s","labels":%s},"data":{"admin-password":"%s","s3-access-key":"%s","s3-secret-key":"%s"}}' \
-    "$CREDS_SECRET" "$JOB_LABELS" \
-    "$(b64 "$ADMIN_PASSWORD")" "$(b64 "$S3_ACCESS_KEY")" "$(b64 "$S3_SECRET_KEY")" \
-    | $KUBECTL create -n "$NAMESPACE" -f - >/dev/null
+  local name="register-credentials-${RUN_ID}" manifest
+  manifest=$(printf '{"apiVersion":"v1","kind":"Secret","metadata":{"name":"%s","labels":%s},"data":{"admin-password":"%s","s3-access-key":"%s","s3-secret-key":"%s"}}' \
+    "$name" "$JOB_LABELS" \
+    "$(b64 "$ADMIN_PASSWORD")" "$(b64 "$S3_ACCESS_KEY")" "$(b64 "$S3_SECRET_KEY")")
+  if create_owned "$manifest" >/dev/null; then
+    CREDS_SECRET="$name"
+  else
+    created
+    echo "ERROR: cannot create Secret ${name} in namespace ${NAMESPACE}" >&2
+    exit 1
+  fi
+  created
 }
 
 # create_job <name> <extra JSON patch ops or ""> <command...>
@@ -377,16 +422,24 @@ create_job() {
   if [[ -n "$extra" ]]; then
     ops+=",${extra}"
   fi
-  $KUBECTL create job -n "$NAMESPACE" "$name" \
+  local manifest
+  manifest=$($KUBECTL create job -n "$NAMESPACE" "$name" \
     --image="$IMAGE" --dry-run=client -o json -- "$@" \
-  | $KUBECTL patch --local -f - -o json --type=json -p="[${ops}]" \
-  | $KUBECTL create -n "$NAMESPACE" -f -
+  | $KUBECTL patch --local -f - -o json --type=json -p="[${ops}]")
+  if create_owned "$manifest"; then
+    ACTIVE_JOB="$name"
+  else
+    created
+    echo "ERROR: cannot create Job ${name} in namespace ${NAMESPACE}" >&2
+    exit 1
+  fi
+  created
 }
 
 job_admin() {
   local subcommand="$1"; shift
   local job_name
-  job_name="register-$(echo "${subcommand}" | tr '_' '-')-$(date +%s)"
+  job_name="register-${subcommand}-${RUN_ID}"
 
   echo "  Spawning Job ${job_name}: pipeline-api admin ${subcommand} $(redacted "$@")"
   if [[ "$DRY_RUN" == "true" ]]; then
@@ -394,7 +447,7 @@ job_admin() {
     return 0
   fi
 
-  local env args=() arg
+  local env args=() arg dollar='$'
   env="$(secret_env DATABASE_URL "$DB_SECRET" "$DB_SECRET_KEY")"
   env+=",$(secret_env OPENFGA_API_KEY "$FGA_SECRET" "$FGA_SECRET_KEY")"
   env+=",$(value_env SIGNING_KEY_FILE "$SIGNING_KEY_FILE")"
@@ -403,6 +456,9 @@ job_admin() {
   env+=",$(value_env OPENFGA_STORE_NAME "$STORE_NAME")"
   env+=",$(value_env OPENFGA_MODEL_VERSION "$MODEL_VERSION")"
   for arg in "$@"; do
+    # Kubernetes expands $(VAR) in a Job's command and reads $$ as a literal $.
+    # Only the placeholders set below are meant to be expanded.
+    arg=${arg//"$dollar"/$dollar$dollar}
     case "$arg" in
       --password=*)
         env+=",$(secret_env REGISTER_ADMIN_PASSWORD "$CREDS_SECRET" admin-password)"
@@ -421,11 +477,20 @@ job_admin() {
   ops="{\"op\":\"add\",\"path\":\"/spec/template/spec/containers/0/env\",\"value\":[${env}]}"
   ops+=",{\"op\":\"add\",\"path\":\"/spec/template/spec/volumes\",\"value\":[{\"name\":\"signing-key\",\"secret\":{\"secretName\":$(json_string "$SIGNING_KEY_SECRET")}}]}"
   ops+=",{\"op\":\"add\",\"path\":\"/spec/template/spec/containers/0/volumeMounts\",\"value\":[{\"name\":\"signing-key\",\"mountPath\":$(json_string "$SIGNING_KEY_MOUNT"),\"readOnly\":true}]}"
+  # The deadline stops the Job if this script is killed outright. It is longer
+  # than the wait, so the Pod is still there when its logs are printed.
+  ops+=",{\"op\":\"add\",\"path\":\"/spec/activeDeadlineSeconds\",\"value\":$((ADMIN_WAIT_SECONDS + 30))}"
+  ops+=',{"op":"add","path":"/spec/ttlSecondsAfterFinished","value":600}'
   create_job "$job_name" "$ops" /usr/local/bin/pipeline-api admin "$subcommand" "${args[@]}"
 
   echo "  Waiting for Job ${job_name} to complete..."
-  $KUBECTL wait job -n "$NAMESPACE" "$job_name" \
-    --for=condition=complete --timeout=120s
+  if ! $KUBECTL wait job -n "$NAMESPACE" "$job_name" \
+    --for=condition=complete --timeout="${ADMIN_WAIT_SECONDS}s"; then
+    echo "ERROR: Job ${job_name} did not complete; its log:" >&2
+    $KUBECTL logs -n "$NAMESPACE" "job/${job_name}" >&2 || true
+    exit 1
+  fi
+  ACTIVE_JOB=""
   echo "  Job ${job_name} succeeded."
 }
 
@@ -460,10 +525,10 @@ done"
 
   local ok="true"
   if [[ "$MODE" == "exec" ]]; then
-    $KUBECTL exec -n "$NAMESPACE" "$PIPELINE_API_POD" -- sh -c "$probe" || ok="false"
+    $KUBECTL exec -n "$NAMESPACE" "$PIPELINE_API_POD" -c pipeline-api -- sh -c "$probe" || ok="false"
   else
     local job_name ops
-    job_name="register-wait-authz-$(date +%s)"
+    job_name="register-wait-authz-${RUN_ID}"
     ops='{"op":"add","path":"/spec/backoffLimit","value":0}'
     ops+=",{\"op\":\"add\",\"path\":\"/spec/activeDeadlineSeconds\",\"value\":$((AUTHZ_WAIT_SECONDS + 60))}"
     ops+=',{"op":"add","path":"/spec/ttlSecondsAfterFinished","value":600}'
@@ -474,7 +539,9 @@ done"
       conditions=$($KUBECTL get job -n "$NAMESPACE" "$job_name" \
         -o jsonpath='{.status.conditions[?(@.status=="True")].type}' || true)
     done
-    if [[ "$conditions" != *Complete* ]]; then
+    if [[ "$conditions" == *Complete* ]]; then
+      ACTIVE_JOB=""
+    else
       $KUBECTL logs -n "$NAMESPACE" "job/${job_name}" >&2 || true
       ok="false"
     fi
@@ -546,12 +613,12 @@ fi
 # In job mode they're passed explicitly; exec mode also accepts them as flags
 # for clarity (pipeline-api reads them from env when flags are absent).
 LK_FLAGS=(
-  "--lakekeeper-url=${LAKEKEEPER_URL}"
+  "--lakekeeper-url=${MANAGEMENT_URL}"
   "--signing-key-file=${SIGNING_KEY_FILE}"
 )
 PROVISIONING_FLAGS=(
   "--signing-key-file=${SIGNING_KEY_FILE}"
-  "--lakekeeper-url=${LAKEKEEPER_URL}"
+  "--lakekeeper-url=${CATALOG_URL}"
   "--openfga-url=${OPENFGA_URL}"
 )
 
