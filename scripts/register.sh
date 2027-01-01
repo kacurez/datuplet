@@ -149,7 +149,8 @@ done
 # A URL ends up in Job specs, command lines and this script's output. The value
 # is never printed: it may hold the credentials it is refused for.
 check_url() {  # $1 = where the URL came from, $2 = the URL
-  if [[ "$2" == *@* ]]; then
+  local userinfo='^([^/?#]*//)?[^/?#]*@'  # only in the authority: a path may have an @
+  if [[ "$2" =~ $userinfo ]]; then
     echo "ERROR: $1 must not contain credentials (user:password@host)" >&2
     exit 1
   fi

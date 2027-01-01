@@ -1327,7 +1327,9 @@ func TestRefusedURLs(t *testing.T) {
 	for url, want := range map[string]string{
 		"http://u:sentinel@s3:9000": creds,
 		"u:sentinel@s3:9000":        creds,
-		"http://u:sentinel/x@s3":    creds,
+		"http://u@s3:9000/x@y":      creds,
+		"u:sentinel@s3:9000/a://b":  creds,
+		"//u:sentinel@s3:9000":      creds,
 		"http://s3:9000?k=sentinel": query,
 		"http://s3:9000/#sentinel":  query,
 	} {
@@ -1338,6 +1340,14 @@ func TestRefusedURLs(t *testing.T) {
 					t.Errorf("%s %v: err=%v calls=%v\n%s", how, args, err, calls, out)
 				}
 				noSecrets(t, "stdout", out)
+			}
+		}
+	}
+	// Outside the authority an @ is no userinfo.
+	for _, url := range []string{"http://s3:9000/x@y", "http://s3/a:b@c/d"} {
+		for _, how := range []string{"exec", "job"} {
+			if out, calls, err := register(t, f.dir, nil, "--mode", how, "--s3-endpoint", url); err != nil || len(calls) == 0 {
+				t.Errorf("%s %s: err=%v calls=%v\n%s", how, url, err, calls, out)
 			}
 		}
 	}
