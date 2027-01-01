@@ -322,6 +322,13 @@ lacks `s3:ListBucket`, and for any 403 from GCS, it cannot tell a lost file from
 a missing permission: the commit is not blocked, and each run fails on it with
 the storage's 403. Fix the permission, or abandon the commit.
 
+**The object store must list what was just written.** The check above trusts the
+listing, and its verdict is permanent. The store must give strong
+read-after-write consistency for LIST, as AWS S3, GCS, MinIO and RustFS do. On a
+store with delayed listings, a file that exists but answers 403 could be judged
+missing and its commit blocked for good. Datuplet does not detect such a store
+([requirement](warehouse-setup.md#part-1--s3-bucket-preparation)).
+
 **An unfinished commit pauses cleanup of its tables.** The gateway knows that a
 table already has a commit from the key in the snapshot's summary, and the files
 not committed yet are referenced by no snapshot. So `expire_snapshots` and

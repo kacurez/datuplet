@@ -9,7 +9,16 @@ GKE + GCS deployment walkthrough, see [docs/quickstart-gke.md](quickstart-gke.md
 
 ## Part 1 — S3 bucket preparation
 
-Works for AWS S3, MinIO, and any S3-compatible store.
+Works for AWS S3, MinIO, and any S3-compatible store that meets this requirement:
+
+**Listings must be strongly read-after-write consistent.** A `ListObjectsV2` that
+starts after an object was written must return it. S3 can answer 403 instead of
+404 for an object that does not exist, so the Data Gateway asks a listing whether
+the data file of a commit is lost, and a file that is not listed blocks the
+commit **for good**: an operator has to drop it. On a store with delayed listings
+a file that was just uploaded could be judged missing. AWS S3, GCS, MinIO and
+RustFS are strongly consistent. Datuplet does not check it, so ask the vendor of
+another store, and mind a cache or a replica in front of one.
 
 ### 1. Create the bucket
 

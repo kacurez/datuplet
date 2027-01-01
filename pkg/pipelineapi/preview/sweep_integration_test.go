@@ -67,6 +67,7 @@ func startLakekeeper(t *testing.T) *lakekeeperEnv {
 			"RUSTFS_REGION":         "local-01",
 			"RUSTFS_ADDRESS":        fmt.Sprintf("127.0.0.1:%d", storePort),
 			"RUSTFS_CONSOLE_ENABLE": "false",
+			"RUSTFS_CHECK_UPDATE":   "false",
 		},
 	})
 	lakekeepertest.WaitHTTP(ctx, t, e.storeURL+"/health/ready")

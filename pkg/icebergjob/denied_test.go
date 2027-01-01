@@ -6,11 +6,13 @@ import (
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/apache/iceberg-go"
 	iceio "github.com/apache/iceberg-go/io"
@@ -19,29 +21,58 @@ import (
 
 // s3Answers is an S3 server with one bucket, "b". It answers a request for an
 // object with the status its key has in objects, or 404, and a listing with
-// listStatus and the keys in listed.
+// listStatus and the keys in listed. fault breaks off every listing but those of
+// a directory.
 type s3Answers struct {
 	objects    map[string]int
 	listed     []string
 	listStatus int
+	fault      listFault
 	listings   atomic.Int32
 }
+
+type listFault int
+
+const (
+	noAnswer   listFault = iota + 1 // the connection is closed instead of an answer
+	noNextPage                      // the same, after a first page that says there is more
+	cutAnswer                       // the connection is closed within the answer
+)
 
 func (s *s3Answers) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	status, body := http.StatusOK, "x"
 	if key := strings.TrimPrefix(r.URL.Path, "/b"); strings.Trim(key, "/") == "" {
 		s.listings.Add(1)
+		q := r.URL.Query()
+		fault := s.fault
+		if strings.HasSuffix(q.Get("prefix"), "/") {
+			fault = 0
+		}
+		if fault == noAnswer || q.Has("continuation-token") {
+			panic(http.ErrAbortHandler)
+		}
+		if fault == cutAnswer {
+			w.Header().Set("Content-Length", "1000")
+			fmt.Fprint(w, "<ListBucketResult>")
+			w.(http.Flusher).Flush()
+			panic(http.ErrAbortHandler)
+		}
 		type object struct {
 			Key, LastModified string
 			Size              int
 		}
 		page := struct {
-			XMLName  xml.Name `xml:"ListBucketResult"`
-			Contents []object
+			XMLName               xml.Name `xml:"ListBucketResult"`
+			Contents              []object
+			IsTruncated           bool
+			NextContinuationToken string `xml:",omitempty"`
 		}{}
+		if fault == noNextPage {
+			page.IsTruncated, page.NextContinuationToken = true, "next"
+		}
 		for _, k := range s.listed {
-			if strings.HasPrefix(k, r.URL.Query().Get("prefix")) {
-				page.Contents = append(page.Contents, object{Key: k, LastModified: "2027-01-01T00:00:00.000Z", Size: 1})
+			if strings.HasPrefix(k, q.Get("prefix")) {
+				page.Contents = append(page.Contents, object{Key: k, LastModified: "2026-01-01T00:00:00.000Z", Size: 1})
 			}
 		}
 		out, _ := xml.Marshal(page)
@@ -120,13 +151,80 @@ func TestIsGone(t *testing.T) {
 	}
 }
 
-// missingFile names the file that is gone, and keeps an error that can pass.
-func TestMissingFileDenied(t *testing.T) {
+func deniedTable(t *testing.T, fsys iceio.IO) *icebergtable.Table {
+	t.Helper()
 	schema := iceberg.NewSchema(0, iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64})
 	md, err := icebergtable.NewMetadata(schema, iceberg.UnpartitionedSpec, icebergtable.UnsortedSortOrder, "s3://b/t", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
+	return icebergtable.New(icebergtable.Identifier{"ns", "t"}, md, "s3://b/t/m.json",
+		func(context.Context) (iceio.IO, error) { return fsys, nil }, nil)
+}
+
+// A listing that breaks off says nothing, also when its error wraps the io.EOF
+// that ends a listing: a commit can be tried again, a file is not deleted.
+func TestBrokenListingIsNotGone(t *testing.T) {
+	t.Setenv("AWS_MAX_ATTEMPTS", "1")
+	for name, tc := range map[string]struct {
+		fault listFault
+		err   error
+		pages int32 // at least: the HTTP client can ask again
+	}{
+		"wrapped EOF on the first page":    {noAnswer, io.EOF, 1},
+		"wrapped EOF after the first page": {noNextPage, io.EOF, 2},
+		"unexpected EOF":                   {cutAnswer, io.ErrUnexpectedEOF, 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			const path = "s3://b/t/a.parquet"
+			s := &s3Answers{objects: map[string]int{"t/a.parquet": 403}, listed: []string{"t/a.parquet.tmp"},
+				listStatus: 200, fault: tc.fault}
+			fsys := s.open(t)
+			tbl := deniedTable(t, fsys)
+
+			if listed, err := isListed(ctx, fsys, path); listed || err == tc.err || !errors.Is(err, tc.err) {
+				t.Fatalf("isListed = %v, %v; want an error that wraps %v", listed, err, tc.err)
+			}
+			if n := s.listings.Load(); n < tc.pages {
+				t.Errorf("%d pages asked for, want at least %d", n, tc.pages)
+			}
+
+			_, cause := fsys.Open(path)
+			if got := missingFile(ctx, tbl, []string{path}, cause); got != cause || IsNotApplicable(got) {
+				t.Errorf("commit: missingFile = %v, want the 403 as it is, which does not block", got)
+			}
+			if deleted, left, bytes := deleteFiles(ctx, fsys, []string{path}, map[string]int64{path: 5}); deleted != 0 || left != 1 || bytes != 0 {
+				t.Errorf("expiry: deleted %d (%d bytes), left %d; want 0, 1 left", deleted, bytes, left)
+			}
+			s.listed = []string{"t/a.parquet"} // for the plan; a listing of the key still breaks off
+			res, err := DeleteOrphansOnTable(ctx, tbl, OrphanOpts{OlderThan: time.Hour, MaxFiles: 10})
+			if err == nil || !strings.Contains(err.Error(), "deleted 0 of 1 orphan files") {
+				t.Errorf("orphan cleanup = %+v, %v; want an error that says 0 of 1 deleted", res, err)
+			}
+		})
+	}
+}
+
+// A 403 and a complete listing without the file block the commit for good. That
+// is right only for a store whose listings have every object that was written
+// before, as docs/warehouse-setup.md requires: this store answers the same as one
+// that has the file but does not list it yet. Change both together.
+func TestDeniedAndUnlistedFileBlocksCommitRelyingOnListingConsistency(t *testing.T) {
+	ctx := context.Background()
+	const path = "s3://b/t/data/a.parquet"
+	fsys := (&s3Answers{objects: map[string]int{"t/data/a.parquet": 403}, listStatus: 200}).open(t)
+	_, cause := fsys.Open(path)
+	if !isDeniedErr(cause) {
+		t.Fatalf("open = %v, want a 403", cause)
+	}
+	if got := missingFile(ctx, deniedTable(t, fsys), []string{path}, cause); !IsNotApplicable(got) {
+		t.Errorf("missingFile = %v, want an error that blocks the commit", got)
+	}
+}
+
+// missingFile names the file that is gone, and keeps an error that can pass.
+func TestMissingFileDenied(t *testing.T) {
 	paths := []string{"s3://b/t/1", "s3://b/t/2", "s3://b/t/3"}
 	for name, tc := range map[string]struct {
 		s    *s3Answers
@@ -142,9 +240,7 @@ func TestMissingFileDenied(t *testing.T) {
 			ctx := context.Background()
 			fsys := tc.s.open(t)
 			_, cause := fsys.Open("s3://b/" + tc.err)
-			tbl := icebergtable.New(icebergtable.Identifier{"ns", "t"}, md, "s3://b/t/m.json",
-				func(context.Context) (iceio.IO, error) { return fsys, nil }, nil)
-			got := missingFile(ctx, tbl, paths, cause)
+			got := missingFile(ctx, deniedTable(t, fsys), paths, cause)
 			if !errors.Is(got, cause) || IsNotApplicable(got) != (tc.gone != "") {
 				t.Fatalf("missingFile = %v, want gone = %q", got, tc.gone)
 			}

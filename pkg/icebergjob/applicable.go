@@ -122,6 +122,13 @@ func missingFile(ctx context.Context, tbl *icebergtable.Table, paths []string, e
 // credentials that may not list the whole bucket, as vended ones may not:
 // AWS documents it, RustFS does it. A 403 therefore counts only when a listing
 // with the same credentials succeeds and does not have the object.
+//
+// This assumes that a listing that starts after an object was written has it
+// (strong read-after-write consistency of LIST), which docs/warehouse-setup.md
+// requires of the store. With delayed listings a file that was just uploaded and
+// cannot be read for another reason would be taken for a lost one, and the
+// verdict is final: the gateway blocks the commit. Asking again at once would not
+// help, as it can get the same stale listing.
 func isGone(ctx context.Context, fsys iceio.IO, path string, err error) bool {
 	if isNotFoundErr(err) {
 		return true
@@ -134,7 +141,8 @@ func isGone(ctx context.Context, fsys iceio.IO, path string, err error) bool {
 }
 
 // isListed reports whether a listing has the object at path, a full URI. The
-// whole key is the prefix, which the policy of vended credentials allows.
+// whole key is the prefix, which the policy of vended credentials allows. Without
+// an error the listing was read to its end, or to the object.
 // Only iceberg-go's blob IO, which S3 uses, can be asked.
 func isListed(ctx context.Context, fsys iceio.IO, path string) (bool, error) {
 	bucket, ok := fsys.(*blobfs.FileIO)
@@ -146,7 +154,9 @@ func isListed(ctx context.Context, fsys iceio.IO, path string) (bool, error) {
 	objects := bucket.List(&blob.ListOptions{Prefix: key})
 	for {
 		obj, err := objects.Next(ctx)
-		if errors.Is(err, io.EOF) {
+		// The iterator ends with io.EOF itself. One that is wrapped is a
+		// connection that broke off.
+		if err == io.EOF {
 			return false, nil
 		}
 		if err != nil {

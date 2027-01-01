@@ -73,6 +73,7 @@ func storeEnv(port int) []string {
 	return []string{
 		"RUSTFS_ACCESS_KEY=" + storeRootUser, "RUSTFS_SECRET_KEY=" + storeRootPassword,
 		"RUSTFS_REGION=local-01", fmt.Sprintf("RUSTFS_ADDRESS=:%d", port), "RUSTFS_CONSOLE_ENABLE=false",
+		"RUSTFS_CHECK_UPDATE=false",
 	}
 }
 
