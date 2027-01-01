@@ -16,8 +16,9 @@ unusable endpoint URLs, and Secret names that are not Kubernetes names.
 {{- if hasKey $fga "storeName" }}
   {{- fail "external.openfga.storeName does not exist; set the store name, bundled or external, with platform.openfgaStoreName" }}
 {{- end }}
-{{- /* http(s):// and a host, optionally with userinfo, port and path. */}}
-{{- $httpUrl := "^https?://([^/?#@\\s]*@)?(\\[[0-9A-Fa-f:.%]+\\]|[^/?#@:\\[\\]\\s]+)(:[0-9]+)?([/?#]\\S*)?$" }}
+{{- /* http(s):// and a host, optionally with userinfo, port and path. Only the
+     shape is checked, and a refusal never prints the value: it may hold credentials. */}}
+{{- $httpUrl := "^(?i:https?)://([^/?#@\\s]*@)?(\\[[^\\]\\s/?#]+\\]|[^/?#@:\\[\\]\\s]+)(:[0-9]+)?([/?#]\\S*)?$" }}
 {{- if .Values.openfga.enabled }}
   {{- if not .Values.lakekeeper.enabled }}
     {{- fail "lakekeeper.enabled=false requires openfga.enabled=false: Datuplet writes its grants into the OpenFGA store Lakekeeper reads, and an external Lakekeeper does not use the bundled OpenFGA. Set openfga.enabled=false and external.openfga.httpUrl" }}
@@ -30,7 +31,7 @@ unusable endpoint URLs, and Secret names that are not Kubernetes names.
     {{- fail "openfga.enabled=false requires external.openfga.httpUrl, the HTTP URL of your OpenFGA" }}
   {{- end }}
   {{- if not (regexMatch $httpUrl (toString $fga.httpUrl)) }}
-    {{- fail (printf "external.openfga.httpUrl must be http:// or https:// and a host, got %q" (toString $fga.httpUrl)) }}
+    {{- fail "external.openfga.httpUrl must be http:// or https:// and a host" }}
   {{- end }}
   {{- if .Values.lakekeeper.enabled }}
     {{- if not $fga.grpcUrl }}
@@ -38,7 +39,7 @@ unusable endpoint URLs, and Secret names that are not Kubernetes names.
     {{- end }}
     {{- /* The same form as the bundled value of LAKEKEEPER__OPENFGA__ENDPOINT. */}}
     {{- if not (regexMatch $httpUrl (toString $fga.grpcUrl)) }}
-      {{- fail (printf "external.openfga.grpcUrl must be http:// or https:// and a host, got %q" (toString $fga.grpcUrl)) }}
+      {{- fail "external.openfga.grpcUrl must be http:// or https:// and a host" }}
     {{- end }}
     {{- range .Values.lakekeeper.catalog.dbMigrations.extraInitContainers }}
       {{- if eq .name "wait-for-openfga" }}
@@ -54,9 +55,9 @@ unusable endpoint URLs, and Secret names that are not Kubernetes names.
 {{- else if not $lk.url }}
   {{- fail "lakekeeper.enabled=false requires external.lakekeeper.url, the catalog URL of your Lakekeeper, ending in /catalog" }}
 {{- else if not (regexMatch $httpUrl (toString $lk.url)) }}
-  {{- fail (printf "external.lakekeeper.url must be http:// or https:// and a host, got %q" (toString $lk.url)) }}
+  {{- fail "external.lakekeeper.url must be http:// or https:// and a host" }}
 {{- else if not (hasSuffix "/catalog" $lk.url) }}
-  {{- fail (printf "external.lakekeeper.url must end in /catalog, got %q" $lk.url) }}
+  {{- fail "external.lakekeeper.url must end in /catalog" }}
 {{- end }}
 {{- /* Secret names reach shell scripts (prerequisite-check, keygen), where
        anything but a Kubernetes name could be executed. Each is checked when a

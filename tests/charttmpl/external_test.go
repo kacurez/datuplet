@@ -473,10 +473,31 @@ func TestRefusedModes(t *testing.T) {
 }
 
 func TestAcceptedExternalURLs(t *testing.T) {
-	for _, url := range []string{"http://fga", "http://fga.ns.svc:8081", "https://fga.example.com:443/base", "http://10.0.0.1:8080", "http://[fd00::1]:8080"} {
+	for _, url := range []string{"http://fga", "http://fga.ns.svc:8081", "https://fga.example.com:443/base", "http://10.0.0.1:8080", "http://[fd00::1]:8080",
+		"HTTPS://fga.example.com", "http://[fe80::1%25eth0]:8080", "https://user:pw@fga.example.com"} {
 		render(t, "datuplet", append(slices.Clone(externalOpenFGA),
 			"--set", "external.openfga.httpUrl="+url, "--set", "external.openfga.grpcUrl="+url)...)
 		render(t, "datuplet", append(slices.Clone(bothExternal),
 			"--set", "external.lakekeeper.url="+url+"/catalog")...)
+	}
+}
+
+// A refused URL may hold credentials, so the error names the value and never
+// prints it.
+func TestRefusedURLIsNotPrinted(t *testing.T) {
+	for _, args := range [][]string{
+		append(slices.Clone(bothExternal), "--set", "external.openfga.httpUrl=https://admin:s3cretpw@fga:badport"),
+		append(slices.Clone(externalOpenFGA), "--set", "external.openfga.grpcUrl=https://admin:s3cretpw@fga:badport"),
+		append(slices.Clone(bothExternal), "--set", "external.lakekeeper.url=https://admin:s3cretpw@lk:badport/catalog"),
+		append(slices.Clone(bothExternal), "--set", "external.lakekeeper.url=https://admin:s3cretpw@lk/nope"),
+	} {
+		out, err := exec.Command(helmOrSkip(t, "datuplet"),
+			append([]string{"template", chartDir(t)}, args...)...).CombinedOutput()
+		if err == nil {
+			t.Errorf("%v rendered, want a refusal", args[len(args)-1])
+		}
+		if strings.Contains(string(out), "s3cretpw") {
+			t.Errorf("the refusal prints the password:\n%.1000s", out)
+		}
 	}
 }
