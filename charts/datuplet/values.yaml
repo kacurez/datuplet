@@ -474,8 +474,8 @@ openfga:
 # Lakekeeper reuses datuplet-infra state: the pg-lakekeeper / pg-lakekeeper-pw
 # and openfga-api-key Secrets.
 #
-# Start order inside the release: the db-migration Job needs Postgres and
-# OpenFGA and is retried until both answer; the catalog waits for the migration
+# Start order inside the release: the db-migration Job waits for OpenFGA
+# (wait-for-openfga below) and Postgres; the catalog waits for the migration
 # (upstream check-db) and for pipeline-api (wait-for-pipeline-api below).
 # pipeline-api never waits for Lakekeeper.
 lakekeeper:
@@ -491,6 +491,39 @@ lakekeeper:
   # alongside other main resources, completes, then check-db unblocks.
   helmWait: true
   catalog:
+    dbMigrations:
+      # Only meaningful while OpenFGA is bundled (openfga.enabled=true).
+      extraInitContainers:
+        - name: wait-for-openfga
+          image: alpine/k8s:1.31.12
+          imagePullPolicy: IfNotPresent
+          command: ["sh", "-c"]
+          args:
+            - |
+              set -eu
+              URL="http://openfga.$POD_NAMESPACE.svc.cluster.local:8080/healthz"
+              # 10 minutes: covers OpenFGA's image pull and datastore
+              # migration, and ends inside install.sh's 15m helm timeout.
+              end=$(($(date +%s) + 600))
+              while [ "$(date +%s)" -lt "$end" ]; do
+                if curl -fsS --max-time 5 "$URL" >/dev/null 2>&1; then
+                  echo "OpenFGA healthy at $URL"
+                  exit 0
+                fi
+                echo "Waiting for OpenFGA at $URL..."
+                sleep 3
+              done
+              echo "Timed out after 600s waiting for OpenFGA at $URL" >&2
+              exit 1
+          env:
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: { drop: ["ALL"] }
+            seccompProfile: { type: RuntimeDefault }
     # Pin lakekeeper to v0.15.3 (the subchart's default tag lags). `migrate`
     # installs Lakekeeper's model 4.15; fgaModel.version above names it.
     image:

@@ -457,6 +457,7 @@ endif
 	@# build-components-local/-e2e default) must match it so deploy-local resolves.
 	@perl -pi -e 's/^  tag: v[0-9]+\.[0-9]+\.[0-9]+$$/  tag: v$(VERSION)/' charts/datuplet/values.yaml
 	@perl -pi -e 's/^COMPONENT_TAG \?= v[0-9]+\.[0-9]+\.[0-9]+$$/COMPONENT_TAG ?= v$(VERSION)/' Makefile
+	@perl -pi -e 's/^( *helm\.sh\/chart: datuplet-)[0-9].*$$/$${1}$(VERSION)/' charts/datuplet/_render/*.golden.yaml
 	@grep -H -E '^(version|appVersion):' charts/*/Chart.yaml
 	@grep -H -E '^  tag: v' charts/datuplet/values.yaml
 	@grep -H -E '^COMPONENT_TAG' Makefile

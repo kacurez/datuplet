@@ -9,7 +9,7 @@
 // PDB) rather than diffing whole-file golden renders — the fit the RFC 028 D1
 // brief asks for. When `helm` is not on PATH (e.g. a unit-test CI job without
 // it), or the chart's subchart tarballs are not built, each test skips (in CI
-// missing tarballs fail instead); the repo's per-chart `helm lint`/`helm template` smoke
+// both fail instead); the repo's per-chart `helm lint`/`helm template` smoke
 // job (.github/workflows/pr.yml) still exercises a full render there.
 package charttmpl
 
@@ -42,6 +42,9 @@ func helmOrSkip(t *testing.T) string {
 	t.Helper()
 	path, err := exec.LookPath("helm")
 	if err != nil {
+		if os.Getenv("CI") != "" {
+			t.Fatal("helm not on PATH")
+		}
 		t.Skip("helm not on PATH — skipping chart-render assertions")
 	}
 	for _, sub := range []string{"openfga", "lakekeeper"} {
