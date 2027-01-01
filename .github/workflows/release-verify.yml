@@ -41,7 +41,9 @@ jobs:
           esac
           if [ -z "$V" ]; then
             index=$(curl -fsSL "$HELM_REPO_URL/index.yaml")
-            if [ "$(printf '%s\n' "$index" | yq '.entries | has("datuplet")')" != true ]; then
+            # An empty or unreadable index fails here, before any skip.
+            charts=$(printf '%s\n' "$index" | yq -e '.entries | keys | .[]')
+            if ! printf '%s\n' "$charts" | grep -qx datuplet; then
               # Only the weekly run may skip, and only while the latest release
               # predates the datuplet chart: there is nothing these scripts can
               # install yet. Once a release ships the chart, a missing entry fails.

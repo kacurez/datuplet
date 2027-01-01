@@ -8,6 +8,7 @@
 package register
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -22,6 +23,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
@@ -169,9 +171,20 @@ func fault(op, name string) error {
 		return nil
 	}
 	if f[2] != "fail" {
-		sig := map[string]syscall.Signal{"INT": syscall.SIGINT, "TERM": syscall.SIGTERM}[f[2]]
-		if err := syscall.Kill(os.Getppid(), sig); err != nil {
+		sig := map[string]syscall.Signal{"INT": syscall.SIGINT, "TERM": syscall.SIGTERM, "GROUPTERM": syscall.SIGTERM}[f[2]]
+		script := scriptPid()
+		if script <= 1 {
+			return fmt.Errorf("stub: register.sh is not an ancestor")
+		}
+		if err := syscall.Kill(script, sig); err != nil {
 			return err
+		}
+		if f[2] == "GROUPTERM" {
+			// A signal to the process group kills a kubectl that is in it, although
+			// the API server has the object by now.
+			if mine, _ := syscall.Getpgid(0); mine == pgid(script) {
+				return syscall.Kill(os.Getpid(), syscall.SIGKILL)
+			}
 		}
 		if op == "create" {
 			return nil
@@ -511,7 +524,17 @@ func register(t *testing.T, dir string, env []string, args ...string) (string, [
 		"--namespace", namespace, "--admin-email", "a@example.com", "--admin-password", adminPassword}, args...)...)
 	cmd.Env = append(os.Environ(), stubDir+"="+dir, "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	cmd.Env = append(cmd.Env, env...)
-	out, runErr := cmd.CombinedOutput()
+	var buf bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &buf, &buf
+	_ = os.Remove(filepath.Join(dir, "script.pid"))
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "script.pid"), []byte(strconv.Itoa(cmd.Process.Pid)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runErr := cmd.Wait()
+	out := buf.Bytes()
 
 	var calls []call
 	raw, err := os.ReadFile(filepath.Join(dir, "calls"))
@@ -931,6 +954,8 @@ func TestJobCleanup(t *testing.T) {
 		{"TERM while waiting", "wait:create-user:TERM", 143, 3, false, true, true},
 		{"INT while creating a Job", "create:create-project:INT", 130, 4, false, true, true},
 		{"TERM while creating the Secret", "create:register-credentials:TERM", 143, 0, false, false, true},
+		{"group TERM while creating the Secret", "create:register-credentials:GROUPTERM", 143, 0, false, false, true},
+		{"group TERM while creating a Job", "create:create-project:GROUPTERM", 143, 4, false, true, true},
 		{"Job not created", "create:create-user:fail", 1, 3, false, false, true},
 		{"Secret not created", "create:register-credentials:fail", 1, 0, false, false, false},
 	} {
@@ -1057,4 +1082,22 @@ func TestIncompleteDeployment(t *testing.T) {
 			t.Errorf("err=%v calls=%v\n%s", err, calls, out)
 		}
 	})
+}
+
+// scriptPid is the register.sh process, which the test records once it has
+// started it.
+func scriptPid() int {
+	for range 50 {
+		if raw, err := os.ReadFile(filepath.Join(os.Getenv(stubDir), "script.pid")); err == nil {
+			pid, _ := strconv.Atoi(string(raw))
+			return pid
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	return -1
+}
+
+func pgid(pid int) int {
+	g, _ := syscall.Getpgid(pid)
+	return g
 }

@@ -366,13 +366,15 @@ trap cleanup EXIT
 exit_on_signals
 
 # create_owned <manifest> — `kubectl create`, with INT and TERM held back so that
-# the caller can record what was created before the script exits. kubectl itself
-# ignores the terminal's Ctrl-C, hence the request timeout.
+# the caller can record what was created before the script exits. A signal to
+# the process group would still kill kubectl after the API server has the
+# object, so kubectl runs in a process group of its own (set -m), bounded by the
+# request timeout.
 PENDING_EXIT=0
 create_owned() {
   trap 'PENDING_EXIT=130' INT
   trap 'PENDING_EXIT=143' TERM
-  printf '%s' "$1" | (trap '' INT; exec $KUBECTL create -n "$NAMESPACE" --request-timeout=30s -f -)
+  printf '%s' "$1" | (trap '' INT TERM; set -m; $KUBECTL create -n "$NAMESPACE" --request-timeout=30s -f - & wait $!)
 }
 created() {  # ends the hold that create_owned started
   exit_on_signals
