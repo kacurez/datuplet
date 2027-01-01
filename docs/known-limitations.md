@@ -314,6 +314,14 @@ recreated or got another layout or schema before the commit was finished, or a d
 gone, the component's runs fail with `FailedUser` until an operator drops the
 commit. Tables that were already committed keep their new data.
 
+**A lost data file is not always recognised.** S3 can answer 403 instead of 404
+for an object that does not exist. The gateway then lists the file with the same
+credentials, and blocks the commit only if the listing succeeds without it. If
+the listing is denied too, for example because the role behind the warehouse
+lacks `s3:ListBucket`, and for any 403 from GCS, it cannot tell a lost file from
+a missing permission: the commit is not blocked, and each run fails on it with
+the storage's 403. Fix the permission, or abandon the commit.
+
 **An unfinished commit pauses cleanup of its tables.** The gateway knows that a
 table already has a commit from the key in the snapshot's summary, and the files
 not committed yet are referenced by no snapshot. So `expire_snapshots` and
@@ -715,9 +723,8 @@ deletes data permanently, so its safety rests on these assumptions.
 - **`rewrite_manifests` dry run.** It writes temporary manifests and then
   deletes them, so a dry run is not read-only.
 - **Operator IAM (S3).** Grant the Lakekeeper STS role `s3:DeleteObject` and
-  `s3:ListBucket` on the warehouse prefix. Whether the vended policy's
-  `ListBucket` carries a prefix condition on real AWS is unverified (tested live
-  on a MinIO-compatible store only).
+  `s3:ListBucket` on the warehouse prefix. The vended policy limits
+  `ListBucket` to the table's prefix. Tested on S3-compatible stores, not on AWS.
 - **GCS.** Deletion and listing rely on the documented downscoped
   `roles/storage.objectUser` token; documented, not live-verified.
 

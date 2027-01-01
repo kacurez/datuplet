@@ -85,6 +85,11 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **A commit whose data file is gone is blocked also when the store answers 403
+  instead of 404 for it**, as S3 can for credentials that may not list the whole
+  bucket. The commit was retried without end. The gateway now lists the file
+  with the same credentials and blocks only when the listing does not have it.
+  Snapshot expiry and orphan cleanup count such a file as deleted.
 - **Large table metadata no longer breaks gateway reads/writes (0.20.2,
   #55).** The Data Gateway truncated Lakekeeper's loadTable response at
   1 MiB when fetching vended credentials; tables with ~1,000+ snapshots

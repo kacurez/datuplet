@@ -4,13 +4,19 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"slices"
+	"strings"
 
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/catalog"
+	iceio "github.com/apache/iceberg-go/io"
+	"github.com/apache/iceberg-go/io/gocloud/blobfs"
 	icebergtable "github.com/apache/iceberg-go/table"
 	"github.com/google/uuid"
+	"gocloud.dev/blob"
+	"gocloud.dev/gcerrors"
 )
 
 // errNotApplicable marks an error that says that the files of a commit do not
@@ -87,24 +93,75 @@ func (c *pinnedCatalog) dropped(ctx context.Context, ident icebergtable.Identifi
 }
 
 // missingFile returns an error that names a data file that is gone when err
-// says that something was not found and it is one of paths, else err.
+// says that something was not found, or that access was denied, and one of paths
+// is gone, else err.
 func missingFile(ctx context.Context, tbl *icebergtable.Table, paths []string, err error) error {
-	if !isNotFoundErr(err) {
+	denied := isDeniedErr(err)
+	if !denied && !isNotFoundErr(err) {
 		return err
 	}
-	fs, fsErr := tbl.FS(ctx)
+	fsys, fsErr := tbl.FS(ctx)
 	if fsErr != nil {
 		return err
 	}
 	for _, path := range paths {
-		f, openErr := fs.Open(path)
+		f, openErr := fsys.Open(path)
 		if openErr == nil {
 			f.Close()
-		} else if isNotFoundErr(openErr) {
+		} else if isGone(ctx, fsys, path, openErr) {
 			return notApplicable("data file %s is gone: %w", path, err)
+		} else if denied && isDeniedErr(openErr) {
+			return err // a file that is there, or may be: permissions are the problem
 		}
 	}
 	return err
+}
+
+// isGone reports whether err, of an operation of fsys on the object at path,
+// means that the object does not exist. S3 can answer 403 instead of 404 to
+// credentials that may not list the whole bucket, as vended ones may not:
+// AWS documents it, RustFS does it. A 403 therefore counts only when a listing
+// with the same credentials succeeds and does not have the object.
+func isGone(ctx context.Context, fsys iceio.IO, path string, err error) bool {
+	if isNotFoundErr(err) {
+		return true
+	}
+	if !isDeniedErr(err) {
+		return false
+	}
+	exists, listErr := isListed(ctx, fsys, path)
+	return listErr == nil && !exists
+}
+
+// isListed reports whether a listing has the object at path, a full URI. The
+// whole key is the prefix, which the policy of vended credentials allows.
+// Only iceberg-go's blob IO, which S3 uses, can be asked.
+func isListed(ctx context.Context, fsys iceio.IO, path string) (bool, error) {
+	bucket, ok := fsys.(*blobfs.FileIO)
+	_, rest, isURI := strings.Cut(path, "://")
+	_, key, hasKey := strings.Cut(rest, "/")
+	if !ok || !isURI || !hasKey || key == "" {
+		return false, fmt.Errorf("icebergjob: %T cannot list %s", fsys, path)
+	}
+	objects := bucket.List(&blob.ListOptions{Prefix: key})
+	for {
+		obj, err := objects.Next(ctx)
+		if errors.Is(err, io.EOF) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		if obj.Key == key {
+			return true, nil
+		}
+	}
+}
+
+// isDeniedErr reports whether err is a storage's typed answer that access is
+// denied. It does not say whether the object exists.
+func isDeniedErr(err error) bool {
+	return gcerrors.Code(err) == gcerrors.PermissionDenied
 }
 
 // isNotFoundErr reports whether err is a storage's typed answer that an object

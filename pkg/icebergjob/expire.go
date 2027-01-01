@@ -370,7 +370,7 @@ func deleteFiles(ctx context.Context, fsys iceio.IO, paths []string, sizes map[s
 		go func(p string) {
 			defer func() { <-sem; wg.Done() }()
 			err := fsys.Remove(p)
-			if err != nil && isNotFound(err) {
+			if err != nil && isGone(ctx, fsys, p, err) {
 				err = nil
 			}
 			mu.Lock()
