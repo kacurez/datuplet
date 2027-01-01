@@ -128,15 +128,25 @@ first, and check that your provider offers them.
 Each Secret lives in the release namespace and has one key, `uri`, a full
 connection URL. Percent-encode special characters in the password.
 
+Pass it with `--from-file`, not `--from-literal`, so that the password does not
+end up in shell history or process arguments. The block below asks for the three
+URLs, for example
+`postgres://pipeline_api:<password>@pg.example.com:5432/pipeline_api?sslmode=require`,
+and writes each, without a trailing newline, to a private file that it removes.
+
 ```bash
 kubectl create namespace datuplet
 
-kubectl create secret generic datuplet-pg-pipeline-api -n datuplet \
-  --from-literal=uri='postgres://pipeline_api:change-me-1@pg.example.com:5432/pipeline_api?sslmode=require'
-kubectl create secret generic datuplet-pg-openfga -n datuplet \
-  --from-literal=uri='postgres://openfga:change-me-2@pg.example.com:5432/openfga?sslmode=require'
-kubectl create secret generic datuplet-pg-lakekeeper -n datuplet \
-  --from-literal=uri='postgres://lakekeeper:change-me-3@pg.example.com:5432/lakekeeper?sslmode=require'
+(
+  umask 077
+  for c in pipeline-api openfga lakekeeper; do
+    printf 'Connection URL for %s: ' "$c"; read -rs url; echo
+    f=$(mktemp)
+    printf '%s' "$url" > "$f"
+    kubectl create secret generic "datuplet-pg-$c" -n datuplet --from-file=uri="$f"
+    rm -f "$f"
+  done
+)
 ```
 
 TLS is set in the URL (`sslmode=...`); the chart neither builds a URL nor adds
@@ -278,6 +288,9 @@ with `--with-dev-deps` a StorageClass), applies the CRDs, runs
 | `--skip-register` | Stop after the helm install |
 | `--preflight-only`, `--dry-run` | Check a cluster, or print the commands, before touching it |
 
+`--dry-run` prints the arguments after `--` verbatim, passwords and access keys
+included. Use placeholder credentials in a dry run.
+
 After `register.sh` completes, open `http://localhost:30081/ui/` (OrbStack
 NodePort) and log in with the admin email and password you registered.
 
@@ -380,11 +393,20 @@ against a real external OpenFGA or Lakekeeper.
 
 An external OpenFGA must accept a preshared key. Put one key in a Secret with the
 key `keys`, named `openfga-api-key` (or set
-`global.datuplet.openfga.apiKeySecret`):
+`global.datuplet.openfga.apiKeySecret`).
+
+As with the Postgres URLs, pass it from a file so it stays out of shell history
+and process arguments:
 
 ```bash
-kubectl create secret generic openfga-api-key -n datuplet \
-  --from-literal=keys="$OPENFGA_API_KEY"
+(
+  umask 077
+  printf 'OpenFGA preshared key: '; read -rs key; echo
+  f=$(mktemp)
+  printf '%s' "$key" > "$f"
+  kubectl create secret generic openfga-api-key -n datuplet --from-file=keys="$f"
+  rm -f "$f"
+)
 ```
 
 External OpenFGA, bundled Lakekeeper (OpenFGA must be up before the install):
@@ -449,8 +471,10 @@ standard NetworkPolicy egress rules (`to` + `ports`):
 | `networkPolicy.objectStoreEgress` | query-worker | **Nowhere**: where policies are enforced, ad-hoc queries and storage preview cannot read data |
 | `networkPolicy.catalogEgress` | query-worker, only with `lakekeeper.enabled=false` | **Nowhere**, likewise |
 
-The chart's notes warn when one of the last two is empty and needed. Because the
-query-worker runs user-written SQL, nothing is opened for it by default.
+The chart's notes warn when one of the last two is empty and needed. Both
+warnings are also suppressed whenever `queryWorker.extraEgress` is non-empty, even
+if its rules allow neither destination. Because the query-worker runs user-written
+SQL, nothing is opened for it by default.
 `charts/datuplet-dev/values-for-datuplet.yaml` has the rules for the dev bundle;
 your own list for the same value replaces them. Public object-store endpoints:
 see [query-worker egress](warehouse-setup.md#query-worker-egress-for-external-storage).
@@ -472,6 +496,10 @@ Deployment, so external parts and renamed Secrets need no extra flags.
 Storage flags: [warehouse-setup.md](warehouse-setup.md); all flags:
 `./scripts/register.sh --help`.
 
+If it fails, fix the cause and run it again: re-running is safe and idempotent,
+and a failed re-run leaves an existing project, its Lakekeeper project and grants
+untouched.
+
 | Mode | How |
 |---|---|
 | `--mode exec` (default) | `kubectl exec` into a pipeline-api pod. The values you pass, credentials included, are command arguments ([limitation](known-limitations.md#registration)) |
@@ -482,8 +510,8 @@ RBAC needed by whoever runs it, all in the release namespace:
 | Resource | Verbs | Mode |
 |---|---|---|
 | `deployments` | get | both |
-| `services` | get | both |
-| `secrets`, name `datuplet-dev-object-store` | get | both, only for S3 without `--s3-access-key` and `--s3-secret-key` |
+| `services` | get | both, optional: only for the login URL hint |
+| `secrets`, name `datuplet-dev-object-store` | get | both, only for S3 when `--s3-access-key` or `--s3-secret-key` is missing; both keys are then read from the Secret |
 | `pods` | get, list | both |
 | `pods/exec` | create, get | exec |
 | `pods` | watch | job |
@@ -505,8 +533,13 @@ the same `admin grant` subcommand `register.sh` uses, this time with
 
 ```bash
 kubectl exec -n datuplet deploy/pipeline-api -- \
-  pipeline-api admin grant --user admin@datuplet.local --superadmin
+  pipeline-api admin grant --user admin@datuplet.local --superadmin \
+  --openfga-url=http://openfga.datuplet.svc.cluster.local:8080
 ```
+
+The subcommand's `--openfga-url` default points at an OpenFGA in namespace
+`openfga`, so pass yours: `http://openfga.<namespace>.svc.cluster.local:8080` for
+the bundled one, or your `external.openfga.httpUrl`.
 
 Use the email of your admin user (`register.sh --admin-email`, default
 `admin@datuplet.local`). The grant writes an FGA `server.admin` tuple; it is
@@ -630,7 +663,8 @@ Check that Lakekeeper's migration Job ran, then see
 [troubleshooting](troubleshooting.md#2-authorized-routes-answer-503-authz_not_ready).
 
 **register.sh fails.**
-Re-run — all subcommands are idempotent.
+Fix the cause and re-run: it is safe and idempotent, and a failed re-run leaves an
+existing project, its Lakekeeper project and grants untouched.
 
 ## Ad-hoc SQL query service
 
@@ -639,8 +673,9 @@ is **experimental but on by default** — the query-worker Pod is part of the
 stock install's footprint, and `make deploy-local` / `docker-build-k8s` build
 its image automatically. On a cluster that enforces NetworkPolicies it needs
 [`networkPolicy.objectStoreEgress`](#networkpolicy-egress). To disable it,
-set `queryWorker.enabled=false`. The laptop `datuplet-query` CLI
-remains a separate opt-in (`allowClientSideQuery=true`). See
+set both `queryWorker.enabled=false` and `appWorker.enabled=false` (app-worker, on
+by default, requires the query service, and rendering fails without it). The
+laptop `datuplet-query` CLI remains a separate opt-in (`allowClientSideQuery=true`). See
 [docs/ad-hoc-query.md](ad-hoc-query.md) for details.
 
 ## Further reading

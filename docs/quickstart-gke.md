@@ -68,7 +68,7 @@ Datuplet's Lakekeeper integration.
 
 ## 3. Set up GCS access — choose your mode
 
-Pick one. Both are fully supported in v0.2.
+Pick one. Both are implemented; neither is exercised by CI.
 
 ### Mode A — Workload Identity Federation (recommended on GKE)
 
@@ -108,13 +108,15 @@ gcloud storage buckets add-iam-policy-binding "gs://${GCS_BUCKET}" \
   --member="serviceAccount:${GSA}" \
   --role=roles/storage.objectAdmin
 
-gcloud iam service-accounts keys create datuplet-sa.json \
+export SA_KEY="$HOME/datuplet-sa.json"   # absolute path, used again in step 5
+gcloud iam service-accounts keys create "$SA_KEY" \
   --iam-account="${GSA}" \
   --project="${GCP_PROJECT}"
+chmod 600 "$SA_KEY"
 ```
 
-Keep `datuplet-sa.json` safe — the next step hands it to Lakekeeper once at
-bootstrap, after which the file can be deleted.
+Keep the key file safe. Step 5 hands it to Lakekeeper once at bootstrap and then
+deletes it.
 
 ---
 
@@ -212,7 +214,7 @@ path in every pipeline-api pod, and give that path:
 PODS=$(kubectl get pods -n datuplet -o name \
   -l 'app.kubernetes.io/name=pipeline-api,!job-name')
 for pod in $PODS; do
-  kubectl cp datuplet-sa.json "datuplet/${pod#pod/}":/tmp/datuplet-sa.json -c pipeline-api
+  kubectl cp "$SA_KEY" "datuplet/${pod#pod/}":/tmp/datuplet-sa.json -c pipeline-api
 done
 
 ./scripts/register.sh --namespace datuplet \
@@ -225,7 +227,7 @@ done
 for pod in $PODS; do
   kubectl exec -n datuplet "${pod}" -c pipeline-api -- rm /tmp/datuplet-sa.json
 done
-rm datuplet-sa.json
+rm -f "$SA_KEY"
 ```
 
 `register.sh` creates the project and attaches the warehouse to it. This
@@ -262,15 +264,24 @@ echo "${ADMIN_PASSWORD}" | datuplet login --remote $DATUPLET_REMOTE \
   --email admin@example.com --password-stdin
 
 datuplet pipeline put -f examples/pipelines/simple-http-extract.yaml
-datuplet trigger simple-pipeline
+datuplet trigger simple-pipeline   # prints the run id
 
-kubectl get pipelineruns -n datuplet -w
+kubectl get pipelineruns -A -w
 ```
 
 (The UI at `http://localhost:8080/ui/` works too — Pipelines → paste the
 example YAML → Save → Trigger.)
 
 Watch the run reach `Succeeded`. Then browse results in the UI under "Storage".
+
+The run and its pods live in the project namespace `datuplet-<project-uuid>`, not
+in `datuplet`. To inspect them (finished pods are removed after an hour):
+
+```bash
+kubectl get pods -A -l datuplet.io/run-id=<run-id>
+kubectl logs -n datuplet-<project-uuid> <pod-name> -c component
+kubectl logs -n datuplet-<project-uuid> <pod-name> -c gateway   # storage and commits
+```
 
 ---
 
@@ -308,6 +319,6 @@ gcloud iam service-accounts delete "datuplet-warehouse@${GCP_PROJECT}.iam.gservi
   any production use.
 - No NetworkPolicy restricting DG sidecar egress. Add policies for production.
 - EKS and AKS quickstarts are not yet validated.
-- No LoadBalancer / Ingress shipped; use port-forward for access.
+- No LoadBalancer or Ingress is shipped for the UI; use port-forward for access.
 
 See [known-limitations.md](known-limitations.md) for the full list.

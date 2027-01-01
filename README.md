@@ -67,7 +67,7 @@ echo changeme | datuplet login --remote $DATUPLET_REMOTE \
   --email admin@datuplet.local --password-stdin
 datuplet pipeline put -f examples/pipelines/simple-http-extract.yaml
 datuplet trigger simple-pipeline
-kubectl get pipelineruns -n datuplet -w
+kubectl get pipelineruns -A -w   # runs live in datuplet-<project-uuid>
 ```
 
 Full step-by-step version: [docs/quickstart-kind.md](docs/quickstart-kind.md)

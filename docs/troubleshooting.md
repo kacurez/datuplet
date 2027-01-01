@@ -2,17 +2,23 @@
 
 Common failure modes and how to fix them.
 
+PipelineRuns and their component pods live in the project namespace
+`datuplet-<project-uuid>`, not in the install namespace `datuplet`. Find a run's
+pods and their namespace with
+`kubectl get pods -A -l datuplet.io/run-id=<run-id>`. Finished pods are removed
+after an hour.
+
 ---
 
 ## 1. `ImagePullBackOff` on component pods
 
-**Symptom.** `kubectl get pods -n datuplet` shows a component pod with
+**Symptom.** `kubectl get pods -A -l datuplet.io/run-id=<run-id>` shows a component pod with
 `ImagePullBackOff` or `ErrImagePull`.
 
 **Diagnosis.**
 
 ```bash
-kubectl describe pod <pod-name> -n datuplet
+kubectl describe pod <pod-name> -n datuplet-<project-uuid>
 # Look at the Events section at the bottom.
 ```
 
@@ -69,7 +75,7 @@ appear.
 
 ```bash
 kubectl logs -n datuplet deploy/pipeline-operator
-kubectl describe pipelinerun <name> -n datuplet
+kubectl describe pipelinerun <name> -n datuplet-<project-uuid>
 ```
 
 **Causes and fixes.**
@@ -97,7 +103,7 @@ JWT, or the Data Gateway sidecar logs `failed to validate run token`.
 **Diagnosis.**
 
 ```bash
-kubectl logs -n datuplet <pod-name> -c datagateway
+kubectl logs -n datuplet-<project-uuid> <pod-name> -c gateway
 ```
 
 **Causes and fixes.**
@@ -223,7 +229,7 @@ inline when the component calls `Commit` — there is no separate TableCommit
 Job/Pod to inspect. Check the gateway sidecar container logs of the component Pod:
 
 ```bash
-kubectl logs -n datuplet <component-pod-name> -c gateway
+kubectl logs -n datuplet-<project-uuid> <component-pod-name> -c gateway
 ```
 
 **Causes and fixes.**
@@ -360,8 +366,8 @@ no new data (or the table doesn't exist).
 
 ```bash
 # Check the gateway sidecar logs for each component Pod in the run
-kubectl get pods -n datuplet -l datuplet.io/run-id=<run-id>
-kubectl logs -n datuplet <component-pod-name> -c gateway
+kubectl get pods -A -l datuplet.io/run-id=<run-id>
+kubectl logs -n datuplet-<project-uuid> <component-pod-name> -c gateway
 ```
 
 **Causes and fixes.**

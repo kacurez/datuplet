@@ -614,11 +614,13 @@ immutable and any version is safe to serve, so the window is cosmetic, not a
 correctness risk — but a viewer refreshing during that window can observe
 the old version.
 
-**No Ingress ships in the chart — the operator must route `/apps` onto the
-SAME host as `/ui`.** `charts/datuplet` renders no `Ingress` resource for
-either surface (mirroring pipeline-api's own "front with your own Ingress +
-TLS" posture, `charts/datuplet/templates/pipeline-api/service.yaml`).
-For user apps this is load-bearing, not cosmetic:
+**The chart's `/apps` Ingress is off by default, and `/apps` must be routed onto
+the SAME host as `/ui`.** `charts/datuplet` ships an optional Ingress for `/apps`
+only (`appWorker.ingress.enabled`, default `false`; requires
+`appWorker.ingress.host`;
+`charts/datuplet/templates/app-worker/ingress.yaml`). It renders none for `/ui`
+or `/api`: front those with your own Ingress + TLS. The shared host is
+load-bearing, not cosmetic:
 
 - The management UI's draft-preview iframe (`/ui/apps/<name>` embedding
   `/apps/{pid}/{name}@draft`) renders only same-origin — the app shell's CSP

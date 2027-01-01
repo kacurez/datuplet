@@ -80,6 +80,7 @@ for img in \
   datuplet/pipeline-operator:latest \
   datuplet/gateway:latest \
   datuplet/query-worker:latest \
+  datuplet/app-worker:latest \
   "datuplet/data-generator:$CTAG" \
   "datuplet/sql-transform:$CTAG" \
   "datuplet/http-json-extractor:$CTAG" \
@@ -88,9 +89,23 @@ for img in \
   kind load docker-image --name datuplet "$img"
 done
 
+# The local values file does not cover app-worker: without this override the
+# chart pulls ghcr.io/kacurez/app-worker instead of using the image just loaded.
+cat > /tmp/datuplet-app-worker.yaml <<'EOF'
+appWorker:
+  image:
+    repository: datuplet/app-worker
+    tag: latest
+    pullPolicy: IfNotPresent
+EOF
+
 ./scripts/install.sh --namespace datuplet --with-dev-deps \
-  -f-datuplet tests/local/values-local-datuplet.yaml
+  -f-datuplet tests/local/values-local-datuplet.yaml \
+  -f-datuplet /tmp/datuplet-app-worker.yaml
 ```
+
+The first registration decides the admin account. To use your own credentials,
+add them to this command now (see [step 4](#4-bootstrap-the-warehouse--admin-user)).
 
 `--with-dev-deps` installs the `datuplet-dev` chart first. It is **for
 development only** (fixed Postgres passwords, single instance, no backups); a
@@ -129,22 +144,20 @@ Default credentials (POC — change before any production use):
 - Email: `admin@datuplet.local`
 - Password: `changeme`
 
-To use custom credentials instead, pass them through `install.sh`'s `--`
-passthrough (everything after `--` goes to `register.sh`):
+To use custom credentials instead, supply them on the **first** registration,
+through `install.sh`'s `--` passthrough (everything after `--` goes to
+`register.sh`). This is the step 3 command with the two flags added:
 
 ```bash
 ./scripts/install.sh --namespace datuplet --with-dev-deps \
   -f-datuplet tests/local/values-local-datuplet.yaml \
+  -f-datuplet /tmp/datuplet-app-worker.yaml \
   -- --admin-email you@example.com --admin-password 'replace-with-a-strong-password'
 ```
 
-Or re-run `register.sh` directly after the fact — it's idempotent and safe to
-re-run with different flags:
-
-```bash
-./scripts/register.sh --namespace datuplet \
-  --admin-email you@example.com --admin-password 'replace-with-a-strong-password'
-```
+Re-running registration later does not change the first admin: an existing user is
+kept and its password is not updated, and a new email adds a second admin while
+the first one keeps its old password.
 
 ---
 
@@ -179,13 +192,14 @@ curl -fsSL https://raw.githubusercontent.com/kacurez/datuplet/main/scripts/insta
 # If the installer printed a path under ~/.local/bin, use that absolute path (or add it to PATH).
 
 export DATUPLET_REMOTE=http://localhost:8080
+# Default credentials; use yours if you set them at the first registration.
 echo changeme | datuplet login --remote $DATUPLET_REMOTE \
   --email admin@datuplet.local --password-stdin
 
 datuplet pipeline put -f examples/pipelines/simple-http-extract.yaml
-datuplet trigger simple-pipeline
+datuplet trigger simple-pipeline   # prints the run id
 
-kubectl get pipelineruns -n datuplet -w
+kubectl get pipelineruns -A -w
 ```
 
 (The UI at `http://localhost:8080/ui/` works too — Pipelines → paste the
@@ -201,14 +215,17 @@ In the UI, go to the "Runs" page to see live status.
 In the UI, click "Storage" in the left nav. You'll see the `raw` namespace with
 the `data` table populated by the extractor.
 
-Alternatively, inspect via kubectl:
+Alternatively, inspect via kubectl. Run pods live in the project namespace
+`datuplet-<project-uuid>`, not in `datuplet`, and finished ones are removed after
+an hour.
 
 ```bash
-# List pods for the last run
-kubectl get pods -n datuplet -l datuplet.io/pipeline=simple-pipeline
+# List the run's pods; the NAMESPACE column is the project namespace
+kubectl get pods -A -l datuplet.io/run-id=<run-id>
 
-# View component logs
-kubectl logs -n datuplet <pod-name> -c component
+# View the component's and the Data Gateway sidecar's logs
+kubectl logs -n datuplet-<project-uuid> <pod-name> -c component
+kubectl logs -n datuplet-<project-uuid> <pod-name> -c gateway
 ```
 
 ---

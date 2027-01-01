@@ -133,8 +133,7 @@ existing warehouse unchanged.
 
 ## Part 2 — GCS
 
-Lakekeeper supports two credential modes for GCS warehouses. Neither is
-exercised by CI.
+Both GCS warehouse credential modes are implemented; neither is exercised by CI.
 
 ### 1. Create the bucket (both modes)
 

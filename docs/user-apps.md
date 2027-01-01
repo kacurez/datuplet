@@ -198,9 +198,10 @@ output*; OpenFGA gates *what data the app can touch* — and that FGA grant is
 one app's rendered dashboards — never the underlying SQL, other tables, or
 the platform API.
 
-**Reaching `/apps/*` at all.** No chart-shipped Ingress fronts `/apps/*` —
+**Reaching `/apps/*` at all.** The chart's `/apps` Ingress
+(`appWorker.ingress.enabled`) is off by default —
 see "User apps (RFC 028)" in [known-limitations.md](known-limitations.md)
-for what your own Ingress/reverse-proxy must do before a viewer link works.
+for how `/apps` must be routed before a viewer link works.
 
 ---
 
