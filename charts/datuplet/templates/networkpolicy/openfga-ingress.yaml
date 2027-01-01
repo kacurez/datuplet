@@ -4,7 +4,8 @@
 openfga-ingress NetworkPolicy.
 
 Allows ports 8080 (HTTP) + 8081 (gRPC) only from named-component Pods.
-lakekeeper (and its db-migration Job), pipeline-api and reaper talk to openfga.
+lakekeeper (and its db-migration Job), pipeline-api, reaper and registration Jobs
+talk to openfga.
 */}}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -37,6 +38,11 @@ spec:
             matchLabels:
               app.kubernetes.io/part-of: datuplet
               app.kubernetes.io/name: pipeline-api-reaper
+        # Registration Jobs (scripts/register.sh --mode=job)
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/part-of: datuplet
+              app.kubernetes.io/name: datuplet-register
         # Lakekeeper db-migration Job also runs an OpenFGA authorizer migration
         # ("Migrating authorizer..." -> lists/creates stores in the datuplet FGA
         # store) right after the Postgres migration. Its pod carries

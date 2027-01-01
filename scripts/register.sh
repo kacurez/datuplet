@@ -10,10 +10,16 @@
 #   4. pipeline-api admin attach-warehouse       (associate warehouse with project)
 #   5. pipeline-api admin grant                  (grant role to admin user on project)
 #
+# Endpoints and Secret names come from the deployed pipeline-api Deployment, so
+# bundled and external OpenFGA / Lakekeeper and overridden Secret names need no
+# flags here.
+#
 # Execution modes:
 #   --mode=exec (default): kubectl exec into the pipeline-api Pod.
 #   --mode=job:            spawn ephemeral one-shot Jobs. Use for CI/CD
-#                          environments without exec privileges.
+#                          environments without exec privileges. It creates a
+#                          short-lived Secret for the admin password and the S3
+#                          keys, so that no Job spec holds them.
 #
 # Usage:
 #   scripts/register.sh [OPTIONS]
@@ -193,25 +199,72 @@ resolve_minio_creds() {
   fi
 }
 
-# ─── Resolve signing-key path for exec mode ───────────────────────────────────
-# The signing-key Secret (signing-key) has key:
-#   signing-key.pem — RS256 private key (projected into pipeline-api at
-#                     /var/run/secrets/datuplet-signing-key/signing-key.pem
-#                     per the Deployment's volumeMount).
-# In exec mode we exec into the pipeline-api Pod where the signing key is
-# already projected at SIGNING_KEY_FILE (env in the Deployment, Slice 6.4).
-# In job mode we mount the Secret at the same path.
-SIGNING_KEY_FILE="/var/run/secrets/datuplet-signing-key/signing-key.pem"
-SIGNING_KEY_SECRET="signing-key"
+# ─── Read the pipeline-api Deployment ─────────────────────────────────────────
+# The chart renders every endpoint and Secret name this script needs into that
+# Deployment. Reading it is all this does, so it also runs with --dry-run.
+deployment_field() {  # $1 = jsonpath below .spec.template.spec, without braces
+  $KUBECTL get deployment -n "$NAMESPACE" pipeline-api \
+    -o jsonpath="{.spec.template.spec$1}"
+}
 
-# ─── Resolve OpenFGA info for lakekeeper-bootstrap ───────────────────────────
-# lakekeeper-bootstrap needs OPENFGA_URL + OPENFGA_API_KEY to write the
-# server-admin FGA tuple (Slice 8). These are environment variables on the
-# pipeline-api Pod (Deployment sets them from the openfga-api-key Secret).
-# In exec mode, they're already in env; in job mode we read the Secret.
-OPENFGA_API_KEY_SECRET="openfga-api-key"
-LAKEKEEPER_URL="http://lakekeeper.${NAMESPACE}.svc.cluster.local:8181"
-OPENFGA_URL="http://openfga.${NAMESPACE}.svc.cluster.local:8080"
+container_field() {  # $1 = jsonpath below the pipeline-api container
+  deployment_field ".containers[?(@.name==\"pipeline-api\")]$1"
+}
+
+require() {  # $1 = what is missing, $2 = its value
+  if [[ -z "$2" ]]; then
+    echo "ERROR: Deployment pipeline-api in namespace ${NAMESPACE} has no $1" >&2
+    echo "  register.sh works with the Deployment the datuplet chart renders." >&2
+    exit 1
+  fi
+}
+
+env_value() {  # $1 = env var name → its literal value
+  container_field ".env[?(@.name==\"$1\")].value"
+}
+
+env_secret() {  # $1 = env var name, $2 = name | key → from its secretKeyRef
+  container_field ".env[?(@.name==\"$1\")].valueFrom.secretKeyRef.$2"
+}
+
+read_deployment() {
+  if ! $KUBECTL get deployment -n "$NAMESPACE" pipeline-api -o name >/dev/null; then
+    echo "ERROR: cannot read Deployment pipeline-api in namespace ${NAMESPACE}" >&2
+    echo "  Install the datuplet chart first, or pass --namespace." >&2
+    exit 1
+  fi
+
+  IMAGE=$(container_field ".image");                   require "container image" "$IMAGE"
+  IMAGE_PULL_POLICY=$(container_field ".imagePullPolicy")
+  IMAGE_PULL_SECRETS=$(deployment_field ".imagePullSecrets")
+  TOLERATIONS=$(deployment_field ".tolerations")
+
+  local catalog_url
+  catalog_url=$(env_value DATUPLET_LAKEKEEPER_URL);    require "env DATUPLET_LAKEKEEPER_URL" "$catalog_url"
+  OPENFGA_URL=$(env_value OPENFGA_URL);                require "env OPENFGA_URL" "$OPENFGA_URL"
+  # The management API is at the root. `admin lakekeeper-bootstrap` takes the
+  # URL as it is; the other subcommands would strip /catalog themselves.
+  LAKEKEEPER_URL="${catalog_url%/}"
+  LAKEKEEPER_URL="${LAKEKEEPER_URL%/catalog}"
+  LAKEKEEPER_BUNDLED="false"
+  if [[ "$catalog_url" == "http://lakekeeper.${NAMESPACE}.svc.cluster.local:8181/catalog" ]]; then
+    LAKEKEEPER_BUNDLED="true"
+  fi
+
+  DB_SECRET=$(env_secret DATABASE_URL name);           require "Secret reference for DATABASE_URL" "$DB_SECRET"
+  DB_SECRET_KEY=$(env_secret DATABASE_URL key);        require "Secret key for DATABASE_URL" "$DB_SECRET_KEY"
+  FGA_SECRET=$(env_secret OPENFGA_API_KEY name);       require "Secret reference for OPENFGA_API_KEY" "$FGA_SECRET"
+  FGA_SECRET_KEY=$(env_secret OPENFGA_API_KEY key);    require "Secret key for OPENFGA_API_KEY" "$FGA_SECRET_KEY"
+  STORE_NAME=$(env_value OPENFGA_STORE_NAME);          require "env OPENFGA_STORE_NAME" "$STORE_NAME"
+  MODEL_VERSION=$(env_value OPENFGA_MODEL_VERSION);    require "env OPENFGA_MODEL_VERSION" "$MODEL_VERSION"
+
+  SIGNING_KEY_FILE=$(env_value SIGNING_KEY_FILE);      require "env SIGNING_KEY_FILE" "$SIGNING_KEY_FILE"
+  SIGNING_KEY_ID=$(env_value SIGNING_KEY_ID)   # empty: the binary's default
+  SIGNING_KEY_MOUNT=$(container_field '.volumeMounts[?(@.name=="signing-key")].mountPath')
+  require "volumeMount signing-key" "$SIGNING_KEY_MOUNT"
+  SIGNING_KEY_SECRET=$(deployment_field '.volumes[?(@.name=="signing-key")].secret.secretName')
+  require "Secret volume signing-key" "$SIGNING_KEY_SECRET"
+}
 
 # ─── Resolve pipeline-api Pod name ───────────────────────────────────────────
 resolve_pipeline_api_pod() {
@@ -234,6 +287,17 @@ resolve_pipeline_api_pod() {
   echo "$pod"
 }
 
+# Arguments as they are safe to print.
+redacted() {
+  local arg
+  for arg in "$@"; do
+    case "$arg" in
+      --password=*|--s3-access-key=*|--s3-secret-key=*) printf '%s=<redacted> ' "${arg%%=*}" ;;
+      *) printf '%s ' "$arg" ;;
+    esac
+  done
+}
+
 # ─── exec-mode runner ─────────────────────────────────────────────────────────
 # Runs a pipeline-api admin subcommand by kubectl exec into the pipeline-api Pod.
 # The Pod already has SIGNING_KEY_FILE, DATABASE_URL, OPENFGA_URL, OPENFGA_API_KEY,
@@ -242,7 +306,7 @@ resolve_pipeline_api_pod() {
 exec_admin() {
   local pod="$1"; shift
   local subcommand="$1"; shift
-  echo "  kubectl exec ${pod}: pipeline-api admin ${subcommand} $*"
+  echo "  kubectl exec ${pod}: pipeline-api admin ${subcommand} $(redacted "$@")"
   if [[ "$DRY_RUN" != "true" ]]; then
     $KUBECTL exec -n "$NAMESPACE" "$pod" -- \
       /usr/local/bin/pipeline-api admin "$subcommand" "$@"
@@ -252,71 +316,112 @@ exec_admin() {
 # ─── job-mode runner ─────────────────────────────────────────────────────────
 # Spawns an ephemeral Job using the pipeline-api image from the Deployment,
 # runs the admin subcommand inside, then waits for completion.
+
+# The bundled openfga-ingress NetworkPolicy admits Pods by these labels.
+JOB_LABELS='{"app.kubernetes.io/name":"datuplet-register","app.kubernetes.io/part-of":"datuplet"}'
+CREDS_SECRET=""
+
+json_string() {  # $1 → a quoted JSON string
+  local s=${1//\\/\\\\}
+  printf '"%s"' "${s//\"/\\\"}"
+}
+
+secret_env() {  # $1 = env name, $2 = Secret, $3 = key
+  printf '{"name":%s,"valueFrom":{"secretKeyRef":{"name":%s,"key":%s}}}' \
+    "$(json_string "$1")" "$(json_string "$2")" "$(json_string "$3")"
+}
+
+value_env() {  # $1 = env name, $2 = value
+  printf '{"name":%s,"value":%s}' "$(json_string "$1")" "$(json_string "$2")"
+}
+
+delete_creds_secret() {
+  if [[ -n "$CREDS_SECRET" ]]; then
+    $KUBECTL delete secret -n "$NAMESPACE" "$CREDS_SECRET" --ignore-not-found >/dev/null \
+      || echo "WARNING: delete Secret ${CREDS_SECRET} in namespace ${NAMESPACE} by hand" >&2
+  fi
+}
+
+b64() { printf '%s' "$1" | base64 | tr -d '\n'; }
+
+# A Job's args are readable by anyone who can read Jobs, so the values go into a
+# Secret that lives as long as this script and the args name env vars, which
+# Kubernetes expands. The manifest goes through stdin to stay out of `ps`.
+create_creds_secret() {
+  CREDS_SECRET="register-credentials-$(date +%s)-$$"
+  trap delete_creds_secret EXIT
+  printf '{"apiVersion":"v1","kind":"Secret","metadata":{"name":"%s","labels":%s},"data":{"admin-password":"%s","s3-access-key":"%s","s3-secret-key":"%s"}}' \
+    "$CREDS_SECRET" "$JOB_LABELS" \
+    "$(b64 "$ADMIN_PASSWORD")" "$(b64 "$S3_ACCESS_KEY")" "$(b64 "$S3_SECRET_KEY")" \
+    | $KUBECTL create -n "$NAMESPACE" -f - >/dev/null
+}
+
+# create_job <name> <extra JSON patch ops or ""> <command...>
+# kubectl create job has no --env/--volume flags, and a Job's spec.template is
+# immutable once the Job exists. Render it client-side, patch it locally, then
+# create the finished Job. The Deployment's pull settings and tolerations apply
+# to the Job too.
+create_job() {
+  local name="$1" extra="$2"; shift 2
+  local ops
+  ops="{\"op\":\"add\",\"path\":\"/spec/template/metadata\",\"value\":{\"labels\":${JOB_LABELS}}}"
+  if [[ -n "$IMAGE_PULL_POLICY" ]]; then
+    ops+=",{\"op\":\"add\",\"path\":\"/spec/template/spec/containers/0/imagePullPolicy\",\"value\":$(json_string "$IMAGE_PULL_POLICY")}"
+  fi
+  if [[ -n "$IMAGE_PULL_SECRETS" ]]; then
+    ops+=",{\"op\":\"add\",\"path\":\"/spec/template/spec/imagePullSecrets\",\"value\":${IMAGE_PULL_SECRETS}}"
+  fi
+  if [[ -n "$TOLERATIONS" ]]; then
+    ops+=",{\"op\":\"add\",\"path\":\"/spec/template/spec/tolerations\",\"value\":${TOLERATIONS}}"
+  fi
+  if [[ -n "$extra" ]]; then
+    ops+=",${extra}"
+  fi
+  $KUBECTL create job -n "$NAMESPACE" "$name" \
+    --image="$IMAGE" --dry-run=client -o json -- "$@" \
+  | $KUBECTL patch --local -f - -o json --type=json -p="[${ops}]" \
+  | $KUBECTL create -n "$NAMESPACE" -f -
+}
+
 job_admin() {
   local subcommand="$1"; shift
   local job_name
   job_name="register-$(echo "${subcommand}" | tr '_' '-')-$(date +%s)"
 
-  # Resolve the pipeline-api image from the Deployment.
-  local image
-  image=$($KUBECTL get deployment -n "$NAMESPACE" "pipeline-api" \
-    -o jsonpath='{.spec.template.spec.containers[0].image}' 2>/dev/null || true)
-  if [[ -z "$image" ]]; then
-    echo "ERROR: Cannot resolve pipeline-api image from Deployment pipeline-api" >&2
-    exit 1
-  fi
-
-  # The Job reads DATABASE_URL from the same Secret as the Deployment.
-  local db_ref pg_secret pg_key
-  db_ref=$($KUBECTL get deployment -n "$NAMESPACE" "pipeline-api" \
-    -o jsonpath='{range .spec.template.spec.containers[0].env[?(@.name=="DATABASE_URL")]}{.valueFrom.secretKeyRef.name} {.valueFrom.secretKeyRef.key}{end}' 2>/dev/null || true)
-  read -r pg_secret pg_key <<<"$db_ref" || true
-  if [[ -z "$pg_secret" || -z "$pg_key" ]]; then
-    echo "ERROR: Deployment pipeline-api does not take DATABASE_URL from a Secret" >&2
-    exit 1
-  fi
-
-  # Resolve OpenFGA store-name + model-version from the Deployment env so the
-  # spawned Job resolves the same store and model.
-  local store_name model_version openfga_api_key
-  store_name=$($KUBECTL get deployment -n "$NAMESPACE" "pipeline-api" \
-    -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="OPENFGA_STORE_NAME")].value}' 2>/dev/null || true)
-  model_version=$($KUBECTL get deployment -n "$NAMESPACE" "pipeline-api" \
-    -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="OPENFGA_MODEL_VERSION")].value}' 2>/dev/null || true)
-  openfga_api_key=$($KUBECTL get secret -n "$NAMESPACE" "$OPENFGA_API_KEY_SECRET" \
-    -o jsonpath='{.data.keys}' | base64 -d)
-
-  echo "  Spawning Job ${job_name}: pipeline-api admin ${subcommand} $*"
+  echo "  Spawning Job ${job_name}: pipeline-api admin ${subcommand} $(redacted "$@")"
   if [[ "$DRY_RUN" == "true" ]]; then
     echo "[dry-run] would create Job ${job_name}"
     return 0
   fi
 
-  # kubectl create job has no --env/--volume flags, and a Job's spec.template
-  # is immutable once the Job exists — patching the live Job fails with
-  # "field is immutable". Render the Job client-side, patch the template
-  # locally (pre-creation, immutability does not apply), then create the
-  # fully-formed Job in one shot.
-  $KUBECTL create job -n "$NAMESPACE" "$job_name" \
-    --image="$image" --dry-run=client -o json \
-    -- /usr/local/bin/pipeline-api admin "$subcommand" "$@" \
-  | $KUBECTL patch --local -f - -o json --type=json -p="[
-    {\"op\": \"add\", \"path\": \"/spec/template/spec/containers/0/env\", \"value\": [
-      {\"name\": \"DATABASE_URL\",    \"valueFrom\": {\"secretKeyRef\": {\"name\": \"${pg_secret}\", \"key\": \"${pg_key}\"}}},
-      {\"name\": \"SIGNING_KEY_FILE\",\"value\": \"${SIGNING_KEY_FILE}\"},
-      {\"name\": \"OPENFGA_URL\",     \"value\": \"${OPENFGA_URL}\"},
-      {\"name\": \"OPENFGA_API_KEY\", \"value\": \"${openfga_api_key}\"},
-      {\"name\": \"OPENFGA_STORE_NAME\",   \"value\": \"${store_name}\"},
-      {\"name\": \"OPENFGA_MODEL_VERSION\",\"value\": \"${model_version}\"}
-    ]},
-    {\"op\": \"add\", \"path\": \"/spec/template/spec/volumes\", \"value\": [
-      {\"name\": \"signing-key\", \"secret\": {\"secretName\": \"${SIGNING_KEY_SECRET}\"}}
-    ]},
-    {\"op\": \"add\", \"path\": \"/spec/template/spec/containers/0/volumeMounts\", \"value\": [
-      {\"name\": \"signing-key\", \"mountPath\": \"/var/run/secrets/datuplet-signing-key\", \"readOnly\": true}
-    ]}
-  ]" \
-  | $KUBECTL create -n "$NAMESPACE" -f -
+  local env args=() arg
+  env="$(secret_env DATABASE_URL "$DB_SECRET" "$DB_SECRET_KEY")"
+  env+=",$(secret_env OPENFGA_API_KEY "$FGA_SECRET" "$FGA_SECRET_KEY")"
+  env+=",$(value_env SIGNING_KEY_FILE "$SIGNING_KEY_FILE")"
+  env+=",$(value_env SIGNING_KEY_ID "$SIGNING_KEY_ID")"
+  env+=",$(value_env OPENFGA_URL "$OPENFGA_URL")"
+  env+=",$(value_env OPENFGA_STORE_NAME "$STORE_NAME")"
+  env+=",$(value_env OPENFGA_MODEL_VERSION "$MODEL_VERSION")"
+  for arg in "$@"; do
+    case "$arg" in
+      --password=*)
+        env+=",$(secret_env REGISTER_ADMIN_PASSWORD "$CREDS_SECRET" admin-password)"
+        arg='--password=$(REGISTER_ADMIN_PASSWORD)' ;;
+      --s3-access-key=*)
+        env+=",$(secret_env REGISTER_S3_ACCESS_KEY "$CREDS_SECRET" s3-access-key)"
+        arg='--s3-access-key=$(REGISTER_S3_ACCESS_KEY)' ;;
+      --s3-secret-key=*)
+        env+=",$(secret_env REGISTER_S3_SECRET_KEY "$CREDS_SECRET" s3-secret-key)"
+        arg='--s3-secret-key=$(REGISTER_S3_SECRET_KEY)' ;;
+    esac
+    args+=("$arg")
+  done
+
+  local ops
+  ops="{\"op\":\"add\",\"path\":\"/spec/template/spec/containers/0/env\",\"value\":[${env}]}"
+  ops+=",{\"op\":\"add\",\"path\":\"/spec/template/spec/volumes\",\"value\":[{\"name\":\"signing-key\",\"secret\":{\"secretName\":$(json_string "$SIGNING_KEY_SECRET")}}]}"
+  ops+=",{\"op\":\"add\",\"path\":\"/spec/template/spec/containers/0/volumeMounts\",\"value\":[{\"name\":\"signing-key\",\"mountPath\":$(json_string "$SIGNING_KEY_MOUNT"),\"readOnly\":true}]}"
+  create_job "$job_name" "$ops" /usr/local/bin/pipeline-api admin "$subcommand" "${args[@]}"
 
   echo "  Waiting for Job ${job_name} to complete..."
   $KUBECTL wait job -n "$NAMESPACE" "$job_name" \
@@ -357,18 +462,12 @@ done"
   if [[ "$MODE" == "exec" ]]; then
     $KUBECTL exec -n "$NAMESPACE" "$PIPELINE_API_POD" -- sh -c "$probe" || ok="false"
   else
-    local image job_name
-    image=$($KUBECTL get deployment -n "$NAMESPACE" "pipeline-api" \
-      -o jsonpath='{.spec.template.spec.containers[0].image}')
+    local job_name ops
     job_name="register-wait-authz-$(date +%s)"
-    $KUBECTL create job -n "$NAMESPACE" "$job_name" --image="$image" \
-      --dry-run=client -o json -- sh -c "$probe" \
-    | $KUBECTL patch --local -f - -o json --type=merge -p="{\"spec\": {
-        \"backoffLimit\": 0,
-        \"activeDeadlineSeconds\": $((AUTHZ_WAIT_SECONDS + 60)),
-        \"ttlSecondsAfterFinished\": 600
-      }}" \
-    | $KUBECTL create -n "$NAMESPACE" -f -
+    ops='{"op":"add","path":"/spec/backoffLimit","value":0}'
+    ops+=",{\"op\":\"add\",\"path\":\"/spec/activeDeadlineSeconds\",\"value\":$((AUTHZ_WAIT_SECONDS + 60))}"
+    ops+=',{"op":"add","path":"/spec/ttlSecondsAfterFinished","value":600}'
+    create_job "$job_name" "$ops" sh -c "$probe"
     local conditions="" end=$(($(date +%s) + AUTHZ_WAIT_SECONDS + 90))
     until [[ "$conditions" == *Complete* || "$conditions" == *Failed* || $(date +%s) -ge $end ]]; do
       sleep 2
@@ -382,8 +481,13 @@ done"
   fi
   if [[ "$ok" != "true" ]]; then
     echo "ERROR: pipeline-api authorization not ready (waited up to ${AUTHZ_WAIT_SECONDS}s)" >&2
-    echo "  Did the lakekeeper-db-migration Job complete?" >&2
-    echo "  Check: kubectl get jobs -n ${NAMESPACE} -l app.kubernetes.io/component=db-migration" >&2
+    if [[ "$LAKEKEEPER_BUNDLED" == "true" ]]; then
+      echo "  Did the lakekeeper-db-migration Job complete?" >&2
+      echo "  Check: kubectl get jobs -n ${NAMESPACE} -l app.kubernetes.io/component=db-migration" >&2
+    else
+      echo "  Lakekeeper is external. Did its 'lakekeeper migrate' install model ${MODEL_VERSION}" >&2
+      echo "  into the OpenFGA store '${STORE_NAME}', and can pipeline-api reach OpenFGA?" >&2
+    fi
     echo "  Check: kubectl logs -n ${NAMESPACE} deployment/pipeline-api" >&2
     exit 1
   fi
@@ -413,6 +517,9 @@ echo "  warehouse-name:   ${WAREHOUSE_NAME}"
 echo "  warehouse-type:   ${WAREHOUSE_TYPE}"
 echo ""
 
+echo ">> Reading the pipeline-api Deployment..."
+read_deployment
+
 # ─── Resolve pipeline-api Pod (exec mode only) ───────────────────────────────
 PIPELINE_API_POD=""
 if [[ "$MODE" == "exec" ]]; then
@@ -428,6 +535,10 @@ elif [[ "$WAREHOUSE_TYPE" == "s3" ]] && [[ "$DRY_RUN" == "true" ]]; then
   S3_ACCESS_KEY="${S3_ACCESS_KEY:-datuplet}"
   S3_SECRET_KEY="${S3_SECRET_KEY:-changeme}"
   S3_ENDPOINT="${S3_ENDPOINT:-http://minio.${NAMESPACE}.svc.cluster.local:9000}"
+fi
+
+if [[ "$MODE" == "job" && "$DRY_RUN" != "true" ]]; then
+  create_creds_secret
 fi
 
 # ─── Shared flags for lakekeeper+openfga connectivity ────────────────────────
@@ -554,6 +665,18 @@ run_admin grant \
 
 echo ""
 echo "=== register.sh complete ==="
-echo "  Login at: http://localhost:30081/ui/login"
+public_url=$(env_value PIPELINE_API_PUBLIC_URL)
+node_port=$($KUBECTL get service -n "$NAMESPACE" pipeline-api \
+  -o jsonpath='{.spec.ports[0].nodePort}' 2>/dev/null || true)
+if [[ -n "$public_url" && "$public_url" != *.svc.cluster.local:* ]]; then
+  echo "  Login at: ${public_url%/}/ui/login"
+elif [[ -n "$node_port" ]]; then
+  echo "  Login at: http://localhost:${node_port}/ui/login"
+else
+  echo "  Login at: http://localhost:8081/ui/login after"
+  echo "            kubectl port-forward -n ${NAMESPACE} service/pipeline-api 8081:8081"
+fi
 echo "  Email:    ${ADMIN_EMAIL}"
-echo "  Password: ${ADMIN_PASSWORD}"
+if [[ "$ADMIN_PASSWORD" == "changeme" ]]; then
+  echo "  Password: changeme"
+fi
