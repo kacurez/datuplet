@@ -38,8 +38,15 @@ jobs:
             *)                 V="" ;;
           esac
           if [ -z "$V" ]; then
-            V=$(curl -fsSL "$HELM_REPO_URL/index.yaml" \
-              | yq '.entries.datuplet[].version' | sort -V | tail -1)
+            index=$(curl -fsSL "$HELM_REPO_URL/index.yaml")
+            # Until the first release that publishes the datuplet chart there
+            # is nothing these scripts can install. An empty index still fails.
+            if [ "$(printf '%s\n' "$index" | yq '(.entries | length > 0) and (.entries | has("datuplet") | not)')" = true ]; then
+              echo "::notice::release-verify skipped: the helm repo has no datuplet chart yet"
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            V=$(printf '%s\n' "$index" | yq '.entries.datuplet[].version' | sort -V | tail -1)
           fi
           [ -n "$V" ] && [ "$V" != "null" ] \
             || { echo "::error::could not resolve a version to verify (empty index.yaml or yq/curl failure)"; exit 1; }
@@ -47,17 +54,20 @@ jobs:
           echo "verifying version ${V#v}"
 
       - uses: actions/checkout@v6
+        if: steps.ver.outputs.skip != 'true'
         with:
           # Verify with the scripts as released for tag-triggered runs;
           # scheduled runs use main's scripts against the latest release.
           ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_branch || '' }}
 
       - name: Install Helm
+        if: steps.ver.outputs.skip != 'true'
         uses: azure/setup-helm@v5
         with:
           version: 'v3.14.4'
 
       - name: Write kind config (NodePort 30081 → host)
+        if: steps.ver.outputs.skip != 'true'
         run: |
           cat > /tmp/kind-config.yaml <<'EOF'
           kind: Cluster
@@ -70,6 +80,7 @@ jobs:
           EOF
 
       - name: Create kind cluster
+        if: steps.ver.outputs.skip != 'true'
         uses: helm/kind-action@v1.14.0
         with:
           version: v0.23.0
@@ -78,6 +89,7 @@ jobs:
           config: /tmp/kind-config.yaml
 
       - name: Install from published artifacts
+        if: steps.ver.outputs.skip != 'true'
         run: |
           ./scripts/install.sh --namespace datuplet --with-dev-deps \
             --from-repo --version "${{ steps.ver.outputs.version }}" \
@@ -85,6 +97,7 @@ jobs:
             -- --admin-email verify@datuplet.local --admin-password 'rv-ci-password-1'
 
       - name: Install CLI from the release
+        if: steps.ver.outputs.skip != 'true'
         env:
           VER: ${{ steps.ver.outputs.version }}
           GH_TOKEN: ${{ github.token }}
@@ -105,9 +118,11 @@ jobs:
           [ "$got" = "$VER" ] || { echo "datuplet version reports '$got', expected '$VER'" >&2; exit 1; }
 
       - name: Smoke
+        if: steps.ver.outputs.skip != 'true'
         run: make k8s-smoke SMOKE_URL=http://localhost:30081
 
       - name: Run verification pipeline (built-in component refs)
+        if: steps.ver.outputs.skip != 'true'
         run: |
           # Pipeline references built-in ComponentDefinitions (component:/version:
           # omitted → defaultVersion). This exercises the chart's registry CRs and
@@ -121,12 +136,13 @@ jobs:
             tests/release-verify/run-pipeline.sh /tmp/rv.yaml
 
       - name: Idempotent re-upgrade (no-op)
+        if: steps.ver.outputs.skip != 'true'
         run: |
           ./scripts/upgrade.sh --namespace datuplet --with-dev-deps \
             --from-repo --version "${{ steps.ver.outputs.version }}"
 
       - name: Dump state on failure
-        if: failure()
+        if: failure() && steps.ver.outputs.skip != 'true'
         run: |
           kubectl get pods -n datuplet -o wide || true
           for pod in $(kubectl -n datuplet get pods -o name 2>/dev/null); do

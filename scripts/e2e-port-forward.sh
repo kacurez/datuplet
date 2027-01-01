@@ -87,7 +87,7 @@ maybe_pf 30900 minio        9000 MinIO
 
 # OpenFGA runs with authn.method=preshared (chart default), so the test
 # framework must send a bearer token to OpenFGA's HTTP API. The keygen Job
-# stores it in the <release>-openfga-api-key Secret under key "keys". Source
+# stores it in the openfga-api-key Secret under key "keys". Source
 # it into OPENFGA_API_KEY (which framework/bootstrap.go reads) unless the
 # caller already exported one. kubectl does the base64 decode (base64decode)
 # so this stays portable across GNU/BSD base64.

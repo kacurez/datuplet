@@ -25,7 +25,7 @@ MODE=from-source
 VERSION=""
 DRY_RUN=false
 WITH_DEV_DEPS=false
-COMMON_VALUES=() DEV_VALUES=() APP_VALUES=()
+COMMON_VALUES=() DEV_VALUES=() DATUPLET_VALUES=()
 
 usage() { sed -n '3,15p' "$0"; cat <<'EOF'
 
@@ -37,7 +37,7 @@ Options:
   --version X.Y.Z      Chart version (required with --from-repo; leading v stripped)
   -f FILE              Values file applied to every upgraded chart (repeatable)
   -f-dev FILE          Values for datuplet-dev only (repeatable)
-  -f-app FILE          Values for datuplet only, subcharts included (repeatable)
+  -f-datuplet FILE     Values for datuplet only, subcharts included (repeatable)
   --dry-run            Print every mutating command instead of executing
 EOF
 }
@@ -54,7 +54,7 @@ while [ $# -gt 0 ]; do
     --version)     VERSION=${2#v}; shift 2 ;;
     -f)            COMMON_VALUES+=("$2"); shift 2 ;;
     -f-dev)        DEV_VALUES+=("$2"); shift 2 ;;
-    -f-app)        APP_VALUES+=("$2"); shift 2 ;;
+    -f-datuplet)   DATUPLET_VALUES+=("$2"); shift 2 ;;
     --dry-run)     DRY_RUN=true; shift ;;
     -h|--help)     usage; exit 0 ;;
     *)             usage >&2; die "unknown flag: $1" ;;
@@ -62,6 +62,11 @@ while [ $# -gt 0 ]; do
 done
 
 $WITH_DEV_DEPS || [ ${#DEV_VALUES[@]} -eq 0 ] || die "-f-dev needs --with-dev-deps"
+# As in install.sh: a values file without the flag drops the dev bundle's rules.
+if ! $WITH_DEV_DEPS && [ $((${#COMMON_VALUES[@]} + ${#DATUPLET_VALUES[@]})) -gt 0 ] \
+  && helm status -n "$NAMESPACE" datuplet-dev >/dev/null 2>&1; then
+  die "datuplet-dev is installed in namespace $NAMESPACE: pass --with-dev-deps as well as your values files, or uninstall it first if you no longer use it"
+fi
 
 DEV_CHART_DIR="$REPO_ROOT/charts/datuplet-dev"
 if [ "$MODE" = from-repo ]; then
@@ -104,7 +109,7 @@ chart_values() {  # $1 = chart name → echoes -f args, one per line
   for f in ${COMMON_VALUES[@]+"${COMMON_VALUES[@]}"}; do printf -- '-f\n%s\n' "$f"; done
   case "$1" in
     datuplet-dev)  for f in ${DEV_VALUES[@]+"${DEV_VALUES[@]}"};  do printf -- '-f\n%s\n' "$f"; done ;;
-    datuplet)      for f in ${APP_VALUES[@]+"${APP_VALUES[@]}"};  do printf -- '-f\n%s\n' "$f"; done ;;
+    datuplet)      for f in ${DATUPLET_VALUES[@]+"${DATUPLET_VALUES[@]}"}; do printf -- '-f\n%s\n' "$f"; done ;;
   esac
 }
 

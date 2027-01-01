@@ -4,6 +4,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 command -v yq >/dev/null || { echo "FATAL: yq required"; exit 2; }
+# Other tools are also called yq; the Python one prints JSON strings, quoted.
+[ "$(echo 'a: b' | yq '.a' 2>/dev/null)" = b ] \
+  || { echo "FATAL: yq must be mikefarah/yq v4 (https://github.com/mikefarah/yq), found $(command -v yq)"; exit 2; }
 command -v helm >/dev/null || { echo "FATAL: helm required"; exit 2; }
 
 fail=0

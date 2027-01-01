@@ -51,7 +51,7 @@ for img in \
 # 4. Install a throwaway Postgres + MinIO (--with-dev-deps, development only),
 #    then Datuplet, then bootstrap warehouse/admin user (register.sh runs last)
 ./scripts/install.sh --namespace datuplet --with-dev-deps \
-  -f-app tests/local/values-local-app.yaml
+  -f-datuplet tests/local/values-local-app.yaml
 
 # 5. Open the UI
 open http://localhost:8080/ui/

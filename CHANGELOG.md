@@ -8,6 +8,23 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed (breaking)
 
+- **One `datuplet` chart, installed as one Helm release.** It holds Datuplet's
+  workloads, with OpenFGA and Lakekeeper as subcharts (on by default). There is
+  **no upgrade path from the four-chart layout**: install fresh.
+- **Postgres and the object store are prerequisites**, no longer installed by
+  the chart. Postgres needs three databases and one Secret per consumer, key
+  `uri` (a full connection URL): `datuplet-pg-pipeline-api`,
+  `datuplet-pg-openfga`, `datuplet-pg-lakekeeper`. A pre-install check names a
+  missing one.
+- **Egress to the prerequisites is set in `networkPolicy.postgresEgress`,
+  `objectStoreEgress` and `catalogEgress`.** `objectStoreEgress` is empty by
+  default, so on a cluster that enforces NetworkPolicies ad-hoc queries cannot
+  read data until you set it.
+- `warehouse.lakekeeperUrl` is replaced by `external.lakekeeper.url`.
+- `scripts/install.sh` and `upgrade.sh`: `-f-app` is renamed to `-f-datuplet`;
+  `-f-infra`, `-f-operators` and `-f-lakekeeper` are gone; `--with-dev-deps`
+  installs the development Postgres and MinIO. On a namespace that has them,
+  a run with values files and without that flag is refused.
 - **New shape for `inputs` and `outputs` in the pipeline document.** Both are
   flat lists of entries: `table: <bucket>.<table>` or `bucket: <name>`, with
   `alias`, `write.mode`, `partitionBy` (`column`, `transform`) and `columns`.
@@ -43,8 +60,20 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Existing clusters need `make k8s-reload-crds` (or the equivalent
   `kubectl apply` of the chart CRDs): helm does not upgrade CRDs.
 
+### Added
+
+- `charts/datuplet-dev`, **for development only**: one Postgres and one MinIO
+  with fixed passwords, the three Secrets, and
+  `values-for-datuplet.yaml` with the matching egress rules.
+- External OpenFGA and Lakekeeper: `openfga.enabled=false` /
+  `lakekeeper.enabled=false` with `external.openfga.{httpUrl,grpcUrl}` and
+  `external.lakekeeper.url`.
+- `pipelineApi.signingKey.existingSecret` now takes effect.
+
 ### Removed
 
+- The charts `datuplet-operators`, `datuplet-infra`, `datuplet-app` and
+  `datuplet-lakekeeper`, with the CloudNativePG operator.
 - `outputs.defaultBucket`/`defaultWriteMode`, `inputs.tables`/`buckets`,
   `outputs.tables`/`buckets`, `logicalName`, `as`, `partitionSpec`, `since*`,
   `timestampColumn`, the `APPEND`/`FULL_LOAD` spellings,

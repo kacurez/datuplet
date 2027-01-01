@@ -237,7 +237,7 @@ e2e-k8s-deploy: ## Deploy + test + teardown (images must already be present on t
 	#   - register.sh fails unless GET /healthz/authz reports "ready"
 	./scripts/install.sh --namespace datuplet-e2e --from-source --with-dev-deps \
 	  -f-dev tests/e2e/values-dev.yaml \
-	  -f-app tests/e2e/values-app.yaml
+	  -f-datuplet tests/e2e/values-app.yaml
 	# Hermetic in-cluster HTTP fixture (RFC 024 W7 T7.4) — replaces the
 	# external jsonplaceholder.typicode.com dependency so the e2e data path
 	# has zero outbound network. nginx serves the committed posts.json /
@@ -283,7 +283,7 @@ deploy-local: docker-build-k8s build-components-local deploy-local-helm ## Build
 # tests/local/values-local-app.yaml carries the local-dev image overrides.
 deploy-local-helm: ## Install/upgrade both charts + register.sh via scripts/install.sh (no docker build)
 	./scripts/install.sh --namespace datuplet --from-source --with-dev-deps \
-	  -f-app tests/local/values-local-app.yaml
+	  -f-datuplet tests/local/values-local-app.yaml
 
 # Symmetric tear-down for deploy-local-helm. Uninstalls in reverse install
 # order (datuplet → datuplet-dev) so dependents are gone before their
@@ -376,7 +376,7 @@ tidy: ## Run go mod tidy across every go.mod in the monorepo
 # each built-in's configSchema; the chart templates read the synced copy via
 # .Files.Get (Helm can only read files inside the chart directory). CI runs
 # this target then `git diff --exit-code charts/` to catch drift.
-sync-component-schemas: ## Copy components/*/schema.json into the app chart
+sync-component-schemas: ## Copy components/*/schema.json into charts/datuplet
 	@mkdir -p charts/datuplet/files/component-schemas
 	@for f in components/*/schema.json; do \
 		name=$$(basename $$(dirname $$f)); \

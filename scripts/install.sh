@@ -23,7 +23,7 @@ SKIP_REGISTER=false
 PREFLIGHT_ONLY=false
 DRY_RUN=false
 WITH_DEV_DEPS=false
-COMMON_VALUES=() DEV_VALUES=() APP_VALUES=()
+COMMON_VALUES=() DEV_VALUES=() DATUPLET_VALUES=()
 REGISTER_ARGS=()
 
 usage() { sed -n '3,11p' "$0"; cat <<'EOF'
@@ -35,10 +35,11 @@ Options:
   --version X.Y.Z|vX.Y.Z  Chart version (required with --from-repo)
   --with-dev-deps         DEVELOPMENT ONLY: install datuplet-dev (Postgres and
                           MinIO) first and point datuplet at it. Pass it on every
-                          re-run of an install that used it
+                          re-run of an install that used it: with values files
+                          and without this flag, such a re-run is refused
   -f FILE                 Values file applied to every chart (repeatable)
   -f-dev FILE             Values for datuplet-dev only (repeatable)
-  -f-app FILE             Values for datuplet only, subcharts included (repeatable)
+  -f-datuplet FILE        Values for datuplet only, subcharts included (repeatable)
   --register-mode M       exec|job — forwarded to register.sh --mode (default: exec)
   --skip-register         Stop after the helm install
   --preflight-only        Run preflight checks, then exit 0
@@ -58,7 +59,7 @@ while [ $# -gt 0 ]; do
     --version)       VERSION=${2#v}; shift 2 ;;
     -f)              COMMON_VALUES+=("$2"); shift 2 ;;
     -f-dev)          DEV_VALUES+=("$2"); shift 2 ;;
-    -f-app)          APP_VALUES+=("$2"); shift 2 ;;
+    -f-datuplet)     DATUPLET_VALUES+=("$2"); shift 2 ;;
     --with-dev-deps) WITH_DEV_DEPS=true; shift ;;
     --register-mode) REGISTER_MODE=$2; shift 2 ;;
     --skip-register) SKIP_REGISTER=true; shift ;;
@@ -80,9 +81,13 @@ fi
 preflight() {
   command -v kubectl >/dev/null 2>&1 || die "kubectl not found on PATH"
   command -v helm    >/dev/null 2>&1 || die "helm not found on PATH"
-  local hv; hv=$(helm version --template '{{.Version}}')
-  case "$hv" in
-    v3.1[4-9].*|v3.[2-9][0-9].*|v[4-9].*) : ;;
+  # Some builds report no patch number (v3.16), so compare major and minor.
+  local hv major hminor
+  hv=$(helm version --template '{{.Version}}')
+  major=${hv#v}; major=${major%%.*}
+  hminor=${hv#*.}; hminor=${hminor%%[!0-9]*}
+  case "$major.$hminor" in
+    3.1[4-9]|3.[2-9][0-9]|[4-9].*) : ;;
     *) die "helm >= 3.14 required (found $hv)" ;;
   esac
   kubectl version >/dev/null 2>&1 || die "Kubernetes cluster unreachable (kubectl version failed)"
@@ -118,6 +123,12 @@ preflight() {
         die "release $c is '$st' — resolve first (helm rollback/uninstall $c -n $NAMESPACE)" ;;
     esac
   done
+  # Any values file makes helm start from the chart defaults, which would drop
+  # the dev bundle's network policy rules that --with-dev-deps passes.
+  if ! $WITH_DEV_DEPS && [ $((${#COMMON_VALUES[@]} + ${#DATUPLET_VALUES[@]})) -gt 0 ] \
+    && helm status -n "$NAMESPACE" datuplet-dev >/dev/null 2>&1; then
+    die "datuplet-dev is installed in namespace $NAMESPACE: pass --with-dev-deps as well as your values files, or uninstall it first if you no longer use it"
+  fi
   echo "preflight OK (namespace=$NAMESPACE mode=$MODE${VERSION:+ version=$VERSION})"
 }
 
@@ -128,7 +139,7 @@ chart_values() {  # $1 = chart name → echoes -f args (common first, then per-c
   for f in ${COMMON_VALUES[@]+"${COMMON_VALUES[@]}"}; do printf -- '-f\n%s\n' "$f"; done
   case "$1" in
     datuplet-dev)  for f in ${DEV_VALUES[@]+"${DEV_VALUES[@]}"};  do printf -- '-f\n%s\n' "$f"; done ;;
-    datuplet)      for f in ${APP_VALUES[@]+"${APP_VALUES[@]}"};  do printf -- '-f\n%s\n' "$f"; done ;;
+    datuplet)      for f in ${DATUPLET_VALUES[@]+"${DATUPLET_VALUES[@]}"}; do printf -- '-f\n%s\n' "$f"; done ;;
   esac
 }
 
