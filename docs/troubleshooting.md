@@ -376,9 +376,10 @@ kubectl logs -n datuplet <component-pod-name> -c gateway
   directly in S3 and compare with the table's snapshot (files from a failed
   writer stay in storage uncommitted):
   ```bash
-  # For MinIO:
-  kubectl exec -n datuplet deploy/minio -- \
-    mc ls local/datuplet/<table-uuid>/data/
+  # For the development bundle's RustFS:
+  kubectl exec -n datuplet statefulset/datuplet-dev-object-store -- sh -c \
+    'RC_CONFIG_DIR=/tmp/.rc RC_HOST_dev="http://$RUSTFS_ACCESS_KEY:$RUSTFS_SECRET_KEY@127.0.0.1:9000" \
+     rc ls dev/datuplet/<table-uuid>/data/'
   ```
 - The Pipeline's output bucket does not match a registered Lakekeeper namespace.
   Check that the namespace exists in Lakekeeper: open the Storage tab in the UI

@@ -1,9 +1,18 @@
 {{/* charts/datuplet-dev/templates/_helpers.tpl */}}
 
 {{- define "datuplet-dev.labels" -}}
+{{ include "datuplet-dev.commonLabels" . }}
+{{ include "datuplet-dev.postgresSelectorLabels" . }}
+{{- end -}}
+
+{{- define "datuplet-dev.objectStoreLabels" -}}
+{{ include "datuplet-dev.commonLabels" . }}
+{{ include "datuplet-dev.objectStoreSelectorLabels" . }}
+{{- end -}}
+
+{{- define "datuplet-dev.commonLabels" -}}
 helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
 app.kubernetes.io/managed-by: {{ .Release.Service }}
-{{ include "datuplet-dev.postgresSelectorLabels" . }}
 {{- end -}}
 
 {{/* values-for-datuplet.yaml selects name + part-of. */}}
@@ -11,6 +20,29 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 app.kubernetes.io/name: datuplet-dev-postgres
 app.kubernetes.io/instance: {{ .Release.Name }}
 app.kubernetes.io/part-of: datuplet
+{{- end -}}
+
+{{/* values-for-datuplet.yaml selects name + part-of. */}}
+{{- define "datuplet-dev.objectStoreSelectorLabels" -}}
+app.kubernetes.io/name: datuplet-dev-object-store
+app.kubernetes.io/instance: {{ .Release.Name }}
+app.kubernetes.io/part-of: datuplet
+{{- end -}}
+
+{{/* RustFS does not start with shorter credentials, or with a bucket name that
+     S3 does not allow. ":" ends the access key in the readiness probe. */}}
+{{- define "datuplet-dev.validateObjectStore" -}}
+{{- with .Values.objectStore }}
+{{- if or (kindIs "invalid" .accessKey) (not (regexMatch "^[A-Za-z0-9_.-]{3,}$" (toString .accessKey))) }}
+{{- fail "objectStore.accessKey must be at least 3 letters, digits, _, . or -" }}
+{{- end }}
+{{- if or (kindIs "invalid" .secretKey) (not (regexMatch "^[!-~]{8,}$" (toString .secretKey))) }}
+{{- fail "objectStore.secretKey must be at least 8 printable ASCII characters, without spaces" }}
+{{- end }}
+{{- if or (not (regexMatch "^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$" (toString .bucket))) (contains ".." (toString .bucket)) }}
+{{- fail (printf "objectStore.bucket: %q is not a valid bucket name (3 to 63 lowercase letters, digits, . and -)" (toString .bucket)) }}
+{{- end }}
+{{- end }}
 {{- end -}}
 
 {{/* Database and role names end up in shell, SQL and URLs unescaped. Passwords

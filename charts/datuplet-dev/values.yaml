@@ -35,42 +35,25 @@ postgres:
     requests: { cpu: 100m, memory: 256Mi }
     limits:   { memory: 1Gi }
 
-minio:
+# RustFS, an S3-compatible object store.
+objectStore:
   enabled: true
-  fullnameOverride: minio
-  # values-for-datuplet.yaml selects these labels.
-  podLabels:
-    app.kubernetes.io/part-of: datuplet
-    app.kubernetes.io/name: minio
-  mode: standalone
-  replicas: 1
-  # MinIO Inc. deleted the community images (Docker Hub 2026-09-11, quay.io
-  # anonymous pulls 2026-09-24), so the subchart's default
-  # quay.io/minio/minio + quay.io/minio/mc no longer pull. Silo is Pigsty's
-  # maintained AGPL-3.0 fork of the same server: its docker-entrypoint.sh
-  # accepts the chart's `minio server ...` argv and the image bundles `mc`
-  # (symlink to mcli), so one image serves both the server and the
-  # bucket post-job. Pinned by tag + multi-arch index digest; bump both
-  # together.
-  image:
-    repository: docker.io/pgsty/silo
-    tag: "RELEASE.2026-10-26T00-00-00Z@sha256:7bb2aff6b89efe1cb1303c10fc21d579447434ed06649ac9ec05a5e2dbf30ad7"
-  mcImage:
-    repository: docker.io/pgsty/silo
-    tag: "RELEASE.2026-10-26T00-00-00Z@sha256:7bb2aff6b89efe1cb1303c10fc21d579447434ed06649ac9ec05a5e2dbf30ad7"
-  persistence:
-    enabled: true
+  # Pinned by tag and multi-arch index digest; bump both together, here and in
+  # the integration fixtures (docs/dependency-upgrades.md).
+  image: docker.io/rustfs/rustfs:1.1.0@sha256:2b7ab5b97481d4670de29826b09999ec809ad94e1825cec39642023477742620
+  imagePullPolicy: IfNotPresent
+  # Created on every start when it is missing.
+  bucket: datuplet
+  # The root credentials, at least 3 and 8 characters. scripts/register.sh reads
+  # them from the Secret datuplet-dev-object-store; a warehouse keeps the ones it
+  # was registered with.
+  accessKey: datuplet
+  secretKey: datuplet-dev
+  storage:
     size: 5Gi
-  # rootPassword is unset: the subchart generates one into the Secret `minio`,
-  # which scripts/register.sh reads.
-  rootUser: datuplet
-  # `buckets` (not `defaultBuckets`) is the official charts.min.io/ chart's
-  # field — the minio-post-job creates each entry via mc at install time.
-  buckets:
-    - name: datuplet
-      policy: none
-      purge: false
-  # minio's default request of 16Gi memory exceeds OrbStack's node capacity.
+    # "" uses the cluster's default StorageClass.
+    storageClassName: ""
+  tolerations: []
   resources:
     requests: { cpu: 100m, memory: 256Mi }
-    limits:   { cpu: 2,    memory: 2Gi }
+    limits:   { memory: 2Gi }

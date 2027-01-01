@@ -1,7 +1,7 @@
 # charts/datuplet-dev/Chart.yaml
 apiVersion: v2
 name: datuplet-dev
-description: DEVELOPMENT ONLY — one Postgres and one MinIO for trying Datuplet on kind or OrbStack and for CI. Fixed passwords, no backups, no TLS. Not for production; bring your own Postgres and object store there.
+description: DEVELOPMENT ONLY — one Postgres and one RustFS object store for trying Datuplet on kind or OrbStack and for CI. Fixed passwords, no backups, no TLS. Not for production; bring your own Postgres and object store there.
 type: application
 version: 0.21.0
 appVersion: "0.21.0"
@@ -11,9 +11,3 @@ sources:
 maintainers:
   - name: kacurez
     email: tomas.kacur@keboola.com
-
-dependencies:
-  - name: minio
-    version: "5.4.0"
-    repository: https://charts.min.io/
-    condition: minio.enabled

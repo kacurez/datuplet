@@ -83,7 +83,7 @@ func TestQueryWorkerChart_DevBundleObjectStoreEgress(t *testing.T) {
         - podSelector:
             matchLabels:
               app.kubernetes.io/part-of: datuplet
-              app.kubernetes.io/name: minio
+              app.kubernetes.io/name: datuplet-dev-object-store
       ports:
         - {protocol: TCP, port: 9000}
 `, "")

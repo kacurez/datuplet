@@ -42,13 +42,13 @@ func SharedHarness() *FGAHarness {
 	return sharedHarness
 }
 
-// MinIO credentials for K8s cluster (matches the datuplet-dev chart's MinIO values + tests/e2e/values-dev.yaml)
+// The object store of charts/datuplet-dev, with its default credentials.
 const (
-	minioAccessKey    = "minioadmin"
-	minioSecretKey    = "minioadmin"
-	minioBucket       = "datuplet"
-	minioNodePort     = "30900"
-	minioLocalAddress = "localhost:" + minioNodePort
+	storeAccessKey    = "datuplet"
+	storeSecretKey    = "datuplet-dev"
+	storeBucket       = "datuplet"
+	storeNodePort     = "30900"
+	storeLocalAddress = "localhost:" + storeNodePort
 )
 
 // Scenario defines an end-to-end test scenario.
@@ -140,7 +140,7 @@ func RunScenario(t *testing.T, sc Scenario, runPrefix string, pipelinesDir strin
 
 	defer kb.Cleanup(ctx)
 
-	// Build query target for K8s MinIO via NodePort, with a
+	// Build query target for K8s object store via NodePort, with a
 	// lakekeeper-vended Resolver so assertions hit lakekeeper-allocated
 	// UUID-keyed paths.
 	queryTarget := NewK8sQueryTarget(ctx, t, h)
@@ -249,7 +249,7 @@ func RunScenario(t *testing.T, sc Scenario, runPrefix string, pipelinesDir strin
 }
 
 // NewK8sQueryTarget is the query target scenario assertions read through:
-// K8s MinIO via NodePort (or a port-forward) plus a lakekeeper resolver as
+// K8s object store via NodePort (or a port-forward) plus a lakekeeper resolver as
 // alice.
 func NewK8sQueryTarget(ctx context.Context, t *testing.T, h *FGAHarness) QueryTarget {
 	t.Helper()
@@ -284,31 +284,31 @@ func buildK8sVerifier(ctx context.Context, h *FGAHarness) (*LakekeeperVerifier, 
 	return NewVerifier(ctx, h, catalogwriter.TokenProvider(tp))
 }
 
-// k8sQueryTarget builds a QueryTarget for K8s MinIO.
+// k8sQueryTarget builds a QueryTarget for K8s object store.
 // It tries the NodePort first, then falls back to port-forward.
 func k8sQueryTarget(t *testing.T) QueryTarget {
 	t.Helper()
 
 	// Try NodePort first (localhost:30900)
-	conn, err := net.DialTimeout("tcp", minioLocalAddress, 2*time.Second)
+	conn, err := net.DialTimeout("tcp", storeLocalAddress, 2*time.Second)
 	if err == nil {
 		conn.Close()
-		t.Logf("K8s MinIO reachable via NodePort at %s", minioLocalAddress)
+		t.Logf("K8s object store reachable via NodePort at %s", storeLocalAddress)
 		return QueryTarget{
-			S3Endpoint:  minioLocalAddress,
-			S3AccessKey: minioAccessKey,
-			S3SecretKey: minioSecretKey,
-			S3Bucket:    minioBucket,
+			S3Endpoint:  storeLocalAddress,
+			S3AccessKey: storeAccessKey,
+			S3SecretKey: storeSecretKey,
+			S3Bucket:    storeBucket,
 		}
 	}
 
 	// Fall back to port-forward
-	t.Logf("NodePort %s not reachable, starting kubectl port-forward...", minioLocalAddress)
+	t.Logf("NodePort %s not reachable, starting kubectl port-forward...", storeLocalAddress)
 	ns := os.Getenv("DATUPLET_E2E_NAMESPACE")
 	if ns == "" {
 		ns = "datuplet-e2e"
 	}
-	cmd := exec.Command("kubectl", "port-forward", "svc/minio", "30900:9000", "-n", ns)
+	cmd := exec.Command("kubectl", "port-forward", "svc/datuplet-dev-object-store", "30900:9000", "-n", ns)
 	if err := cmd.Start(); err != nil {
 		t.Logf("WARNING: could not start port-forward: %v (K8s data assertions will be skipped)", err)
 		return QueryTarget{}
@@ -324,19 +324,19 @@ func k8sQueryTarget(t *testing.T) QueryTarget {
 	// Wait for port to be ready
 	for i := 0; i < 10; i++ {
 		time.Sleep(500 * time.Millisecond)
-		if conn, err := net.DialTimeout("tcp", minioLocalAddress, 1*time.Second); err == nil {
+		if conn, err := net.DialTimeout("tcp", storeLocalAddress, 1*time.Second); err == nil {
 			conn.Close()
-			t.Logf("K8s MinIO reachable via port-forward at %s", minioLocalAddress)
+			t.Logf("K8s object store reachable via port-forward at %s", storeLocalAddress)
 			return QueryTarget{
-				S3Endpoint:  minioLocalAddress,
-				S3AccessKey: minioAccessKey,
-				S3SecretKey: minioSecretKey,
-				S3Bucket:    minioBucket,
+				S3Endpoint:  storeLocalAddress,
+				S3AccessKey: storeAccessKey,
+				S3SecretKey: storeSecretKey,
+				S3Bucket:    storeBucket,
 			}
 		}
 	}
 
-	t.Logf("WARNING: port-forward to MinIO did not become ready (K8s data assertions will be skipped)")
+	t.Logf("WARNING: port-forward to the object store did not become ready (K8s data assertions will be skipped)")
 	if cmd.Process != nil {
 		cmd.Process.Kill()
 	}

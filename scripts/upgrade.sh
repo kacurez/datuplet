@@ -93,7 +93,6 @@ else
   # helm dependency build (unlike update) requires each dependency repo to be
   # registered locally first; do this once, up front, before any chart's build.
   run helm repo add openfga https://openfga.github.io/helm-charts
-  if $WITH_DEV_DEPS; then run helm repo add minio https://charts.min.io/; fi
   run helm repo add lakekeeper https://lakekeeper.github.io/lakekeeper-charts
 fi
 

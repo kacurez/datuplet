@@ -2,7 +2,7 @@
 pipeline-observer egress NetworkPolicy.
 
 Limits lateral movement blast radius if the observer Pod is compromised.
-The observer has no legitimate reason to reach MinIO, OpenFGA, lakekeeper,
+The observer has no legitimate reason to reach the object store, OpenFGA, lakekeeper,
 or pipeline-api directly — it talks to the K8s API and to Postgres only.
 
 Ingress is unrestricted (allow Prometheus or other scrapers to hit /metrics

@@ -1012,7 +1012,7 @@ spec:
 		}
 	}
 
-	// Seeded-table query must still succeed (lakekeeper + minio are in the allowlist).
+	// Seeded-table query must still succeed (lakekeeper + object store are in the allowlist).
 	ns, table, _ := ensureQueryTable(t)
 	goodSQL := fmt.Sprintf(`SELECT count(*) AS cnt FROM "%s"."%s"`, ns, table)
 	goodStatus, goodBody, err := postQuery(ctx, session, pid, queryRequest{SQL: goodSQL})

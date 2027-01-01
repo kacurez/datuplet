@@ -14,7 +14,7 @@ export DOCKER_BUILDKIT=1
 	k8s-reload-crds k8s-rebuild-operators k8s-rebuild-services \
 	k8s-retry-simple k8s-retry-duckdb k8s-retry-full \
 	k8s-rebuild-retry-simple k8s-rebuild-all \
-	port-forward-minio-k8s kill-port-forward-minio-k8s \
+	port-forward-object-store-k8s kill-port-forward-object-store-k8s \
 	prune-images prune-docker-cache \
 	sync-component-schemas sync-appshell-schema \
 	lint chart-render-check tidy all help
@@ -188,13 +188,13 @@ k8s-smoke: ## Smoke the OrbStack cluster via NodePort 30081 (health + OIDC probe
 	@echo "  project provisioning + FGA grants. Use make e2e-k8s for full coverage."
 
 # =============================================================================
-# K8s MinIO port-forward
+# K8s object store port-forward
 # =============================================================================
 
-port-forward-minio-k8s: ## Port-forward MinIO from K8s cluster to localhost:9000
-	kubectl port-forward svc/minio -n datuplet-e2e 9000:9000 &
+port-forward-object-store-k8s: ## Port-forward the object store from K8s cluster to localhost:9000
+	kubectl port-forward svc/datuplet-dev-object-store -n datuplet-e2e 9000:9000 &
 
-kill-port-forward-minio-k8s: ## Kill the MinIO K8s port-forward
+kill-port-forward-object-store-k8s: ## Kill the object store K8s port-forward
 	-kill $(shell lsof -t -i:9000)
 
 # =============================================================================
@@ -218,7 +218,6 @@ e2e-k8s-deploy: ## Deploy + test + teardown (images must already be present on t
 	# `helm dependency build` (unlike `update`) requires each dependency's
 	# repo to be locally registered — it won't auto-fetch "unmanaged" repos.
 	helm repo add openfga https://openfga.github.io/helm-charts >/dev/null 2>&1 || true
-	helm repo add minio https://charts.min.io/ >/dev/null 2>&1 || true
 	helm repo add lakekeeper https://lakekeeper.github.io/lakekeeper-charts >/dev/null 2>&1 || true
 	# Refresh the Datuplet CRDs up front. Helm installs CRDs from a chart's
 	# crds/ dir only on FIRST install and never upgrades them (nor removes
@@ -230,7 +229,7 @@ e2e-k8s-deploy: ## Deploy + test + teardown (images must already be present on t
 	kubectl apply -f charts/datuplet/crds/
 	# Install (datuplet-dev → datuplet → register), driven by the RFC 024
 	# W1 single tested install entrypoint below. Strict order:
-	#   - datuplet-dev supplies the prerequisites: Postgres + MinIO
+	#   - datuplet-dev supplies the prerequisites: Postgres + RustFS
 	#   - datuplet owns the Datuplet workloads, OpenFGA and Lakekeeper. Its
 	#     migration Job creates the FGA store, model and pin; the install
 	#     fails unless that Job completes (--wait-for-jobs)
@@ -250,7 +249,7 @@ e2e-k8s-deploy: ## Deploy + test + teardown (images must already be present on t
 	kubectl apply -n datuplet-e2e -f tests/e2e/manifests/http-fixture.yaml
 	kubectl -n datuplet-e2e rollout status deploy/e2e-http-fixture --timeout=60s
 	# Run the suite with host-side port-forwards for the framework's
-	# localhost endpoints (OpenFGA/Lakekeeper/pipeline-api/MinIO). Needed
+	# localhost endpoints (OpenFGA/Lakekeeper/pipeline-api/object store). Needed
 	# on CI kind (no host port exposure); a no-op on OrbStack where the
 	# NodePorts are already bound. Without this the FGA bootstrap can't
 	# reach OpenFGA and every K8s scenario silently SKIPs.

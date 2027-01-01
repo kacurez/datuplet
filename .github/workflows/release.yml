@@ -145,7 +145,6 @@ jobs:
         # chart-releaser runs.
         run: |
           helm repo add openfga https://openfga.github.io/helm-charts
-          helm repo add minio https://charts.min.io/
           helm repo add lakekeeper https://lakekeeper.github.io/lakekeeper-charts
           for c in datuplet-dev datuplet; do
             helm dependency build "charts/$c"

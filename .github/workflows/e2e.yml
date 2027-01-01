@@ -30,7 +30,7 @@ jobs:
           # The query-worker image (CGO + baked DuckDB iceberg/httpfs
           # extensions) is large, and every built image is duplicated into
           # kind's containerd on load — together with the deployed pods'
-          # Postgres/MinIO volumes that overran the hosted runner's default
+          # Postgres/object store volumes that overran the hosted runner's default
           # free disk ("no space left on device" during deploy). Reclaim
           # toolchains this job never uses.
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup \

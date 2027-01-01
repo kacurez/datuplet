@@ -18,7 +18,6 @@ CHARTS="datuplet-dev datuplet"
 # registered — unlike `update` it won't auto-fetch "unmanaged" repos. Register
 # them up front so this check is self-contained (CI + local). Idempotent.
 helm repo add openfga https://openfga.github.io/helm-charts >/dev/null 2>&1 || true
-helm repo add minio https://charts.min.io/ >/dev/null 2>&1 || true
 helm repo add lakekeeper https://lakekeeper.github.io/lakekeeper-charts >/dev/null 2>&1 || true
 
 # 1. The legacy raw-manifest tree stays dead. git grep = tracked source only

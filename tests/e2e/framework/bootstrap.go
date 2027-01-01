@@ -190,20 +190,20 @@ func (c FGABootstrapConfig) Defaults() FGABootstrapConfig {
 		out.S3Bucket = "datuplet"
 	}
 	if out.S3Endpoint == "" {
-		// Cluster MinIO endpoint reachable from the lakekeeper Pod.
+		// Cluster object store endpoint reachable from the lakekeeper Pod.
 		// Default matches deploy-local.sh's namespace (datuplet-e2e);
 		// override via DATUPLET_E2E_NAMESPACE for non-default installs.
 		ns := os.Getenv("DATUPLET_E2E_NAMESPACE")
 		if ns == "" {
 			ns = "datuplet-e2e"
 		}
-		out.S3Endpoint = "http://minio." + ns + ".svc.cluster.local:9000"
+		out.S3Endpoint = "http://datuplet-dev-object-store." + ns + ".svc.cluster.local:9000"
 	}
 	if out.S3AccessKey == "" {
-		out.S3AccessKey = "minioadmin"
+		out.S3AccessKey = storeAccessKey
 	}
 	if out.S3SecretKey == "" {
-		out.S3SecretKey = "minioadmin"
+		out.S3SecretKey = storeSecretKey
 	}
 	return out
 }

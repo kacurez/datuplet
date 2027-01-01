@@ -25,7 +25,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `lakekeeper.catalog.dbMigrations.extraInitContainers: []`), or both external.
 - `scripts/install.sh` and `upgrade.sh`: `-f-app` is renamed to `-f-datuplet`;
   `-f-infra`, `-f-operators` and `-f-lakekeeper` are gone; `--with-dev-deps`
-  installs the development Postgres and MinIO. On a namespace that has them,
+  installs the development Postgres and object store. On a namespace that has them,
   a run with values files and without that flag is refused.
 - **New shape for `inputs` and `outputs` in the pipeline document.** Both are
   flat lists of entries: `table: <bucket>.<table>` or `bucket: <name>`, with
@@ -64,9 +64,11 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
-- `charts/datuplet-dev`, **for development only**: one Postgres and one MinIO
-  with fixed passwords, the three Secrets, and
-  `values-for-datuplet.yaml` with the matching egress rules.
+- `charts/datuplet-dev`, **for development only**: one Postgres and one
+  RustFS object store (in place of MinIO) with fixed passwords, their Secrets,
+  and `values-for-datuplet.yaml` with the matching egress rules. `register.sh`
+  reads the S3 credentials from the Secret `datuplet-dev-object-store`, keys
+  `accessKey` and `secretKey`.
 - External OpenFGA and Lakekeeper: `openfga.enabled=false` /
   `lakekeeper.enabled=false` with `external.openfga.{httpUrl,grpcUrl}` and
   `external.lakekeeper.url`.

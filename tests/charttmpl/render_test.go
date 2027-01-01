@@ -47,8 +47,7 @@ func chartsDir(t *testing.T) string {
 
 // subcharts lists the dependencies `helm template` needs built, per chart.
 var subcharts = map[string][]string{
-	"datuplet":     {"openfga", "lakekeeper"},
-	"datuplet-dev": {"minio"},
+	"datuplet": {"openfga", "lakekeeper"},
 }
 
 // helmOrSkip skips the test when the helm binary is unavailable, or when the
@@ -182,7 +181,7 @@ func TestAppWorkerChart_NetworkPolicyEgressIsScoped(t *testing.T) {
 		"port: 8081",
 		"port: 53",
 	)
-	for _, forbidden := range []string{"name: lakekeeper", "name: minio", "port: 8181", "port: 9000"} {
+	for _, forbidden := range []string{"name: lakekeeper", "object-store", "port: 8181", "port: 9000"} {
 		if strings.Contains(np, forbidden) {
 			t.Errorf("app-worker NetworkPolicy must not grant data-plane egress; found %q:\n%s", forbidden, np)
 		}

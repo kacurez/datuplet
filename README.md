@@ -48,7 +48,7 @@ for img in \
   "datuplet/http-json-extractor:$CTAG" "datuplet/iceberg-maintenance:$CTAG" \
 ; do kind load docker-image --name datuplet "$img"; done
 
-# 4. Install a throwaway Postgres + MinIO (--with-dev-deps, development only),
+# 4. Install a throwaway Postgres + RustFS object store (--with-dev-deps, development only),
 #    then Datuplet, then bootstrap warehouse/admin user (register.sh runs last)
 ./scripts/install.sh --namespace datuplet --with-dev-deps \
   -f-datuplet tests/local/values-local-datuplet.yaml

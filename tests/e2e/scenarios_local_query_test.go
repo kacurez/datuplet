@@ -21,7 +21,7 @@
 //   - Full local EXECUTION (mint → queryengine.Run → render rows, FGA, exit
 //     codes): proven by the duckdb-tagged integration test
 //     components/queryengine/cmd/datuplet-query/integration_test.go against a
-//     host-reachable docker lakekeeper+MinIO fixture. It cannot run against the
+//     host-reachable docker lakekeeper+RustFS fixture. It cannot run against the
 //     cluster warehouse from the host: lakekeeper vends STS creds pointing at
 //     the in-cluster object-store endpoint, which OrbStack does not surface to
 //     the host (the same limitation that skips TestQuery_NetworkPolicyEgress).

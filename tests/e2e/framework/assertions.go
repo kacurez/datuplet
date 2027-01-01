@@ -28,7 +28,7 @@ type QueryTarget struct {
 	// warehouse fallback).
 	WarehouseDir string
 
-	// S3/MinIO mode
+	// S3 mode
 	S3Endpoint  string // e.g., "localhost:30900"
 	S3AccessKey string
 	S3SecretKey string

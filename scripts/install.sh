@@ -34,7 +34,7 @@ Options:
   --from-repo             Install published charts from the helm repo
   --version X.Y.Z|vX.Y.Z  Chart version (required with --from-repo)
   --with-dev-deps         DEVELOPMENT ONLY: install datuplet-dev (Postgres and
-                          MinIO) first and point datuplet at it. Pass it on every
+                          RustFS) first and point datuplet at it. Pass it on every
                           re-run of an install that used it: with values files
                           and without this flag, such a re-run is refused
   -f FILE                 Values file applied to every chart (repeatable)
@@ -106,9 +106,9 @@ preflight() {
   [ "${minor:-0}" -ge 28 ] || die "Kubernetes >= 1.28 required (server minor: ${minor:-unknown})"
   if $WITH_DEV_DEPS; then
     kubectl get storageclass -o name 2>/dev/null | grep -q . \
-      || die "no StorageClass in the cluster (the datuplet-dev Postgres + MinIO need PVCs)"
+      || die "no StorageClass in the cluster (the datuplet-dev Postgres and object store need PVCs)"
     kubectl get storageclass -o jsonpath='{range .items[*]}{.metadata.annotations.storageclass\.kubernetes\.io/is-default-class}{"\n"}{end}' 2>/dev/null | grep -qx true \
-      || echo "WARNING: no default StorageClass; the datuplet-dev PVCs will stay Pending unless you set postgres.storage.storageClassName and minio.persistence.storageClass via -f-dev" >&2
+      || echo "WARNING: no default StorageClass; the datuplet-dev PVCs will stay Pending unless you set postgres.storage.storageClassName and objectStore.storage.storageClassName via -f-dev" >&2
   fi
   if [ "$MODE" = from-repo ]; then
     [ -n "$VERSION" ] || die "--from-repo requires --version"
@@ -116,7 +116,6 @@ preflight() {
       || die "helm repo unreachable: $HELM_REPO_URL"
   else
     run helm repo add openfga https://openfga.github.io/helm-charts
-    if $WITH_DEV_DEPS; then run helm repo add minio https://charts.min.io/; fi
     run helm repo add lakekeeper https://lakekeeper.github.io/lakekeeper-charts
     for c in $CHARTS; do
       run helm dependency build "$REPO_ROOT/charts/$c" \

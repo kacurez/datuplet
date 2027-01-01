@@ -128,9 +128,9 @@ to values files:
 ```bash
 cd datuplet  # repo root
 
-# datuplet-dev: Postgres only; GCS is the warehouse, so no MinIO.
+# datuplet-dev: Postgres only; GCS is the warehouse, so no object store.
 cat > /tmp/datuplet-gke-dev.yaml <<EOF
-minio:
+objectStore:
   enabled: false
 EOF
 

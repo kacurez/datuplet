@@ -25,7 +25,7 @@ aws s3api create-bucket \
 > Note: `--create-bucket-configuration` is required for every region except `us-east-1`.
 > For `us-east-1` omit the flag entirely.
 
-**Development bundle (`datuplet-dev`)** — its MinIO already has the bucket `datuplet`, and `register.sh` reads its credentials from the Secret `minio`. No action needed.
+**Development bundle (`datuplet-dev`)** — its object store (RustFS) already has the bucket `datuplet`, and `register.sh` reads its credentials from the Secret `datuplet-dev-object-store`. No action needed.
 
 ### 2. IAM policy (AWS only)
 
@@ -117,13 +117,13 @@ No Kubernetes Secret is needed: the key goes to `register.sh`.
   --admin-email you@example.com --admin-password "$ADMIN_PASSWORD"
 ```
 
-`--s3-endpoint` defaults to the development bundle's MinIO and `--s3-region` to
+`--s3-endpoint` defaults to the development bundle's object store and `--s3-region` to
 `local-01`, so pass both. `install.sh` forwards the same flags after `--`.
 
 The warehouse is registered as S3-compatible with path-style addressing and
 STS-vended credentials; `--no-path-style` and `--no-sts` currently have no effect
-([limitation](known-limitations.md#registration)). This is tested with MinIO.
-Registration against AWS S3 itself is not verified.
+([limitation](known-limitations.md#registration)). This is tested with RustFS,
+and before that with a MinIO fork. Registration against AWS S3 itself is not verified.
 
 The warehouse name must be stable after the first registration — Lakekeeper
 persists warehouse state in Postgres tied to this name, and a re-run leaves an
@@ -278,7 +278,7 @@ currently skips; GCS registration is not exercised by CI.
 The chart's query-worker NetworkPolicy permits DNS, the bundled Lakekeeper and
 pipeline-api JWKS by default. It permits **no object-store reads** until you set
 `networkPolicy.objectStoreEgress` (the development bundle's values file sets it
-for its MinIO). On clusters that enforce policies, storage
+for its object store). On clusters that enforce policies, storage
 sample and SQL queries can time out even when warehouse registration and
 pipeline writes succeed. This applies to both GCS credential modes and to
 policy-capable development clusters, including kindnet versions with nftables

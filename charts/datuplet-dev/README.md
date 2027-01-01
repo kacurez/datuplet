@@ -1,9 +1,9 @@
 # datuplet-dev — development only
 
-One Postgres and one MinIO, so that Datuplet can be tried on kind or OrbStack
-and tested in CI. Fixed passwords, one replica, no TLS, no backups. **Do not
-use it in production**: bring your own Postgres and object store there (see
-`docs/install.md` in the Datuplet repository).
+One Postgres and one RustFS object store, so that Datuplet can be tried on kind
+or OrbStack and tested in CI. Fixed passwords, one replica, no TLS, no backups.
+**Do not use it in production**: bring your own Postgres and object store there
+(see `docs/install.md` in the Datuplet repository).
 
 It creates, in the release namespace:
 
@@ -12,7 +12,10 @@ It creates, in the release namespace:
 - the Secrets `datuplet-pg-pipeline-api`, `datuplet-pg-openfga` and
   `datuplet-pg-lakekeeper`, each with a connection URL under the key `uri` —
   the names the `datuplet` chart expects;
-- MinIO (`minio:9000`) with the bucket `datuplet`.
+- RustFS, an S3-compatible object store (`datuplet-dev-object-store:9000`,
+  region `local-01`), with the bucket `datuplet` and its credentials in the
+  Secret `datuplet-dev-object-store`, keys `accessKey` and `secretKey`. Leave it
+  out with `objectStore.enabled=false`.
 
 Install it before `datuplet`, and give `datuplet` the egress rules for it:
 

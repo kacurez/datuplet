@@ -57,16 +57,23 @@ Move together: `lakekeeper.catalog.image.tag` in `charts/datuplet/values.yaml`,
 3. Gate: the `integration`-tagged `./pkg/pipelineapi/authz/...` tests + e2e.
 4. Current pins: OpenFGA v1.22.1 (chart 0.3.19). The `pkg/pipelineapi/authz` integration test image (`openfga_integration_test.go`) is pinned by hand to the same engine version.
 
-## MinIO and Postgres (charts/datuplet-dev, dep `minio`, `postgres.image`)
-1. Development/e2e only; production brings its own. Diff root-credential and
-   persistence value names; `tests/e2e/values-dev.yaml` pins
-   rootUser/rootPassword for the framework. A Postgres major bump changes the
-   data directory: delete the PVC.
-2. Gate: e2e.
+## RustFS and Postgres (charts/datuplet-dev, `objectStore.image`, `postgres.image`)
+1. Development, tests and e2e only; production brings its own.
+2. RustFS is pinned by tag and index digest in `charts/datuplet-dev/values.yaml`
+   and in the integration fixtures; change them together
+   (`git grep rustfs/rustfs:`). Do not go below 1.1.0: in earlier releases a
+   bucket policy can override a deny in a session policy (GHSA-5w3q-7xwp-p66h).
+3. The chart relies on the image's entrypoint creating the buckets of
+   `/etc/rustfs/bootstrap/buckets.json`, on `curl` in the image for the readiness
+   probe, and on uid 10001. The fixtures and e2e use its `rc` client.
+4. A Postgres major bump changes the data directory: delete the PVC.
+5. Gate: the `integration`-tagged tests of PR CI, those of
+   `components/queryengine` (`-tags 'duckdb_arrow integration'`, not in CI), and
+   e2e.
 
 ## Third-party chart dependencies
-`charts/datuplet` and `charts/datuplet-dev` commit a `Chart.lock`; after a
-version bump run `helm dependency update` for the chart and commit it. Run
+`charts/datuplet` commits a `Chart.lock`; after a version bump run
+`helm dependency update charts/datuplet` and commit it. Run
 `make lint` for the golden renders of the Lakekeeper part.
 
 ## Helper images (chart values: kubectl helper = alpine/k8s)

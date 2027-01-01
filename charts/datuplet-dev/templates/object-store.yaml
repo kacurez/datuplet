@@ -1,0 +1,136 @@
+{{- if .Values.objectStore.enabled }}
+{{- include "datuplet-dev.validateObjectStore" . }}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: datuplet-dev-object-store
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "datuplet-dev.objectStoreLabels" . | nindent 4 }}
+type: Opaque
+stringData:
+  accessKey: {{ .Values.objectStore.accessKey | toString | quote }}
+  secretKey: {{ .Values.objectStore.secretKey | toString | quote }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: datuplet-dev-object-store
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "datuplet-dev.objectStoreLabels" . | nindent 4 }}
+data:
+  # The image's entrypoint creates these on every start, once the server is up,
+  # and ends the container if it cannot.
+  buckets.json: {{ list (.Values.objectStore.bucket | toString) | toJson | quote }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: datuplet-dev-object-store
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "datuplet-dev.objectStoreLabels" . | nindent 4 }}
+spec:
+  selector:
+    {{- include "datuplet-dev.objectStoreSelectorLabels" . | nindent 4 }}
+  ports:
+    - { name: s3, port: 9000, targetPort: s3 }
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: datuplet-dev-object-store
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "datuplet-dev.objectStoreLabels" . | nindent 4 }}
+spec:
+  replicas: 1
+  serviceName: datuplet-dev-object-store
+  selector:
+    matchLabels:
+      {{- include "datuplet-dev.objectStoreSelectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "datuplet-dev.objectStoreSelectorLabels" . | nindent 8 }}
+      annotations:
+        # Restart when the credentials or the bucket change.
+        checksum/config: {{ list .Values.objectStore.accessKey .Values.objectStore.secretKey .Values.objectStore.bucket | toJson | sha256sum }}
+    spec:
+      automountServiceAccountToken: false
+      {{- with .Values.objectStore.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        # The image's rustfs user.
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: rustfs
+          image: {{ .Values.objectStore.image | quote }}
+          imagePullPolicy: {{ .Values.objectStore.imagePullPolicy }}
+          ports:
+            - { containerPort: 9000, name: s3 }
+          env:
+            - name: RUSTFS_ACCESS_KEY
+              valueFrom: { secretKeyRef: { name: datuplet-dev-object-store, key: accessKey } }
+            - name: RUSTFS_SECRET_KEY
+              valueFrom: { secretKeyRef: { name: datuplet-dev-object-store, key: secretKey } }
+            # The default of `register.sh --s3-region`. RustFS refuses a bucket
+            # created for another region than its own.
+            - { name: RUSTFS_REGION, value: local-01 }
+            - { name: RUSTFS_BOOTSTRAP_ENDPOINT, value: "http://127.0.0.1:9000" }
+            - { name: RUSTFS_CONSOLE_ENABLE, value: "false" }
+            - { name: RUSTFS_CHECK_UPDATE, value: "false" }
+            # Empty: log to stdout.
+            - { name: RUSTFS_OBS_LOG_DIRECTORY, value: "" }
+            - { name: BUCKET, value: {{ .Values.objectStore.bucket | toString | quote }} }
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: tmp
+              mountPath: /tmp
+            - name: config
+              mountPath: /etc/rustfs/bootstrap/buckets.json
+              subPath: buckets.json
+              readOnly: true
+          # Not Ready until the bucket exists and the credentials open it.
+          readinessProbe:
+            exec:
+              command:
+                - sh
+                - -c
+                - >-
+                  curl -fsSI -o /dev/null --max-time 4 --aws-sigv4 "aws:amz:$RUSTFS_REGION:s3"
+                  --user "$RUSTFS_ACCESS_KEY:$RUSTFS_SECRET_KEY" "http://127.0.0.1:9000/$BUCKET"
+            periodSeconds: 5
+            timeoutSeconds: 5
+          resources:
+            {{- toYaml .Values.objectStore.resources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: ["ALL"] }
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        - name: config
+          configMap:
+            name: datuplet-dev-object-store
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        {{- with .Values.objectStore.storage.storageClassName }}
+        storageClassName: {{ . | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.objectStore.storage.size }}
+{{- end }}

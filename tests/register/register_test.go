@@ -104,10 +104,10 @@ func stubKubectl(dir string, args []string) error {
 		return jp.Execute(os.Stdout, obj)
 	case strings.HasPrefix(joined, "get pods -n "+namespace+" "):
 		return getPods(dir, args[4:])
-	case strings.HasPrefix(joined, "get secret ") && slices.Contains(args, "minio"):
-		v := s3AccessKey
-		if strings.Contains(joined, "rootPassword") {
-			v = s3SecretKey
+	case strings.HasPrefix(joined, "get secret ") && slices.Contains(args, "datuplet-dev-object-store"):
+		v, ok := map[string]string{"{.data.accessKey}": s3AccessKey, "{.data.secretKey}": s3SecretKey}[flagValue(args, "jsonpath=")]
+		if !ok {
+			return fmt.Errorf("unexpected key in %q", joined)
 		}
 		fmt.Print(base64.StdEncoding.EncodeToString([]byte(v)))
 		return nil

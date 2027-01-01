@@ -78,12 +78,12 @@ func MintAdminCLIToken(ctx context.Context, h *FGAHarness, lifetime time.Duratio
 	return signed, nil
 }
 
-// K8sQueryTarget builds the K8s-tier QueryTarget (MinIO S3 endpoint via
+// K8sQueryTarget builds the K8s-tier QueryTarget (object store S3 endpoint via
 // NodePort/port-forward + a lakekeeper-vended Resolver) the duckdb assertion
 // helpers (AssertSchema / AssertRowCount) need to read a run's output table.
 // Mirrors RunScenario's own target assembly (scenario.go) so E3 verifies output
 // the same way the migrated scenarios do. The returned target may be empty
-// (IsEmpty) when MinIO is unreachable — callers should skip data assertions in
+// (IsEmpty) when the object store is unreachable — callers should skip data assertions in
 // that case, matching RunScenario's behaviour.
 func K8sQueryTarget(t *testing.T, ctx context.Context, h *FGAHarness) (QueryTarget, error) {
 	t.Helper()

@@ -12,7 +12,7 @@ install them.
 | 3 | [`scripts/register.sh`](#registration) | Warehouse, admin user, project, grants |
 
 For a development cluster, a second chart, `datuplet-dev`, provides a throwaway
-Postgres and MinIO; see [Try it](#try-it-development-only).
+Postgres and RustFS; see [Try it](#try-it-development-only).
 
 Datuplet ships no authorization model. Lakekeeper's `migrate` creates the OpenFGA
 store and installs its own model. Until then pipeline-api runs and is Ready, but
@@ -84,8 +84,7 @@ real pipeline end-to-end.
 - `kubectl` configured to the target cluster.
 - When installing from a clone, network access to the dependency chart repos
   `https://openfga.github.io/helm-charts` and
-  `https://lakekeeper.github.io/lakekeeper-charts` (plus
-  `https://charts.min.io/` with `--with-dev-deps`).
+  `https://lakekeeper.github.io/lakekeeper-charts`.
 
 ### Postgres
 
@@ -201,9 +200,9 @@ Secret and set `lakekeeper.secretBackend.postgres.encryptionKeySecret`.
 ### Try it (development only)
 
 `--with-dev-deps` first installs the `datuplet-dev` chart: one Postgres, one
-MinIO and the three Postgres Secrets, and passes the matching NetworkPolicy
-egress rules to `datuplet`. **It is for development only**: fixed Postgres
-passwords, single instance, no TLS, no backups.
+RustFS object store and their Secrets, and passes the matching NetworkPolicy
+egress rules to `datuplet`. **It is for development only**: fixed passwords,
+single instance, no TLS, no backups.
 
 ```bash
 # From a local clone:
@@ -243,7 +242,7 @@ By hand, see [charts/datuplet-dev/README.md](../charts/datuplet-dev/README.md).
      --admin-email you@example.com --admin-password "$ADMIN_PASSWORD"
    ```
 
-Without those flags `register.sh` assumes the dev bundle's MinIO and the
+Without those flags `register.sh` assumes the dev bundle's object store and the
 insecure default admin `admin@datuplet.local` / `changeme`.
 
 Without `install.sh`, the same is `helm install` followed by `register.sh`:
@@ -484,7 +483,7 @@ RBAC needed by whoever runs it, all in the release namespace:
 |---|---|---|
 | `deployments` | get | both |
 | `services` | get | both |
-| `secrets`, name `minio` | get | both, only for S3 without `--s3-access-key` and `--s3-secret-key` |
+| `secrets`, name `datuplet-dev-object-store` | get | both, only for S3 without `--s3-access-key` and `--s3-secret-key` |
 | `pods` | get, list | both |
 | `pods/exec` | create, get | exec |
 | `pods` | watch | job |
@@ -580,11 +579,9 @@ Left behind:
   RoleBinding of the hooks.
 - The CRDs and their objects, and the per-project namespaces (`datuplet-<uuid>`).
 - Your own Secrets, databases and bucket, untouched.
-- Dev bundle: the Postgres volume claim `data-datuplet-dev-postgres-0` stays,
-  while the MinIO claim (and with it the bucket's data) is deleted. Delete the
-  Postgres claim before reinstalling, or its databases will describe data that
-  is gone:
-  `kubectl delete pvc -n datuplet data-datuplet-dev-postgres-0`.
+- Dev bundle: the volume claims `data-datuplet-dev-postgres-0` and
+  `data-datuplet-dev-object-store-0`. Keep both or delete both: the databases
+  describe the data in the object store.
 
 To reinstall against the same databases, keep
 `lakekeeper-postgres-encryption`; Lakekeeper cannot read its stored credentials

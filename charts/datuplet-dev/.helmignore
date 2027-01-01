@@ -5,3 +5,6 @@
 .idea/
 *.tmproj
 .vscode/
+# This chart has no subcharts. Helm would still render a tarball that an
+# earlier version left here.
+charts/

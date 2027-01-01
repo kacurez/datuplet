@@ -19,7 +19,7 @@ regression):
   so the ingress rule permits :8090 from all sources.
 
   EGRESS is DNS + pipeline-api ONLY. query-worker additionally egresses to
-  lakekeeper (:8181) and minio (:9000) for its data plane; app-worker MUST NOT.
+  lakekeeper (:8181) and the object store (:9000) for its data plane; app-worker MUST NOT.
   app-worker holds ZERO storage credentials — every data read is proxied
   through pipeline-api's project-scoped query route under a per-render
   impersonation JWT (spec §4/§9). Granting it lakekeeper/object-store reach

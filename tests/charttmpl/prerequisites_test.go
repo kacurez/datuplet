@@ -1,6 +1,7 @@
 package charttmpl
 
 import (
+	"maps"
 	"os/exec"
 	"path/filepath"
 	"slices"
@@ -246,7 +247,7 @@ func TestDevBundleEgressMatchesItsPods(t *testing.T) {
 		port          int
 	}{
 		{"pipeline-observer-egress", "StatefulSet/datuplet-dev-postgres", 5432},
-		{"query-worker", "Deployment/minio", 9000},
+		{"query-worker", "StatefulSet/datuplet-dev-object-store", 9000},
 	} {
 		rules := rulesForPort(egress(t, main, tc.policy), tc.port)
 		if len(rules) != 1 || len(rules[0].To) != 1 || rules[0].To[0].PodSelector == nil {
@@ -326,6 +327,12 @@ func TestDevBundleRefusedValues(t *testing.T) {
 		"empty password":       {dbs + "openfga.password=", "postgres.databases.openfga.password must not be empty"},
 		"null password":        {dbs + "lakekeeper.password=null", "postgres.databases.lakekeeper.password must not be empty"},
 		"empty superuser pass": {"postgres.superuserPassword=", "postgres.superuserPassword must not be empty"},
+		"short access key":     {"objectStore.accessKey=ab", "objectStore.accessKey must be at least 3"},
+		"access key with a :":  {"objectStore.accessKey=user:x", "objectStore.accessKey must be at least 3"},
+		"null access key":      {"objectStore.accessKey=null", "objectStore.accessKey must be at least 3"},
+		"short secret key":     {"objectStore.secretKey=1234567", "objectStore.secretKey must be at least 8"},
+		"empty secret key":     {"objectStore.secretKey=", "objectStore.secretKey must be at least 8"},
+		"bucket name":          {"objectStore.bucket=Datuplet", `objectStore.bucket: "Datuplet" is not a valid bucket name`},
 	} {
 		t.Run(name, func(t *testing.T) {
 			out, err := exec.Command(helmOrSkip(t, "datuplet-dev"),
@@ -350,6 +357,47 @@ func TestDevBundleReadyOnlyAfterProvisioning(t *testing.T) {
 	}
 	if at[0] < 0 || !slices.IsSorted(at) {
 		t.Errorf("want traps, marker removal, provisioning, marker in that order, got %v in %q", at, script)
+	}
+}
+
+// The object store is Ready once a request with its credentials finds the bucket,
+// which the image creates from the ConfigMap. register.sh reads the Secret's keys.
+func TestDevBundleObjectStore(t *testing.T) {
+	const name = "datuplet-dev-object-store"
+	docs := render(t, "datuplet-dev", "--set", "objectStore.bucket=other", "--set-string", "objectStore.secretKey=12345678")
+	var secret, config map[string]string
+	for _, s := range ofKind[corev1.Secret](t, docs, "Secret") {
+		if s.Name == name {
+			secret = s.StringData
+		}
+	}
+	if want := map[string]string{"accessKey": "datuplet", "secretKey": "12345678"}; !maps.Equal(secret, want) {
+		t.Errorf("Secret = %v, want %v", secret, want)
+	}
+	for _, c := range ofKind[corev1.ConfigMap](t, docs, "ConfigMap") {
+		if c.Name == name {
+			config = c.Data
+		}
+	}
+	if config["buckets.json"] != `["other"]` {
+		t.Errorf("buckets.json = %q", config["buckets.json"])
+	}
+	c := pods(t, docs)["StatefulSet/"+name].container(t, "rustfs")
+	env := map[string]string{}
+	for _, e := range c.Env {
+		env[e.Name] = e.Value
+	}
+	// register.sh registers the warehouse with this region.
+	if env["RUSTFS_REGION"] != "local-01" || env["BUCKET"] != "other" {
+		t.Errorf("env = %v", env)
+	}
+	if p := c.ReadinessProbe; p == nil || p.Exec == nil || !strings.Contains(strings.Join(p.Exec.Command, " "), "$BUCKET") {
+		t.Errorf("readiness probe = %+v, want a request for the bucket", p)
+	}
+
+	off := render(t, "datuplet-dev", "--set", "objectStore.enabled=false", "--set", "objectStore.accessKey=")
+	if p, ok := pods(t, off)["StatefulSet/"+name]; ok {
+		t.Errorf("objectStore.enabled=false renders %+v", p)
 	}
 }
 

@@ -38,15 +38,15 @@
 #   --warehouse-name NAME      Lakekeeper warehouse name    (default: datuplet)
 #   --warehouse-type s3|gcs    Warehouse storage type       (default: s3)
 #
-# S3 / MinIO options (for --warehouse-type=s3):
-#   --s3-endpoint    URL       S3/MinIO endpoint URL
-#                              (default: read from minio Secret in the namespace,
-#                               falls back to http://minio.<namespace>.svc.cluster.local:9000)
+# S3 options (for --warehouse-type=s3):
+#   --s3-endpoint    URL       S3 endpoint URL
+#                              (default: datuplet-dev's object store,
+#                               http://datuplet-dev-object-store.<namespace>.svc.cluster.local:9000)
 #   --s3-bucket      BUCKET    S3 bucket name               (default: datuplet)
 #   --s3-access-key  KEY       S3 access key
-#                              (default: read from minio Secret key 'rootUser')
+#                              (default: key 'accessKey' of Secret datuplet-dev-object-store)
 #   --s3-secret-key  SECRET    S3 secret key
-#                              (default: read from minio Secret key 'rootPassword')
+#                              (default: key 'secretKey' of Secret datuplet-dev-object-store)
 #   --s3-region      REGION    S3 region                    (default: local-01)
 #   --path-style               Enable S3 path-style         (default: true)
 #   --no-sts                   Disable STS-vended creds     (default: sts enabled,
@@ -65,9 +65,8 @@
 #   --dry-run                  Print commands without executing
 #   --help                     Show this help
 #
-# MinIO credentials note:
-#   The minio subchart (fullnameOverride=minio) creates a Secret named "minio"
-#   with keys "rootUser" and "rootPassword". This script reads those by default.
+# S3 credentials note:
+#   The defaults are for the development bundle, charts/datuplet-dev.
 #   If you use --s3-access-key / --s3-secret-key, the Secret is not consulted.
 
 set -euo pipefail
@@ -173,20 +172,22 @@ kube() {
   fi
 }
 
-# ─── Resolve minio credentials from the cluster ───────────────────────────────
-# The minio subchart (fullnameOverride=minio) creates Secret "minio" with
-# keys "rootUser" and "rootPassword". We read those unless overridden by flags.
-resolve_minio_creds() {
+# ─── Resolve the S3 credentials and endpoint ──────────────────────────────────
+# charts/datuplet-dev names its object store's Secret and Service so. We use them
+# unless overridden by flags.
+DEV_OBJECT_STORE="datuplet-dev-object-store"
+
+resolve_s3_defaults() {
   if [[ -z "$S3_ACCESS_KEY" ]] || [[ -z "$S3_SECRET_KEY" ]]; then
-    echo "  Resolving MinIO credentials from Secret 'minio' in namespace ${NAMESPACE}..."
-    if S3_ACCESS_KEY_RAW=$($KUBECTL get secret -n "$NAMESPACE" minio \
-        -o jsonpath='{.data.rootUser}' 2>/dev/null); then
+    echo "  Resolving S3 credentials from Secret '${DEV_OBJECT_STORE}' in namespace ${NAMESPACE}..."
+    if S3_ACCESS_KEY_RAW=$($KUBECTL get secret -n "$NAMESPACE" "$DEV_OBJECT_STORE" \
+        -o jsonpath='{.data.accessKey}' 2>/dev/null); then
       S3_ACCESS_KEY=$(printf '%s' "$S3_ACCESS_KEY_RAW" | base64 -d)
-      S3_SECRET_KEY=$($KUBECTL get secret -n "$NAMESPACE" minio \
-        -o jsonpath='{.data.rootPassword}' | base64 -d)
-      echo "  MinIO credentials resolved from Secret."
+      S3_SECRET_KEY=$($KUBECTL get secret -n "$NAMESPACE" "$DEV_OBJECT_STORE" \
+        -o jsonpath='{.data.secretKey}' | base64 -d)
+      echo "  S3 credentials resolved from Secret."
     else
-      echo "  WARNING: Secret 'minio' not found in namespace ${NAMESPACE}." >&2
+      echo "  WARNING: Secret '${DEV_OBJECT_STORE}' not found in namespace ${NAMESPACE}." >&2
       echo "  Pass --s3-access-key and --s3-secret-key explicitly." >&2
       if [[ "$DRY_RUN" != "true" ]]; then
         exit 1
@@ -196,7 +197,7 @@ resolve_minio_creds() {
     fi
   fi
   if [[ -z "$S3_ENDPOINT" ]]; then
-    S3_ENDPOINT="http://minio.${NAMESPACE}.svc.cluster.local:9000"
+    S3_ENDPOINT="http://${DEV_OBJECT_STORE}.${NAMESPACE}.svc.cluster.local:9000"
     echo "  S3 endpoint defaulting to ${S3_ENDPOINT}"
   fi
 }
@@ -597,13 +598,13 @@ if [[ "$MODE" == "exec" ]]; then
   echo "   Pod: ${PIPELINE_API_POD}"
 fi
 
-# ─── Resolve MinIO credentials ───────────────────────────────────────────────
+# ─── Resolve the S3 defaults ─────────────────────────────────────────────────
 if [[ "$WAREHOUSE_TYPE" == "s3" ]] && [[ "$DRY_RUN" != "true" ]]; then
-  resolve_minio_creds
+  resolve_s3_defaults
 elif [[ "$WAREHOUSE_TYPE" == "s3" ]] && [[ "$DRY_RUN" == "true" ]]; then
   S3_ACCESS_KEY="${S3_ACCESS_KEY:-datuplet}"
   S3_SECRET_KEY="${S3_SECRET_KEY:-changeme}"
-  S3_ENDPOINT="${S3_ENDPOINT:-http://minio.${NAMESPACE}.svc.cluster.local:9000}"
+  S3_ENDPOINT="${S3_ENDPOINT:-http://${DEV_OBJECT_STORE}.${NAMESPACE}.svc.cluster.local:9000}"
 fi
 
 if [[ "$MODE" == "job" && "$DRY_RUN" != "true" ]]; then

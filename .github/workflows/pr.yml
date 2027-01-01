@@ -36,8 +36,8 @@ jobs:
       - name: go vet
         run: go vet ./...
 
-      # tests/charttmpl renders both charts, whose subchart tarballs are not
-      # committed.
+      # tests/charttmpl renders both charts; the subchart tarballs of datuplet
+      # are not committed.
       - name: Install Helm
         uses: azure/setup-helm@v5
         with:
@@ -47,9 +47,7 @@ jobs:
         run: |
           helm repo add openfga https://openfga.github.io/helm-charts
           helm repo add lakekeeper https://lakekeeper.github.io/lakekeeper-charts
-          helm repo add minio https://charts.min.io/
           helm dependency build charts/datuplet
-          helm dependency build charts/datuplet-dev
 
       - name: go test
         run: go test -count=1 ./...
@@ -160,7 +158,6 @@ jobs:
         # repo to be locally registered — it won't auto-fetch "unmanaged" repos.
         run: |
           helm repo add openfga https://openfga.github.io/helm-charts
-          helm repo add minio https://charts.min.io/
           helm repo add lakekeeper https://lakekeeper.github.io/lakekeeper-charts
 
       - name: helm dependency build

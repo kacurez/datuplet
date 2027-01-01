@@ -415,7 +415,7 @@ These are conventions a new contributor wouldn't infer from the code:
 | `components/` | The three built-ins (`data-generator`, `http-json-extractor`, `sql-transform`) plus `queryengine` (the DuckDB engine behind query-worker and `datuplet-query`, not a pipeline component). |
 | `ui/product/` | Browser SPA (vanilla ES modules). |
 | `ui/appshell/` | Viewer-facing shell app-worker serves alongside a render (OutputDoc → DOM, Vega-Lite embed, DOMPurify/marked) — distinct from `ui/product/`'s author-facing SPA (RFC 028). |
-| `charts/` | Two Helm charts: `datuplet` (OpenFGA and Lakekeeper are its subcharts) and `datuplet-dev`, a development-only Postgres + MinIO installed before it. |
+| `charts/` | Two Helm charts: `datuplet` (OpenFGA and Lakekeeper are its subcharts) and `datuplet-dev`, a development-only Postgres + RustFS object store installed before it. |
 | `utils/docker/` | Dockerfiles for all services. |
 | `examples/pipelines/` | Example PipelineDocs, envelope-free (CI-guarded; RFC 027). |
 | `scripts/` | `install.sh` / `upgrade.sh` (the single install path), `register.sh`, `verify-versions.sh` (CI), `e2e-port-forward.sh`. |

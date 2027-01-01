@@ -32,7 +32,7 @@ import (
 // warehouse (pkg/pipelineapi/lakekeeper S3WarehouseProfile default).
 const e2eWarehouseRegion = "local-01"
 
-// hostIOCatalog loads tables with IO against the host-reachable MinIO
+// hostIOCatalog loads tables with IO against the host-reachable object store
 // endpoint: lakekeeper vends the in-cluster endpoint, which the host cannot
 // reach. Commits go to lakekeeper unchanged.
 type hostIOCatalog struct {
@@ -53,7 +53,7 @@ func (c hostIOCatalog) CommitTable(ctx context.Context, ident icebergtable.Ident
 }
 
 // hostIOLoader returns a function that loads (namespace, table) from
-// lakekeeper as alice, with IO against the host-reachable MinIO endpoint.
+// lakekeeper as alice, with IO against the host-reachable object store endpoint.
 func hostIOLoader(ctx context.Context, h *FGAHarness, clientName, namespace, table string) (func() (*icebergtable.Table, error), error) {
 	cli, err := catalogwriter.NewClient(ctx, catalogwriter.ClientConfig{
 		Name:      clientName,
@@ -72,9 +72,9 @@ func hostIOLoader(ctx context.Context, h *FGAHarness, clientName, namespace, tab
 		return nil, fmt.Errorf("open lakekeeper catalog: %w", err)
 	}
 	props := map[string]string{
-		icebergio.S3EndpointURL:            "http://" + minioLocalAddress,
-		icebergio.S3AccessKeyID:            minioAccessKey,
-		icebergio.S3SecretAccessKey:        minioSecretKey,
+		icebergio.S3EndpointURL:            "http://" + storeLocalAddress,
+		icebergio.S3AccessKeyID:            storeAccessKey,
+		icebergio.S3SecretAccessKey:        storeSecretKey,
 		icebergio.S3Region:                 e2eWarehouseRegion,
 		icebergio.S3ForceVirtualAddressing: "false",
 	}

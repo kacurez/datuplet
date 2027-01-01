@@ -1,8 +1,8 @@
 # Quickstart — kind (local laptop)
 
 Install Datuplet on a local kind cluster in about 10 minutes. The development
-bundle (`datuplet-dev`) provides a throwaway Postgres and a MinIO as the
-warehouse; no cloud account is required.
+bundle (`datuplet-dev`) provides a throwaway Postgres and a RustFS object store
+as the warehouse; no cloud account is required.
 
 ---
 
@@ -219,7 +219,7 @@ kubectl logs -n datuplet <pod-name> -c component
 kind delete cluster --name datuplet
 ```
 
-This removes the cluster and all in-cluster state (Postgres, MinIO data).
+This removes the cluster and all in-cluster state (Postgres and object store data).
 
 ---
 

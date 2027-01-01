@@ -287,7 +287,7 @@ func TestAgentLoop_SchemaToVerify(t *testing.T) {
 		t.Fatalf("build K8s query target: %v", err)
 	}
 	if target.IsEmpty() {
-		t.Skip("MinIO unreachable — skipping duckdb output verification (data-plane run already Succeeded)")
+		t.Skip("object store unreachable — skipping duckdb output verification (data-plane run already Succeeded)")
 	}
 	framework.AssertSchema(t, target, bucket, "daily_summary", map[string]string{
 		"day":   "", // presence-only: literal type inference is not load-bearing here
