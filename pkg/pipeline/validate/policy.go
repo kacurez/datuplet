@@ -26,6 +26,15 @@ type GatewayBounds struct {
 	MaxTargetFileSize int64
 }
 
+// Limits are the ceilings that the gateways of this installation enforce on every
+// run, so they hold for superadmins too. Both fields are the effective ceilings:
+// the caller fills in the gateway's default for one the operator did not set. A
+// nil *Limits disables the check.
+type Limits struct {
+	UpsertMaxKeys        int64
+	MaxPendingDeleteKeys int64
+}
+
 // checkResourcesAgainstMax appends a Finding for every requests/limits entry
 // whose resource name is absent from max, or whose quantity exceeds the max
 // for that name. The full ResourceList is walked (cpu, memory,
@@ -73,15 +82,31 @@ func checkGatewayBounds(p *datupletv1.Pipeline, pol *Policy) []Finding {
 	check := func(knob, bound int64, name string) {
 		if bound != 0 && knob > bound {
 			out = append(out, Finding{
-				Path:     "gateway." + name,
-				Message:  fmt.Sprintf("gateway.%s=%d exceeds policy max %d", name, knob, bound),
-				Severity: severityError,
+				Path:       "gateway." + name,
+				Message:    fmt.Sprintf("gateway.%s=%d exceeds policy max %d", name, knob, bound),
+				Severity:   severityError,
+				OverPolicy: true,
 			})
 		}
 	}
 	check(p.Spec.Gateway.ChunkSize, pol.Gateway.MaxChunkSize, "chunkSize")
 	check(p.Spec.Gateway.TargetFileSize, pol.Gateway.MaxTargetFileSize, "targetFileSize")
 	return out
+}
+
+// checkGatewayCeilings reports the settings above limits. A value above the fixed
+// range is left to checkRowGroupSettings.
+func checkGatewayCeilings(p *datupletv1.Pipeline, limits *Limits) []Finding {
+	var findings []Finding
+	check := func(name string, value *int64, ceiling int64) {
+		if value != nil && *value > ceiling && *value <= iospec.MaxUpsertKeys {
+			findings = append(findings, Finding{Path: "gateway." + name, Severity: severityError, Message: fmt.Sprintf(
+				"%d is more than this installation allows (%d); lower it, or ask the operator to raise gatewayLimits.%s", *value, ceiling, name)})
+		}
+	}
+	check("upsertMaxKeys", p.Spec.Gateway.UpsertMaxKeys, limits.UpsertMaxKeys)
+	check("maxPendingDeleteKeys", p.Spec.Gateway.MaxPendingDeleteKeys, limits.MaxPendingDeleteKeys)
+	return findings
 }
 
 // checkRowGroupSettings reports the gateway settings with fixed bounds that are
@@ -93,7 +118,7 @@ func checkRowGroupSettings(p *datupletv1.Pipeline) []Finding {
 		iospec.ValidateRowGroupSettings("gateway.bufferSize", g.BufferSize, "gateway.rowGroupSize", g.RowGroupSize),
 		iospec.ValidateUpsertSettings("gateway.upsertMaxKeys", g.UpsertMaxKeys, "gateway.maxPendingDeleteKeys", g.MaxPendingDeleteKeys),
 	) {
-		findings = append(findings, Finding(f))
+		findings = append(findings, Finding{Path: f.Path, Message: f.Message, Severity: f.Severity})
 	}
 	return findings
 }

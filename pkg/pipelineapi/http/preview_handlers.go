@@ -97,7 +97,7 @@ func (s *Server) handleCreatePreview(w http.ResponseWriter, r *http.Request) {
 
 	// The gates below mirror handlePutPipeline's create path (no stored
 	// pipeline, so the "old" spec is empty); keep the two in step.
-	pl, findings := validate.ValidatePipelineDoc(body, name, s.registry, nil)
+	pl, findings := validate.ValidatePipelineDoc(body, name, s.registry, nil, s.limits)
 	if pl == nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{
 			"error": "validation failed", "findings": findings,
@@ -114,9 +114,9 @@ func (s *Server) handleCreatePreview(w http.ResponseWriter, r *http.Request) {
 				"modifying component resources requires superadmin privileges")
 			return
 		}
-		_, findings = validate.ValidatePipelineDoc(body, name, s.registry, s.policy)
+		_, findings = validate.ValidatePipelineDoc(body, name, s.registry, s.policy, s.limits)
 		for _, f := range findings {
-			if f.Severity == "error" && strings.HasPrefix(f.Path, "gateway.") {
+			if f.OverPolicy {
 				writeError(w, http.StatusForbidden,
 					"modifying gateway settings beyond policy bounds requires superadmin privileges")
 				return

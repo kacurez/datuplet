@@ -213,7 +213,7 @@ func (s *Server) handlePutPipeline(w http.ResponseWriter, r *http.Request) {
 	// treats a nil RegistryView as "skip resolution" (see R5), so this stays
 	// a soft-degrade rather than a nil-deref. Validate with pol=nil here — the
 	// identity-correct policy is applied in the diff-gate below.
-	pl, findings := validate.ValidatePipelineDoc(body, name, s.registry, nil)
+	pl, findings := validate.ValidatePipelineDoc(body, name, s.registry, nil, s.limits)
 	// A strict-decode failure yields pl==nil with a single error finding;
 	// surface it with the findings contract before touching the diff-gate.
 	if pl == nil {
@@ -260,12 +260,13 @@ func (s *Server) handlePutPipeline(w http.ResponseWriter, r *http.Request) {
 		}
 		// Re-validate against the policy so gateway-bound violations surface;
 		// reject any as 403 for a non-superadmin (before the 400 findings path).
+		// Other gateway errors hold for superadmins too and stay findings.
 		// Re-running ValidatePipelineDoc (not ValidateTyped alone) keeps the
 		// ValidatePipelineDoc-only findings (name-format, name-mismatch) that a
 		// bare ValidateTyped call would silently drop — mirrors handleValidatePipeline.
-		_, findings = validate.ValidatePipelineDoc(body, name, s.registry, s.policy)
+		_, findings = validate.ValidatePipelineDoc(body, name, s.registry, s.policy, s.limits)
 		for _, f := range findings {
-			if f.Severity == "error" && strings.HasPrefix(f.Path, "gateway.") {
+			if f.OverPolicy {
 				writeError(w, http.StatusForbidden,
 					"modifying gateway settings beyond policy bounds requires superadmin privileges")
 				return
@@ -391,7 +392,7 @@ func (s *Server) handleValidatePipeline(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 
-	pl, findings := validate.ValidatePipelineDoc(body, name, s.registry, nil)
+	pl, findings := validate.ValidatePipelineDoc(body, name, s.registry, nil, s.limits)
 	// pl is nil only when the body could not be decoded as a PipelineDoc at
 	// all (e.g. the legacy Kubernetes CR envelope, or plain invalid
 	// YAML/JSON syntax) — the one case that stays an "unreadable body" 400
@@ -433,7 +434,7 @@ func (s *Server) handleValidatePipeline(w http.ResponseWriter, r *http.Request) 
 		// never early-returns on a readable body, so re-deriving via
 		// ValidateTyped alone would silently drop those two ValidatePipelineDoc-
 		// only findings. Re-running ValidatePipelineDoc instead keeps them.
-		_, findings = validate.ValidatePipelineDoc(body, name, s.registry, s.policy)
+		_, findings = validate.ValidatePipelineDoc(body, name, s.registry, s.policy, s.limits)
 		if modified {
 			findings = append(findings, validate.Finding{
 				Message:  "modifying component resources requires superadmin privileges",
@@ -488,7 +489,7 @@ func (s *Server) storedPipelineSpec(ctx context.Context, projectID uuid.UUID, na
 	case err != nil:
 		return nil, err
 	}
-	p, _ := validate.ValidatePipelineDoc(stored.Doc, name, s.registry, nil)
+	p, _ := validate.ValidatePipelineDoc(stored.Doc, name, s.registry, nil, nil)
 	if p == nil {
 		log.Printf("put-pipeline: stored doc for %s/%s failed to parse; treating old resources as none", projectID, name)
 		return &datupletv1.Pipeline{}, nil

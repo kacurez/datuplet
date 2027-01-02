@@ -179,6 +179,32 @@ func TestTriggerRun_HappyPath(t *testing.T) {
 	}
 }
 
+// A document saved before the operator lowered a ceiling still starts: the
+// gateway refuses it with its own message.
+func TestTriggerRun_StoredAboveCeiling(t *testing.T) {
+	ts, pool, fakeAuthz, cleanup := freshServerWithK8sClient(t, fake.NewClientBuilder().WithScheme(pkg8s.Scheme()).Build(),
+		func(s *apihttp.Server, _ *pgxpool.Pool, _ *authztest.Fake) *apihttp.Server {
+			return s.WithGatewayLimits(t6Limits)
+		})
+	defer cleanup()
+	ctx := context.Background()
+	cookie, alice := seedUserAndLogin(t, pool, ts.URL, "a@example.com", "x")
+	proj, err := store.CreateProject(ctx, pool, "proj")
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedProjectAuthz(t, pool, fakeAuthz, alice.ID, proj.ID, "editor")
+	doc := pipelineYAMLWithGateway(`{"upsertMaxKeys": 3001, "maxPendingDeleteKeys": 5001}`)
+	if _, err := store.CreatePipeline(ctx, pool, proj.ID, "etl", "", doc); err != nil {
+		t.Fatal(err)
+	}
+	resp := postJSON(t, ts.URL+"/api/v1/projects/"+proj.ID.String()+"/pipelines/etl/runs", map[string]any{}, cookie)
+	defer resp.Body.Close()
+	if body, _ := readAll(resp); resp.StatusCode != 201 {
+		t.Fatalf("status = %d, want 201; body=%s", resp.StatusCode, body)
+	}
+}
+
 // TestTriggerRun_ViewerForbidden confirms a user seeded with the
 // `viewer` role (read-only — only `describe_effective` is granted) is rejected
 // from the trigger handler. Trigger requires `data_admin`; the fake

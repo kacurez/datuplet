@@ -176,11 +176,32 @@ func TestRewrite_OutputValidates(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, findings := validate.ValidatePipelineDoc(raw, "preview-ab12cd34", nil, nil)
+	_, findings := validate.ValidatePipelineDoc(raw, "preview-ab12cd34", nil, nil, nil)
 	for _, f := range findings {
 		if f.Severity == "error" {
 			t.Fatalf("finding: %+v", f)
 		}
+	}
+}
+
+// Create validates the rewritten document without limits, because the handler
+// has checked the settings that the rewrite keeps.
+func TestRewrite_KeepsGatewaySettings(t *testing.T) {
+	doc := twoStageDoc()
+	doc.Gateway.MaxPendingDeleteKeys = new(int64(3_000_000))
+	res, err := Rewrite(doc, testID, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := res.Doc.Gateway.MaxPendingDeleteKeys; n == nil || *n != 3_000_000 {
+		t.Errorf("maxPendingDeleteKeys = %v, want 3000000", n)
+	}
+	raw, err := json.Marshal(res.Doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, findings := validate.ValidatePipelineDoc(raw, res.Doc.Name, nil, nil, nil); hasError(findings) {
+		t.Errorf("findings = %+v", findings)
 	}
 }
 
@@ -203,7 +224,7 @@ func TestRewrite_SameStageInputs(t *testing.T) {
 	} {
 		doc := &config.Pipeline{Name: "orig", Stages: stages}
 		raw, _ := json.Marshal(doc)
-		_, findings := validate.ValidatePipelineDoc(raw, "orig", nil, nil)
+		_, findings := validate.ValidatePipelineDoc(raw, "orig", nil, nil, nil)
 		for _, f := range findings {
 			if f.Severity == "error" {
 				t.Fatalf("original doc should validate: %+v", f)
@@ -219,7 +240,7 @@ func TestRewrite_SameStageInputs(t *testing.T) {
 			t.Errorf("%d stage(s): same-stage input not mapped: %+v", len(stages), in)
 		}
 		rewritten, _ := json.Marshal(res.Doc)
-		_, findings = validate.ValidatePipelineDoc(rewritten, res.Doc.Name, nil, nil)
+		_, findings = validate.ValidatePipelineDoc(rewritten, res.Doc.Name, nil, nil, nil)
 		for _, f := range findings {
 			if f.Severity == "error" {
 				t.Errorf("%d stage(s): rewritten doc invalid: %+v", len(stages), f)

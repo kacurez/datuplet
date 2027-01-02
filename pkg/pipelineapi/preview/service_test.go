@@ -483,6 +483,23 @@ func TestCreate_HappyPath(t *testing.T) {
 	}
 }
 
+func TestCreate_AboveDefaultCeiling(t *testing.T) {
+	e := newEnv(t, roomyCaps)
+	doc := twoStageDoc()
+	doc.Gateway.MaxPendingDeleteKeys = new(int64(3_000_000))
+	resp, err := e.svc.Create(e.ctx, CreateRequest{ProjectID: e.pid, UserID: e.uid, Doc: doc})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	pr := &datupletv1.PipelineRun{}
+	if err := e.k8s.Get(e.ctx, types.NamespacedName{Name: pkg8s.PreviewPipelineRunName(resp.ID), Namespace: testK8sNS}, pr); err != nil {
+		t.Fatalf("PipelineRun: %v", err)
+	}
+	if n := pr.Spec.PipelineSpec.Gateway.MaxPendingDeleteKeys; n == nil || *n != 3_000_000 {
+		t.Errorf("maxPendingDeleteKeys of the run = %v, want 3000000", n)
+	}
+}
+
 // The PipelineRun deadline starts at status.startTime, so the run token must
 // cover time spent Pending as well as the longest allowed timeout.
 func TestCreate_RunTokenCoversPendingAndMaxTimeout(t *testing.T) {

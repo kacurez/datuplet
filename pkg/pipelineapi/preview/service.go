@@ -164,7 +164,9 @@ func (s *Service) Create(ctx context.Context, r CreateRequest) (*CreateResponse,
 	if err != nil {
 		return nil, fmt.Errorf("encode rewritten doc: %w", err)
 	}
-	if _, findings := validate.ValidatePipelineDoc(rewritten, rw.Doc.Name, nil, nil); hasError(findings) {
+	// Nil limits: the handler checked them on the original, and the rewrite keeps
+	// the gateway settings.
+	if _, findings := validate.ValidatePipelineDoc(rewritten, rw.Doc.Name, nil, nil, nil); hasError(findings) {
 		return nil, fmt.Errorf("rewritten preview doc is invalid: %s", firstError(findings))
 	}
 	original, err := json.Marshal(r.Doc)

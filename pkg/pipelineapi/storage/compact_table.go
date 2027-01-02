@@ -134,7 +134,7 @@ func (h *HTTPHandlers) CompactTable(w http.ResponseWriter, r *http.Request) {
 		writeErrResp(w, http.StatusServiceUnavailable, "compactor_unavailable")
 		return
 	}
-	_, findings := validate.ValidatePipelineDoc(raw, pipelineName, h.Registry, nil)
+	_, findings := validate.ValidatePipelineDoc(raw, pipelineName, h.Registry, nil, nil)
 	var errFindings []validate.Finding
 	for _, f := range findings {
 		if f.Severity != "error" {

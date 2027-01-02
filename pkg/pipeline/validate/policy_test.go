@@ -1,7 +1,10 @@
 package validate
 
 import (
+	"encoding/json"
+	"maps"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 
@@ -121,7 +124,7 @@ func TestRowGroupSettingsBounds(t *testing.T) {
 		p := pipelineWithComponent("c", nil)
 		p.Spec.Gateway = tc.gw
 		got := ""
-		for _, f := range gatewayFindings(ValidateTyped(p, nil, nil)) {
+		for _, f := range gatewayFindings(ValidateTyped(p, nil, nil, nil)) {
 			got += f.Path
 		}
 		if got != tc.want {
@@ -149,6 +152,49 @@ func TestRowGroupSettingsBounds(t *testing.T) {
 		if !ok || p.Minimum == nil || p.Maximum == nil || *p.Minimum != want[0] || *p.Maximum != want[1] {
 			t.Errorf("CRD gateway.%s = %+v, want bounds %v", name, p, want)
 		}
+	}
+}
+
+func TestGatewayCeilings(t *testing.T) {
+	limits := &Limits{UpsertMaxKeys: 3000, MaxPendingDeleteKeys: 5000}
+	const tooLarge = iospec.MaxUpsertKeys + 1
+	for _, tc := range []struct {
+		name            string
+		limits          *Limits
+		upsert, pending int64 // 0: unset
+		want            []string
+	}{
+		{"unset", limits, 0, 0, nil},
+		{"below", limits, 2999, 4999, nil},
+		{"at", limits, 3000, 5000, nil},
+		{"upsertMaxKeys above", limits, 3001, 5000, []string{
+			"gateway.upsertMaxKeys: 3001 is more than this installation allows (3000); lower it, or ask the operator to raise gatewayLimits.upsertMaxKeys"}},
+		{"maxPendingDeleteKeys above", limits, 3000, 5001, []string{
+			"gateway.maxPendingDeleteKeys: 5001 is more than this installation allows (5000); lower it, or ask the operator to raise gatewayLimits.maxPendingDeleteKeys"}},
+		{"nil limits", nil, iospec.MaxUpsertKeys, iospec.MaxUpsertKeys, nil},
+		{"out of the fixed range", limits, tooLarge, tooLarge, []string{
+			"gateway.upsertMaxKeys: gateway.upsertMaxKeys=100000001 is not in 1-100000000",
+			"gateway.maxPendingDeleteKeys: gateway.maxPendingDeleteKeys=100000001 is not in 1-100000000"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := pipelineWithComponent("c", nil)
+			if tc.upsert != 0 {
+				p.Spec.Gateway.UpsertMaxKeys = &tc.upsert
+			}
+			if tc.pending != 0 {
+				p.Spec.Gateway.MaxPendingDeleteKeys = &tc.pending
+			}
+			var got []string
+			for _, f := range gatewayFindings(ValidateTyped(p, nil, nil, tc.limits)) {
+				if f.Severity != severityError {
+					t.Errorf("severity = %q, want error: %+v", f.Severity, f)
+				}
+				got = append(got, f.Path+": "+f.Message)
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("findings = %q\nwant %q", got, tc.want)
+			}
+		})
 	}
 }
 
@@ -194,7 +240,7 @@ func TestPolicy_GatewayBounds(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			p := pipelineWithComponent("c", nil)
 			p.Spec.Gateway = tc.gw
-			findings := ValidateTyped(p, nil, tc.pol)
+			findings := ValidateTyped(p, nil, tc.pol, nil)
 			gw := gatewayFindings(findings)
 			if len(gw) != tc.wantCount {
 				t.Fatalf("want %d gateway findings, got %d: %+v", tc.wantCount, len(gw), gw)
@@ -205,5 +251,23 @@ func TestPolicy_GatewayBounds(t *testing.T) {
 				}
 			}
 		})
+	}
+
+	// Only the findings of the policy are marked, and the JSON does not show it.
+	p := pipelineWithComponent("c", nil)
+	p.Spec.Gateway = datupletv1.GatewaySpec{ChunkSize: 200, TargetFileSize: 200, BufferSize: 1, UpsertMaxKeys: new(int64(11))}
+	findings := ValidateTyped(p, nil, &Policy{Gateway: GatewayBounds{MaxChunkSize: 100, MaxTargetFileSize: 100}},
+		&Limits{UpsertMaxKeys: 10, MaxPendingDeleteKeys: 10})
+	got := map[string]bool{}
+	for _, f := range gatewayFindings(findings) {
+		got[f.Path] = f.OverPolicy
+	}
+	want := map[string]bool{"gateway.chunkSize": true, "gateway.targetFileSize": true, "gateway.bufferSize": false, "gateway.upsertMaxKeys": false}
+	if !maps.Equal(got, want) {
+		t.Errorf("OverPolicy by path = %v, want %v", got, want)
+	}
+	raw, err := json.Marshal(Finding{Path: "p", Message: "m", Severity: severityError, OverPolicy: true})
+	if err != nil || string(raw) != `{"path":"p","message":"m","severity":"error"}` {
+		t.Errorf("JSON = %s, %v", raw, err)
 	}
 }

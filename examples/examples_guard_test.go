@@ -33,7 +33,7 @@ func TestExamplesAreValid(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			_, findings := validate.ValidatePipelineDoc(raw, "", reg, nil)
+			_, findings := validate.ValidatePipelineDoc(raw, "", reg, nil, nil)
 			for _, finding := range findings {
 				t.Errorf("%s: %s: %s", finding.Severity, finding.Path, finding.Message)
 			}

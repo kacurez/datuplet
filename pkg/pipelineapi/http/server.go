@@ -104,6 +104,10 @@ type Server struct {
 	// WithPipelinePolicy from PIPELINE_POLICY_* env in main.go; nil disables
 	// all bound checks (ValidateTyped treats a nil *Policy as "no policy").
 	policy *validate.Policy
+	// limits are the ceilings of the installation's gateways, checked for every
+	// user on save, validate and preview. Wired via WithGatewayLimits; nil
+	// disables the check.
+	limits *validate.Limits
 	// appsStore / appsIdentity back the user-apps routes (RFC 028). Wired via
 	// WithApps; when either is nil the app routes stay unregistered — same
 	// soft-degrade gate as the other With* seams.
@@ -353,6 +357,12 @@ func (s *Server) WithComponentAdmin(w ComponentRegistryWriter) *Server {
 // as "no policy".
 func (s *Server) WithPipelinePolicy(p *validate.Policy) *Server {
 	s.policy = p
+	return s
+}
+
+// WithGatewayLimits wires the ceilings of the gateways. Nil disables the check.
+func (s *Server) WithGatewayLimits(l *validate.Limits) *Server {
+	s.limits = l
 	return s
 }
 

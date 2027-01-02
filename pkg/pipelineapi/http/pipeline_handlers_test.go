@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"maps"
 	stdhttp "net/http"
 	"net/http/httptest"
 	"os"
@@ -680,16 +682,16 @@ func (s stubServerAdminT6) IsServerAdmin(context.Context, string) (bool, error) 
 
 // freshServerT6 is freshServerWithRegistry plus the Phase-3 diff-gate wiring: a
 // superadmin checker and an (optional) pipeline policy.
-func freshServerT6(t *testing.T, reg apihttp.ComponentRegistry, pol *validate.Policy, admin authz.ServerAdminChecker) (*httptest.Server, *pgxpool.Pool, *authztest.Fake, func()) {
+func freshServerT6(t *testing.T, reg apihttp.ComponentRegistry, pol *validate.Policy, admin authz.ServerAdminChecker, wire ...func(*apihttp.Server)) (*httptest.Server, *pgxpool.Pool, *authztest.Fake, func()) {
 	t.Helper()
-	return freshServerT6WithStore(t, reg, pol, admin, nil)
+	return freshServerT6WithStore(t, reg, pol, admin, nil, wire...)
 }
 
 // freshServerT6WithStore is freshServerT6 with an optional pipeline-store
 // override. A nil override uses the default pgx-backed store; tests pass a fake
 // to exercise store-error paths (e.g. a transient GetByName failure feeding the
 // diff-gate's fail-closed 503).
-func freshServerT6WithStore(t *testing.T, reg apihttp.ComponentRegistry, pol *validate.Policy, admin authz.ServerAdminChecker, storeOverride apihttp.PipelineStore) (*httptest.Server, *pgxpool.Pool, *authztest.Fake, func()) {
+func freshServerT6WithStore(t *testing.T, reg apihttp.ComponentRegistry, pol *validate.Policy, admin authz.ServerAdminChecker, storeOverride apihttp.PipelineStore, wire ...func(*apihttp.Server)) (*httptest.Server, *pgxpool.Pool, *authztest.Fake, func()) {
 	t.Helper()
 	dsn := os.Getenv("TEST_DATABASE_URL")
 	if dsn == "" {
@@ -721,6 +723,9 @@ func freshServerT6WithStore(t *testing.T, reg apihttp.ComponentRegistry, pol *va
 		WithRegistry(reg).
 		WithServerAdmin(admin).
 		WithPipelinePolicy(pol)
+	for _, w := range wire {
+		w(srv)
+	}
 	ts := httptest.NewServer(srv.Handler())
 	cleanup := func() {
 		ts.Close()
@@ -970,6 +975,99 @@ func TestPutPipeline_NonSuperadmin_OverGatewayBound_Forbidden(t *testing.T) {
 	}
 }
 
+// t6Limits are ceilings that differ from each other and from the default.
+var t6Limits = &validate.Limits{UpsertMaxKeys: 3000, MaxPendingDeleteKeys: 5000}
+
+func withLimits(l *validate.Limits) func(*apihttp.Server) {
+	return func(s *apihttp.Server) { s.WithGatewayLimits(l) }
+}
+
+func pipelineYAMLWithGateway(gateway string) []byte {
+	return []byte(strings.Replace(pipelineYAMLBigChunk, `{"chunkSize": 200}`, gateway, 1))
+}
+
+var overCeiling = []struct{ gateway, path string }{
+	{`{"upsertMaxKeys": 3001}`, "gateway.upsertMaxKeys"},
+	{`{"maxPendingDeleteKeys": 5001}`, "gateway.maxPendingDeleteKeys"},
+}
+
+var withinCeiling = []struct {
+	limits  *validate.Limits
+	gateway string
+}{
+	{t6Limits, `{"upsertMaxKeys": 2999}`},
+	{t6Limits, `{"upsertMaxKeys": 3000}`},
+	{t6Limits, `{"maxPendingDeleteKeys": 4999}`},
+	{t6Limits, `{"maxPendingDeleteKeys": 5000}`},
+	{nil, `{"upsertMaxKeys": 100000000, "maxPendingDeleteKeys": 100000000}`},
+}
+
+// A ceiling of the installation is a 400 with a finding, also for a superadmin.
+func TestPutPipeline_OverCeiling400(t *testing.T) {
+	for _, superadmin := range []bool{false, true} {
+		t.Run(fmt.Sprintf("superadmin=%v", superadmin), func(t *testing.T) {
+			ts, pool, fakeAuthz, cleanup := freshServerT6(t, t6Registry("4"), nil, stubServerAdminT6{result: superadmin}, withLimits(t6Limits))
+			defer cleanup()
+			cookie, _, proj := seedProject(t, ts, pool, fakeAuthz, "lk-over-ceiling", "data_admin")
+			for _, tc := range overCeiling {
+				resp := putYAML(t, ts.URL+"/api/v1/projects/"+proj.ID.String()+"/pipelines/etl", pipelineYAMLWithGateway(tc.gateway), cookie)
+				body, _ := readAll(resp)
+				resp.Body.Close()
+				if resp.StatusCode != 400 || !strings.Contains(body, `"path":"`+tc.path+`"`) || !strings.Contains(body, "than this installation allows") {
+					t.Errorf("%s: status = %d, want 400 with a finding at %s; body=%s", tc.gateway, resp.StatusCode, tc.path, body)
+				}
+				if _, err := apihttp.NewPgxPipelineStore(pool).Get(context.Background(), proj.ID, "etl"); err == nil {
+					t.Errorf("%s: the document was stored", tc.gateway)
+				}
+			}
+		})
+	}
+}
+
+func TestPutPipeline_WithinCeiling(t *testing.T) {
+	for _, superadmin := range []bool{false, true} {
+		for _, tc := range withinCeiling {
+			t.Run(fmt.Sprintf("superadmin=%v limits=%v %s", superadmin, tc.limits != nil, tc.gateway), func(t *testing.T) {
+				ts, pool, fakeAuthz, cleanup := freshServerT6(t, t6Registry("4"), nil, stubServerAdminT6{result: superadmin}, withLimits(tc.limits))
+				defer cleanup()
+				cookie, _, proj := seedProject(t, ts, pool, fakeAuthz, "lk-within-ceiling", "data_admin")
+				resp := putYAML(t, ts.URL+"/api/v1/projects/"+proj.ID.String()+"/pipelines/etl", pipelineYAMLWithGateway(tc.gateway), cookie)
+				defer resp.Body.Close()
+				if body, _ := readAll(resp); resp.StatusCode != 204 {
+					t.Fatalf("status = %d, want 204; body=%s", resp.StatusCode, body)
+				}
+				got, err := apihttp.NewPgxPipelineStore(pool).Get(context.Background(), proj.ID, "etl")
+				if err != nil {
+					t.Fatalf("stored document: %v", err)
+				}
+				var stored, want struct{ Gateway map[string]int64 }
+				if err := json.Unmarshal(got.Doc, &stored); err != nil {
+					t.Fatal(err)
+				}
+				if err := json.Unmarshal(pipelineYAMLWithGateway(tc.gateway), &want); err != nil {
+					t.Fatal(err)
+				}
+				if !maps.Equal(stored.Gateway, want.Gateway) {
+					t.Errorf("stored gateway = %v, want %v", stored.Gateway, want.Gateway)
+				}
+			})
+		}
+	}
+}
+
+// A fixed bound holds for superadmins too, so it is not the 403 of the policy.
+func TestPutPipeline_BufferSizeOutOfRange400(t *testing.T) {
+	pol := &validate.Policy{Gateway: validate.GatewayBounds{MaxChunkSize: 100}}
+	ts, pool, fakeAuthz, cleanup := freshServerT6(t, t6Registry("4"), pol, stubServerAdminT6{result: false}, withLimits(t6Limits))
+	defer cleanup()
+	cookie, _, proj := seedProject(t, ts, pool, fakeAuthz, "lk-buffer-size", "data_admin")
+	resp := putYAML(t, ts.URL+"/api/v1/projects/"+proj.ID.String()+"/pipelines/etl", pipelineYAMLWithGateway(`{"bufferSize": 1}`), cookie)
+	defer resp.Body.Close()
+	if body, _ := readAll(resp); resp.StatusCode != 400 || !strings.Contains(body, `"path":"gateway.bufferSize"`) {
+		t.Fatalf("status = %d, want 400 with a finding at gateway.bufferSize; body=%s", resp.StatusCode, body)
+	}
+}
+
 // Case 9 (MAJOR 1): a non-superadmin PUT of an otherwise-valid pipeline whose
 // component is DEPRECATED is SAVED with 200 + the deprecation warning — never a
 // 400. Warnings never block a save (Phase-1.5 ladder convention); only
@@ -1089,6 +1187,46 @@ func TestValidatePipeline_UnreadableBody_BadRequest(t *testing.T) {
 	if resp.StatusCode != 400 {
 		body, _ := readAll(resp)
 		t.Fatalf("status = %d, want 400; body=%s", resp.StatusCode, body)
+	}
+}
+
+func TestValidatePipeline_OverCeiling(t *testing.T) {
+	type tcase struct {
+		limits        *validate.Limits
+		gateway, path string // path "": no finding
+	}
+	var cases []tcase
+	for _, c := range overCeiling {
+		cases = append(cases, tcase{t6Limits, c.gateway, c.path})
+	}
+	for _, c := range withinCeiling {
+		cases = append(cases, tcase{c.limits, c.gateway, ""})
+	}
+	for _, superadmin := range []bool{false, true} {
+		for _, tc := range cases {
+			t.Run(fmt.Sprintf("superadmin=%v limits=%v %s", superadmin, tc.limits != nil, tc.gateway), func(t *testing.T) {
+				ts, pool, fakeAuthz, cleanup := freshServerT6(t, t6Registry("4"), nil, stubServerAdminT6{result: superadmin}, withLimits(tc.limits))
+				defer cleanup()
+				cookie, _, proj := seedProject(t, ts, pool, fakeAuthz, "lk-validate-ceiling", "data_admin")
+				resp := postValidate(t, ts.URL+"/api/v1/projects/"+proj.ID.String()+"/pipelines/validate", pipelineYAMLWithGateway(tc.gateway), "application/yaml", cookie)
+				defer resp.Body.Close()
+				body, _ := readAll(resp)
+				if resp.StatusCode != 200 {
+					t.Fatalf("status = %d, want 200; body=%s", resp.StatusCode, body)
+				}
+				var fb secretsFindingsBody
+				if err := json.Unmarshal([]byte(body), &fb); err != nil {
+					t.Fatalf("decode: %v", err)
+				}
+				if tc.path == "" {
+					if len(fb.Findings) != 0 {
+						t.Errorf("findings = %+v, want none", fb.Findings)
+					}
+				} else if len(fb.Findings) != 1 || fb.Findings[0].Path != tc.path || fb.Findings[0].Severity != "error" {
+					t.Errorf("findings = %+v, want one error at %s", fb.Findings, tc.path)
+				}
+			})
+		}
 	}
 }
 
