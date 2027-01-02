@@ -324,6 +324,39 @@ func TestCopyOnWriteMixed(t *testing.T) {
 	})
 }
 
+// A rewrite applies the position deletes and deletion vectors of its files and
+// removes those that no other file needs; no deleted row comes back.
+func TestCopyOnWritePositionDeletes(t *testing.T) {
+	eachUpsertTable(t, func(t *testing.T, pt *ptab) {
+		pt.appendRows(evRow{1, "a", 1}, evRow{2, "a", 1}, evRow{3, "a", 1})
+		pt.appendRows(evRow{1, "b", 1}, evRow{2, "b", 1}, evRow{3, "b", 1})
+		untouched := dataFiles(t, pt.reload())
+		pt.deleteRowOne()
+		want := []evRow{{2, "a", 1}, {3, "a", 1}, {2, "b", 1}, {3, "b", 1}}
+		pt.checkRows("deleted", want...)
+
+		pt.upsertCOW(nameKey, events(evRow{2, "a", 2}))
+		want[0].ts = 2
+		pt.checkRows("a rewritten", want...)
+		deletes := deleteFiles(t, pt.reload())
+		if len(deletes) != 1 {
+			t.Fatalf("delete files %v, want the one that b needs", deletes)
+		}
+		now, _ := pt.files(0)
+		untouched = slices.DeleteFunc(untouched, func(df iceberg.DataFile) bool { return !slices.Contains(now, df.FilePath()) })
+		if len(untouched) != 1 || pt.reload().Metadata().Version() >= 3 && *deletes[0].ReferencedDataFile() != untouched[0].FilePath() {
+			t.Errorf("%v is not the delete of the files that were not rewritten, %v", deletes, untouched)
+		}
+
+		pt.upsertCOW(nameKey, events(evRow{2, "b", 2}))
+		want[2].ts = 2
+		pt.checkRows("b rewritten", want...)
+		if deletes := deleteFiles(t, pt.reload()); len(deletes) != 0 {
+			t.Errorf("left delete files %v", deletes)
+		}
+	})
+}
+
 // Files of an older partition spec, which equality deletes do not reach, are
 // rewritten to the current one.
 func TestCopyOnWriteOlderSpec(t *testing.T) {

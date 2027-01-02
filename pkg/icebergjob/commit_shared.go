@@ -537,13 +537,16 @@ func CommitTableFiles(
 				return err
 			}
 			// Such as one of the whole table that only applied to the replaced files.
-			dead, err := deadEqualityDeletes(ctx, fresh, filePaths(oldData))
+			dead, err := deadDeletes(ctx, fresh, filePaths(oldData))
 			if err != nil {
-				return fmt.Errorf("list equality deletes: %w", err)
+				return fmt.Errorf("list delete files: %w", err)
 			}
-			known := filePaths(oldDeletes)
+			known := make(map[deleteID]bool, len(oldDeletes))
+			for _, df := range oldDeletes {
+				known[deleteIDOf(df)] = true
+			}
 			for _, df := range dead {
-				if !known[df.FilePath()] {
+				if !known[deleteIDOf(df)] {
 					oldDeletes = append(oldDeletes, df)
 				}
 			}

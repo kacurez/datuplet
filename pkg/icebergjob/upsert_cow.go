@@ -86,9 +86,9 @@ func (c *copyOnWrite) stage(ctx context.Context, tbl *icebergtable.Table, txn *i
 	if tbl.Metadata().Version() >= 3 {
 		assignFirstRowIDs(addedBuilders, added, tbl.Metadata().NextRowID())
 	}
-	dead, err := deadEqualityDeletes(ctx, tbl, filePaths(removed))
+	dead, err := deadDeletes(ctx, tbl, filePaths(removed))
 	if err != nil {
-		return fmt.Errorf("list equality deletes: %w", err)
+		return fmt.Errorf("list delete files: %w", err)
 	}
 	return txn.ReplaceFiles(ctx, removed, added, dead, props)
 }
