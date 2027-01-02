@@ -1016,8 +1016,9 @@ func TestPutPipeline_OverCeiling400(t *testing.T) {
 				if resp.StatusCode != 400 || !strings.Contains(body, `"path":"`+tc.path+`"`) || !strings.Contains(body, "than this installation allows") {
 					t.Errorf("%s: status = %d, want 400 with a finding at %s; body=%s", tc.gateway, resp.StatusCode, tc.path, body)
 				}
-				if _, err := apihttp.NewPgxPipelineStore(pool).Get(context.Background(), proj.ID, "etl"); err == nil {
-					t.Errorf("%s: the document was stored", tc.gateway)
+				var stored int
+				if err := pool.QueryRow(context.Background(), `SELECT count(*) FROM pipelines WHERE project_id = $1`, proj.ID).Scan(&stored); err != nil || stored != 0 {
+					t.Errorf("%s: %d pipelines stored (%v), want none", tc.gateway, stored, err)
 				}
 			}
 		})

@@ -167,6 +167,7 @@ func TestGatewayCeilings(t *testing.T) {
 		{"unset", limits, 0, 0, nil},
 		{"below", limits, 2999, 4999, nil},
 		{"at", limits, 3000, 5000, nil},
+		{"upsertMaxKeys above maxPendingDeleteKeys", limits, 3000, 2000, nil},
 		{"upsertMaxKeys above", limits, 3001, 5000, []string{
 			"gateway.upsertMaxKeys: 3001 is more than this installation allows (3000); lower it, or ask the operator to raise gatewayLimits.upsertMaxKeys"}},
 		{"maxPendingDeleteKeys above", limits, 3000, 5001, []string{
