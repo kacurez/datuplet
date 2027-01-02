@@ -9,6 +9,10 @@
 # The component must be the only writer of its append output
 # (raw.github_repositories): a full refresh replaces it.
 #
+# Starting over does not fetch everything at once. A full refresh replaces all
+# the pages accumulated so far with the first page only, and after a state reset
+# the runs append the old pages again, one per run.
+#
 # Components: http-json-extractor
 # Prerequisites: running Datuplet install (lakekeeper + pipeline-api), see docs/install.md.
 # The run calls api.github.com without a token, which GitHub rate-limits.

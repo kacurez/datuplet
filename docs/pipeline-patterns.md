@@ -61,6 +61,11 @@ appends what the API returns. With nothing newer, the value stays.
 **Avoid:** an API filter that is not strictly "newer than". An inclusive one
 returns the last record again, and `append` duplicates it.
 
+**Starting over:** the example makes one request, so one page, per run. After
+several runs, a full refresh replaces everything accumulated with only the first
+page, and after a [state reset](incremental.md#state-and-recovery) the runs
+append the old pages again, one per run.
+
 ## Events processed once
 
 [`read.mode: new`](incremental.md#only-new-rows-readmode-new):
@@ -78,7 +83,10 @@ outputs:
 last successful run.
 
 **Avoid:** another producer writing `curated.events_seen`. A full refresh or a
-rebuild replaces the table, and its rows would be lost.
+rebuild replaces the table; the gateway refuses that commit if the table's
+retained snapshots show another writer, but rows behind expired snapshots or a
+concurrent write can escape the check and be lost, so keep
+[one writer](incremental.md#only-new-rows-readmode-new).
 
 ## Late rows
 
@@ -169,8 +177,10 @@ outputs:
 
 In the pipeline builder, `strategy` is under **Advanced** on the output entry.
 
-**Second run:** rewrites every data file that holds one of the keys and leaves no
-deletes, so reads stay fast and this upsert needs no compaction of deletes.
+**Second run:** rewrites every data file that holds one of the keys and creates no
+new deletes. Deletes left by earlier `equality_delete` upserts
+[still apply](incremental.md#upsert) to the files it does not rewrite, until
+compaction.
 
 **Avoid:** using it for a table that is written often with keys spread over many
 files. One matching row is enough to rewrite a file.
@@ -179,9 +189,11 @@ files. One matching row is enough to rewrite a file.
 
 - **Process everything again:** `datuplet trigger <pipeline> --full-refresh`, or
   the **Full refresh** checkbox on the trigger page. It
-  [replaces `append` outputs](incremental.md#full-refresh) of the components that
-  read `new` or keep state. `upsert` outputs of a `new` input are upserted again,
-  not replaced, so rows whose source is gone stay.
+  [replaces the `append` outputs](incremental.md#full-refresh) that a run opens in
+  components with a `new` input or stored state; such a component starts from no
+  state, so the replacement holds only what this run fetches. `upsert` outputs of
+  a `new` input are upserted again, not replaced, so rows whose source is gone
+  stay.
 - **Reset a component's position:**
   `datuplet pipeline state <pipeline> --component <c> --reset`. The next run reads
   everything again, but `append` outputs
