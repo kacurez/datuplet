@@ -3,14 +3,18 @@ package goplane
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io"
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	iceio "github.com/apache/iceberg-go/io"
 	"github.com/apache/iceberg-go/io/gocloud/blobfs"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/credentials"
@@ -19,8 +23,10 @@ import (
 	"github.com/google/uuid"
 	"gocloud.dev/blob"
 	"gocloud.dev/blob/memblob"
+	"gocloud.dev/gcerrors"
 
 	"github.com/datuplet/datuplet/pkg/catalogwriter"
+	"github.com/datuplet/datuplet/pkg/icebergjob"
 )
 
 // TestAbortWithoutCancel: with the middleware, AbortMultipartUpload reaches
@@ -243,5 +249,91 @@ func TestCreateUploadSurvivorOnce(t *testing.T) {
 		if tc.opts != nil && tc.opts.IfNotExist {
 			t.Errorf("%s: the caller's options changed", tc.key)
 		}
+	}
+}
+
+// exclusiveIO is a datupleticeio.ExclusiveCreator over a bucket, as the GCS IO
+// is. It notes which method made each file.
+type exclusiveIO struct {
+	iceio.WriteFileIO
+	bucket *blob.Bucket
+	calls  []string
+}
+
+func (f *exclusiveIO) Create(name string) (iceio.FileWriter, error) {
+	f.calls = append(f.calls, "Create "+name)
+	return f.writer(name, nil)
+}
+
+func (f *exclusiveIO) CreateExclusive(name string) (iceio.FileWriter, error) {
+	f.calls = append(f.calls, "CreateExclusive "+name)
+	return f.writer(name, &blob.WriterOptions{IfNotExist: true})
+}
+
+func (f *exclusiveIO) writer(name string, opts *blob.WriterOptions) (iceio.FileWriter, error) {
+	w, err := f.bucket.NewWriter(context.Background(), strings.TrimPrefix(name, "gs://b/"), opts)
+	if err != nil {
+		return nil, err
+	}
+	return blobWriter{w}, nil
+}
+
+type blobWriter struct{ *blob.Writer }
+
+func (w blobWriter) ReadFrom(r io.Reader) (int64, error) { return io.Copy(w.Writer, r) }
+
+func TestCreateUploadExclusiveIO(t *testing.T) {
+	bucket := memblob.OpenBucket(nil)
+	defer bucket.Close()
+	fsys := &exclusiveIO{bucket: bucket}
+	var want []string
+	for _, tc := range []struct{ path, method string }{
+		{"gs://b/t/data/part-cow-x-00000.parquet", "CreateExclusive"},
+		{"gs://b/t/data/k=a/part-cow-x-00000.parquet", "CreateExclusive"},
+		{"gs://b/t/data/part-run-x-00000.parquet", "Create"},
+		{"gs://b/t/data/part-cow-k=a/part-run-x-00000.parquet", "Create"},
+	} {
+		w, err := createUpload(context.Background(), fsys, tc.path, partitionUploadOptions())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		want = append(want, tc.method+" "+tc.path)
+	}
+	if !slices.Equal(fsys.calls, want) {
+		t.Errorf("calls:\n%q\nwant:\n%q", fsys.calls, want)
+	}
+}
+
+// A taken survivor name fails the commit attempt only: the intent is neither
+// blocked nor retried in place.
+func TestSurvivorConflictIsRecoverable(t *testing.T) {
+	bucket := memblob.OpenBucket(nil)
+	defer bucket.Close()
+	fsys := &exclusiveIO{bucket: bucket}
+	const path = "gs://b/t/data/part-cow-x-00000.parquet"
+	var err error
+	for range 2 {
+		w, cerr := createUpload(context.Background(), fsys, path, nil)
+		if cerr != nil {
+			t.Fatal(cerr)
+		}
+		if _, werr := w.Write([]byte("rows")); werr != nil {
+			t.Fatal(werr)
+		}
+		err = w.Close()
+	}
+	// As the writer and then the copy-on-write commit wrap it.
+	err = fmt.Errorf("rewrite the files with replaced rows: %w", fmt.Errorf("goplane: upload %s: %w", path, err))
+	if gcerrors.Code(err) != gcerrors.FailedPrecondition {
+		t.Fatalf("second upload: %v", err)
+	}
+	if icebergjob.IsNotApplicable(err) {
+		t.Errorf("%v blocks the intent", err)
+	}
+	if catalogwriter.IsCommitConflict(err) {
+		t.Errorf("%v is retried as a commit conflict", err)
 	}
 }
