@@ -213,6 +213,32 @@ previews:
   maxRunningPerProject: 8     # Pending/Running previews per project
   maxPerProject: 50           # previews not yet cleaned up, per project
 
+# Limits of every Data Gateway sidecar (docs/incremental.md#limits). Empty: the
+# gateway's default. The sidecar has no memory request or limit
+# (docs/known-limitations.md), so a raise is memory taken from the node. The
+# chart refuses limits that contradict each other. A new value applies to runs
+# started after the upgrade.
+gatewayLimits:
+  # Most keys one run may upsert into a table, 1 - 100000000. Default: 2000000. A
+  # document without gateway.upsertMaxKeys gets the lower of this and the pending
+  # limit, so raising only this changes nothing for it. A higher value lets a run
+  # hold more key memory, up to a fixed 512 MiB per table.
+  upsertMaxKeys: ""
+  # Most equality deletes a table may have pending, 1 - 100000000. Default:
+  # 2000000. Times 96 it must not be above deletedKeyBytes.
+  maxPendingDeleteKeys: ""
+  # Memory for the deleted keys of a read, in bytes, 1 MiB - 64 GiB. Default:
+  # 402653184 (384 MiB). A higher value raises what a read may use on the node.
+  # Give it twice maxPendingDeleteKeys x 96, as the defaults have: two concurrent
+  # upserts may pass the pending limit together.
+  deletedKeyBytes: ""
+  # The same for one partition of a compaction, not below deletedKeyBytes.
+  # Default: the larger of 1610612736 (1536 MiB) and 4 x deletedKeyBytes.
+  compactDeletedKeyBytes: ""
+  # Most time one table's commit may take, a duration such as 10m, 10s - 1h.
+  # Default: 5m; a copy_on_write commit always gets at least 30m.
+  commitTimeout: ""
+
 pipelineOperator:
   replicas: 1
   resources:

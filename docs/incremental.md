@@ -123,12 +123,27 @@ compacts the table.
 | Pending equality deletes of a table after the commit (`gateway.maxPendingDeleteKeys`) | 2 000 000 |
 | Memory of the keys a table's writers hold: what is allocated for the encoded keys plus 64 bytes each for the index | 512 MiB, fixed |
 
-The keys are kept in memory, so the operator sets the most, with the gateway
-environment variables `DATUPLET_GATEWAY_UPSERT_MAX_KEYS` and
-`DATUPLET_GATEWAY_MAX_PENDING_DELETE_KEYS` (default 2 000 000 each, 1 -
-100000000; an invalid value means the default). A document can only lower the
-two settings: with a larger value the gateway refuses to start. The chart and
-the operator set neither variable.
+The keys are kept in memory, so the operator sets the most. A document can only
+lower the two settings: `validate`, save and preview refuse a larger value, and
+so does the gateway at start.
+
+The operator sets this and the other gateway limits with the chart's
+`gatewayLimits` values, which become environment variables of every gateway:
+
+| Value | Variable `DATUPLET_GATEWAY_…` | Range | Default |
+|---|---|---|---|
+| `upsertMaxKeys` | `UPSERT_MAX_KEYS` | 1 - 100000000 | 2 000 000 |
+| `maxPendingDeleteKeys` | `MAX_PENDING_DELETE_KEYS` | 1 - 100000000 | 2 000 000 |
+| `deletedKeyBytes` | `DELETED_KEY_BYTES` | 1 MiB - 64 GiB | 384 MiB |
+| `compactDeletedKeyBytes` | `COMPACT_DELETED_KEY_BYTES` | 1 MiB - 64 GiB | the larger of 1536 MiB and 4 × `deletedKeyBytes` |
+| `commitTimeout` | `COMMIT_TIMEOUT` | 10s - 1h | 5m; a `copy_on_write` commit gets at least 30m |
+
+Byte counts are plain integers. An invalid value stops pipeline-operator at
+start, and an invalid one of the first two stops pipeline-api as well. The chart
+also refuses `maxPendingDeleteKeys` × 96 above `deletedKeyBytes` and a
+`compactDeletedKeyBytes` below it. The gateway sidecar has no memory limit, so a
+raise is memory taken from the node. Running pods keep their limits; the next run
+gets the new ones.
 
 The keys of a run are held in gateway memory. The pending limit counts the delete
 records the table has plus the keys of the run, also when the table is still
@@ -138,7 +153,7 @@ concurrent upserts may overshoot the pending limit together. `copy_on_write`
 leaves no deletes, so only the limits on the keys of a run apply to it.
 
 The commit of a `copy_on_write` upsert may take 30 minutes (longer if
-`DATUPLET_GATEWAY_COMMIT_TIMEOUT` is). If another commit changed the table
+`gatewayLimits.commitTimeout` is). If another commit changed the table
 meanwhile, it plans again and rewrites only the files that are new to it; after
 five attempts it fails, and the next run carries it out.
 
@@ -153,19 +168,19 @@ counts taken from snapshot metadata (the table page of the UI) still include the
 replaced rows.
 
 A gateway holds each deleted key once per read, in at most 96 bytes whatever its
-length. `DATUPLET_GATEWAY_DELETED_KEY_BYTES` (default 384 MiB, 1 MiB - 64 GiB)
+length. `gatewayLimits.deletedKeyBytes` (default 384 MiB, 1 MiB - 64 GiB)
 limits their sum, by default to 4.19 million keys. An upsert that would leave more
 than a read can load is refused, so an operator who raises
 `maxPendingDeleteKeys` above that has to raise this too, to the same value for all
 gateways that share tables. The pages being decoded come on top.
 
 Compaction is the way out for a table over that limit, so it has a larger one of
-its own: `DATUPLET_GATEWAY_COMPACT_DELETED_KEY_BYTES` (default 1536 MiB, or four
+its own: `gatewayLimits.compactDeletedKeyBytes` (default 1536 MiB, or four
 times the limit for reads if that is more; 1 MiB - 64 GiB). It works partition by
 partition and drops the keys of each before the next, so the limit is on the keys
 deleted in one partition, not in the table (deletes written while the table was
 unpartitioned count for all). Above it the compaction fails without a commit;
-raise the variable together with the memory of the gateway.
+raise the value and make sure the node has the memory.
 
 **Compact upserted tables.** `iceberg-maintenance` compaction rewrites the files
 that have deleted rows and removes the delete files nothing needs any more. Run

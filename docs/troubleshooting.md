@@ -343,7 +343,9 @@ kubectl logs -n datuplet-<project-uuid> <component-pod-name> -c gateway
     What counts is the memory allocated for the keys, a little more than they are
     long.
   - `is more than this gateway allows`: lower the setting in the pipeline, or
-    have the operator raise the environment variable the message names.
+    have the operator raise the chart value `gatewayLimits.upsertMaxKeys` or
+    `gatewayLimits.maxPendingDeleteKeys`, which sets the environment variable the
+    message names (see [limits](incremental.md#limits)).
   - `has at least N pending equality deletes, and this run would add M: the limit
     is L`: compact the table with `iceberg-maintenance` and run again, or use
     `write.strategy: copy_on_write`.

@@ -503,11 +503,11 @@ too.
   `strategy: equality_delete` a run is
   refused when the table's pending deletes plus its keys would pass
   `gateway.maxPendingDeleteKeys` (2 million, the most unless the operator raises
-  it), even into an empty table. Load more than
+  `gatewayLimits.maxPendingDeleteKeys`), even into an empty table. Load more than
   that with `replace`.
 - `strategy: copy_on_write` rewrites whole files for one changed row, inside the
   commit. A rewrite that takes longer than 30 minutes, or than
-  `DATUPLET_GATEWAY_COMMIT_TIMEOUT` if that is more, fails, and so does every
+  `gatewayLimits.commitTimeout` if that is more, fails, and so does every
   later run that carries the commit out, until the operator raises the timeout.
   Rewritten files that a repeated attempt does not use stay behind until orphan
   cleanup, as do the files with the run's keys. In a table of format version 3

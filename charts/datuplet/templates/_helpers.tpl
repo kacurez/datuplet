@@ -14,6 +14,34 @@ pipeline no longer rewrites values). Usage:
 {{- /* Empty prefix — namespace disambiguates cross-install collisions. */ -}}
 {{- end -}}
 
+{{- /* The value of gatewayLimits.<key>, or nothing when it is unset (null or ""):
+     0 is set, so that it is refused and not ignored. int64, because Helm reads
+     large numbers as floats and would print 5e+07.
+     Takes (dict "root" $ "key" <key>). */ -}}
+{{- define "datuplet.gatewayLimit" -}}
+{{- $v := index (.root.Values.gatewayLimits | default dict) .key -}}
+{{- if not (or (kindIs "invalid" $v) (eq (toString $v) "")) -}}
+{{- if eq .key "commitTimeout" -}}{{ $v }}{{- else -}}{{ int64 $v }}{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{- /* The environment variables of the set limits among keys, under the gateway's
+     own names. Takes (dict "root" $ "keys" (list <key>...)). */ -}}
+{{- define "datuplet.gatewayLimitEnv" -}}
+{{- $names := dict
+      "upsertMaxKeys" "DATUPLET_GATEWAY_UPSERT_MAX_KEYS"
+      "maxPendingDeleteKeys" "DATUPLET_GATEWAY_MAX_PENDING_DELETE_KEYS"
+      "deletedKeyBytes" "DATUPLET_GATEWAY_DELETED_KEY_BYTES"
+      "compactDeletedKeyBytes" "DATUPLET_GATEWAY_COMPACT_DELETED_KEY_BYTES"
+      "commitTimeout" "DATUPLET_GATEWAY_COMMIT_TIMEOUT" -}}
+{{- range $key := .keys }}
+{{- with include "datuplet.gatewayLimit" (dict "root" $.root "key" $key) }}
+- name: {{ get $names $key }}
+  value: {{ . | quote }}
+{{- end }}
+{{- end }}
+{{- end -}}
+
 {{- define "datuplet.labels" -}}
 helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
 app.kubernetes.io/managed-by: {{ .Release.Service }}

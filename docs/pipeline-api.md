@@ -415,10 +415,11 @@ The two settings are under the pipeline's top-level `gateway`:
 | `upsertMaxKeys` | keys per run and table | 1 - 100000000, and the operator's ceiling | `maxPendingDeleteKeys` |
 | `maxPendingDeleteKeys` | delete records per table | 1 - 100000000, and the operator's ceiling | the ceiling (2000000) |
 
-The last two can only lower the ceilings of the gateway
-(`DATUPLET_GATEWAY_UPSERT_MAX_KEYS`, `DATUPLET_GATEWAY_MAX_PENDING_DELETE_KEYS`,
-default 2000000, see [incremental.md](incremental.md)). pipeline-api reads the
-same two variables: `validate`, `PUT` and preview report a larger value as an
+The last two can only lower the ceilings of the gateway, the chart values
+`gatewayLimits.upsertMaxKeys` and `gatewayLimits.maxPendingDeleteKeys` (default
+2000000, see [incremental.md](incremental.md#limits)). pipeline-api gets the same
+two values (`DATUPLET_GATEWAY_UPSERT_MAX_KEYS`,
+`DATUPLET_GATEWAY_MAX_PENDING_DELETE_KEYS`): `validate`, `PUT` and preview report a larger value as an
 error, to every user. A trigger does not check it, so after an operator lowers a
 ceiling, a document saved above it starts a run that fails when the gateway
 starts.
@@ -465,7 +466,8 @@ user who is not a superadmin: the doc adds, changes or removes a `resources`
 block, or `gateway.chunkSize` or `gateway.targetFileSize` is above the bound of
 the pipeline policy. `validate` reports both as findings. Every other error is a
 `400` with findings, the same for every user: the fixed bounds of the gateway
-settings, the operator's ceilings and `resources.max` hold for superadmins too.
+settings, the operator's ceilings (`gatewayLimits`) and `resources.max` hold for
+superadmins too.
 
 `path` is a dotted/indexed pointer into the doc, `message` is human-readable,
 `severity` is `"error"` or `"warning"`. `PUT` and `validate` share the exact
