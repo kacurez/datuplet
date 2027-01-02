@@ -16,7 +16,7 @@
 #   OpenFGA      localhost:8180  -> svc/openfga      :8080  (HTTP API)
 #   Lakekeeper   localhost:8181  -> svc/lakekeeper   :8181
 #   pipeline-api localhost:30081 -> svc/pipeline-api :8081  (NodePort default)
-#   MinIO        localhost:30900 -> svc/minio        :9000  (NodePort default)
+#   object store localhost:30900 -> svc/datuplet-dev-object-store :9000
 #
 # Each forward is only started if the local port is NOT already reachable,
 # so this is safe on OrbStack (where the NodePorts are already bound — an
@@ -24,7 +24,9 @@
 # as on CI kind (where nothing is bound and all four get forwarded).
 set -euo pipefail
 
-NS="${1:-datuplet-e2e}"
+NS="${1:-${DATUPLET_E2E_NAMESPACE:-datuplet-e2e}}"
+# The framework looks up resources in this namespace, not only the forwards.
+export DATUPLET_E2E_NAMESPACE="$NS"
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 
 declare -a PF_PIDS=()
@@ -83,11 +85,11 @@ maybe_pf() {
 maybe_pf 8180  openfga      8080 OpenFGA
 maybe_pf 8181  lakekeeper   8181 Lakekeeper
 maybe_pf 30081 pipeline-api 8081 pipeline-api
-maybe_pf 30900 minio        9000 MinIO
+maybe_pf 30900 datuplet-dev-object-store 9000 object-store
 
 # OpenFGA runs with authn.method=preshared (chart default), so the test
 # framework must send a bearer token to OpenFGA's HTTP API. The keygen Job
-# stores it in the <release>-openfga-api-key Secret under key "keys". Source
+# stores it in the openfga-api-key Secret under key "keys". Source
 # it into OPENFGA_API_KEY (which framework/bootstrap.go reads) unless the
 # caller already exported one. kubectl does the base64 decode (base64decode)
 # so this stays portable across GNU/BSD base64.

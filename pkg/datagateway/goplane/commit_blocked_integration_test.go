@@ -159,8 +159,8 @@ func (m *stoppedLoad) change(table string, to func(*icebergtable.Transaction) er
 func (m *stoppedLoad) removeFile(n int) {
 	m.t.Helper()
 	path := m.unresolved().Intent.Tables[n].Files[0].Path
-	key := strings.TrimPrefix(path, "s3://"+siloBucket+"/")
-	m.must(m.fx.siloCore(m.t).RemoveObject(context.Background(), siloBucket, key, minio.RemoveObjectOptions{}))
+	key := strings.TrimPrefix(path, "s3://"+storeBucket+"/")
+	m.must(m.fx.storeCore(m.t).RemoveObject(context.Background(), storeBucket, key, minio.RemoveObjectOptions{}))
 }
 
 func addPartition(column string, transform iceberg.Transform) func(*icebergtable.Transaction) error {
@@ -456,7 +456,7 @@ func (o *outage) start(m *commitMatrix) {
 	})
 	to, err := url.Parse(m.fx.lakekeeperBase())
 	m.must(err)
-	endpoint := m.fx.siloEndpoint()
+	endpoint := m.fx.storeEndpoint()
 	proxy := httputil.NewSingleHostReverseProxy(to)
 	proxy.ModifyResponse = func(resp *http.Response) error {
 		if fault, _ := o.fault.Load().(string); !strings.HasPrefix(fault, "storage-") {

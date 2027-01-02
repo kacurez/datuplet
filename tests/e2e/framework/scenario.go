@@ -1,10 +1,13 @@
 package framework
 
 import (
+	"bytes"
 	"context"
+	"fmt"
 	"net"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -42,13 +45,12 @@ func SharedHarness() *FGAHarness {
 	return sharedHarness
 }
 
-// MinIO credentials for K8s cluster (matches the datuplet-infra chart's MinIO values + tests/e2e/values-infra.yaml)
+// The object store of charts/datuplet-dev, with its default credentials.
 const (
-	minioAccessKey    = "minioadmin"
-	minioSecretKey    = "minioadmin"
-	minioBucket       = "datuplet"
-	minioNodePort     = "30900"
-	minioLocalAddress = "localhost:" + minioNodePort
+	storeAccessKey    = "datuplet"
+	storeSecretKey    = "datuplet-dev"
+	storeBucket       = "datuplet"
+	storeLocalAddress = "localhost:30900"
 )
 
 // Scenario defines an end-to-end test scenario.
@@ -140,10 +142,13 @@ func RunScenario(t *testing.T, sc Scenario, runPrefix string, pipelinesDir strin
 
 	defer kb.Cleanup(ctx)
 
-	// Build query target for K8s MinIO via NodePort, with a
-	// lakekeeper-vended Resolver so assertions hit lakekeeper-allocated
-	// UUID-keyed paths.
-	queryTarget := NewK8sQueryTarget(ctx, t, h)
+	// Before the run, so that a scenario whose data cannot be checked fails at
+	// once. The lakekeeper-vended Resolver makes assertions hit
+	// lakekeeper-allocated UUID-keyed paths.
+	var queryTarget QueryTarget
+	if readsData(sc.Assertions) {
+		queryTarget = NewK8sQueryTarget(ctx, t, h)
+	}
 
 	vars := TemplateVars{RunPrefix: runPrefix}
 
@@ -215,31 +220,15 @@ func RunScenario(t *testing.T, sc Scenario, runPrefix string, pipelinesDir strin
 			}
 
 		case "table_exists":
-			if queryTarget.IsEmpty() {
-				t.Logf("skipping table_exists assertion (no query target)")
-				continue
-			}
 			AssertTableExists(t, queryTarget, bucket, a.Table)
 
 		case "browse_table_succeeds":
-			if queryTarget.IsEmpty() {
-				t.Logf("skipping browse_table_succeeds assertion (no query target)")
-				continue
-			}
 			AssertBrowseTableSucceeds(t, queryTarget, bucket, a.Table)
 
 		case "row_count":
-			if queryTarget.IsEmpty() {
-				t.Logf("skipping row_count assertion (no query target)")
-				continue
-			}
 			AssertRowCount(t, queryTarget, bucket, a.Table, a.ExpectedCount)
 
 		case "schema":
-			if queryTarget.IsEmpty() {
-				t.Logf("skipping schema assertion (no query target)")
-				continue
-			}
 			AssertSchema(t, queryTarget, bucket, a.Table, a.ExpectedColumns)
 
 		default:
@@ -248,18 +237,43 @@ func RunScenario(t *testing.T, sc Scenario, runPrefix string, pipelinesDir strin
 	}
 }
 
-// NewK8sQueryTarget is the query target scenario assertions read through:
-// K8s MinIO via NodePort (or a port-forward) plus a lakekeeper resolver as
-// alice.
+// readsData reports whether one of the assertions reads a table, and so needs a
+// query target.
+func readsData(assertions []Assertion) bool {
+	return slices.ContainsFunc(assertions, func(a Assertion) bool {
+		return a.Type != "exit_code" && a.Type != "failure_type"
+	})
+}
+
+// NewK8sQueryTarget is the query target scenario assertions read through: the
+// object store at storeLocalAddress plus a lakekeeper resolver as alice. It fails
+// the test when either, or the duckdb CLI, is unavailable: a scenario that gets
+// here runs against a cluster, and must not pass without its data assertions.
 func NewK8sQueryTarget(ctx context.Context, t *testing.T, h *FGAHarness) QueryTarget {
 	t.Helper()
-	target := k8sQueryTarget(t)
+	if _, err := exec.LookPath("duckdb"); err != nil {
+		t.Fatalf("the data assertions need the duckdb CLI: %v", err)
+	}
+	ns := os.Getenv("DATUPLET_E2E_NAMESPACE")
+	if ns == "" {
+		ns = "datuplet-e2e"
+	}
+	stop, err := reachStore(storeLocalAddress, ns, 30*time.Second)
+	if err != nil {
+		t.Fatalf("the data assertions need the object store: %v", err)
+	}
+	t.Cleanup(stop)
 	resolver, err := buildK8sVerifier(ctx, h)
 	if err != nil {
 		t.Fatalf("build lakekeeper verifier: %v", err)
 	}
-	target.Resolver = resolver
-	return target
+	return QueryTarget{
+		S3Endpoint:  storeLocalAddress,
+		S3AccessKey: storeAccessKey,
+		S3SecretKey: storeSecretKey,
+		S3Bucket:    storeBucket,
+		Resolver:    resolver,
+	}
 }
 
 // buildK8sVerifier opens a lakekeeper REST catalog connection scoped
@@ -284,61 +298,44 @@ func buildK8sVerifier(ctx context.Context, h *FGAHarness) (*LakekeeperVerifier, 
 	return NewVerifier(ctx, h, catalogwriter.TokenProvider(tp))
 }
 
-// k8sQueryTarget builds a QueryTarget for K8s MinIO.
-// It tries the NodePort first, then falls back to port-forward.
-func k8sQueryTarget(t *testing.T) QueryTarget {
-	t.Helper()
-
-	// Try NodePort first (localhost:30900)
-	conn, err := net.DialTimeout("tcp", minioLocalAddress, 2*time.Second)
-	if err == nil {
+// reachStore makes sure that the object store answers at addr, localhost:<port>.
+// scripts/e2e-port-forward.sh forwards that port for the whole suite; when
+// nothing listens there, reachStore starts a port-forward of its own, which stop
+// ends, and waits for it.
+func reachStore(addr, namespace string, wait time.Duration) (stop func(), err error) {
+	listening := func() bool {
+		conn, err := net.DialTimeout("tcp", addr, 2*time.Second)
+		if err != nil {
+			return false
+		}
 		conn.Close()
-		t.Logf("K8s MinIO reachable via NodePort at %s", minioLocalAddress)
-		return QueryTarget{
-			S3Endpoint:  minioLocalAddress,
-			S3AccessKey: minioAccessKey,
-			S3SecretKey: minioSecretKey,
-			S3Bucket:    minioBucket,
-		}
+		return true
+	}
+	if listening() {
+		return func() {}, nil
 	}
 
-	// Fall back to port-forward
-	t.Logf("NodePort %s not reachable, starting kubectl port-forward...", minioLocalAddress)
-	ns := os.Getenv("DATUPLET_E2E_NAMESPACE")
-	if ns == "" {
-		ns = "datuplet-e2e"
+	_, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, err
 	}
-	cmd := exec.Command("kubectl", "port-forward", "svc/minio", "30900:9000", "-n", ns)
+	var output bytes.Buffer
+	cmd := exec.Command("kubectl", "port-forward", "-n", namespace, "svc/datuplet-dev-object-store", port+":9000")
+	cmd.Stdout, cmd.Stderr = &output, &output
+	what := fmt.Sprintf("nothing listens on %s and `%s`", addr, strings.Join(cmd.Args, " "))
 	if err := cmd.Start(); err != nil {
-		t.Logf("WARNING: could not start port-forward: %v (K8s data assertions will be skipped)", err)
-		return QueryTarget{}
+		return nil, fmt.Errorf("%s did not start: %w", what, err)
 	}
-
-	// Register cleanup
-	t.Cleanup(func() {
-		if cmd.Process != nil {
-			cmd.Process.Kill()
-		}
-	})
-
-	// Wait for port to be ready
-	for i := 0; i < 10; i++ {
-		time.Sleep(500 * time.Millisecond)
-		if conn, err := net.DialTimeout("tcp", minioLocalAddress, 1*time.Second); err == nil {
-			conn.Close()
-			t.Logf("K8s MinIO reachable via port-forward at %s", minioLocalAddress)
-			return QueryTarget{
-				S3Endpoint:  minioLocalAddress,
-				S3AccessKey: minioAccessKey,
-				S3SecretKey: minioSecretKey,
-				S3Bucket:    minioBucket,
-			}
+	stop = func() {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	}
+	// Also after kubectl ended: the script's port-forward can have taken the port.
+	for deadline := time.Now().Add(wait); time.Now().Before(deadline); time.Sleep(500 * time.Millisecond) {
+		if listening() {
+			return stop, nil
 		}
 	}
-
-	t.Logf("WARNING: port-forward to MinIO did not become ready (K8s data assertions will be skipped)")
-	if cmd.Process != nil {
-		cmd.Process.Kill()
-	}
-	return QueryTarget{}
+	stop()
+	return nil, fmt.Errorf("%s did not change that within %s: %s", what, wait, strings.TrimSpace(output.String()))
 }

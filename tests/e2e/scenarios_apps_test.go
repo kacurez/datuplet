@@ -13,7 +13,7 @@
 //   - SetupFGABootstrap ran in TestMain (SharedHarness != nil)
 //   - pipeline-api reachable on its NodePort (framework.PipelineAPIReachable)
 //   - the app-worker Deployment Running (appWorker.enabled=true is now the
-//     base-chart default; tests/e2e/values-app.yaml pins its image + resources)
+//     base-chart default; tests/e2e/values-datuplet.yaml pins its image + resources)
 //
 // Author-side calls (upload / promote / token / logs) go to pipeline-api's
 // author routes over HTTP with the admin session cookie (task-P2-report.md).
@@ -100,7 +100,7 @@ func TestApps_ViewerAndSecurity(t *testing.T) {
 	apiBase := framework.PipelineAPIBaseURL()
 
 	// The final stage proves EVERY replica flips to v2 within ≤15 s, which is
-	// only meaningful with ≥2 replicas (values-app.yaml sets appWorker.replicas:
+	// only meaningful with ≥2 replicas (values-datuplet.yaml sets appWorker.replicas:
 	// 2). A single-replica run would fake-green that multi-replica claim, so <2
 	// is a FAILURE, not a skip. Skip only when the Deployment is entirely absent
 	// (wrong/older stack — environment not provisioned), consistent with the
@@ -108,10 +108,10 @@ func TestApps_ViewerAndSecurity(t *testing.T) {
 	const wantReplicas = 2
 	ready := appsWaitDeploymentReady(ctx, t, wantReplicas, 90*time.Second)
 	if ready < 0 {
-		framework.SkipOrFail(t, "app-worker Deployment not found — appWorker.enabled + values-app.yaml override + image built? (make docker-build-app-worker)")
+		framework.SkipOrFail(t, "app-worker Deployment not found — appWorker.enabled + values-datuplet.yaml override + image built? (make docker-build-app-worker)")
 	}
 	if ready < wantReplicas {
-		t.Fatalf("app-worker has %d ready replicas, want >= %d (values-app.yaml appWorker.replicas) — cannot prove multi-replica v2 propagation", ready, wantReplicas)
+		t.Fatalf("app-worker has %d ready replicas, want >= %d (values-datuplet.yaml appWorker.replicas) — cannot prove multi-replica v2 propagation", ready, wantReplicas)
 	}
 
 	// Per-pod port-forwards (per POD, not the Service — a Service port-forward

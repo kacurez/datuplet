@@ -222,8 +222,8 @@ func TestIntegrationCopyOnWriteSurvivorOnce(t *testing.T) {
 		if err := write('b'); err == nil || !strings.Contains(err.Error(), "PreconditionFailed") {
 			t.Errorf("%d bytes: second create: %v", size, err)
 		}
-		key := strings.TrimPrefix(path, "s3://"+siloBucket+"/")
-		obj, _, _, err := fx.siloCore(t).GetObject(ctx, siloBucket, key, minio.GetObjectOptions{})
+		key := strings.TrimPrefix(path, "s3://"+storeBucket+"/")
+		obj, _, _, err := fx.storeCore(t).GetObject(ctx, storeBucket, key, minio.GetObjectOptions{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -233,7 +233,7 @@ func TestIntegrationCopyOnWriteSurvivorOnce(t *testing.T) {
 			t.Errorf("%d bytes: the object changed: %d bytes, %v", size, len(got), err)
 		}
 	}
-	uploads, err := fx.siloCore(t).ListMultipartUploads(ctx, siloBucket, "", "", "", "", 1000)
+	uploads, err := fx.storeCore(t).ListMultipartUploads(ctx, storeBucket, "", "", "", "", 1000)
 	if err != nil {
 		t.Fatal(err)
 	}

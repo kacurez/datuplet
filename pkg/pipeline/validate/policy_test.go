@@ -129,7 +129,7 @@ func TestRowGroupSettingsBounds(t *testing.T) {
 		}
 	}
 
-	raw, err := os.ReadFile("../../../charts/datuplet-app/crds/datuplet.io_pipelines.yaml")
+	raw, err := os.ReadFile("../../../charts/datuplet/crds/datuplet.io_pipelines.yaml")
 	if err != nil {
 		t.Fatal(err)
 	}

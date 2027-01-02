@@ -678,7 +678,7 @@ When `SIGNING_KEY_FILE` is unset, both endpoints return 404.
 ### Key rotation
 
 To rotate without downtime:
-1. Write the new PEM to the `pipeline-api-signing-key` Secret under a fresh key.
+1. Write the new PEM to the `signing-key` Secret under a fresh key.
 2. Update `SIGNING_KEY_FILE` + `SIGNING_KEY_ID` in the Deployment; `kubectl rollout restart`.
 3. Lakekeeper re-fetches the JWKS at its configured polling interval.
 4. Tokens minted by the old key remain valid until they expire (24 h for run tokens). Schedule rotations so the old key is advertised at least `RunTokenLifetime` past the switchover.
@@ -955,7 +955,7 @@ The catalog and the pipeline builder are driven by the component registry
 
 ### Full K8s bootstrap (OrbStack)
 
-**Prerequisites:** OrbStack with Kubernetes enabled (the `orbstack` kubectl context must resolve). `make deploy-local` builds images straight into OrbStack's Docker daemon (no registry push) and installs the charts with `image.pullPolicy=IfNotPresent`; plain `kind` isn't supported unless you separately `kind load docker-image` every built image. MinIO's data now lives on a chart-managed PVC (`charts/datuplet-infra` `minio.persistence`, default 5Gi) rather than a host-path mount — it does not survive `make undeploy-local`.
+**Prerequisites:** OrbStack with Kubernetes enabled (the `orbstack` kubectl context must resolve). `make deploy-local` builds images straight into OrbStack's Docker daemon (no registry push) and installs the charts with `image.pullPolicy=IfNotPresent`; plain `kind` isn't supported unless you separately `kind load docker-image` every built image. Postgres and the object store come from the development-only `datuplet-dev` chart; their data lives on PVCs and does not survive `make undeploy-local`.
 
 ```bash
 make deploy-local
@@ -964,7 +964,7 @@ make deploy-local
 What it does (see the `deploy-local` / `deploy-local-helm` Makefile targets):
 
 1. Builds every service image (`datuplet/<name>:latest`) and the built-in component images, which `build-components-local` also re-tags as `datuplet/<name>:$(COMPONENT_TAG)` (the chart's `components.tag`, e.g. `v0.12.1`) so the ComponentDefinitions resolve (`docker-build-k8s` + `build-components-local`).
-2. Helm-installs the four charts in phase order, each waited on before the next: `datuplet-operators` (CRDs, RBAC, the CNPG operator), `datuplet-infra` (Postgres cluster, OpenFGA, MinIO), `datuplet-app` (pipeline-api, pipeline-operator, pipeline-observer — with `image.pullPolicy=IfNotPresent` and `components.registry=datuplet` so the built-in ComponentDefinitions point at the locally-built images), then `datuplet-lakekeeper`.
+2. Runs `scripts/install.sh --with-dev-deps`, which installs `datuplet-dev` (one Postgres, one RustFS object store and their Secrets) and then the `datuplet` chart (pipeline-api, pipeline-operator, pipeline-observer, OpenFGA, Lakekeeper and the rest) with `tests/local/values-local-datuplet.yaml`, which sets `image.pullPolicy=IfNotPresent` and `components.registry=datuplet` so the built-in ComponentDefinitions point at the locally-built images.
 3. Runs `./scripts/register.sh --namespace datuplet`, which `kubectl exec`s into the `pipeline-api` Pod and runs five idempotent `pipeline-api admin` steps: `lakekeeper-bootstrap` (creates the warehouse + server-admin FGA tuple), `create-user` (default admin `admin@datuplet.local` / `changeme`), `create-project` (default project `default`), `attach-warehouse`, and `grant --role admin`.
 
 `register.sh` already seeds a default admin user + project (printed at the end of its output). To create an additional user/project instead:
@@ -982,7 +982,7 @@ Open `http://localhost:30081/ui/` and log in.
 
 ### Undeploy / redeploy
 
-`make undeploy-local` helm-uninstalls all four charts, removes the cluster-scoped ComponentDefinitions, and deletes the `datuplet` namespace — taking the MinIO and Postgres PVCs, the signing-key Secret, and the CRD instances with it. It is a full teardown: the object store and database are wiped, so a subsequent `make deploy-local` starts from an empty data lake.
+`make undeploy-local` helm-uninstalls both releases, removes the cluster-scoped ComponentDefinitions, and deletes the `datuplet` namespace — taking the object store and Postgres PVCs, the signing-key Secret, and the CRD instances with it. It is a full teardown: the object store and database are wiped, so a subsequent `make deploy-local` starts from an empty data lake.
 
 ## Components endpoints
 
@@ -1253,7 +1253,7 @@ The pipeline-observer process runs as a separate Deployment (single replica). It
 
 `runServe` blocks on `obs.WaitForCacheSync(ctx)` (2-minute timeout) before opening the HTTP listener.
 
-**Reaper CronJob.** `pipeline-api reap-once` is a subcommand that opens the DB pool + in-cluster client, runs `k8s.ReapOnce`, and exits. It exits with code 2 on schema-version mismatch. The CronJob (`charts/datuplet-app/templates/reaper/cronjob.yaml`) runs every 5 minutes with `concurrencyPolicy: Forbid`. `ReapOnce` deletes stale PipelineRuns (listed cluster-wide via the ClusterRole) and sweeps orphaned run Secrets by iterating project namespaces (`namespaces: list`). Secret deletion needs per-project-namespace Secret access, which the Helm chart provides by running the reaper under the `pipeline-api` ServiceAccount — project provisioning binds that SA to the per-namespace `datuplet-secrets` Role (RFC 026 §4.9; no cluster-wide Secret verbs).
+**Reaper CronJob.** `pipeline-api reap-once` is a subcommand that opens the DB pool + in-cluster client, runs `k8s.ReapOnce`, and exits. It exits with code 2 on schema-version mismatch. The CronJob (`charts/datuplet/templates/reaper/cronjob.yaml`) runs every 5 minutes with `concurrencyPolicy: Forbid`. `ReapOnce` deletes stale PipelineRuns (listed cluster-wide via the ClusterRole) and sweeps orphaned run Secrets by iterating project namespaces (`namespaces: list`). Secret deletion needs per-project-namespace Secret access, which the Helm chart provides by running the reaper under the `pipeline-api` ServiceAccount — project provisioning binds that SA to the per-namespace `datuplet-secrets` Role (RFC 026 §4.9; no cluster-wide Secret verbs).
 
 The same tick revokes the FGA tuples of finished runs (`docs/auth-flow.md` Leg 5), even if the Kubernetes cleanup failed. It is the only thing that does so for a run that completes normally; while the CronJob is suspended, finished runs keep their grants. If OpenFGA is unavailable it keeps the `run_tuples` rows for the next tick.
 

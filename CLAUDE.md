@@ -35,7 +35,7 @@ the browser UI.
 | Build binaries | `make build` (→ `bin/datuplet`), `make build-pipeline-api`, `make build-operators` |
 | Unit tests | `make test` (`go test -v ./...`) |
 | One test | `go test ./pkg/datagateway/ -run TestName -v` |
-| Lint | `make lint` — `go vet` + `deadcode` + lakekeeper-chart golden-render diff |
+| Lint | `make lint` — `go vet` + `deadcode` + Lakekeeper golden-render diff |
 | Tidy all modules | `make tidy` (never a bare `go mod tidy`; see Non-obvious conventions) |
 | Schema sync | `make sync-component-schemas`, `make sync-appshell-schema` (both CI drift-checked) |
 | Full e2e | `make e2e-k8s` — build images, helm-install into `datuplet-e2e`, run suite, tear down |
@@ -48,7 +48,10 @@ Test gates — `go test ./...` must stay green on a bare machine:
   `postgres://postgres:test@localhost:55432/test?sslmode=disable`.
 - `//go:build integration` tests need Docker (testcontainers). CI runs
   `go test -tags=integration ./pkg/datagateway/goplane/... ./pkg/icebergjob/... ./pkg/datupleticeio/... ./pkg/pipelineapi/authz/... ./pkg/pipelineapi/preview/...`
-  (Postgres + Lakekeeper + silo fixtures, fake-gcs-server, OpenFGA).
+  (Postgres + Lakekeeper + RustFS fixtures, fake-gcs-server, OpenFGA).
+- `tests/charttmpl` renders `charts/datuplet` and skips until its subcharts
+  are built: `helm dependency build charts/datuplet` (CI does, and fails
+  without them).
 - The e2e suite (`tests/e2e/`, its own module) gates on `E2E_K8S=1`; without
   it every scenario SKIPs. `E2E_REQUIRE=1` turns a bootstrap failure into a
   hard fail. Assertions shell out to the `duckdb` CLI — a missing binary once
@@ -61,8 +64,8 @@ Test gates — `go test ./...` must stay green on a bare machine:
 
 OrbStack dev loop (namespace `datuplet`; `K8S_NS=datuplet-e2e` retargets):
 
-- `make deploy-local` builds every image and installs the four charts +
-  `scripts/register.sh`; `make deploy-local-helm` skips the image build;
+- `make deploy-local` builds every image, installs `datuplet-dev` and
+  `datuplet`, and runs `scripts/register.sh`; `make deploy-local-helm` skips the image build;
   `make undeploy-local` removes it all.
 - After code changes: `make k8s-rebuild-services` (gateway image),
   `make k8s-rebuild-operators` (operator image + CRDs + rollout restart),
@@ -185,7 +188,7 @@ These are conventions a new contributor wouldn't infer from the code:
   through the `pkg/datagateway/format/` adapters.
 - **Exit code contract**: `0=Succeeded`, `1=FailedUser`, `>=20=FailedApplication`.
   Status messages use the `DUPLET_STATUS_MESSAGE:` prefix in stdout.
-- **CRD manifests are manually maintained** in `charts/datuplet-app/crds/`
+- **CRD manifests are manually maintained** in `charts/datuplet/crds/`
   — not auto-generated. CRD type changes require updating `DeepCopyInto`
   for pointer fields.
 - **`UseSSL` and `UsePathStyle`** are independent storage-credential
@@ -206,7 +209,7 @@ These are conventions a new contributor wouldn't infer from the code:
   no docker-compose. A new feature is complete when it works on K8s:
   update CRD types in `pkg/k8s/api/v1/`, update controllers in
   `pkg/k8s/controllers/`, update CRD manifests in
-  `charts/datuplet-app/crds/`, and exercise via the pipeline-api REST
+  `charts/datuplet/crds/`, and exercise via the pipeline-api REST
   handlers.
 - **Lakekeeper is the catalog of record.** Data Gateway calls lakekeeper
   for table create/load + STS-vended credentials
@@ -278,7 +281,7 @@ These are conventions a new contributor wouldn't infer from the code:
   (RFC 027).** Each component's config shape lives at
   `components/<name>/schema.json` (JSON Schema draft 2020-12), next to the
   parser it validates against, and is synced into
-  `charts/datuplet-app/files/component-schemas/<name>.json` via
+  `charts/datuplet/files/component-schemas/<name>.json` via
   `make sync-component-schemas` (CI enforces no drift). Schemas must stay
   within the "Form Subset" — no `oneOf`/`anyOf`/`allOf`/`not`/`$ref`/`$defs`/
   `if`/`then`/`else`/`patternProperties`/`const` — so the UI can render them
@@ -336,17 +339,28 @@ These are conventions a new contributor wouldn't infer from the code:
   the file back via the SDK.
 - **Authorization model is Lakekeeper's**: Datuplet ships and uploads none;
   `lakekeeper migrate` installs it (4.15 for v0.15.3). `fgaModel.version` in
-  `datuplet-app/values.yaml` names the version the release is tested with.
+  `charts/datuplet/values.yaml` names the version the release is tested with.
   Relation names live in `pkg/pipelineapi/authz/types.go`, and any new one
   must be added to `authz.RequiredRelations`. pipeline-api starts without the
   model, answers 503 on authorized routes until it resolves it
   (`GET /healthz/authz`), and never crashes on a wrong version.
-- **`pg-lakekeeper` + `pg-lakekeeper-pw` Secrets** are created in the
-  `infra` chart's keygen Job and consumed cross-phase by the `lakekeeper`
-  chart's lakekeeper Deployment.
-- **CNPG CRDs** live in `charts/datuplet-operators/crds/` (sidesteps
-  helm's pre-flight REST-mapper validation issue for
-  `Cluster.postgresql.cnpg.io`).
+- **Postgres and the object store are prerequisites.** `charts/datuplet`
+  installs neither. Each Postgres consumer reads one Secret, key `uri`, a full
+  connection URL: `datuplet-pg-pipeline-api`, `datuplet-pg-openfga`,
+  `datuplet-pg-lakekeeper`; the chart never assembles a URL or sets `sslmode`.
+  The Lakekeeper subchart gets its Secret names from `global.datuplet.*`,
+  the only parent values its `tpl`-rendered `catalog.extraEnv` can see.
+  `charts/datuplet-dev` (development only) supplies all of it, plus
+  `values-for-datuplet.yaml` with the egress rules the main chart needs.
+- **OpenFGA and Lakekeeper can be external**: `openfga.enabled` /
+  `lakekeeper.enabled` = false plus `external.*`. An external Lakekeeper needs
+  an external OpenFGA. `templates/validate.yaml` refuses every other
+  combination; templates take the URLs from the `datuplet.openfgaHttpUrl`,
+  `openfgaGrpcUrl` and `lakekeeperUrl` helpers, never a Service name.
+- **Install hooks of `charts/datuplet`**, by weight: RBAC (-10),
+  `prerequisite-check` (-5), `keygen` (0), `pipeline-api-migrate` (5). keygen
+  creates `signing-key`, `datuplet-app-worker` and, with bundled OpenFGA,
+  `openfga-api-key`, and never overwrites an existing Secret.
 - **`pkg/appengine/embed/engine.wasm` is a committed build artifact**,
   produced by `make engine-wasm` (`utils/docker/engine-wasm.Dockerfile`,
   wasi-sdk) — not built by `go build` or CI. Regenerate and commit it
@@ -357,7 +371,7 @@ These are conventions a new contributor wouldn't infer from the code:
   pipeline-api's query route under a per-render `token_kind="app"`
   impersonation JWT (RFC 028 §5.4, `tokens.MintAppToken`). **Shared
   service-token wiring**: the `datuplet-app-worker` Secret (generated once by
-  the `datuplet-infra` keygen Job; `datuplet-app.appWorkerSecret` helper)
+  the `datuplet` chart's keygen hook; `datuplet.appWorkerSecret` helper)
   carries two keys — `service-token` (the SAME value mounted into both
   app-worker's `DATUPLET_APPWORKER_SERVICE_TOKEN_FILE` and pipeline-api's
   `DATUPLET_APPS_INTERNAL_TOKEN_FILE`, authenticating app-worker's calls to
@@ -401,10 +415,10 @@ These are conventions a new contributor wouldn't infer from the code:
 | `components/` | The three built-ins (`data-generator`, `http-json-extractor`, `sql-transform`) plus `queryengine` (the DuckDB engine behind query-worker and `datuplet-query`, not a pipeline component). |
 | `ui/product/` | Browser SPA (vanilla ES modules). |
 | `ui/appshell/` | Viewer-facing shell app-worker serves alongside a render (OutputDoc → DOM, Vega-Lite embed, DOMPurify/marked) — distinct from `ui/product/`'s author-facing SPA (RFC 028). |
-| `charts/` | Four Helm charts: `datuplet-operators`, `-infra`, `-app`, `-lakekeeper`. |
+| `charts/` | Two Helm charts: `datuplet` (OpenFGA and Lakekeeper are its subcharts) and `datuplet-dev`, a development-only Postgres + RustFS object store installed before it. |
 | `utils/docker/` | Dockerfiles for all services. |
 | `examples/pipelines/` | Example PipelineDocs, envelope-free (CI-guarded; RFC 027). |
 | `scripts/` | `install.sh` / `upgrade.sh` (the single install path), `register.sh`, `verify-versions.sh` (CI), `e2e-port-forward.sh`. |
 | `tests/e2e/` | K8s e2e suite (own module); `framework/` bootstraps ComponentDefinitions + FGA, `manifests/` is the hermetic HTTP fixture. |
-| `charts/datuplet-lakekeeper/_render/` | Golden `helm template` outputs diffed by `make chart-render-check`. |
+| `charts/datuplet/_render/` | Golden `helm template` outputs diffed by `make chart-render-check`. |
 | `docs/superpowers/` | Committed design specs + implementation plans (see Code reviews + plan workflow). |

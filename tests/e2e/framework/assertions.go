@@ -28,7 +28,7 @@ type QueryTarget struct {
 	// warehouse fallback).
 	WarehouseDir string
 
-	// S3/MinIO mode
+	// S3 mode
 	S3Endpoint  string // e.g., "localhost:30900"
 	S3AccessKey string
 	S3SecretKey string
@@ -39,15 +39,6 @@ type QueryTarget struct {
 	// legacy URL. Required by the K8s tier — lakekeeper allocates
 	// UUID-keyed paths that don't carry project identity.
 	Resolver *LakekeeperVerifier
-}
-
-// IsEmpty reports whether the target carries enough info to build a
-// DuckDB query. The Filesystem tier sets WarehouseDir, the S3 tiers
-// set S3Endpoint, and the K8s tier sets BOTH S3Endpoint (so DuckDB
-// can read the parquet) AND Resolver (so we know where the parquet
-// lives).
-func (q QueryTarget) IsEmpty() bool {
-	return q.WarehouseDir == "" && q.S3Endpoint == ""
 }
 
 // duckdbQuery runs a SQL query against an Iceberg table using the DuckDB CLI.

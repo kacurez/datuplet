@@ -1,0 +1,125 @@
+{{- /*
+query-worker NetworkPolicy (RFC 022 Task 2.6 — Spike 0.2 primary lockdown).
+
+ENFORCEMENT WARNING:
+  Verify enforcement on the actual cluster; do not infer it from the CNI
+  name. kindnet can enforce NetworkPolicies via the nftables inet table
+  kindnet-network-policies. Clusters without enforcement store these rules
+  but do not apply them. Production deployments REQUIRE enforcement:
+    • GKE Dataplane V2 (eBPF)  — recommended
+    • Calico, Cilium, Antrea   — supported
+  The e2e suite self-checks enforcement via a probe pod; CI fails loudly
+  when the CNI is not configured correctly.
+
+EGRESS — DNS, catalog, object store and pipeline-api, plus opt-in
+queryWorker.extraEgress:
+  1. kube-dns (UDP + TCP :53) — scoped to kube-system/kube-dns pods only
+     (k8s >= 1.21 guarantees the kubernetes.io/metadata.name label on
+     namespaces; earlier clusters require manual namespace labelling).
+  2. lakekeeper Service (:8181) — Iceberg REST catalog for ATTACH + STS creds.
+     NOTE: the lakekeeper pod template sets app.kubernetes.io/part-of twice
+     (upstream 'lakekeeper', then overlay 'datuplet'); last-key-wins in K8s
+     label maps, so the effective label is part-of=datuplet. Selector must
+     use part-of=datuplet or it matches zero pods (production-only breakage
+     when a policy CNI is active).
+     With lakekeeper.enabled=false there is no such pod, and
+     networkPolicy.catalogEgress names the external catalog instead. Empty
+     means no catalog egress, for the reason given under 3.
+  3. the object store — reading Parquet files after ATTACH. The chart does not
+     know where it runs; networkPolicy.objectStoreEgress names it. Empty means
+     no object-store egress: this pod runs user SQL, so it stays closed rather
+     than open to any host. NOTES.txt warns about it at install time.
+  4. pipeline-api (:8081) — JWKS endpoint fetched at worker boot for
+     run-token validation (DATUPLET_QUERY_WORKER_JWKS_URL). Without this
+     rule the worker fails to start in any cluster that enforces NetworkPolicy
+     (including development clusters with policy enforcement).
+
+INGRESS — only pipeline-api pods on :8090.
+
+Selector conventions match what each chart actually emits:
+  lakekeeper:   app.kubernetes.io/part-of=datuplet, name=lakekeeper  (last-key-wins, see above)
+  pipeline-api: app.kubernetes.io/part-of=datuplet, name=pipeline-api
+
+Gated on queryWorker.enabled — renders nothing when false.
+*/ -}}
+{{- if .Values.queryWorker.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "datuplet.prefix" . }}query-worker
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "datuplet.labels" . | nindent 4 }}
+    app.kubernetes.io/name: query-worker
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "datuplet.selectorLabels" (dict "ctx" . "name" "query-worker") | nindent 6 }}
+  policyTypes: ["Ingress", "Egress"]
+
+  ingress:
+    # Accept query requests only from pipeline-api pods.
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/part-of: datuplet
+              app.kubernetes.io/name: pipeline-api
+      ports:
+        - { protocol: TCP, port: 8090 }
+
+  egress:
+    # 1. kube-dns — scoped to kube-system namespace + kube-dns pod label.
+    #    Prevents DNS-tunnel exfiltration via a hostile query (kube-system
+    #    namespace guaranteed to have kubernetes.io/metadata.name label on
+    #    k8s >= 1.21; earlier clusters must label the namespace manually).
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - { protocol: UDP, port: 53 }
+        - { protocol: TCP, port: 53 }
+
+    # 2. lakekeeper — Iceberg REST catalog (ATTACH + STS credential vending).
+    #    Uses part-of=datuplet because the lakekeeper pod template sets the key
+    #    twice (upstream chart sets 'lakekeeper', overlay sets 'datuplet');
+    #    last-key-wins → effective value is 'datuplet'. The old selector
+    #    part-of=lakekeeper matches zero pods in a running cluster.
+    {{- if .Values.lakekeeper.enabled }}
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/part-of: datuplet
+              app.kubernetes.io/name: lakekeeper
+      ports:
+        - { protocol: TCP, port: 8181 }
+    {{- else }}
+    {{- with .Values.networkPolicy.catalogEgress }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+    {{- end }}
+
+    # 3. object store — Parquet data files of the attached warehouse.
+    {{- with .Values.networkPolicy.objectStoreEgress }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+
+    # 4. pipeline-api — JWKS endpoint (:8081) fetched at worker boot for
+    #    run-token validation (DATUPLET_QUERY_WORKER_JWKS_URL).
+    #    Without this rule the worker fails to validate JWTs in any cluster
+    #    that enforces NetworkPolicy, including policy-capable dev clusters.
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/part-of: datuplet
+              app.kubernetes.io/name: pipeline-api
+      ports:
+        - { protocol: TCP, port: 8081 }
+    {{- with .Values.queryWorker.extraEgress }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+{{- end }}

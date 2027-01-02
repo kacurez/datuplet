@@ -280,9 +280,12 @@ func snapshotsByID(md icebergtable.Metadata, ids []int64) []icebergtable.Snapsho
 // expireDeletionSet returns the files only the expired snapshots reference:
 // their manifest lists, their manifests and every entry of those manifests
 // (DELETED entries included), minus anything a retained snapshot references
-// through its manifest list, a manifest, or a non-DELETED entry. bytes holds
-// the known size per path (manifest lists have none).
-func expireDeletionSet(_ context.Context, fsys iceio.IO, retained, expired []icebergtable.Snapshot) (paths []string, bytes map[string]int64, err error) {
+// through its manifest list, a manifest, or a non-DELETED entry. Files are
+// compared by object, not by the spelling of their path (objectNames). When the
+// object of a retained path cannot be told, there is no deletion set. An expired
+// path of that kind stays in the set: removeFile refuses it, so it counts as
+// left. bytes holds the known size per path (manifest lists have none).
+func expireDeletionSet(ctx context.Context, fsys iceio.IO, retained, expired []icebergtable.Snapshot) (paths []string, bytes map[string]int64, err error) {
 	candidates := map[string]int64{}
 	keep := map[string]struct{}{}
 
@@ -339,10 +342,21 @@ func expireDeletionSet(_ context.Context, fsys iceio.IO, retained, expired []ice
 		}
 	}
 
+	nameOf := objectNames(ctx, fsys)
+	kept := make(map[string]struct{}, len(keep))
+	for p := range keep {
+		name, err := nameOf(p)
+		if err != nil {
+			return nil, nil, fmt.Errorf("retained file %s: %w", p, err)
+		}
+		kept[name] = struct{}{}
+	}
 	bytes = map[string]int64{}
 	for p, size := range candidates {
-		if _, ok := keep[p]; ok {
-			continue
+		if name, err := nameOf(p); err == nil {
+			if _, ok := kept[name]; ok {
+				continue
+			}
 		}
 		paths = append(paths, p)
 		bytes[p] = size
@@ -369,10 +383,7 @@ func deleteFiles(ctx context.Context, fsys iceio.IO, paths []string, sizes map[s
 		wg.Add(1)
 		go func(p string) {
 			defer func() { <-sem; wg.Done() }()
-			err := fsys.Remove(p)
-			if err != nil && isNotFound(err) {
-				err = nil
-			}
+			err := removeFile(ctx, fsys, p)
 			mu.Lock()
 			defer mu.Unlock()
 			if err != nil {

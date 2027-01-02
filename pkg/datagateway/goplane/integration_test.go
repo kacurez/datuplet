@@ -2,7 +2,7 @@
 
 package goplane
 
-// Integration tests: the Go writer against Lakekeeper + silo with real vended
+// Integration tests: the Go writer against Lakekeeper + RustFS with real vended
 // credentials, committed by the unchanged commit path
 // (icebergjob.CommitTableFiles → iceberg-go AddFiles / ReplaceDataFiles) and
 // read back with an iceberg-go scan.
@@ -422,9 +422,9 @@ func TestIntegrationAbortLeavesNoS3Object(t *testing.T) {
 	target := createTable(t, r, ns, tbl, sch)
 	const filePrefix = "part-abort000-w1"
 	path := target.BasePath + filePrefix + "-00000.parquet"
-	key := strings.TrimPrefix(path, "s3://"+siloBucket+"/")
+	key := strings.TrimPrefix(path, "s3://"+storeBucket+"/")
 	if key == path {
-		t.Fatalf("data path %q is not in bucket %s", path, siloBucket)
+		t.Fatalf("data path %q is not in bucket %s", path, storeBucket)
 	}
 
 	w, err := p.OpenTableWriter(context.Background(), datagateway.WriterSpec{
@@ -454,7 +454,7 @@ func TestIntegrationAbortLeavesNoS3Object(t *testing.T) {
 		}
 	}
 
-	core := fx.siloCore(t)
+	core := fx.storeCore(t)
 	ctx := context.Background()
 	uploadID, parts := "", 0
 	deadline := time.Now().Add(60 * time.Second)
@@ -463,7 +463,7 @@ func TestIntegrationAbortLeavesNoS3Object(t *testing.T) {
 			w.Abort()
 			t.Fatalf("upload never reached 2 parts (upload %q, %d parts)", uploadID, parts)
 		}
-		ups, err := core.ListMultipartUploads(ctx, siloBucket, key, "", "", "", 100)
+		ups, err := core.ListMultipartUploads(ctx, storeBucket, key, "", "", "", 100)
 		if err != nil {
 			t.Fatalf("ListMultipartUploads: %v", err)
 		}
@@ -473,7 +473,7 @@ func TestIntegrationAbortLeavesNoS3Object(t *testing.T) {
 			}
 		}
 		if uploadID != "" {
-			lp, err := core.ListObjectParts(ctx, siloBucket, key, uploadID, 0, 1000)
+			lp, err := core.ListObjectParts(ctx, storeBucket, key, uploadID, 0, 1000)
 			if err != nil {
 				t.Fatalf("ListObjectParts: %v", err)
 			}
@@ -490,12 +490,12 @@ func TestIntegrationAbortLeavesNoS3Object(t *testing.T) {
 		t.Fatal("Close after Abort succeeded")
 	}
 
-	_, err = core.StatObject(ctx, siloBucket, key, minio.StatObjectOptions{})
+	_, err = core.StatObject(ctx, storeBucket, key, minio.StatObjectOptions{})
 	var resp minio.ErrorResponse
 	if err == nil || !errors.As(err, &resp) || resp.Code != "NoSuchKey" {
 		t.Fatalf("object after Abort: StatObject err = %v, want NoSuchKey", err)
 	}
-	ups, err := core.ListMultipartUploads(ctx, siloBucket, key, "", "", "", 100)
+	ups, err := core.ListMultipartUploads(ctx, storeBucket, key, "", "", "", 100)
 	if err != nil {
 		t.Fatalf("ListMultipartUploads: %v", err)
 	}
@@ -504,7 +504,7 @@ func TestIntegrationAbortLeavesNoS3Object(t *testing.T) {
 			t.Fatalf("multipart upload %s still open for %s after Abort", u.UploadID, key)
 		}
 	}
-	if _, err := core.ListObjectParts(ctx, siloBucket, key, uploadID, 0, 1000); err == nil {
+	if _, err := core.ListObjectParts(ctx, storeBucket, key, uploadID, 0, 1000); err == nil {
 		t.Fatalf("upload %s still lists parts after Abort", uploadID)
 	}
 }
@@ -657,8 +657,8 @@ func openLKReader(t *testing.T, p *Plane, ns, tbl string, raw bool) datagateway.
 
 func objectBytes(t *testing.T, fx *fixture, path string) []byte {
 	t.Helper()
-	key := strings.TrimPrefix(path, "s3://"+siloBucket+"/")
-	obj, err := fx.siloCore(t).Client.GetObject(context.Background(), siloBucket, key, minio.GetObjectOptions{})
+	key := strings.TrimPrefix(path, "s3://"+storeBucket+"/")
+	obj, err := fx.storeCore(t).Client.GetObject(context.Background(), storeBucket, key, minio.GetObjectOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}

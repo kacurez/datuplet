@@ -49,20 +49,21 @@ func LoadTableStatus(ctx context.Context, h *FGAHarness, token, prefix, namespac
 // warehouse has to be empty by then.
 func ProvisionWarehouse(ctx context.Context, h *FGAHarness, name string) (func(context.Context) error, error) {
 	cfg := FGABootstrapConfig{}.Defaults()
-	mc := func(ctx context.Context, args string) error {
-		script := fmt.Sprintf("mc --config-dir /tmp/.mc alias set e2e http://localhost:9000 %s %s >/dev/null && mc --config-dir /tmp/.mc %s",
+	// rc, the client in the RustFS image, reads the alias from RC_HOST_<alias>.
+	rc := func(ctx context.Context, args string) error {
+		script := fmt.Sprintf("RC_CONFIG_DIR=/tmp/.rc RC_HOST_e2e=http://%s:%s@127.0.0.1:9000 rc %s",
 			cfg.S3AccessKey, cfg.S3SecretKey, args)
-		out, err := exec.CommandContext(ctx, "kubectl", "exec", "-n", e2eControlNamespace(), "deploy/minio",
+		out, err := exec.CommandContext(ctx, "kubectl", "exec", "-n", e2eControlNamespace(), "statefulset/datuplet-dev-object-store",
 			"--", "sh", "-c", script).CombinedOutput()
 		if err != nil {
-			return fmt.Errorf("mc %s: %w\n%s", args, err, out)
+			return fmt.Errorf("rc %s: %w\n%s", args, err, out)
 		}
 		return nil
 	}
-	if err := mc(ctx, "mb e2e/"+name); err != nil {
+	if err := rc(ctx, "bucket create e2e/"+name); err != nil {
 		return nil, err
 	}
-	removeBucket := func(ctx context.Context) error { return mc(ctx, "rb --force e2e/"+name) }
+	removeBucket := func(ctx context.Context) error { return rc(ctx, "bucket remove --force e2e/"+name) }
 	if err := h.LakekeeperManager.EnsureS3WarehouseInProject(ctx, h.LakekeeperProjectID, name, lakekeeper.S3WarehouseProfile{
 		Bucket:    name,
 		Endpoint:  cfg.S3Endpoint,

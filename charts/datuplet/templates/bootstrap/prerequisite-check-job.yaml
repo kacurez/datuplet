@@ -1,0 +1,105 @@
+{{- /*
+prerequisite-check pre-install Job.
+
+Fails before anything else runs when a Secret the user must supply is missing
+or has no value under the key a pod reads. Without it the pod that needs the
+Secret is never created and helm times out with no message.
+
+One attempt and restartPolicy Never, so the failed pod and its log stay:
+  kubectl logs job/prerequisite-check
+
+Hook order of this chart (helm.sh/hook-weight):
+  -10  bootstrap ServiceAccount, Role, RoleBinding
+   -5  prerequisite-check
+    0  keygen
+    5  pipeline-api-migrate
+*/}}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "datuplet.prefix" . }}prerequisite-check
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "datuplet.labels" . | nindent 4 }}
+    app.kubernetes.io/component: bootstrap
+  annotations:
+    "helm.sh/hook": pre-install,pre-upgrade
+    "helm.sh/hook-weight": "-5"
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: 0
+  template:
+    metadata:
+      labels:
+        {{- include "datuplet.selectorLabels" (dict "ctx" . "name" "prerequisite-check") | nindent 8 }}
+        app.kubernetes.io/component: bootstrap
+    spec:
+      serviceAccountName: {{ include "datuplet.prefix" . }}bootstrap
+      restartPolicy: Never
+      {{- with .Values.image.pullSecrets }}
+      imagePullSecrets:
+        {{- range . }}
+        - name: {{ . | quote }}
+        {{- end }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: check
+          image: {{ .Values.bootstrap.externalImages.kubectl | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["sh", "-c"]
+          args:
+            - |
+              set -eu
+              NS={{ .Release.Namespace | quote }}
+              missing=0
+
+              # check <secret> <key> <helm value that names it> <what it is>
+              check() {
+                # "<name>/<base64 value>", or nothing when the Secret is absent.
+                # Only an API error is retried.
+                # jsonpath reads an unescaped dot as a path separator.
+                path=$(printf '%s' "$2" | sed 's/\./\\./g')
+                tries=0
+                until found=$(kubectl get secret "$1" -n "$NS" --ignore-not-found \
+                    -o jsonpath="{.metadata.name}/{.data.$path}"); do
+                  tries=$((tries + 1))
+                  if [ "$tries" -ge 10 ]; then
+                    echo "ERROR: cannot read Secret '$1' in namespace '$NS'" >&2
+                    exit 1
+                  fi
+                  sleep 3
+                done
+                case "$found" in
+                  "")     echo "ERROR: Secret '$1' not found in namespace '$NS': $4, key '$2' (helm value $3)" >&2; missing=1 ;;
+                  "$1/")  echo "ERROR: Secret '$1' in namespace '$NS' has no value under key '$2': $4 (helm value $3)" >&2; missing=1 ;;
+                  *)      echo "OK: Secret '$1', key '$2'" ;;
+                esac
+              }
+
+              check {{ .Values.postgres.pipelineApi.existingSecret | quote }} uri postgres.pipelineApi.existingSecret "Postgres connection URL for pipeline-api"
+              {{- if .Values.openfga.enabled }}
+              check {{ .Values.openfga.datastore.uriSecret | quote }} uri openfga.datastore.uriSecret "Postgres connection URL for OpenFGA"
+              {{- else }}
+              check {{ include "datuplet.openfgaApiKeySecret" . | quote }} keys global.datuplet.openfga.apiKeySecret "API key of the external OpenFGA"
+              {{- end }}
+              {{- if .Values.lakekeeper.enabled }}
+              check {{ .Values.global.datuplet.postgres.lakekeeperSecret | quote }} uri global.datuplet.postgres.lakekeeperSecret "Postgres connection URL for Lakekeeper"
+              {{- end }}
+              {{- with .Values.pipelineApi.signingKey.existingSecret }}
+              check {{ . | quote }} signing-key.pem pipelineApi.signingKey.existingSecret "RS256 private key"
+              {{- end }}
+
+              if [ "$missing" -ne 0 ]; then
+                echo "See 'Prerequisites' in docs/install.md. For a throwaway Postgres on a development cluster: scripts/install.sh --with-dev-deps" >&2
+                exit 1
+              fi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: { drop: ["ALL"] }
+            seccompProfile: { type: RuntimeDefault }
+          resources:
+            {{- toYaml .Values.bootstrap.resources | nindent 12 }}

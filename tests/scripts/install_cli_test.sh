@@ -77,7 +77,7 @@ echo "PASS: D version without leading v is normalised"
 
 # Case E: a non-CLI release tag (e.g. a chart release) is rejected before any download
 dir_e="$work/e/bin"
-if err=$(DATUPLET_RELEASE_BASE=http://127.0.0.1:1 DATUPLET_VERSION=datuplet-app-0.20.0 DATUPLET_INSTALL_DIR=$dir_e sh "$root/scripts/install-cli.sh" 2>&1 >/dev/null); then
+if err=$(DATUPLET_RELEASE_BASE=http://127.0.0.1:1 DATUPLET_VERSION=datuplet-0.22.0 DATUPLET_INSTALL_DIR=$dir_e sh "$root/scripts/install-cli.sh" 2>&1 >/dev/null); then
   fail "case E: installer must reject a non-CLI tag"
 fi
 echo "$err" | grep -q "is not a CLI release" || fail "case E: unexpected error: $err"

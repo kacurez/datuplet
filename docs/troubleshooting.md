@@ -2,17 +2,23 @@
 
 Common failure modes and how to fix them.
 
+PipelineRuns and their component pods live in the project namespace
+`datuplet-<project-uuid>`, not in the install namespace `datuplet`. Find a run's
+pods and their namespace with
+`kubectl get pods -A -l datuplet.io/run-id=<run-id>`. Finished pods are removed
+after an hour.
+
 ---
 
 ## 1. `ImagePullBackOff` on component pods
 
-**Symptom.** `kubectl get pods -n datuplet` shows a component pod with
+**Symptom.** `kubectl get pods -A -l datuplet.io/run-id=<run-id>` shows a component pod with
 `ImagePullBackOff` or `ErrImagePull`.
 
 **Diagnosis.**
 
 ```bash
-kubectl describe pod <pod-name> -n datuplet
+kubectl describe pod <pod-name> -n datuplet-<project-uuid>
 # Look at the Events section at the bottom.
 ```
 
@@ -46,12 +52,14 @@ pipeline-api retries in the background and logs `authz: not ready, retrying:
 **Causes and fixes.**
 
 - Lakekeeper's `migrate` has not run (store or pin not found). Check the
-  `datuplet-lakekeeper` release and its migration Job.
-- Wrong `fgaModel.version` in `datuplet-app` (pin not found, or `lacks required
-  relations`). It must name a model version the deployed Lakekeeper installed
-  (4.15 for v0.15.3).
+  migration Job:
+  `kubectl get jobs -n datuplet -l app.kubernetes.io/component=db-migration`.
+  With an external Lakekeeper, run `lakekeeper migrate` on your side.
+- Wrong `fgaModel.version` (pin not found, or `lacks required relations`). It
+  must name a model version the deployed Lakekeeper installed (4.15 for
+  v0.15.3).
 - Wrong store name (`FGA store "..." not found`). `platform.openfgaStoreName`
-  must be the same in `datuplet-app` and `datuplet-lakekeeper`.
+  names the one store; an external Lakekeeper must use the same name.
 - OpenFGA is not reachable or rejects the API key.
 
 While this lasts the reaper skips tuple cleanup and keeps its rows.
@@ -67,7 +75,7 @@ appear.
 
 ```bash
 kubectl logs -n datuplet deploy/pipeline-operator
-kubectl describe pipelinerun <name> -n datuplet
+kubectl describe pipelinerun <name> -n datuplet-<project-uuid>
 ```
 
 **Causes and fixes.**
@@ -95,7 +103,7 @@ JWT, or the Data Gateway sidecar logs `failed to validate run token`.
 **Diagnosis.**
 
 ```bash
-kubectl logs -n datuplet <pod-name> -c datagateway
+kubectl logs -n datuplet-<project-uuid> <pod-name> -c gateway
 ```
 
 **Causes and fixes.**
@@ -148,59 +156,50 @@ kubectl exec -n datuplet deploy/pipeline-api -- \
 
 ---
 
-## 6. CNPG cluster never goes `Ready`
+## 6. Postgres is unreachable or refuses a connection
 
-**Symptom.** `kubectl get cluster -n datuplet pg` shows the cluster in a
-non-Ready state after several minutes.
+**Symptom.** The `pipeline-api-migrate` Job fails, or OpenFGA or Lakekeeper pods
+stay in `Init` or crash-loop.
 
 **Diagnosis.**
 
 ```bash
-kubectl describe cluster -n datuplet pg
-kubectl get events -n datuplet --sort-by='.lastTimestamp' | tail -20
+kubectl logs -n datuplet job/pipeline-api-migrate
+kubectl logs -n datuplet deploy/openfga --all-containers
+kubectl logs -n datuplet -l app.kubernetes.io/component=db-migration --all-containers
+kubectl get secret -n datuplet datuplet-pg-pipeline-api -o jsonpath='{.data.uri}' | base64 -d
 ```
+
+The last command prints the password; do not paste it into tickets.
 
 **Causes and fixes.**
 
-- Insufficient cluster resources. CNPG provisions a PVC (default 1 Gi) and
-  starts a Postgres pod. Ensure the node has at least 512 Mi of allocatable
-  memory and a StorageClass that provisions PVCs.
-  ```bash
-  kubectl get storageclass
-  kubectl get pvc -n datuplet
-  ```
-- Stuck PVC (PVC in `Pending`). The StorageClass may not have a provisioner
-  running, or the node has no attached storage. On kind, use
-  `standard` StorageClass; on GKE, `standard-rwo` works.
-- `create-app-roles` Job still running. Wait for it:
-  ```bash
-  kubectl get jobs -n datuplet
-  ```
+- Wrong host, database, role or password in the `uri` Secret, or a password with
+  special characters that is not percent-encoded.
+- `sslmode` does not match the server. TLS is set only in the URL.
+- The role cannot create objects or extensions in its database (see
+  [prerequisites](install.md#postgres)).
+- With the development bundle, check
+  `kubectl get pods -n datuplet -l app.kubernetes.io/name=datuplet-dev-postgres`
+  and `kubectl logs -n datuplet statefulset/datuplet-dev-postgres -c provision`.
+  `no pg_hba.conf entry` while the pod is Ready: see
+  [known-limitations.md](known-limitations.md#development-bundle).
 
 ---
 
-## 7. `helm install` hangs at `wait-for-platform` init container
+## 7. The install fails in the `prerequisite-check` hook
 
-**Symptom.** During `helm upgrade --install datuplet-app`, pods enter `Init`
-state and stay there. Logs show "Waiting for Phase 2 platform components...".
+**Symptom.** `helm install` fails with a failed pre-install hook.
 
 **Diagnosis.**
 
 ```bash
-kubectl logs -n datuplet -l app.kubernetes.io/name=pipeline-api -c wait-for-platform
+kubectl logs -n datuplet job/prerequisite-check
 ```
 
-**Causes and fixes.**
-
-- Phase 2 (`datuplet-infra`) is not fully installed. The `wait-for-platform`
-  init container polls for OpenFGA, MinIO, and CNPG readiness. Run Phase 2 first:
-  ```bash
-  helm upgrade --install datuplet-infra charts/datuplet-infra \
-    -n datuplet --wait --wait-for-jobs --timeout 10m
-  ```
-- `minio.enabled: false` on Phase 2, but Phase 3 still expects MinIO. Pass
-  `--set minio.enabled=false` on Phase 3 install as well so the wait script
-  skips the MinIO check.
+**Fix.** Create or correct the Secret it names (see
+[prerequisites](install.md#prerequisites)). If the failed release was a first
+install, run `helm uninstall datuplet -n datuplet` before installing again.
 
 ---
 
@@ -230,7 +229,7 @@ inline when the component calls `Commit` — there is no separate TableCommit
 Job/Pod to inspect. Check the gateway sidecar container logs of the component Pod:
 
 ```bash
-kubectl logs -n datuplet <component-pod-name> -c gateway
+kubectl logs -n datuplet-<project-uuid> <component-pod-name> -c gateway
 ```
 
 **Causes and fixes.**
@@ -367,8 +366,8 @@ no new data (or the table doesn't exist).
 
 ```bash
 # Check the gateway sidecar logs for each component Pod in the run
-kubectl get pods -n datuplet -l datuplet.io/run-id=<run-id>
-kubectl logs -n datuplet <component-pod-name> -c gateway
+kubectl get pods -A -l datuplet.io/run-id=<run-id>
+kubectl logs -n datuplet-<project-uuid> <component-pod-name> -c gateway
 ```
 
 **Causes and fixes.**
@@ -383,9 +382,10 @@ kubectl logs -n datuplet <component-pod-name> -c gateway
   directly in S3 and compare with the table's snapshot (files from a failed
   writer stay in storage uncommitted):
   ```bash
-  # For MinIO:
-  kubectl exec -n datuplet deploy/minio -- \
-    mc ls local/datuplet/<table-uuid>/data/
+  # For the development bundle's RustFS:
+  kubectl exec -n datuplet statefulset/datuplet-dev-object-store -- sh -c \
+    'RC_CONFIG_DIR=/tmp/.rc RC_HOST_dev="http://$RUSTFS_ACCESS_KEY:$RUSTFS_SECRET_KEY@127.0.0.1:9000" \
+     rc ls dev/datuplet/<table-uuid>/data/'
   ```
 - The Pipeline's output bucket does not match a registered Lakekeeper namespace.
   Check that the namespace exists in Lakekeeper: open the Storage tab in the UI

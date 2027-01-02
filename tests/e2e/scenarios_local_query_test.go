@@ -8,7 +8,7 @@
 // # What is covered where
 //
 //   - ON → 200 (HERE): the e2e cluster is deployed with allowClientSideQuery=true
-//     (tests/e2e/values-app.yaml), so the real pipeline-api mints a real,
+//     (tests/e2e/values-datuplet.yaml), so the real pipeline-api mints a real,
 //     FGA-scoped query JWT for the authenticated principal. This proves the
 //     chart wiring (policy env → handler), the auth.WithUser gate, and the
 //     token's claim shape end to end against a live deploy.
@@ -21,7 +21,7 @@
 //   - Full local EXECUTION (mint → queryengine.Run → render rows, FGA, exit
 //     codes): proven by the duckdb-tagged integration test
 //     components/queryengine/cmd/datuplet-query/integration_test.go against a
-//     host-reachable docker lakekeeper+MinIO fixture. It cannot run against the
+//     host-reachable docker lakekeeper+RustFS fixture. It cannot run against the
 //     cluster warehouse from the host: lakekeeper vends STS creds pointing at
 //     the in-cluster object-store endpoint, which OrbStack does not surface to
 //     the host (the same limitation that skips TestQuery_NetworkPolicyEgress).

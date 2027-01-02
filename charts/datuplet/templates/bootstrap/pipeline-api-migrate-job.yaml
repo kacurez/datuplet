@@ -1,0 +1,56 @@
+{{- /*
+pipeline-api-migrate: pre-install hook Job for DB schema migrations.
+
+Runs `pipeline-api admin migrate` against the database named by
+postgres.pipelineApi.existingSecret.
+Idempotent via pg_advisory_lock(20260419). hook-delete-policy ensures the
+Job is recreated cleanly on each helm upgrade (sidesteps Job spec
+immutability) and deleted after success (keeps namespace tidy).
+
+Runs last of the hooks (weight 5), after prerequisite-check found the Secret.
+Postgres itself must already accept connections.
+*/}}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "datuplet.prefix" . }}pipeline-api-migrate
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "datuplet.labels" . | nindent 4 }}
+    app.kubernetes.io/component: migrate
+  annotations:
+    "helm.sh/hook": pre-install,pre-upgrade
+    "helm.sh/hook-weight": "5"
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: 3
+  template:
+    metadata:
+      labels:
+        {{- include "datuplet.selectorLabels" (dict "ctx" . "name" "pipeline-api") | nindent 8 }}
+        app.kubernetes.io/component: migrate
+    spec:
+      restartPolicy: OnFailure
+      {{- with .Values.image.pullSecrets }}
+      imagePullSecrets:
+        {{- range . }}
+        - name: {{ . | quote }}
+        {{- end }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: migrate
+          image: "{{ include "datuplet.image" (dict "img" .Values.image.pipelineApi "root" $) }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["pipeline-api", "admin", "migrate"]
+          env:
+            {{- include "datuplet.databaseUrlEnv" . | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: { drop: ["ALL"] }
+            seccompProfile: { type: RuntimeDefault }
+          resources:
+            {{- toYaml .Values.bootstrap.resources | nindent 12 }}

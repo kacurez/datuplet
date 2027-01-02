@@ -4,7 +4,7 @@ How to take a dependency bump (Renovate PR or manual). Mechanical
 validation = CI (unit + helm lint + e2e). This page is the judgment
 checklist per dependency — what CI cannot see.
 
-## Lakekeeper (charts/datuplet-lakekeeper, dep `lakekeeper`)
+## Lakekeeper (charts/datuplet, dep `lakekeeper`)
 1. Read the upstream release notes for: Iceberg REST API changes, authz
    (OpenFGA) model/config changes, STS/vended-credentials behavior, chart
    value renames.
@@ -18,19 +18,19 @@ checklist per dependency — what CI cannot see.
 ### Lakekeeper upgrades
 
 Lakekeeper installs and migrates its own authorization model; Datuplet ships
-none. `fgaModel.version` (`charts/datuplet-app/values.yaml`) names the model
+none. `fgaModel.version` (`charts/datuplet/values.yaml`) names the model
 version a Datuplet release is tested with.
 
-1. Upgrade Lakekeeper first (`datuplet-lakekeeper`). pipeline-api keeps working
-   on the older model id. Until step 3, cleanup sweeps only the object types of
+1. Upgrade Lakekeeper first (the `lakekeeper` image tag or subchart). pipeline-api
+   keeps working on the older model id. Until step 3, cleanup sweeps only the object types of
    that older model.
 2. Check the release notes for removed or renamed relations against
    `authz.RequiredRelations` (`pkg/pipelineapi/authz/resolve.go`).
 3. Release Datuplet naming the new model version. A release that names a
    version Lakekeeper has not installed answers 503 until it has.
 
-Move together: the image tag in `charts/datuplet-lakekeeper/values.yaml`,
-`fgaModel.version` (also `tests/e2e/values-app.yaml` and the default in
+Move together: `lakekeeper.catalog.image.tag` in `charts/datuplet/values.yaml`,
+`fgaModel.version` (also `tests/e2e/values-datuplet.yaml` and the default in
 `tests/e2e/framework/bootstrap.go`), and the fixture images in the
 `integration` tests (`grep -rn lakekeeper/catalog: --include='*_test.go'`).
 
@@ -49,16 +49,7 @@ Move together: the image tag in `charts/datuplet-lakekeeper/values.yaml`,
 4. Gate: `go test -tags=integration ./pkg/datagateway/goplane/...
    ./pkg/datupleticeio/...` + `make e2e-k8s`.
 
-## CloudNativePG (charts/datuplet-operators, dep `cloudnative-pg`)
-1. Read CNPG upgrade notes for operator→cluster compatibility (the
-   operator must be upgraded before Cluster CRs that use new fields).
-2. CNPG CRDs live in `charts/datuplet-operators/crds/` — refresh them from
-   the upstream release when bumping minor versions, and remember helm
-   never upgrades CRDs: clusters take them via `upgrade.sh --phase operators`.
-3. Gate: e2e + on a scratch cluster verify `kubectl describe cluster pg`
-   reconciles clean after `upgrade.sh --phase operators` then `--phase infra`.
-
-## OpenFGA (charts/datuplet-infra, dep `openfga`)
+## OpenFGA (charts/datuplet, dep `openfga`)
 1. Diff the chart's values surface (datastore config keys have moved
    between chart minors before).
 2. The authorization model is Lakekeeper's, pinned by id; an engine bump does
@@ -66,16 +57,29 @@ Move together: the image tag in `charts/datuplet-lakekeeper/values.yaml`,
 3. Gate: the `integration`-tagged `./pkg/pipelineapi/authz/...` tests + e2e.
 4. Current pins: OpenFGA v1.22.1 (chart 0.3.19). The `pkg/pipelineapi/authz` integration test image (`openfga_integration_test.go`) is pinned by hand to the same engine version.
 
-## MinIO (charts/datuplet-infra, dep `minio`)
-1. Dev/e2e-only backend (production = external S3/GCS). Diff root-cred
-   and persistence value names; `tests/e2e/values-infra.yaml` pins
-   rootUser/rootPassword for the framework.
-2. Gate: e2e.
+## RustFS and Postgres (charts/datuplet-dev, `objectStore.image`, `postgres.image`)
+1. Development, tests and e2e only; production brings its own.
+2. RustFS is pinned by tag and index digest in `charts/datuplet-dev/values.yaml`
+   and in the integration fixtures; change them together
+   (`git grep rustfs/rustfs:`). Do not go below 1.1.0: in earlier releases a
+   bucket policy can override a deny in a session policy (GHSA-5w3q-7xwp-p66h).
+3. The chart relies on the image's entrypoint creating the buckets of
+   `/etc/rustfs/bootstrap/buckets.json`, on `curl` in the image for the readiness
+   probe, and on uid 10001. The fixtures and e2e use its `rc` client.
+4. A Postgres major bump changes the data directory: delete the PVC.
+5. Gate: the `integration`-tagged tests of PR CI, those of
+   `components/queryengine` (`-tags 'duckdb_arrow integration'`, not in CI), and
+   e2e.
+
+## Third-party chart dependencies
+`charts/datuplet` commits a `Chart.lock`; after a version bump run
+`helm dependency update charts/datuplet` and commit it. Run
+`make lint` for the golden renders of the Lakekeeper part.
 
 ## Helper images (chart values: kubectl helper = alpine/k8s)
 1. Bumps arrive via the Renovate custom regex manager, which scans
-   `charts/*/values.yaml` for the `kubectl:` keys (datuplet-app,
-   datuplet-infra) and the inline `image: alpine/k8s:...` lines (datuplet-lakekeeper).
+   `charts/*/values.yaml` for the `kubectl:` keys and inline
+   `image: alpine/k8s:...` lines (both in `charts/datuplet/values.yaml`).
    The kubectl toolbox minor should stay within one minor of the cluster
    versions we target (K8s 1.28+).
 2. Gate: e2e (the values-driven hook Jobs use these images).

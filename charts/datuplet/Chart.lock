@@ -1,0 +1,9 @@
+dependencies:
+- name: openfga
+  repository: https://openfga.github.io/helm-charts
+  version: 0.3.19
+- name: lakekeeper
+  repository: https://lakekeeper.github.io/lakekeeper-charts
+  version: 0.16.0
+digest: sha256:c3b8c2b3f74d2f24f52fe69c606e815752ce8ab55cf515fb467d605b035464b7
+generated: "2027-01-01T16:19:21.241625962Z"

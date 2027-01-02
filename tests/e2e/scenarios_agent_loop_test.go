@@ -282,13 +282,7 @@ func TestAgentLoop_SchemaToVerify(t *testing.T) {
 	}
 
 	// ── Step 6: verify the output table row shape via duckdb ───────────────
-	target, err := framework.K8sQueryTarget(t, ctx, h)
-	if err != nil {
-		t.Fatalf("build K8s query target: %v", err)
-	}
-	if target.IsEmpty() {
-		t.Skip("MinIO unreachable — skipping duckdb output verification (data-plane run already Succeeded)")
-	}
+	target := framework.NewK8sQueryTarget(ctx, t, h)
 	framework.AssertSchema(t, target, bucket, "daily_summary", map[string]string{
 		"day":   "", // presence-only: literal type inference is not load-bearing here
 		"total": "",

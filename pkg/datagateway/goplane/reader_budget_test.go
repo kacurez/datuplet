@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"os"
+	"os/exec"
 	"runtime"
 	"runtime/debug"
 	"strings"
@@ -75,6 +77,26 @@ func peakHeap(fn func()) uint64 {
 	return peak.Load() - min(base, peak.Load())
 }
 
+// inOwnProcess runs the calling test, whose heap is measured, alone in a new
+// process and returns false; in that process it returns true. The garbage that
+// peakHeap sees grows with the whole heap, so 100 MiB left by other tests are more
+// than a limit here allows.
+func inOwnProcess(t *testing.T) bool {
+	t.Helper()
+	const env = "GOPLANE_HEAP_TEST"
+	if os.Getenv(env) != "" {
+		return true
+	}
+	cmd := exec.Command(os.Args[0], "-test.v", "-test.count=1", "-test.run=^"+strings.ReplaceAll(t.Name(), "/", "$/^")+"$")
+	cmd.Env = append(os.Environ(), env+"=1")
+	out, err := cmd.CombinedOutput()
+	t.Logf("%s", out)
+	if err != nil || !strings.Contains(string(out), "--- PASS: "+t.Name()) {
+		t.Errorf("in its own process: %v", err)
+	}
+	return false
+}
+
 // deleteKeys commits the equality deletes of an upsert of rows, with instead as its
 // only new row.
 func (pt *ptab) deleteKeys(rows, instead arrow.RecordBatch, key ...string) {
@@ -98,6 +120,9 @@ func (pt *ptab) deleteKeys(rows, instead arrow.RecordBatch, key ...string) {
 // Deleted keys that a gateway accepts can be read and compacted, however wide
 // they are, in a memory that their number bounds: these are 312 MiB.
 func TestReadWideDeletedKeys(t *testing.T) {
+	if !inOwnProcess(t) {
+		return
+	}
 	const n, width = 40_000, 8 << 10
 	first := wideRows(100, width, 0)
 	pt := newPartTable(t, first.Schema())
@@ -152,6 +177,9 @@ func TestCompactReleasesPartitionKeys(t *testing.T) {
 		return pt
 	}
 	t.Run("heap", func(t *testing.T) {
+		if !inOwnProcess(t) {
+			return
+		}
 		pt := table(t)
 		var res *icebergjob.CompactResult
 		grew := peakHeap(func() { res = pt.compact(icebergjob.CompactOpts{}) })

@@ -4,19 +4,20 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 command -v yq >/dev/null || { echo "FATAL: yq required"; exit 2; }
+# Other tools are also called yq; the Python one prints JSON strings, quoted.
+[ "$(echo 'a: b' | yq '.a' 2>/dev/null)" = b ] \
+  || { echo "FATAL: yq must be mikefarah/yq v4 (https://github.com/mikefarah/yq), found $(command -v yq)"; exit 2; }
 command -v helm >/dev/null || { echo "FATAL: helm required"; exit 2; }
 
 fail=0
 err() { echo "FAIL: $*" >&2; fail=1; }
 ALLOW="${VERIFY_IMAGE_ALLOWLIST:-^$}"
-CHARTS="datuplet-operators datuplet-infra datuplet-app datuplet-lakekeeper"
+CHARTS="datuplet-dev datuplet"
 
 # helm dependency build (used below) needs each dependency repo locally
 # registered — unlike `update` it won't auto-fetch "unmanaged" repos. Register
 # them up front so this check is self-contained (CI + local). Idempotent.
-helm repo add cloudnative-pg https://cloudnative-pg.github.io/charts >/dev/null 2>&1 || true
 helm repo add openfga https://openfga.github.io/helm-charts >/dev/null 2>&1 || true
-helm repo add minio https://charts.min.io/ >/dev/null 2>&1 || true
 helm repo add lakekeeper https://lakekeeper.github.io/lakekeeper-charts >/dev/null 2>&1 || true
 
 # 1. The legacy raw-manifest tree stays dead. git grep = tracked source only
@@ -62,13 +63,23 @@ done
 # built-in ComponentDefinitions use components.tag as a STABLE version, which the
 # reconciler requires to match ^v\d+\.\d+\.\d+$; and the Makefile COMPONENT_TAG
 # (what build-components-local tags local images) must equal it, or deploy-local
-# built-ins resolve to an image that was never built. (appVersion sync
-# is a RELEASE-time concern — release.yml verify-tag enforces components.tag=v<tag>.)
-ct=$(yq '.components.tag' charts/datuplet-app/values.yaml)
+# built-ins resolve to an image that was never built.
+ct=$(yq '.components.tag' charts/datuplet/values.yaml)
 [[ "$ct" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] \
-  || err "charts/datuplet-app components.tag=$ct is not a stable vX.Y.Z version (built-in ComponentDefinitions require ^v\\d+\\.\\d+\\.\\d+\$)"
+  || err "charts/datuplet components.tag=$ct is not a stable vX.Y.Z version (built-in ComponentDefinitions require ^v\\d+\\.\\d+\\.\\d+\$)"
 mct=$(sed -n 's/^COMPONENT_TAG *?*= *//p' Makefile | tail -1)
 [ "$ct" = "$mct" ] || err "components.tag=$ct != Makefile COMPONENT_TAG=$mct (local/e2e built-in images would not resolve)"
+
+# `make bump-version` sets version and appVersion of both charts, and
+# components.tag, to one number.
+version=$(yq '.version' charts/datuplet/Chart.yaml)
+for c in $CHARTS; do
+  for field in version appVersion; do
+    got=$(yq ".$field" "charts/$c/Chart.yaml")
+    [ "$got" = "$version" ] || err "charts/$c $field=$got != charts/datuplet version=$version (make bump-version sets them together)"
+  done
+done
+[ "$ct" = "v$version" ] || err "components.tag=$ct != v$version, the charts' version"
 
 # 5. duckdb-go pin parity. The image verify stage runs the extension baker
 # (utils/docker/install-duckdb-ext, its own go.mod), and the baked extension dir

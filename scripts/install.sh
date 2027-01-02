@@ -1,18 +1,19 @@
 #!/usr/bin/env bash
 # scripts/install.sh — RFC 024 W1: the single tested install entrypoint.
 #
-# 5-phase install: datuplet-operators → datuplet-infra → datuplet-app →
-# datuplet-lakekeeper → register.sh. Idempotent: helm upgrade --install
-# throughout; register.sh subcommands are idempotent by design.
+# Installs the datuplet chart (with OpenFGA and Lakekeeper as subcharts), then
+# runs register.sh. Postgres and the object store are yours to provide, see
+# docs/install.md; on a development cluster --with-dev-deps installs
+# throwaway ones first (chart datuplet-dev). Idempotent: helm upgrade
+# --install throughout; register.sh subcommands are idempotent by design.
 #
-# From a repo checkout (default):   scripts/install.sh --namespace datuplet
+# From a repo checkout (default):   scripts/install.sh --with-dev-deps
 # From the published helm repo:     scripts/install.sh --from-repo --version v0.8.0
 set -euo pipefail
 
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 REPO_ROOT=$(cd "$SCRIPT_DIR/.." && pwd)
 HELM_REPO_URL="${DATUPLET_HELM_REPO:-https://kacurez.github.io/datuplet}"
-CHARTS="datuplet-operators datuplet-infra datuplet-app datuplet-lakekeeper"
 
 NAMESPACE=datuplet
 MODE=from-source
@@ -21,23 +22,26 @@ REGISTER_MODE=exec
 SKIP_REGISTER=false
 PREFLIGHT_ONLY=false
 DRY_RUN=false
-COMMON_VALUES=() OPERATORS_VALUES=() INFRA_VALUES=() APP_VALUES=() LAKEKEEPER_VALUES=()
+WITH_DEV_DEPS=false
+COMMON_VALUES=() DEV_VALUES=() DATUPLET_VALUES=()
 REGISTER_ARGS=()
 
-usage() { sed -n '3,9p' "$0"; cat <<'EOF'
+usage() { sed -n '3,11p' "$0"; cat <<'EOF'
 
 Options:
   --namespace NS          Target namespace (default: datuplet)
   --from-source           Install ./charts from this checkout (default)
   --from-repo             Install published charts from the helm repo
   --version X.Y.Z|vX.Y.Z  Chart version (required with --from-repo)
+  --with-dev-deps         DEVELOPMENT ONLY: install datuplet-dev (Postgres and
+                          RustFS) first and point datuplet at it. Pass it on every
+                          re-run of an install that used it: with values files
+                          and without this flag, such a re-run is refused
   -f FILE                 Values file applied to every chart (repeatable)
-  -f-operators FILE       Values for datuplet-operators only (repeatable)
-  -f-infra FILE           Values for datuplet-infra only (repeatable)
-  -f-app FILE             Values for datuplet-app only (repeatable)
-  -f-lakekeeper FILE      Values for datuplet-lakekeeper only (repeatable)
+  -f-dev FILE             Values for datuplet-dev only (repeatable)
+  -f-datuplet FILE        Values for datuplet only, subcharts included (repeatable)
   --register-mode M       exec|job — forwarded to register.sh --mode (default: exec)
-  --skip-register         Stop after the four helm installs
+  --skip-register         Stop after the helm install
   --preflight-only        Run preflight checks, then exit 0
   --dry-run               Print every mutating command instead of executing
   -- ARGS...              Everything after -- is forwarded to register.sh
@@ -54,10 +58,9 @@ while [ $# -gt 0 ]; do
     --from-repo)     MODE=from-repo; shift ;;
     --version)       VERSION=${2#v}; shift 2 ;;
     -f)              COMMON_VALUES+=("$2"); shift 2 ;;
-    -f-operators)    OPERATORS_VALUES+=("$2"); shift 2 ;;
-    -f-infra)        INFRA_VALUES+=("$2"); shift 2 ;;
-    -f-app)          APP_VALUES+=("$2"); shift 2 ;;
-    -f-lakekeeper)   LAKEKEEPER_VALUES+=("$2"); shift 2 ;;
+    -f-dev)          DEV_VALUES+=("$2"); shift 2 ;;
+    -f-datuplet)     DATUPLET_VALUES+=("$2"); shift 2 ;;
+    --with-dev-deps) WITH_DEV_DEPS=true; shift ;;
     --register-mode) REGISTER_MODE=$2; shift 2 ;;
     --skip-register) SKIP_REGISTER=true; shift ;;
     --preflight-only) PREFLIGHT_ONLY=true; shift ;;
@@ -68,12 +71,32 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+CHARTS="datuplet"
+if $WITH_DEV_DEPS; then
+  CHARTS="datuplet-dev datuplet"
+elif [ ${#DEV_VALUES[@]} -gt 0 ]; then
+  die "-f-dev needs --with-dev-deps"
+fi
+
+# 0 when the datuplet-dev release exists, 1 when helm says it does not. Any other
+# helm failure stops the run: guessing "absent" would drop the dev bundle's rules.
+dev_release_installed() {
+  local err
+  if err=$(helm status -n "$NAMESPACE" datuplet-dev 2>&1 >/dev/null); then return 0; fi
+  case "$err" in *"release: not found"*) return 1 ;; esac
+  die "cannot tell whether datuplet-dev is installed in namespace $NAMESPACE: $err"
+}
+
 preflight() {
   command -v kubectl >/dev/null 2>&1 || die "kubectl not found on PATH"
   command -v helm    >/dev/null 2>&1 || die "helm not found on PATH"
-  local hv; hv=$(helm version --template '{{.Version}}')
-  case "$hv" in
-    v3.1[4-9].*|v3.[2-9][0-9].*|v[4-9].*) : ;;
+  # Some builds report no patch number (v3.16), so compare major and minor.
+  local hv major hminor
+  hv=$(helm version --template '{{.Version}}')
+  major=${hv#v}; major=${major%%.*}
+  hminor=${hv#*.}; hminor=${hminor%%[!0-9]*}
+  case "$major.$hminor" in
+    3.1[4-9]|3.[2-9][0-9]|[4-9].*) : ;;
     *) die "helm >= 3.14 required (found $hv)" ;;
   esac
   kubectl version >/dev/null 2>&1 || die "Kubernetes cluster unreachable (kubectl version failed)"
@@ -81,18 +104,18 @@ preflight() {
   minor=$(kubectl version -o json 2>/dev/null \
     | sed -n 's/.*"minor": *"\([0-9]*\)[^"]*".*/\1/p' | tail -1)
   [ "${minor:-0}" -ge 28 ] || die "Kubernetes >= 1.28 required (server minor: ${minor:-unknown})"
-  kubectl get storageclass -o name 2>/dev/null | grep -q . \
-    || die "no StorageClass in the cluster (CNPG Postgres + MinIO need PVCs)"
-  kubectl get storageclass -o jsonpath='{range .items[*]}{.metadata.annotations.storageclass\.kubernetes\.io/is-default-class}{"\n"}{end}' 2>/dev/null | grep -qx true \
-    || echo "WARNING: no default StorageClass; CNPG Postgres + MinIO PVCs will stay Pending unless you set storageClass via -f values" >&2
+  if $WITH_DEV_DEPS; then
+    kubectl get storageclass -o name 2>/dev/null | grep -q . \
+      || die "no StorageClass in the cluster (the datuplet-dev Postgres and object store need PVCs)"
+    kubectl get storageclass -o jsonpath='{range .items[*]}{.metadata.annotations.storageclass\.kubernetes\.io/is-default-class}{"\n"}{end}' 2>/dev/null | grep -qx true \
+      || echo "WARNING: no default StorageClass; the datuplet-dev PVCs will stay Pending unless you set postgres.storage.storageClassName and objectStore.storage.storageClassName via -f-dev" >&2
+  fi
   if [ "$MODE" = from-repo ]; then
     [ -n "$VERSION" ] || die "--from-repo requires --version"
     curl -fsS "$HELM_REPO_URL/index.yaml" >/dev/null \
       || die "helm repo unreachable: $HELM_REPO_URL"
   else
-    run helm repo add cloudnative-pg https://cloudnative-pg.github.io/charts
     run helm repo add openfga https://openfga.github.io/helm-charts
-    run helm repo add minio https://charts.min.io/
     run helm repo add lakekeeper https://lakekeeper.github.io/lakekeeper-charts
     for c in $CHARTS; do
       run helm dependency build "$REPO_ROOT/charts/$c" \
@@ -108,17 +131,23 @@ preflight() {
         die "release $c is '$st' — resolve first (helm rollback/uninstall $c -n $NAMESPACE)" ;;
     esac
   done
+  # Any values file makes helm start from the chart defaults, which would drop
+  # the dev bundle's network policy rules that --with-dev-deps passes.
+  if ! $WITH_DEV_DEPS && [ $((${#COMMON_VALUES[@]} + ${#DATUPLET_VALUES[@]})) -gt 0 ] \
+    && dev_release_installed; then
+    die "datuplet-dev is installed in namespace $NAMESPACE: pass --with-dev-deps as well as your values files, or uninstall it first if you no longer use it"
+  fi
   echo "preflight OK (namespace=$NAMESPACE mode=$MODE${VERSION:+ version=$VERSION})"
 }
 
 chart_values() {  # $1 = chart name → echoes -f args (common first, then per-chart)
   local f
+  # Before the user's files, so that they win.
+  if [ "$1" = datuplet ] && $WITH_DEV_DEPS; then printf -- '-f\n%s\n' "$DEV_CHART_DIR/values-for-datuplet.yaml"; fi
   for f in ${COMMON_VALUES[@]+"${COMMON_VALUES[@]}"}; do printf -- '-f\n%s\n' "$f"; done
   case "$1" in
-    datuplet-operators)  for f in ${OPERATORS_VALUES[@]+"${OPERATORS_VALUES[@]}"};  do printf -- '-f\n%s\n' "$f"; done ;;
-    datuplet-infra)      for f in ${INFRA_VALUES[@]+"${INFRA_VALUES[@]}"};          do printf -- '-f\n%s\n' "$f"; done ;;
-    datuplet-app)        for f in ${APP_VALUES[@]+"${APP_VALUES[@]}"};              do printf -- '-f\n%s\n' "$f"; done ;;
-    datuplet-lakekeeper) for f in ${LAKEKEEPER_VALUES[@]+"${LAKEKEEPER_VALUES[@]}"};do printf -- '-f\n%s\n' "$f"; done ;;
+    datuplet-dev)  for f in ${DEV_VALUES[@]+"${DEV_VALUES[@]}"};  do printf -- '-f\n%s\n' "$f"; done ;;
+    datuplet)      for f in ${DATUPLET_VALUES[@]+"${DATUPLET_VALUES[@]}"}; do printf -- '-f\n%s\n' "$f"; done ;;
   esac
 }
 
@@ -140,11 +169,21 @@ if [ "$MODE" = from-repo ]; then
   run helm repo update datuplet
 fi
 
+# datuplet-dev ships the values the datuplet chart needs to reach it. The
+# published chart is unpacked for that file, so that it matches the version.
+DEV_CHART_DIR="$REPO_ROOT/charts/datuplet-dev"
+if $WITH_DEV_DEPS && [ "$MODE" = from-repo ]; then
+  DEV_TMP=$(mktemp -d)
+  trap 'rm -rf "$DEV_TMP"' EXIT
+  run helm pull datuplet/datuplet-dev --version "$VERSION" --untar --untardir "$DEV_TMP"
+  DEV_CHART_DIR="$DEV_TMP/datuplet-dev"
+fi
+
 # apply_crds <chart> — helm applies crds/ on FIRST install but skips them on
 # every subsequent upgrade; install.sh uses `helm upgrade --install`, so on a
 # reused cluster (local re-deploy, or a CRD schema bump) the CRDs would go
 # stale. Apply them explicitly first — mirrors the current Makefile's
-# `kubectl apply -f charts/datuplet-app/crds/` step (which the Makefile
+# `kubectl apply -f charts/datuplet/crds/` step (which the Makefile
 # wrappers dropped when they moved to install.sh — F1 of the 2026-07-11 codex
 # review). Same source logic as install_chart.
 apply_crds() {
@@ -160,15 +199,20 @@ apply_crds() {
   fi
 }
 
-# RFC 015 5-phase install; strict order (see docs/install.md phase table).
-# CRD-bearing charts (operators = CNPG CRDs, app = Pipeline/PipelineRun/
-# ComponentDefinition) get an explicit CRD apply before their helm step.
-apply_crds datuplet-operators
-install_chart datuplet-operators  --create-namespace --wait --timeout 5m
-install_chart datuplet-infra      --wait --wait-for-jobs --timeout 10m
-apply_crds datuplet-app
-install_chart datuplet-app        --wait --wait-for-jobs --timeout 10m
-install_chart datuplet-lakekeeper --wait --wait-for-jobs --timeout 10m
+if $WITH_DEV_DEPS; then
+  install_chart datuplet-dev --create-namespace --wait --wait-for-jobs --timeout 10m
+fi
+apply_crds datuplet
+# 15m, not 10m: one wait now covers pipeline-api, OpenFGA (image pull and
+# migration) and Lakekeeper, whose db-migration Job retries with back-off
+# until OpenFGA answers. --wait-for-jobs is what makes a failed or unfinished
+# Lakekeeper migration fail this step.
+if ! install_chart datuplet --create-namespace --wait --wait-for-jobs --timeout 15m; then
+  # helm only says that a hook failed; the check's log names the Secret. The
+  # Job is gone when the check passed.
+  kubectl logs -n "$NAMESPACE" job/prerequisite-check >&2 2>/dev/null || true
+  die "helm install of datuplet failed"
+fi
 
 if ! $SKIP_REGISTER; then
   run "$SCRIPT_DIR/register.sh" --namespace "$NAMESPACE" --mode "$REGISTER_MODE" \

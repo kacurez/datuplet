@@ -2,7 +2,7 @@
 
 package icebergjob
 
-// CompactTable against the Lakekeeper + silo fixture (lakekeeper_fixture_test.go).
+// CompactTable against the Lakekeeper + RustFS fixture (lakekeeper_fixture_test.go).
 //
 //	go test -count=1 -tags=integration ./pkg/icebergjob/ -run TestCompactTable -v -timeout 20m
 
@@ -221,7 +221,7 @@ func (e *cmpEnv) dataObjects() map[string]bool {
 		e.t.Fatal(err)
 	}
 	out := map[string]bool{}
-	for obj := range e.fx.siloCore(e.t).Client.ListObjects(context.Background(), u.Host, minio.ListObjectsOptions{Prefix: strings.TrimPrefix(u.Path, "/"), Recursive: true}) {
+	for obj := range e.fx.storeCore(e.t).Client.ListObjects(context.Background(), u.Host, minio.ListObjectsOptions{Prefix: strings.TrimPrefix(u.Path, "/"), Recursive: true}) {
 		if obj.Err != nil {
 			e.t.Fatal(obj.Err)
 		}

@@ -111,7 +111,7 @@ type FGABootstrapConfig struct {
 	// OpenFGAModelVersion is the collaboration model version label
 	// (e.g. "4.15"). The bootstrap reads the version-pin tuple to
 	// resolve this to a model ID. Default kept in lockstep with the
-	// datuplet-app chart's fgaModel.version.
+	// datuplet chart's fgaModel.version.
 	OpenFGAModelVersion string
 
 	// LakekeeperURL is the management base URL
@@ -166,7 +166,7 @@ func (c FGABootstrapConfig) Defaults() FGABootstrapConfig {
 		out.OpenFGAStoreName = "datuplet"
 	}
 	if out.OpenFGAModelVersion == "" {
-		// Default matches the datuplet-app chart's fgaModel.version.
+		// Default matches the datuplet chart's fgaModel.version.
 		// Override via the test config if a future bump lands.
 		out.OpenFGAModelVersion = "4.15"
 	}
@@ -187,23 +187,23 @@ func (c FGABootstrapConfig) Defaults() FGABootstrapConfig {
 		out.SigningKeyID = "key-1"
 	}
 	if out.S3Bucket == "" {
-		out.S3Bucket = "datuplet"
+		out.S3Bucket = storeBucket
 	}
 	if out.S3Endpoint == "" {
-		// Cluster MinIO endpoint reachable from the lakekeeper Pod.
+		// Cluster object store endpoint reachable from the lakekeeper Pod.
 		// Default matches deploy-local.sh's namespace (datuplet-e2e);
 		// override via DATUPLET_E2E_NAMESPACE for non-default installs.
 		ns := os.Getenv("DATUPLET_E2E_NAMESPACE")
 		if ns == "" {
 			ns = "datuplet-e2e"
 		}
-		out.S3Endpoint = "http://minio." + ns + ".svc.cluster.local:9000"
+		out.S3Endpoint = "http://datuplet-dev-object-store." + ns + ".svc.cluster.local:9000"
 	}
 	if out.S3AccessKey == "" {
-		out.S3AccessKey = "minioadmin"
+		out.S3AccessKey = storeAccessKey
 	}
 	if out.S3SecretKey == "" {
-		out.S3SecretKey = "minioadmin"
+		out.S3SecretKey = storeSecretKey
 	}
 	return out
 }

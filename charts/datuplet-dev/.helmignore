@@ -1,0 +1,10 @@
+# charts/datuplet-dev/.helmignore
+.DS_Store
+.git/
+.gitignore
+.idea/
+*.tmproj
+.vscode/
+# This chart has no subcharts. Helm would still render a tarball that an
+# earlier version left here.
+charts/

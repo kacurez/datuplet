@@ -36,6 +36,19 @@ jobs:
       - name: go vet
         run: go vet ./...
 
+      # tests/charttmpl renders both charts; the subchart tarballs of datuplet
+      # are not committed.
+      - name: Install Helm
+        uses: azure/setup-helm@v5
+        with:
+          version: 'v3.14.4'
+
+      - name: helm dependency build (chart-render tests)
+        run: |
+          helm repo add openfga https://openfga.github.io/helm-charts
+          helm repo add lakekeeper https://lakekeeper.github.io/lakekeeper-charts
+          helm dependency build charts/datuplet
+
       - name: go test
         run: go test -count=1 ./...
 
@@ -130,10 +143,8 @@ jobs:
       fail-fast: false
       matrix:
         chart:
-          - datuplet-operators
-          - datuplet-infra
-          - datuplet-app
-          - datuplet-lakekeeper
+          - datuplet-dev
+          - datuplet
     steps:
       - uses: actions/checkout@v6
 
@@ -146,9 +157,7 @@ jobs:
         # `helm dependency build` (unlike `update`) requires each dependency's
         # repo to be locally registered — it won't auto-fetch "unmanaged" repos.
         run: |
-          helm repo add cloudnative-pg https://cloudnative-pg.github.io/charts
           helm repo add openfga https://openfga.github.io/helm-charts
-          helm repo add minio https://charts.min.io/
           helm repo add lakekeeper https://lakekeeper.github.io/lakekeeper-charts
 
       - name: helm dependency build
@@ -186,7 +195,7 @@ jobs:
       - name: Component schema sync check
         run: |
           make sync-component-schemas
-          git diff --exit-code charts/datuplet-app/files/component-schemas charts/datuplet-app/templates/components
+          git diff --exit-code charts/datuplet/files/component-schemas charts/datuplet/templates/components
 
   appshell-schema:
     name: appshell Vega schema sync check

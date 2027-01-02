@@ -33,7 +33,7 @@ const permissiveConfigSchema = `{"type":"object"}`
 
 // dataGeneratorStableConfigSchema is the REAL data-generator config schema,
 // copied verbatim from the built-in registration this project ships in
-// charts/datuplet-app/templates/components/data-generator.yaml (Task R10) —
+// charts/datuplet/templates/components/data-generator.yaml (Task R10) —
 // derived from docs/components.md ("data-generator" section) and
 // components/data-generator/config.go (Table/RandomSpec/LiteralSpec/Limit).
 // Registered on data-generator's stable "v0.0.1" e2e version so the

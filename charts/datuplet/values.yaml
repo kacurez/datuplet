@@ -1,0 +1,714 @@
+# charts/datuplet/values.yaml
+
+# Chart-global tolerations applied to EVERY pod-spec template in this
+# chart (pipeline-api, pipeline-observer, pipeline-operator, reaper
+# CronJob, and the prerequisite-check, keygen and pipeline-api-migrate Jobs).
+# Pass-through to each pod's spec.tolerations.
+# NOT applied to the subcharts — set openfga.tolerations and
+# lakekeeper.catalog.tolerations separately for those.
+#
+# Example (ARM node pool with kubernetes.io/arch=arm64:NoSchedule taint):
+#   --set-json 'tolerations=[{"key":"kubernetes.io/arch","operator":"Equal","value":"arm64","effect":"NoSchedule"}]'
+tolerations: []
+
+# Tolerations applied to per-run Pods spawned by the pipeline-operator
+# (PipelineRun component Pods). Empty default
+# means no tolerations are injected (pass-through to spec.tolerations on each Pod).
+#
+# Example for an all-ARM GKE node pool:
+#   --set-json 'runtimeDefaults.tolerations=[{"key":"kubernetes.io/arch","operator":"Equal","value":"arm64","effect":"NoSchedule"}]'
+runtimeDefaults:
+  tolerations: []
+
+# tag "" resolves to the chart appVersion; local dev overrides via
+# tests/local/values-local-datuplet.yaml.
+image:
+  # IfNotPresent is safe: image tags are pinned (default = chart appVersion).
+  # Local dev with :latest overrides keeps working because the local image is
+  # already present.
+  pullPolicy: IfNotPresent
+  pullSecrets: []
+  pipelineApi:
+    repository: ghcr.io/kacurez/pipeline-api
+    tag: ""
+  pipelineOperator:
+    repository: ghcr.io/kacurez/pipeline-operator
+    tag: ""
+  # pipeline-observer is the single-writer to the runs DB.
+  pipelineObserver:
+    repository: ghcr.io/kacurez/pipeline-observer
+    tag: ""
+  # Data Gateway sidecar image — pipeline-operator passes this to every
+  # component Pod's gateway sidecar via the GATEWAY_IMAGE env var.
+  gateway:
+    repository: ghcr.io/kacurez/gateway
+    tag: ""
+
+# The Lakekeeper OpenFGA model version this release is tested with. Lakekeeper
+# installs the model (`lakekeeper migrate`); pipeline-api and the reaper pin it.
+fgaModel:
+  version: "4.15"
+
+# ─── Prerequisites ────────────────────────────────────────────────────────────
+#
+# Postgres: three databases, each with its own role. Each consumer reads one
+# Secret in the release namespace, key `uri`, holding a full connection URL;
+# TLS is set in the URL (sslmode=...). The chart creates none of these Secrets,
+# and the prerequisite-check hook fails when one is missing. For development,
+# charts/datuplet-dev creates all three under the default names.
+#
+#   pipeline-api, observer, reaper, migrate Job   postgres.pipelineApi.existingSecret
+#   OpenFGA (bundled)                             openfga.datastore.uriSecret
+#   Lakekeeper (bundled)                          global.datuplet.postgres.lakekeeperSecret
+#
+# An external OpenFGA or Lakekeeper (see `external` below) has its own database
+# and needs no Secret here.
+postgres:
+  pipelineApi:
+    # The role must be able to create the pgcrypto extension (a trusted
+    # extension: owning the database is enough).
+    existingSecret: datuplet-pg-pipeline-api
+
+# Globals, because the Lakekeeper subchart reads them in catalog.extraEnv
+# below, where this chart's other values are not visible.
+global:
+  datuplet:
+    postgres:
+      lakekeeperSecret: datuplet-pg-lakekeeper
+    openfga:
+      # Preshared key, Secret key `keys`. Generated when openfga.enabled; change
+      # openfga.authn.preshared.keysSecret with it. With an external OpenFGA
+      # you create this Secret, holding one key that OpenFGA accepts; the
+      # prerequisite-check hook fails when it is missing.
+      apiKeySecret: openfga-api-key
+
+# ─── External OpenFGA and Lakekeeper ──────────────────────────────────────────
+#
+# Both are bundled by default. Supported combinations; rendering fails on any
+# other, and on a URL set here for a part that is still bundled:
+#
+#   1. Both bundled.
+#   2. External OpenFGA, bundled Lakekeeper:
+#        openfga.enabled: false
+#        external.openfga.httpUrl, external.openfga.grpcUrl
+#        lakekeeper.catalog.dbMigrations.extraInitContainers: []
+#      The last one drops wait-for-openfga, which polls the bundled OpenFGA.
+#      Your OpenFGA must be up before the install.
+#   3. Both external:
+#        openfga.enabled: false, lakekeeper.enabled: false
+#        external.openfga.httpUrl, external.lakekeeper.url
+#      OpenFGA is the one your Lakekeeper uses, because Datuplet writes its
+#      grants into the store Lakekeeper reads.
+#
+# An external OpenFGA must accept a preshared key, in the Secret named by
+# global.datuplet.openfga.apiKeySecret. Datuplet never creates the store or the
+# model in it: `lakekeeper migrate` does, the bundled one's or your own. The
+# store name is platform.openfgaStoreName, the model fgaModel.version.
+#
+# An external Lakekeeper must:
+#   - use OpenFGA authorization on the store named platform.openfgaStoreName
+#     (LAKEKEEPER__AUTHZ_BACKEND=openfga, LAKEKEEPER__OPENFGA__STORE_NAME) and
+#     have installed the model version in fgaModel.version;
+#   - have pipeline-api's public URL (pipelineApi.publicUrl) as its OpenID
+#     provider (LAKEKEEPER__OPENID_PROVIDER_URI);
+#   - accept the additional issuer datuplet-api
+#     (LAKEKEEPER__OPENID_ADDITIONAL_ISSUERS);
+#   - accept the audience datuplet-catalog (LAKEKEEPER__OPENID_AUDIENCE);
+#   - reach pipeline-api at that URL, and start after pipeline-api serves
+#     /.well-known/openid-configuration there: it exits when the provider does
+#     not answer.
+# Nothing checks this at install time. GET /healthz/authz on pipeline-api
+# answers 503 until the store and a model Datuplet can use are found.
+external:
+  openfga:
+    httpUrl: ""   # pipeline-api and the reaper, e.g. https://openfga.example.com
+    grpcUrl: ""   # the bundled Lakekeeper, e.g. https://openfga-grpc.example.com:443
+  lakekeeper:
+    # Catalog URL, ending in /catalog. Used by pipeline-api, query-worker and
+    # every run's gateway sidecar, so it must resolve from all of them.
+    url: ""       # e.g. https://lakekeeper.example.com/catalog
+
+# Egress rules for the prerequisites, which the chart's NetworkPolicies cannot
+# know. Each is a list of standard NetworkPolicy egress rules (`to` + `ports`).
+# charts/datuplet-dev/values-for-datuplet.yaml has the rules for the dev bundle.
+networkPolicy:
+  # Where pipeline-observer may reach Postgres. Empty: TCP 5432 to any
+  # destination, so that an install works wherever Postgres runs; the policy
+  # exists to keep the observer away from everything else. Set it to narrow
+  # that down, or when your Postgres (or a pooler) uses another port.
+  postgresEgress: []
+  # Where query-worker may reach the object store. Empty: nowhere, and on a
+  # cluster that enforces NetworkPolicies ad-hoc queries fail to read data.
+  # It is not opened by default because this pod runs user-written SQL. Example:
+  #   objectStoreEgress:
+  #     - to: [{ ipBlock: { cidr: 203.0.113.0/24 } }]
+  #       ports: [{ protocol: TCP, port: 443 }]
+  objectStoreEgress: []
+  # Where query-worker may reach an external Lakekeeper. Read only with
+  # lakekeeper.enabled=false; the bundled one is allowed by its pod labels.
+  # Empty: nowhere, as for objectStoreEgress, and then ad-hoc queries fail on a
+  # cluster that enforces NetworkPolicies. Same shape as objectStoreEgress.
+  catalogEgress: []
+
+platform:
+  # OpenFGA store Lakekeeper creates, bundled or external; pipeline-api, the
+  # reaper and the lakekeeper-config Secret all take it from here.
+  openfgaStoreName: datuplet
+  # Set LAKEKEEPER__ENABLE_GCP_SYSTEM_CREDENTIALS=true so Lakekeeper accepts
+  # the gcp-system-identity credential-type in warehouse registrations.
+  # Independent of workloadIdentity.enabled — operators may use system
+  # identity via a different mechanism (e.g. Anthos) and still need the env.
+  enableGcpSystemCredentials: false
+
+# Pipeline-api service config
+pipelineApi:
+  # HTTP-only (observer handles K8s informer). 2 replicas default; raise for
+  # higher request concurrency. Migrations are owned by the pre-install Job,
+  # not pod boot; safe at N replicas.
+  replicas: 2
+  service:
+    type: NodePort
+    nodePort: 30081
+  # Advertised as `issuer` in the OIDC discovery doc; lakekeeper polls it
+  # (LAKEKEEPER__OPENID_PROVIDER_URI) to fetch the JWKS. Must be reachable by lakekeeper. Defaults to the
+  # in-cluster Service URL; operators MUST override this to the externally
+  # reachable URL in production so lakekeeper can validate run-token JWTs
+  # presented by client components.
+  publicUrl: ""
+  # Returned to CLI clients as `cluster.lakekeeper_url` by POST
+  # /api/v1/auth/token, for a CLI that talks to Lakekeeper itself. Distinct from
+  # publicUrl, which is pipeline-api's own URL.
+  # Empty disables the field in the auth response (intentional default so a
+  # production install without an explicit override does not silently ship a
+  # dev-only URL to CLI clients).
+  lakekeeperPublicUrl: ""
+  signingKey:
+    # Name of a Secret with your own RS256 key, PEM private key under
+    # `signing-key.pem`. Empty: the keygen hook creates the Secret
+    # `signing-key` once and never overwrites it.
+    existingSecret: ""
+    # keyId is embedded in JWT header `kid` — must match the key in signing-key.pem.
+    keyId: key-1
+  resources:
+    requests: { cpu: 100m, memory: 256Mi }
+    limits:   { cpu: 1,    memory: 1Gi }
+  reaper:
+    # The reaper is what revokes a finished run's FGA tuples.
+    suspend: false
+
+# Pipeline-policy bounds (RFC 026 §4.6). pipeline-api enforces these on the
+# PUT /api/v1/projects/{pid}/pipelines/{name} diff-gate (§4.4): a non-superadmin
+# whose gateway knobs exceed a bound gets a 403. A zero/unset value means "no
+# bound on that knob". Resource ceilings are NOT here — they are registry-driven
+# (per-ComponentDefinition Max, clamped by the controller).
+pipelinePolicy:
+  gateway:                    # non-superadmins must stay within these
+    maxChunkSize: 268435456       # 256Mi
+    maxTargetFileSize: 1073741824 # 1Gi
+
+# Pipeline preview caps (POST /api/v1/projects/{pid}/previews). Creating a
+# preview past a cap returns 409 too_many_previews. 0 disables a cap.
+previews:
+  maxRunningPerWorkspace: 2   # Pending/Running previews per workspace
+  maxRunningPerProject: 8     # Pending/Running previews per project
+  maxPerProject: 50           # previews not yet cleaned up, per project
+
+pipelineOperator:
+  replicas: 1
+  resources:
+    requests: { cpu: 100m, memory: 128Mi }
+    limits:   { cpu: 500m, memory: 512Mi }
+
+  # Gateway-sidecar instrumentation. Injected by the operator into every
+  # gateway sidecar it spawns. Off by default.
+  gatewayInstrumentation:
+    # Verbose DBG logs: per-chunk, per-flush, per-rotation, upload timing.
+    debug: false
+
+    # Pyroscope continuous profiling (CPU + heap + goroutines).
+    profiling:
+      enabled: false
+      # Grafana Cloud Profiles endpoint, or in-cluster Pyroscope URL.
+      serverAddress: ""
+      # Basic Auth — pick ONE. existingSecret wins when both set.
+      # existingSecret references a Secret in this release's namespace
+      # with PYROSCOPE_USERNAME / PYROSCOPE_PASSWORD keys.
+      # Both empty = unauthenticated Pyroscope only.
+      auth:
+        username: ""
+        password: ""
+        existingSecret: ""
+
+# Pipeline-observer runs at exactly 1 replica (single-writer to the runs
+# table; no leader election). Failure mode = run-status DB lag, surfaced
+# via pipelineapi_observer_lag_seconds metric.
+pipelineObserver:
+  resources:
+    requests: { cpu: 50m,  memory: 128Mi }
+    limits:   { cpu: 500m, memory: 512Mi }
+  # TCP ports the observer's egress NetworkPolicy permits for reaching the
+  # Kubernetes API server (it watches PipelineRun CRs). Default covers the
+  # standard in-cluster API ports. Some clusters serve the API endpoint on a
+  # non-standard port AND enforce egress NetworkPolicy post-DNAT — e.g.
+  # OrbStack's kube-apiserver endpoint is :26443 — in which case the observer
+  # can't reach the API on 443/6443 and crashloops on informer cache-sync;
+  # override this list to include the actual endpoint port there.
+  apiServerEgressPorts: [443, 6443]
+
+# ─── Query Worker (RFC 022) ───────────────────────────────────────────────────
+#
+# Ad-hoc SQL query service backed by an embedded DuckDB engine that attaches to
+# the lakekeeper Iceberg catalog. The query-worker is EXPERIMENTAL but ON by
+# default (RFC 025 Q1). Disable with --set queryWorker.enabled=false.
+#
+# The warehouse is resolved per request from the project-scoped route
+# (POST /api/v1/projects/{pid}/query, RFC 025) — no post-install warehouse
+# step is needed. Multi-warehouse support is deferred.
+#
+# No autoscaling block: DuckDB's in-process concurrency knob (queryWorker.concurrency)
+# is the primary throughput lever for v1. HPA / KEDA integration is deferred.
+queryWorker:
+  # enabled: false → no Deployment, Service, or NetworkPolicy resources are
+  # rendered; pipeline-api also skips the DATUPLET_QUERY_WORKER_URL env var.
+  enabled: true
+
+  # Additional native Kubernetes NetworkPolicy egress rules, appended to DNS,
+  # catalog, object-store (networkPolicy.objectStoreEgress) and JWKS access.
+  # Default [] preserves lockdown; rules are additive and can widen access.
+  # See docs/warehouse-setup.md#query-worker-egress-for-external-storage.
+  extraEgress: []
+
+  # replicas: number of query-worker Deployment replicas. Each replica runs
+  # its own embedded DuckDB at full concurrency. Keep at 1 for v1 (single
+  # DuckDB instance; scale via concurrency knob inside the pod).
+  replicas: 1
+
+  # tag "" resolves to the chart appVersion; local dev overrides via
+  # tests/local/values-local-datuplet.yaml.
+  image:
+    # repository: image repository for the query-worker binary.
+    repository: ghcr.io/kacurez/query-worker
+    # tag: image tag. Defaults to the chart appVersion.
+    tag: ""
+    # pullPolicy: overrides the chart-global image.pullPolicy for the
+    # query-worker only. Leave empty ("") to inherit the global setting.
+    pullPolicy: ""
+
+  # resources: Guaranteed QoS — requests == limits (required by DuckDB memory
+  # accounting: the engine trusts SET memory_limit to stay within the cgroup).
+  # ephemeral-storage matches scratch.sizeLimit so the Pod is not evicted
+  # before DuckDB hits its own MaxTempSize cap.
+  resources:
+    requests:
+      # memory: must match limits. Helm template arithmetic derives
+      # DATUPLET_QUERY_WORKER_MEMORY_LIMIT from this value minus headroom.
+      #   formula: floor((memLimitBytes * (100 - memoryHeadroomPct) / 100) / concurrency)
+      #   example: 1Gi, 25% headroom, concurrency 2
+      #            → 1024 * 75% / 2 = 384 MiB per DuckDB slot.
+      memory: 1Gi
+      cpu: 200m
+      ephemeral-storage: 2Gi
+    limits:
+      memory: 1Gi
+      cpu: 2
+      ephemeral-storage: 2Gi
+
+  # concurrency: number of simultaneous query slots (semaphore size). Each
+  # slot runs one DuckDB query. Memory per slot = derived from memory_limit
+  # formula above. Matches DATUPLET_QUERY_WORKER_CONCURRENCY.
+  concurrency: 2
+
+  # memoryHeadroomPct: percentage of the container memory limit reserved for
+  # Go runtime overhead (HTTP server, JWKS cache, etc.) before dividing the
+  # remainder among DuckDB slots. Valid range: 0–90.
+  # memory_limit = floor(memLimitBytes * (100 - memoryHeadroomPct) / 100 / concurrency)
+  memoryHeadroomPct: 25
+
+  # scratch: emptyDir volume mounted at /scratch for DuckDB spill-to-disk.
+  scratch:
+    # sizeLimit: total emptyDir size. Shared across all concurrency slots.
+    # max_temp_directory_size per slot = sizeLimit / concurrency (helm math).
+    sizeLimit: 2Gi
+
+  # query: controls forwarded to pipeline-api's queryproxy layer.
+  query:
+    # defaultTimeoutS: default query timeout in seconds when the client
+    # does not specify one. Must be ≤ maxTimeoutS.
+    defaultTimeoutS: 60
+    # maxTimeoutS: hard ceiling on per-query timeout the client may request.
+    maxTimeoutS: 300
+    # defaultMaxRows: default row limit returned per query.
+    defaultMaxRows: 1000
+    # maxMaxRows: hard ceiling on rows the client may request.
+    maxMaxRows: 10000
+    # defaultMaxBytesMiB: default result-set size limit in MiB (1 MiB).
+    defaultMaxBytesMiB: 1
+    # maxMaxBytesMiB: hard ceiling on result bytes the client may request (10 MiB).
+    maxMaxBytesMiB: 10
+    # perPrincipalInflight: max concurrent in-flight requests per authenticated
+    # principal (pipeline-api proxy layer). Prevents a single user from
+    # exhausting the worker's semaphore.
+    perPrincipalInflight: 2
+
+# ─── App Worker (RFC 028) ─────────────────────────────────────────────────────
+#
+# Viewer-facing render service for user-authored dashboard apps. Each app is
+# rendered inside a per-request WASM sandbox (quickjs-ng on wazero) and the
+# resulting OutputDoc is served back. app-worker holds ZERO storage
+# credentials: all data access is proxied through pipeline-api's project-scoped
+# query route under a per-render impersonation JWT. app-worker therefore
+# HARD-DEPENDS on the query service — an install that enables appWorker without
+# queryWorker fails template rendering (see the guard in
+# templates/app-worker/deployment.yaml; spec §8).
+#
+# REDACTION (spec §5.3): routing /apps → app-worker is BYO/operator by default,
+# exactly like /api and /ui. An optional chart-shipped Ingress (appWorker.ingress
+# below, DISABLED by default) can own the /apps route instead; it exposes no
+# ingress-level redaction knob. Query-string / Referer redaction is entirely
+# app-worker's OWN, already-shipped control: it sets `Referrer-Policy:
+# no-referrer` on every /apps/* response (including the 302 token exchange) and
+# its structured access log records fields only — never request URLs or the
+# Referer header (implemented + tested in RFC 028 task W6). Operators who front
+# app-worker with their own ingress/LB should ensure that layer likewise does
+# not log full request URLs for /apps/*.
+appWorker:
+  # enabled: true → renders the app-worker Deployment, Service, NetworkPolicy,
+  # and PodDisruptionBudget; mounts the shared datuplet-app-worker Secret into
+  # BOTH app-worker and pipeline-api; and registers pipeline-api's
+  # /internal/v1/* routes. false → none of those render.
+  enabled: true
+
+  # ingress: optional chart-shipped Ingress routing the /apps viewer/render
+  # surface to the app-worker Service. DISABLED BY DEFAULT — routing /apps is
+  # otherwise BYO/operator (same posture as /api and /ui). Enable it to have the
+  # chart own the /apps route instead of hand-maintaining it in your own Ingress.
+  # It emits a single-path Ingress (path /apps → app-worker:8090) that composes
+  # with a separate pipeline-api Ingress on the same host: ingress controllers
+  # merge per-host rules across Ingress objects, and /apps never shadows
+  # pipeline-api (whose app routes live under /api and /ui). Requires queryWorker
+  # + appWorker enabled like the rest of the app-worker stack.
+  ingress:
+    # enabled: true → render the Ingress. Requires `host` to be set.
+    enabled: false
+    # className: spec.ingressClassName (e.g. "haproxy", "nginx"). Empty ("")
+    # leaves it unset so the cluster's default IngressClass applies.
+    className: ""
+    # host: the DNS name /apps is served on. REQUIRED when enabled (template
+    # fails fast otherwise).
+    host: ""
+    # path / pathType: the viewer/render prefix. /apps is app-worker-only; the
+    # defaults suit every controller.
+    path: /apps
+    pathType: Prefix
+    # annotations: controller-specific knobs (cert-manager issuer, ssl-redirect,
+    # …). Same keys you would set on a BYO Ingress.
+    annotations: {}
+    # tls: when secretName is non-empty, emit a spec.tls entry for [host]. Pair
+    # with a cert-manager annotation above, or pre-create the Secret yourself.
+    tls:
+      secretName: ""
+
+  # replicas: number of app-worker Deployment replicas. app-worker is stateless
+  # — no server-side sessions, viewer cookies are self-contained (signature +
+  # revocation check), impersonation JWTs are per-render — so a Deployment
+  # restart is a non-event (spec §7): only warm caches are lost.
+  replicas: 2
+
+  # tag "" resolves to the chart appVersion (RFC 024: charts are released as
+  # committed; the release pipeline no longer rewrites values). Local dev / e2e
+  # override the image via tests/e2e/values-datuplet.yaml.
+  image:
+    # repository: image repository for the app-worker binary.
+    repository: ghcr.io/kacurez/app-worker
+    # tag: image tag. Defaults to the chart appVersion.
+    tag: ""
+    # pullPolicy: overrides the chart-global image.pullPolicy for the
+    # app-worker only. Leave empty ("") to inherit the global setting.
+    pullPolicy: ""
+
+  # resources: per-pod budget. Per spec §7 the per-render host budget is ≈ WASM
+  # cap (≤128 MiB default) + one buffered query response (≤10 MiB) + OutputDoc
+  # buffer (≤2 MiB); per pod add the compiled engine (~tens of MB) and the
+  # bundle LRU. Sized for the `render.concurrency` render slots below.
+  resources:
+    requests:
+      memory: 512Mi
+      cpu: 250m
+    limits:
+      memory: 1Gi
+      cpu: "1"
+
+  # trustedProxies / trustedProxyHops: the proxy topology in front of app-worker
+  # (DATUPLET_APPWORKER_TRUSTED_PROXIES / _TRUSTED_PROXY_HOPS). EMPTY BY DEFAULT
+  # — X-Forwarded-For is then ignored and both the per-viewer rate-limit buckets
+  # and the access-log client IP key off the immediate peer address. There is no
+  # chart-shipped ingress, so the trustworthy CIDR space is unknowable at
+  # chart-authoring time. Set these when you front app-worker with your own
+  # ingress/LB whose XFF you trust, otherwise per-viewer rate limits collapse
+  # onto the proxy's single source IP.
+  trustedProxies: ""
+  trustedProxyHops: ""
+
+  # render: per-render limits + operator-tunable caps, spec §7 verbatim (also
+  # mirrored in pkg/appworker/config.go's Default*/HardCap* constants). Each
+  # `max*` sibling is itself clamped to the spec's absolute hard ceiling by
+  # app-worker at boot, so raising it past the ceiling is a no-op, never an
+  # error.
+  render:
+    # timeoutS / maxTimeoutS: render wall clock — default 10 s, hard cap 30 s.
+    timeoutS: 10
+    maxTimeoutS: 30
+    # memoryMiB / maxMemoryMiB: WASM instance memory — default 128, hard cap 256.
+    memoryMiB: 128
+    maxMemoryMiB: 256
+    # queriesPerRender / maxQueriesPerRender: query() calls allowed per render —
+    # default 10, hard cap 25.
+    queriesPerRender: 10
+    maxQueriesPerRender: 25
+    # outputDocMaxBytes: OutputDoc structural size cap, 2 MiB (spec §6.3).
+    outputDocMaxBytes: 2097152
+    # bundleMaxBytes: app bundle size cap, 5 MB (spec §4; pipeline-api's store
+    # is the authoritative enforcer — this is a defence-in-depth bound).
+    bundleMaxBytes: 5242880
+    # perAppInflight: concurrent in-flight renders per app (spec §7). Coupled
+    # with the query service's per-principal in-flight default — raising one
+    # without the other starves renders or idles capacity.
+    perAppInflight: 2
+    # concurrency: total render slots per pod (pool semaphore size).
+    concurrency: 8
+
+# allowClientSideQuery gates the POST /api/v1/query/token mint endpoint (RFC 022
+# §5.3): the per-invocation query-JWT mint the laptop-side `datuplet-query` CLI
+# calls to run ad-hoc SQL locally (BYO-local, mode c). DEFAULT FALSE — an
+# explicit operator opt-in. When false, pipeline-api returns a 403 refusal
+# (never a 404): the gate is server-enforced, so an old/rogue CLI cannot bypass
+# it. Setting true mints short-lived catalog JWTs to laptops, which then read
+# warehouse data directly via lakekeeper-vended STS creds — enable only when
+# that egress posture is acceptable. Independent of queryWorker.enabled (which
+# controls the server-side POST /api/v1/projects/{pid}/query path).
+allowClientSideQuery: false
+
+# Built-in ComponentDefinition catalog (RFC 026 Task R10). Each component's
+# image ref is "<components.registry>/<component-name>:<components.tag>",
+# rendered by charts/datuplet/templates/components/*.yaml.
+components:
+  # builtins: install the three built-in ComponentDefinition CRs shipped by
+  # this chart. Disable in environments that register their own definitions
+  # out-of-band (the K8s e2e harness registers locally-built ":latest"
+  # images via tests/e2e/framework/components_bootstrap.go, so it sets this
+  # false to avoid two owners of the same cluster-scoped object).
+  builtins: true
+  registry: ghcr.io/kacurez
+  # tag: a stable vMAJOR.MINOR.PATCH version — never "latest" (the
+  # ComponentDefinition CRD's CEL rule and the R8 registration-time
+  # reconciler both reject a stable version pinned to a ":latest" image).
+  # Chart.yaml's appVersion ("1.0") is not vX.Y.Z-shaped, so this is pinned
+  # explicitly instead of deriving from appVersion; it matches the image tag
+  # documented for all three built-in components in docs/components.md.
+  tag: v0.21.0
+
+# ─── Subcharts ────────────────────────────────────────────────────────────────
+
+# OpenFGA — the authorization store behind Lakekeeper and pipeline-api.
+openfga:
+  enabled: true   # false: see `external` above
+  fullnameOverride: openfga
+  datastore:
+    engine: postgres
+    # Prerequisite Secret, key `uri` (see "Prerequisites" above).
+    uriSecret: datuplet-pg-openfga
+    # Use initContainer (not job) — `migrationType: job` makes openfga's
+    # wait-for-migration init wait on a Job that's a post-install hook,
+    # which deadlocks helm install --wait (main resources blocked from
+    # Ready until post-install hook fires, but post-install hook fires
+    # only after main resources Ready).
+    migrationType: initContainer
+    # Postgres defaults to max_connections=100 and reserves 3 for superusers,
+    # so 97 slots are left when all three databases share one server. OpenFGA's default pool is
+    # 30 conns × replicas — 3 replicas would consume 90 slots and starve
+    # pipeline-api migrations + lakekeeper. Cap at 10/5 so all replicas
+    # together stay well under half the available pool.
+    # See RFC 019 v0.2.1 deploy notes (kacurez-labs live test, 2026-05-19).
+    maxOpenConns: 10
+    maxIdleConns: 5
+  authn:
+    method: preshared
+    preshared:
+      # Created by the keygen hook with key `keys`. Must equal
+      # global.datuplet.openfga.apiKeySecret (rendering fails otherwise).
+      keysSecret: openfga-api-key
+  # The playground UI only supports authn.method=none; with preshared it
+  # panics on startup with "the playground only supports authn method 'none'".
+  # Disable it — we use authn=preshared in production-shape installs.
+  playground:
+    enabled: false
+
+# Lakekeeper Iceberg REST catalog.
+# Start order inside the release: the db-migration Job waits for OpenFGA
+# (wait-for-openfga below) and Postgres; the catalog waits for the migration
+# (upstream check-db) and for pipeline-api (wait-for-pipeline-api below).
+# pipeline-api never waits for Lakekeeper.
+lakekeeper:
+  enabled: true   # false: see `external` above
+  # fullnameOverride is a top-level lakekeeper subchart key (not catalog.fullnameOverride)
+  fullnameOverride: lakekeeper
+  # helmWait=true tells the subchart to render its db-migration Job as a
+  # regular main resource (no helm.sh/hook annotation). Default would make
+  # it a post-install hook, deadlocking helm install --wait: the lakekeeper
+  # Pod's check-db initContainer is a main resource waiting for the
+  # migration table, but the migration Job (post-install hook) only fires
+  # AFTER main resources are Ready. With helmWait=true the migration runs
+  # alongside other main resources, completes, then check-db unblocks.
+  helmWait: true
+  catalog:
+    dbMigrations:
+      # Only for the bundled OpenFGA. The subchart does not template this list,
+      # so the container cannot adapt: with openfga.enabled=false set the list
+      # to [] (rendering fails otherwise).
+      extraInitContainers:
+        - name: wait-for-openfga
+          image: alpine/k8s:1.31.12
+          imagePullPolicy: IfNotPresent
+          command: ["sh", "-c"]
+          args:
+            - |
+              set -eu
+              URL="http://openfga.$POD_NAMESPACE.svc.cluster.local:8080/healthz"
+              # 10 minutes: covers OpenFGA's image pull and datastore
+              # migration, and ends inside install.sh's 15m helm timeout.
+              end=$(($(date +%s) + 600))
+              while [ "$(date +%s)" -lt "$end" ]; do
+                if curl -fsS --max-time 5 "$URL" >/dev/null 2>&1; then
+                  echo "OpenFGA healthy at $URL"
+                  exit 0
+                fi
+                echo "Waiting for OpenFGA at $URL..."
+                sleep 3
+              done
+              echo "Timed out after 600s waiting for OpenFGA at $URL" >&2
+              exit 1
+          env:
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: { drop: ["ALL"] }
+            seccompProfile: { type: RuntimeDefault }
+    # Pin lakekeeper to v0.15.3 (the subchart's default tag lags). `migrate`
+    # installs Lakekeeper's model 4.15; fgaModel.version above names it.
+    image:
+      tag: v0.15.3
+    podLabels:
+      app.kubernetes.io/part-of: datuplet
+      app.kubernetes.io/name: lakekeeper
+    # lakekeeper-config carries LAKEKEEPER__OPENFGA__* + LAKEKEEPER__OPENID_*
+    # (parent-rendered, see templates/lakekeeper/config-secret.yaml).
+    extraEnvFrom:
+      - secretRef:
+          name: lakekeeper-config
+    # The subchart renders extraEnv through `tpl`, in its own scope: globals
+    # resolve there, this chart's other values do not. Set the globals, not
+    # these entries. All four Lakekeeper containers take them (catalog and
+    # db-migration, each with its check-db init container).
+    extraEnv:
+      - name: LAKEKEEPER__PG_DATABASE_URL_READ
+        valueFrom:
+          secretKeyRef:
+            name: "{{ .Values.global.datuplet.postgres.lakekeeperSecret }}"
+            key: uri
+      - name: LAKEKEEPER__PG_DATABASE_URL_WRITE
+        valueFrom:
+          secretKeyRef:
+            name: "{{ .Values.global.datuplet.postgres.lakekeeperSecret }}"
+            key: uri
+      - name: LAKEKEEPER__OPENFGA__API_KEY
+        valueFrom:
+          secretKeyRef:
+            name: "{{ .Values.global.datuplet.openfga.apiKeySecret }}"
+            key: keys
+    # wait-for-pipeline-api polls pipeline-api's /.well-known/openid-
+    # configuration. Lakekeeper hard-exits if OIDC discovery fails at startup;
+    # this gates the main container on pipeline-api actually serving JWKS.
+    extraInitContainers:
+      - name: wait-for-pipeline-api
+        # Bitnami retired versioned bitnami/kubectl tags; the bitnamilegacy
+        # replacement images use dash as /bin/sh, which lacks `set -o pipefail`
+        # and breaks the pipefail-using bootstrap Jobs.
+        # Kept consistent here with one multi-arch kubectl toolbox whose
+        # busybox ash supports pipefail (this script uses `set -eu`).
+        image: alpine/k8s:1.31.12
+        imagePullPolicy: IfNotPresent
+        command: ["sh", "-c"]
+        args:
+          - |
+            set -eu
+            # OIDC discovery URL must match LAKEKEEPER__OPENID_PROVIDER_URI in
+            # templates/lakekeeper/config-secret.yaml. Pipeline-api serves both
+            # the discovery doc AND the JWKS — probe the discovery endpoint,
+            # which proves the JWKS is also reachable.
+            URL="http://pipeline-api.$POD_NAMESPACE.svc.cluster.local:8081/.well-known/openid-configuration"
+            for i in $(seq 1 120); do
+              if curl -fsS "$URL" >/dev/null 2>&1; then
+                echo "pipeline-api OIDC discovery reachable at $URL"
+                exit 0
+              fi
+              echo "Waiting for pipeline-api OIDC... ($i/120)"
+              sleep 2
+            done
+            echo "Timed out waiting for pipeline-api OIDC discovery" >&2
+            exit 1
+        env:
+          - name: POD_NAMESPACE
+            valueFrom:
+              fieldRef:
+                fieldPath: metadata.namespace
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities: { drop: ["ALL"] }
+          seccompProfile: { type: RuntimeDefault }
+  authz:
+    # Enforces FGA authz at the catalog REST layer (not allowall). The
+    # endpoint + store_name come from the parent-rendered Secret (mounted
+    # via catalog.extraEnvFrom). authz.openfga.* fields here are left
+    # empty — subchart values can't be parent-templated.
+    backend: openfga
+    openfga:
+      endpoint: ""
+      store: ""
+      apiKey: ""
+  postgresql:
+    # Disable the lakekeeper subchart's bundled postgres (bitnami StatefulSet).
+    # Lakekeeper's connection URL comes from catalog.extraEnv above.
+    enabled: false
+    auth:
+      existingSecret: ""   # not used; here for schema compatibility
+  internalOpenFGA: false
+  # Disable subchart SA creation — the parent chart owns the ServiceAccount
+  # so it can conditionally inject the WIF annotation. The parent always
+  # renders a `lakekeeper` SA (see templates/lakekeeper/serviceaccount.yaml).
+  serviceAccount:
+    create: false
+    name: lakekeeper
+
+# Workload Identity (GKE), for the bundled Lakekeeper. When enabled=true,
+# annotates the lakekeeper KSA with the GSA email so the GKE metadata server
+# lets the pod impersonate the GSA. Required for --gcs-credential-type=system-identity.
+# Set gcpServiceAccount to the full email of the GSA bound via
+# `gcloud iam service-accounts add-iam-policy-binding ... --role=roles/iam.workloadIdentityUser`.
+workloadIdentity:
+  enabled: false
+  gcpServiceAccount: ""  # e.g. datuplet-warehouse@kacurez-labs.iam.gserviceaccount.com
+
+bootstrap:
+  externalImages:
+    # Bitnami retired versioned bitnami/kubectl tags; the bitnamilegacy
+    # replacement images use dash as /bin/sh, which lacks `set -o pipefail`
+    # and breaks the bootstrap Job scripts below. This is a multi-arch
+    # kubectl toolbox whose busybox ash supports pipefail (verified
+    # amd64+arm64).
+    kubectl: "alpine/k8s:1.31.12"
+  resources:
+    requests: { cpu: 50m, memory: 64Mi }
+    limits:   { cpu: 200m, memory: 256Mi }

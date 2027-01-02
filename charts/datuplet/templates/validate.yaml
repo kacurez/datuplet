@@ -1,0 +1,125 @@
+{{- /*
+Renders nothing. Refuses combinations of bundled and external OpenFGA and
+Lakekeeper that cannot work (values.yaml describes them under `external`),
+unusable endpoint URLs, bundled OpenFGA settings this chart cannot work with,
+and Secret names that are not Kubernetes names.
+*/}}
+{{- /* Helm's dependency `condition` ignores anything but a boolean, and null
+       removes the key: either way the subchart stays on while the templates
+       here would treat the part as off. */}}
+{{- range $part := list "openfga" "lakekeeper" }}
+  {{- if not (kindIs "bool" (index $.Values $part "enabled")) }}
+    {{- fail (printf "%s.enabled must be true or false" $part) }}
+  {{- end }}
+{{- end }}
+{{- $fga := .Values.external.openfga }}
+{{- $lk := .Values.external.lakekeeper }}
+{{- if hasKey $fga "storeName" }}
+  {{- fail "external.openfga.storeName does not exist; set the store name, bundled or external, with platform.openfgaStoreName" }}
+{{- end }}
+{{- /* These URLs end up in pod specs, scripts and logs, so they hold no
+     credentials, query or fragment. A refusal never prints the value. */}}
+{{- range $value, $url := dict "external.openfga.httpUrl" $fga.httpUrl "external.openfga.grpcUrl" $fga.grpcUrl "external.lakekeeper.url" $lk.url }}
+  {{- if $url }}
+    {{- if regexMatch "^[^/?#]*//[^/?#]*@" (toString $url) }}
+      {{- fail (printf "%s must not contain credentials (user:password@host)" $value) }}
+    {{- end }}
+    {{- if regexMatch "[?#]" (toString $url) }}
+      {{- fail (printf "%s must not contain a query string or a fragment" $value) }}
+    {{- end }}
+  {{- end }}
+{{- end }}
+{{- /* http(s):// and a host, optionally with port and path. Only the shape is checked. */}}
+{{- $httpUrl := "^(?i:https?)://(\\[[^\\]\\s/?#]+\\]|[^/?#@:\\[\\]\\s]+)(:[0-9]+)?(/[^?#\\s]*)?$" }}
+{{- if not (trim (toString (.Values.platform.openfgaStoreName | default ""))) }}
+  {{- fail "platform.openfgaStoreName must not be empty: it names the OpenFGA store that Lakekeeper and pipeline-api use" }}
+{{- end }}
+{{- /* The chart hands every OpenFGA client a preshared key and a Postgres Secret,
+     and installs with helm --wait: other settings of the subchart do not work. */}}
+{{- if .Values.openfga.enabled }}
+  {{- if ne (toString .Values.openfga.authn.method) "preshared" }}
+    {{- fail "openfga.authn.method must be preshared: pipeline-api, the reaper and Lakekeeper authenticate to the bundled OpenFGA with the key in global.datuplet.openfga.apiKeySecret" }}
+  {{- end }}
+  {{- if ne (toString .Values.openfga.datastore.engine) "postgres" }}
+    {{- fail "openfga.datastore.engine must be postgres: the bundled OpenFGA reads its Postgres URL from openfga.datastore.uriSecret" }}
+  {{- end }}
+  {{- if and .Values.openfga.datastore.applyMigrations (ne (toString .Values.openfga.datastore.migrationType) "initContainer") }}
+    {{- fail "openfga.datastore.migrationType must be initContainer: with job, helm install --wait deadlocks on the post-install migration hook" }}
+  {{- end }}
+{{- end }}
+{{- if .Values.openfga.enabled }}
+  {{- if not .Values.lakekeeper.enabled }}
+    {{- fail "lakekeeper.enabled=false requires openfga.enabled=false: Datuplet writes its grants into the OpenFGA store Lakekeeper reads, and an external Lakekeeper does not use the bundled OpenFGA. Set openfga.enabled=false and external.openfga.httpUrl" }}
+  {{- end }}
+  {{- if or $fga.httpUrl $fga.grpcUrl }}
+    {{- fail "external.openfga.httpUrl and external.openfga.grpcUrl are used only with openfga.enabled=false; set that, or remove them to use the bundled OpenFGA" }}
+  {{- end }}
+{{- else }}
+  {{- if not $fga.httpUrl }}
+    {{- fail "openfga.enabled=false requires external.openfga.httpUrl, the HTTP URL of your OpenFGA" }}
+  {{- end }}
+  {{- if not (regexMatch $httpUrl (toString $fga.httpUrl)) }}
+    {{- fail "external.openfga.httpUrl must be http:// or https:// and a host" }}
+  {{- end }}
+  {{- if .Values.lakekeeper.enabled }}
+    {{- if not $fga.grpcUrl }}
+      {{- fail "openfga.enabled=false with lakekeeper.enabled=true requires external.openfga.grpcUrl, the gRPC URL of your OpenFGA: the bundled Lakekeeper talks gRPC" }}
+    {{- end }}
+    {{- /* The same form as the bundled value of LAKEKEEPER__OPENFGA__ENDPOINT. */}}
+    {{- if not (regexMatch $httpUrl (toString $fga.grpcUrl)) }}
+      {{- fail "external.openfga.grpcUrl must be http:// or https:// and a host" }}
+    {{- end }}
+    {{- range .Values.lakekeeper.catalog.dbMigrations.extraInitContainers }}
+      {{- if eq .name "wait-for-openfga" }}
+        {{- fail "openfga.enabled=false with lakekeeper.enabled=true requires lakekeeper.catalog.dbMigrations.extraInitContainers without wait-for-openfga (set it to []): that container waits for the bundled OpenFGA" }}
+      {{- end }}
+    {{- end }}
+  {{- end }}
+{{- end }}
+{{- if .Values.lakekeeper.enabled }}
+  {{- if $lk.url }}
+    {{- fail "external.lakekeeper.url is used only with lakekeeper.enabled=false; set that, or remove the URL to use the bundled Lakekeeper" }}
+  {{- end }}
+{{- else if not $lk.url }}
+  {{- fail "lakekeeper.enabled=false requires external.lakekeeper.url, the catalog URL of your Lakekeeper, ending in /catalog" }}
+{{- else if not (regexMatch $httpUrl (toString $lk.url)) }}
+  {{- fail "external.lakekeeper.url must be http:// or https:// and a host" }}
+{{- else if not (hasSuffix "/catalog" $lk.url) }}
+  {{- fail "external.lakekeeper.url must end in /catalog" }}
+{{- end }}
+{{- /* Secret names reach shell scripts (prerequisite-check, keygen), where
+       anything but a Kubernetes name could be executed. Each is checked when a
+       template reads it; optional ones only when set. */}}
+{{- $names := dict
+      "postgres.pipelineApi.existingSecret" .Values.postgres.pipelineApi.existingSecret
+      "global.datuplet.openfga.apiKeySecret" .Values.global.datuplet.openfga.apiKeySecret }}
+{{- if .Values.openfga.enabled }}
+  {{- $_ := set $names "openfga.datastore.uriSecret" .Values.openfga.datastore.uriSecret }}
+{{- end }}
+{{- if .Values.lakekeeper.enabled }}
+  {{- $_ := set $names "global.datuplet.postgres.lakekeeperSecret" .Values.global.datuplet.postgres.lakekeeperSecret }}
+{{- end }}
+{{- with .Values.pipelineApi.signingKey.existingSecret }}
+  {{- $_ := set $names "pipelineApi.signingKey.existingSecret" . }}
+{{- end }}
+{{- with .Values.pipelineOperator.gatewayInstrumentation.profiling.auth.existingSecret }}
+  {{- $_ := set $names "pipelineOperator.gatewayInstrumentation.profiling.auth.existingSecret" . }}
+{{- end }}
+{{- with .Values.appWorker.ingress.tls.secretName }}
+  {{- $_ := set $names "appWorker.ingress.tls.secretName" . }}
+{{- end }}
+{{- range $i, $name := .Values.image.pullSecrets }}
+  {{- $_ := set $names (printf "image.pullSecrets[%d]" $i) $name }}
+{{- end }}
+{{- range $value, $raw := $names }}
+  {{- $name := "" }}
+  {{- if not (kindIs "invalid" $raw) }}
+    {{- $name = toString $raw }}
+  {{- end }}
+  {{- if not (trim $name) }}
+    {{- fail (printf "%s must name a Secret, got an empty value" $value) }}
+  {{- end }}
+  {{- if or (gt (len $name) 253) (not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$" $name)) }}
+    {{- fail (printf "%s: %q is not a valid Secret name (lowercase letters, digits, - and ., starting and ending with a letter or digit, at most 253 characters)" $value $name) }}
+  {{- end }}
+{{- end }}

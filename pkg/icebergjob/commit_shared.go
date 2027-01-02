@@ -661,7 +661,7 @@ func snapshotByCommitKey(tbl *icebergtable.Table, key string) *icebergtable.Snap
 // readManifestFromTableFS reads the per-table files.json blob via the
 // table's iceberg-go FS handle (so the read uses lakekeeper-vended
 // STS creds, mirroring the writer side). Returns ErrManifestMissing
-// when the path is not found (isNotFoundErr). Returns
+// when the file is proven to be absent (isGone). Returns
 // ErrManifestEmpty when the manifest's DataPaths slice is empty after
 // v1→v2 migration.
 func readManifestFromTableFS(ctx context.Context, tbl *icebergtable.Table, manifestPath string) (*filesManifest, error) {
@@ -677,7 +677,7 @@ func readManifestFromTableFS(ctx context.Context, tbl *icebergtable.Table, manif
 	}
 	rdr, err := fs.Open(manifestPath)
 	if err != nil {
-		if isNotFoundErr(err) {
+		if isGone(ctx, fs, manifestPath, err) {
 			return nil, ErrManifestMissing
 		}
 		return nil, fmt.Errorf("open manifest %s: %w", manifestPath, err)

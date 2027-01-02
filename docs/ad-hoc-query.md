@@ -10,7 +10,7 @@ Datuplet provides two ways to run read-only ad-hoc SQL against the warehouse:
 
 | Surface | How it runs | Who enables it |
 |---|---|---|
-| **Server query service** (`POST /api/v1/projects/{pid}/query`) | DuckDB inside a query-worker Pod; pipeline-api proxies | on by default; `queryWorker.enabled: false` in values to disable |
+| **Server query service** (`POST /api/v1/projects/{pid}/query`) | DuckDB inside a query-worker Pod; pipeline-api proxies | on by default; to disable, see [Enabling](#enabling) |
 | **BYO-local CLI** (`datuplet-query`) | DuckDB on the user's laptop | `allowClientSideQuery: true` + separate binary |
 
 Both surfaces use lakekeeper for table metadata and lakekeeper-vended credentials
@@ -67,16 +67,23 @@ automatically, and no warehouse value needs to be resolved or set — the route
 resolves the warehouse per request from the project (`{pid}`) in the URL
 (RFC 025).
 
-To **disable** it (per-deploy opt-out), helm upgrade with the flag flipped
-off:
+To **disable** it (per-deploy opt-out), set both `queryWorker.enabled: false` and
+`appWorker.enabled: false` (app-worker, on by default, requires the query service,
+and rendering fails without it) in a
+values file and pass it with `-f-datuplet` to `scripts/upgrade.sh` (together with
+the other values files you installed with), or directly:
 
 ```bash
-helm upgrade datuplet-app charts/datuplet-app -n datuplet --reuse-values \
-  --set queryWorker.enabled=false
+helm upgrade datuplet charts/datuplet -n datuplet --reuse-values \
+  --set queryWorker.enabled=false --set appWorker.enabled=false
 ```
 
-Registration still happens via the standard install's Phase 5
-(`scripts/register.sh`), which creates the lakekeeper project + warehouse
+On a cluster that enforces NetworkPolicies the worker can read data only after
+`networkPolicy.objectStoreEgress` is set (see
+[install.md](install.md#networkpolicy-egress)).
+
+Registration still happens via the standard install's
+`scripts/register.sh`, which creates the lakekeeper project + warehouse
 that the query service reuses.
 
 Optional: also allow the laptop-side `datuplet-query` CLI (see below) with

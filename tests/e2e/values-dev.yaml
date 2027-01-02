@@ -1,0 +1,8 @@
+# e2e overrides for charts/datuplet-dev.
+postgres:
+  storage:
+    size: 1Gi  # smaller for e2e
+
+objectStore:
+  storage:
+    size: 1Gi

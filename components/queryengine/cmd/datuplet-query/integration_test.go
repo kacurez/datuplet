@@ -7,7 +7,7 @@
 //	go test -tags 'duckdb_arrow integration' -run TestDatupletQueryIntegration ./cmd/datuplet-query/...
 //
 // It mirrors components/queryengine/integration_test.go's host-network docker
-// fixture (postgres + MinIO + lakekeeper, anonymous/allowall) and seeds a
+// fixture (postgres + RustFS + lakekeeper, anonymous/allowall) and seeds a
 // table via the repo's own iceberg-go write stack (pkg/catalogwriter). On top
 // of the fixture it:
 //   - stubs the pipeline-api /api/v1/query/token mint endpoint with httptest,
@@ -47,9 +47,9 @@ import (
 )
 
 const (
-	minioRootUser     = "dq-it-root"
-	minioRootPassword = "dq-it-secret-pw"
-	minioBucket       = "dq-it-bucket"
+	storeRootUser     = "dq-it-root"
+	storeRootPassword = "dq-it-secret-pw"
+	storeBucket       = "dq-it-bucket"
 	pgPassword        = "dq-it-pg-pw"
 	lkEncryptionKey   = "dq-it-throwaway-encryption-key"
 	seedNamespace     = "qe"
@@ -60,12 +60,10 @@ const (
 	// returns this so realMain's queryengine.Run attaches with a well-formed
 	// token (attachCatalog's shape guard rejects malformed ones).
 	dummyCatalogJWT = "eyJhbGciOiJub25lIn0.eyJzdWIiOiJxZSJ9.c2ln"
-	// siloImage is the S3 server + mc image for the fixture: the pinned
-	// drop-in from charts/datuplet-infra/values.yaml (MinIO's community
-	// images no longer pull). It serves `server /data --address :<port>` and
-	// bundles mc, so one image covers both the server and makeBucket. Keep the
-	// value identical to siloImage in components/queryengine/integration_test.go.
-	siloImage = "docker.io/pgsty/silo:RELEASE.2026-10-26T00-00-00Z@sha256:7bb2aff6b89efe1cb1303c10fc21d579447434ed06649ac9ec05a5e2dbf30ad7"
+	// storeImage is the fixture's S3 server: the pin of
+	// charts/datuplet-dev/values.yaml. Its rc client creates the bucket. Keep the
+	// value identical to storeImage in components/queryengine/integration_test.go.
+	storeImage = "docker.io/rustfs/rustfs:1.1.0@sha256:2b7ab5b97481d4670de29826b09999ec809ad94e1825cec39642023477742620"
 )
 
 func TestDatupletQueryIntegration(t *testing.T) {
@@ -203,7 +201,7 @@ func runMain(t *testing.T, argv []string, stdin string) (stdoutStr, stderrStr st
 type fixture struct {
 	t             *testing.T
 	pgPort        int
-	minioPort     int
+	storePort     int
 	lkPort        int
 	projectID     string
 	warehouseName string
@@ -211,29 +209,26 @@ type fixture struct {
 
 func (f *fixture) lakekeeperBase() string { return fmt.Sprintf("http://127.0.0.1:%d", f.lkPort) }
 func (f *fixture) catalogURL() string     { return f.lakekeeperBase() + "/catalog" }
-func (f *fixture) minioEndpoint() string  { return fmt.Sprintf("http://127.0.0.1:%d", f.minioPort) }
+func (f *fixture) storeEndpoint() string  { return fmt.Sprintf("http://127.0.0.1:%d", f.storePort) }
 
 func provision(ctx context.Context, t *testing.T) *fixture {
 	removeLeftovers()
 	f := &fixture{
 		t:             t,
 		pgPort:        freePort(t),
-		minioPort:     freePort(t),
+		storePort:     freePort(t),
 		lkPort:        freePort(t),
 		warehouseName: "dq-it-wh",
 	}
-	t.Logf("ports: pg=%d minio=%d lakekeeper=%d", f.pgPort, f.minioPort, f.lkPort)
+	t.Logf("ports: pg=%d store=%d lakekeeper=%d", f.pgPort, f.storePort, f.lkPort)
 
 	runDetachedEnv(t, "dq-it-pg",
 		[]string{"POSTGRES_PASSWORD=" + pgPassword, "POSTGRES_DB=lakekeeper"},
 		"postgres:16", "-c", fmt.Sprintf("port=%d", f.pgPort))
 	waitPostgres(ctx, t, f.pgPort)
 
-	runDetachedEnv(t, "dq-it-minio",
-		[]string{"MINIO_ROOT_USER=" + minioRootUser, "MINIO_ROOT_PASSWORD=" + minioRootPassword},
-		siloImage,
-		"server", "/data", "--address", fmt.Sprintf(":%d", f.minioPort))
-	waitHTTP(ctx, t, fmt.Sprintf("%s/minio/health/live", f.minioEndpoint()))
+	runDetachedEnv(t, "dq-it-store", storeEnv(f.storePort), storeImage)
+	waitHTTP(ctx, t, fmt.Sprintf("%s/health/ready", f.storeEndpoint()))
 	makeBucket(ctx, t, f)
 
 	lkEnv := []string{
@@ -256,7 +251,7 @@ func provision(ctx context.Context, t *testing.T) *fixture {
 func (f *fixture) teardown() { removeLeftovers() }
 
 func removeLeftovers() {
-	for _, name := range []string{"dq-it-lk", "dq-it-lk-migrate", "dq-it-minio", "dq-it-pg", "dq-it-mc"} {
+	for _, name := range []string{"dq-it-lk", "dq-it-lk-migrate", "dq-it-store", "dq-it-pg"} {
 		_ = exec.Command("docker", "rm", "-f", "-v", name).Run()
 	}
 }
@@ -318,17 +313,25 @@ func waitPostgres(ctx context.Context, t *testing.T, port int) {
 	t.Fatalf("timed out waiting for postgres on :%d", port)
 }
 
-// makeBucket creates the warehouse bucket via a one-shot silo container, which
-// bundles mc.
+// makeBucket creates the warehouse bucket with the rc client in the store's
+// container.
 func makeBucket(ctx context.Context, t *testing.T, f *fixture) {
 	t.Helper()
-	script := fmt.Sprintf(
-		"mc alias set local %s %s %s && mc mb --ignore-existing local/%s",
-		f.minioEndpoint(), minioRootUser, minioRootPassword, minioBucket)
-	if out, err := exec.CommandContext(ctx, "docker", "run", "--rm", "--name", "dq-it-mc",
-		"--network", "host", "--entrypoint", "sh",
-		siloImage, "-c", script).CombinedOutput(); err != nil {
+	host := fmt.Sprintf("RC_HOST_local=http://%s:%s@127.0.0.1:%d", storeRootUser, storeRootPassword, f.storePort)
+	out, err := exec.CommandContext(ctx, "docker", "exec", "-e", host, "dq-it-store",
+		"rc", "bucket", "create", "local/"+storeBucket).CombinedOutput()
+	if err != nil {
 		t.Fatalf("create bucket: %v\n%s", err, out)
+	}
+}
+
+// storeEnv configures RustFS for port. Without the region, RustFS refuses a
+// bucket created for it.
+func storeEnv(port int) []string {
+	return []string{
+		"RUSTFS_ACCESS_KEY=" + storeRootUser, "RUSTFS_SECRET_KEY=" + storeRootPassword,
+		"RUSTFS_REGION=local-01", fmt.Sprintf("RUSTFS_ADDRESS=:%d", port), "RUSTFS_CONSOLE_ENABLE=false",
+		"RUSTFS_CHECK_UPDATE=false",
 	}
 }
 
@@ -343,13 +346,13 @@ func createWarehouse(ctx context.Context, t *testing.T, f *fixture) string {
 	body := map[string]any{
 		"warehouse-name": f.warehouseName,
 		"storage-profile": map[string]any{
-			"type": "s3", "bucket": minioBucket, "region": "local-01",
+			"type": "s3", "bucket": storeBucket, "region": "local-01",
 			"sts-enabled": true, "flavor": "s3-compat",
-			"endpoint": f.minioEndpoint(), "path-style-access": true,
+			"endpoint": f.storeEndpoint(), "path-style-access": true,
 		},
 		"storage-credential": map[string]any{
 			"type": "s3", "credential-type": "access-key",
-			"aws-access-key-id": minioRootUser, "aws-secret-access-key": minioRootPassword,
+			"aws-access-key-id": storeRootUser, "aws-secret-access-key": storeRootPassword,
 		},
 		"delete-profile": map[string]any{"type": "hard"},
 	}

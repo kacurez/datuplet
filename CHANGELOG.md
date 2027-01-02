@@ -8,6 +8,25 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed (breaking)
 
+- **One `datuplet` chart, installed as one Helm release.** It holds Datuplet's
+  workloads, with OpenFGA and Lakekeeper as subcharts (on by default). There is
+  **no upgrade path from the four-chart layout**: install fresh.
+- **Postgres and the object store are prerequisites**, no longer installed by
+  the chart. Each Postgres consumer needs its own database and one Secret, key
+  `uri` (a full connection URL): `datuplet-pg-pipeline-api`, and, while they
+  are bundled, `datuplet-pg-openfga` and `datuplet-pg-lakekeeper`. A
+  pre-install check names a missing one.
+- **Egress to the prerequisites is set in `networkPolicy.postgresEgress`,
+  `objectStoreEgress` and `catalogEgress`.** `objectStoreEgress` is empty by
+  default, so on a cluster that enforces NetworkPolicies ad-hoc queries cannot
+  read data until you set it.
+- `warehouse.lakekeeperUrl` is replaced by `external.lakekeeper.url`. Two combinations are supported: external OpenFGA
+  with the bundled Lakekeeper (also set
+  `lakekeeper.catalog.dbMigrations.extraInitContainers: []`), or both external.
+- `scripts/install.sh` and `upgrade.sh`: `-f-app` is renamed to `-f-datuplet`;
+  `-f-infra`, `-f-operators` and `-f-lakekeeper` are gone; `--with-dev-deps`
+  installs the development Postgres and object store. On a namespace that has them,
+  a run with values files and without that flag is refused.
 - **New shape for `inputs` and `outputs` in the pipeline document.** Both are
   flat lists of entries: `table: <bucket>.<table>` or `bucket: <name>`, with
   `alias`, `write.mode`, `partitionBy` (`column`, `transform`) and `columns`.
@@ -43,17 +62,44 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Existing clusters need `make k8s-reload-crds` (or the equivalent
   `kubectl apply` of the chart CRDs): helm does not upgrade CRDs.
 
+### Added
+
+- `charts/datuplet-dev`, **for development only**: one Postgres and one
+  RustFS object store (in place of MinIO) with fixed passwords, their Secrets,
+  and `values-for-datuplet.yaml` with the matching egress rules. `register.sh`
+  reads the S3 credentials and the bucket from the Secret
+  `datuplet-dev-object-store`, keys `accessKey`, `secretKey` and `bucket`.
+- External OpenFGA and Lakekeeper: `openfga.enabled=false` /
+  `lakekeeper.enabled=false` with `external.openfga.{httpUrl,grpcUrl}` and
+  `external.lakekeeper.url`.
+- `pipelineApi.signingKey.existingSecret` now takes effect.
+- After `helm upgrade` or `helm rollback`, a `lakekeeper-restart` hook restarts
+  the bundled Lakekeeper when the settings in its `lakekeeper-config` Secret
+  changed.
+
 ### Removed
 
+- The charts `datuplet-operators`, `datuplet-infra`, `datuplet-app` and
+  `datuplet-lakekeeper`, with the CloudNativePG operator.
 - `outputs.defaultBucket`/`defaultWriteMode`, `inputs.tables`/`buckets`,
   `outputs.tables`/`buckets`, `logicalName`, `as`, `partitionSpec`, `since*`,
   `timestampColumn`, the `APPEND`/`FULL_LOAD` spellings,
+  the chart values `pipelineApi.initAdmin.*` and `warehouse.*`, which no
+  template read (give the admin account and the warehouse to `register.sh`),
   `outputs.processors` (the `drop` processor; use `sql-transform`), the gateway
   RPCs `GetSchema` and `GetSample`, the SDK options `WithIncrementalSince*` and
   `WithReadTransforms`, `DeltaInfo`, and the proto `TransformSpec`.
 
 ### Fixed
 
+- **A commit whose data file is gone is blocked also when the store answers 403
+  instead of 404 for it**, as S3 can for credentials that may not list the whole
+  bucket. The commit was retried without end. The gateway now lists the file
+  with the same credentials and blocks only when the listing does not have it.
+  Snapshot expiry and orphan cleanup count such a file as deleted.
+- **Endpoint URLs with credentials, a query or a fragment are refused** by the
+  chart and by `register.sh`. The chart also refuses bundled OpenFGA settings it
+  cannot work with.
 - **Large table metadata no longer breaks gateway reads/writes (0.20.2,
   #55).** The Data Gateway truncated Lakekeeper's loadTable response at
   1 MiB when fetching vended credentials; tables with ~1,000+ snapshots

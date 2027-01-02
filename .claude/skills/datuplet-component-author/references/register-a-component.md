@@ -49,7 +49,7 @@ appear here, and vice versa.
 
 ## 2. Register a ComponentDefinition
 
-Add `charts/datuplet-app/templates/components/<name>.yaml`. Copy an existing one
+Add `charts/datuplet/templates/components/<name>.yaml`. Copy an existing one
 (e.g. `http-json-extractor.yaml`) and change the name, description, `io`, and
 schema file reference. The shape:
 
@@ -61,7 +61,7 @@ kind: ComponentDefinition
 metadata:
   name: <name>                    # the registry reference pipelines use
   labels:
-    {{- include "datuplet-app.labels" . | nindent 4 }}
+    {{- include "datuplet.labels" . | nindent 4 }}
     app.kubernetes.io/name: <name>
 spec:
   displayName: <Human Name>
@@ -105,7 +105,7 @@ CI enforces that the chart's copy matches `components/<name>/schema.json`. After
 any schema edit:
 
 ```bash
-make sync-component-schemas   # copies components/*/schema.json → charts/datuplet-app/files/component-schemas/<name>.json
+make sync-component-schemas   # copies components/*/schema.json → charts/datuplet/files/component-schemas/<name>.json
 ```
 
 Commit both the source `schema.json` and the synced copy; a drift fails CI.

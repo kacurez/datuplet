@@ -1,0 +1,230 @@
+{{- /*
+pipeline-api Deployment.
+
+pipeline-api Deployment.
+
+Multi-replica HTTP-only service. The K8s informer runs in pipeline-observer
+(1 replica, single-writer to runs DB). Replicas default to 2; can scale
+higher via `pipelineApi.replicas`. Migrations run via the chart's pre-install
+Job, not at pod boot. Session state lives in Postgres (`sessions` table).
+CSRF uses `SameSite=Lax` cookie attribute — no in-memory nonce.
+
+Strategy: RollingUpdate with maxUnavailable=0 — keeps at least N-1 replicas
+serving during rollout.
+
+pipeline-api holds NO long-lived S3 credentials. The /ui/storage browser-preview
+path reads parquet via lakekeeper-vended STS creds scoped per-request to each
+table's S3 prefix. Lakekeeper is the credential authority; pipeline-api is a
+vended-creds consumer.
+
+OPENFGA_STORE_NAME + OPENFGA_MODEL_VERSION: pipeline-api resolves the store
+and the model pin in the background (Lakekeeper's migration Job writes both).
+Until then authorized routes answer 503; /healthz/authz reports the state.
+*/ -}}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "datuplet.prefix" . }}pipeline-api
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "datuplet.labels" . | nindent 4 }}
+    app.kubernetes.io/name: pipeline-api
+spec:
+  replicas: {{ .Values.pipelineApi.replicas | default 2 }}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: { maxSurge: 1, maxUnavailable: 0 }
+  selector:
+    matchLabels:
+      {{- include "datuplet.selectorLabels" (dict "ctx" . "name" "pipeline-api") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "datuplet.selectorLabels" (dict "ctx" . "name" "pipeline-api") | nindent 8 }}
+    spec:
+      # ServiceAccount with ClusterRole for Namespace + Pipeline/PipelineRun
+      # CRD + Secret CRUD across project namespaces.
+      # SA token is auto-mounted at /var/run/secrets/kubernetes.io/serviceaccount/
+      # — pipeline-api reads it for in-cluster K8s API access when
+      # PIPELINE_API_IN_CLUSTER=true.
+      serviceAccountName: pipeline-api
+      {{- with .Values.image.pullSecrets }}
+      imagePullSecrets:
+        {{- range . }}
+        - name: {{ . | quote }}
+        {{- end }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: pipeline-api
+          image: "{{ include "datuplet.image" (dict "img" .Values.image.pipelineApi "root" $) }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: ["serve", "--addr", ":8081"]
+          ports:
+            - { containerPort: 8081, name: http }
+          env:
+            - name: PIPELINE_API_ADDR
+              value: ":8081"
+            {{- include "datuplet.databaseUrlEnv" . | nindent 12 }}
+            - name: SIGNING_KEY_FILE
+              value: "/var/run/secrets/datuplet-signing-key/signing-key.pem"
+            - name: SIGNING_KEY_ID
+              value: {{ .Values.pipelineApi.signingKey.keyId | quote }}
+            # pipeline-api runs in-cluster with its own ServiceAccount for K8s API
+            # access (Namespace + Pipeline CRD + PipelineRun + Secret).
+            - name: PIPELINE_API_IN_CLUSTER
+              value: "true"
+            # Run tokens carry aud=datuplet-catalog.
+            # Lakekeeper verifies them via the OIDC discovery doc + JWKS below.
+            - name: AUDIENCE
+              value: "datuplet-catalog"
+            # OIDC discovery doc advertises this URL as `issuer` and points
+            # lakekeeper at the JWKS endpoint. Defaults to the in-cluster
+            # Service URL when pipelineApi.publicUrl is unset; operators MUST
+            # override to the externally reachable URL in production.
+            - name: PIPELINE_API_PUBLIC_URL
+              value: {{ include "datuplet.pipelineApiPublicUrl" . | quote }}
+            # Returned to CLI clients in POST /api/v1/auth/token so
+            # `datuplet run --remote` can reach lakekeeper directly. Distinct
+            # from PIPELINE_API_PUBLIC_URL (which is pipeline-api's own OIDC URL).
+            # Empty → field omitted from the auth response (intentional default).
+            - name: PIPELINE_API_LAKEKEEPER_PUBLIC_URL
+              value: {{ .Values.pipelineApi.lakekeeperPublicUrl | quote }}
+            # Serve the browser UI at /ui/* from the bundled static assets.
+            - name: PIPELINE_API_UI_DIR
+              value: "/app/ui/product"
+            # Proxy /api/v1/storage/* through lakekeeper's REST catalog.
+            # Pipeline-api holds NO long-lived S3 credentials — parquet reads
+            # use lakekeeper-vended STS creds scoped per-request to each
+            # table's S3 prefix. Required; absent and the storage handlers
+            # degrade to 503.
+            #
+            # Warehouse name is NOT an env var: pipeline-api resolves it
+            # per-request from lakekeeper based on the user's project.
+            - name: DATUPLET_LAKEKEEPER_URL
+              value: {{ include "datuplet.lakekeeperUrl" . | quote }}
+            # Client-side query mint policy (RFC 022 §5.3). Default false: the
+            # POST /api/v1/query/token endpoint returns a 403 refusal. Set
+            # allowClientSideQuery=true to let the laptop-side `datuplet-query`
+            # CLI mint short-lived query JWTs. Independent of queryWorker.enabled
+            # — the endpoint is always registered when a signing key is present.
+            - name: DATUPLET_ALLOW_CLIENT_SIDE_QUERY
+              value: {{ .Values.allowClientSideQuery | default false | quote }}
+            {{- if .Values.queryWorker.enabled }}
+            # ── Query Worker (RFC 022) ──────────────────────────────────────
+            # Route POST /api/v1/projects/{pid}/query to the in-cluster
+            # query-worker Service. The warehouse is resolved per request from
+            # the pid path segment (RFC 025) — no static warehouse env needed.
+            # Soft-degrade: pipeline-api logs a warning and leaves the route
+            # unregistered (404) when DATUPLET_QUERY_WORKER_URL is absent.
+            - name: DATUPLET_QUERY_WORKER_URL
+              value: "http://{{ include "datuplet.prefix" . }}query-worker.{{ .Release.Namespace }}.svc.cluster.local:8090"
+            # Optional proxy-layer overrides (0 = use package default).
+            - name: DATUPLET_QUERY_DEFAULT_TIMEOUT_S
+              value: {{ .Values.queryWorker.query.defaultTimeoutS | default 60 | quote }}
+            - name: DATUPLET_QUERY_MAX_TIMEOUT_S
+              value: {{ .Values.queryWorker.query.maxTimeoutS | default 300 | quote }}
+            - name: DATUPLET_QUERY_DEFAULT_MAX_ROWS
+              value: {{ .Values.queryWorker.query.defaultMaxRows | default 1000 | quote }}
+            - name: DATUPLET_QUERY_MAX_MAX_ROWS
+              value: {{ .Values.queryWorker.query.maxMaxRows | default 10000 | quote }}
+            - name: DATUPLET_QUERY_DEFAULT_MAX_BYTES
+              value: {{ mul (.Values.queryWorker.query.defaultMaxBytesMiB | default 1) 1048576 | quote }}
+            - name: DATUPLET_QUERY_MAX_MAX_BYTES
+              value: {{ mul (.Values.queryWorker.query.maxMaxBytesMiB | default 10) 1048576 | quote }}
+            - name: DATUPLET_QUERY_PER_PRINCIPAL_INFLIGHT
+              value: {{ .Values.queryWorker.query.perPrincipalInflight | default 2 | quote }}
+            {{- end }}
+            {{- if .Values.appWorker.enabled }}
+            # ── User apps internal API (RFC 028 Part 7) ─────────────────────
+            # The shared service credential app-worker presents on
+            # /internal/v1/* (resolve / bundle / verify / mint / log). This is
+            # the SAME value mounted into app-worker as its
+            # DATUPLET_APPWORKER_SERVICE_TOKEN_FILE (one datuplet-app-worker
+            # Secret, both sides) — pipeline-api verifies the bearer app-worker
+            # sends. File present-but-empty/unreadable = a FATAL boot error
+            # (apps.ServiceTokenFromEnv); unset = internal routes 404 (a cluster
+            # that has not deployed app-worker). Gated with the Deployment/
+            # Service/NetworkPolicy so all four appear/disappear together.
+            - name: DATUPLET_APPS_INTERNAL_TOKEN_FILE
+              value: "/var/run/secrets/datuplet-app-worker/service-token"
+            {{- end }}
+            # Pipeline-policy gateway bounds (RFC 026 §4.4/§4.6). pipeline-api
+            # rejects (403) a non-superadmin PUT whose gateway knobs exceed
+            # these on the diff-gate. 0/unset = no bound on that knob.
+            # int64 before quote: Helm parses large YAML integers as float64,
+            # which `quote` would render in scientific notation (e.g.
+            # "2.68435456e+08"), breaking strconv.ParseInt in pipeline-api.
+            - name: PIPELINE_POLICY_GATEWAY_MAX_CHUNK_SIZE
+              value: {{ .Values.pipelinePolicy.gateway.maxChunkSize | int64 | quote }}
+            - name: PIPELINE_POLICY_GATEWAY_MAX_TARGET_FILE_SIZE
+              value: {{ .Values.pipelinePolicy.gateway.maxTargetFileSize | int64 | quote }}
+            # Pipeline preview caps; past one, preview create is a 409.
+            - name: DATUPLET_PREVIEW_MAX_RUNNING_PER_WORKSPACE
+              value: {{ .Values.previews.maxRunningPerWorkspace | int64 | quote }}
+            - name: DATUPLET_PREVIEW_MAX_RUNNING_PER_PROJECT
+              value: {{ .Values.previews.maxRunningPerProject | int64 | quote }}
+            - name: DATUPLET_PREVIEW_MAX_PER_PROJECT
+              value: {{ .Values.previews.maxPerProject | int64 | quote }}
+            # Fine-grained authz via OpenFGA.
+            - name: OPENFGA_URL
+              value: {{ include "datuplet.openfgaHttpUrl" . | quote }}
+            # The keygen Job writes this Secret. pipeline-api reads the API key
+            # to authenticate against OpenFGA.
+            - name: OPENFGA_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "datuplet.openfgaApiKeySecret" . | quote }}
+                  key: keys
+            - name: OPENFGA_STORE_NAME
+              value: {{ .Values.platform.openfgaStoreName | quote }}
+            - name: OPENFGA_MODEL_VERSION
+              value: {{ required "fgaModel.version is required: the Lakekeeper OpenFGA model version" .Values.fgaModel.version | quote }}
+          volumeMounts:
+            - name: signing-key
+              mountPath: /var/run/secrets/datuplet-signing-key
+              readOnly: true
+            {{- if .Values.appWorker.enabled }}
+            # Shared app-worker service-token (RFC 028 Part 7). Only the
+            # service-token key is projected (see volumes) — pipeline-api never
+            # needs app-worker's cookie-hmac-key.
+            - name: app-worker-service-token
+              mountPath: /var/run/secrets/datuplet-app-worker
+              readOnly: true
+            {{- end }}
+          resources:
+            {{- toYaml .Values.pipelineApi.resources | nindent 12 }}
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8081
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8081
+            initialDelaySeconds: 10
+            periodSeconds: 20
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: { drop: ["ALL"] }
+            seccompProfile: { type: RuntimeDefault }
+      volumes:
+        - name: signing-key
+          secret:
+            secretName: {{ include "datuplet.signingKeySecret" . | quote }}
+        {{- if .Values.appWorker.enabled }}
+        - name: app-worker-service-token
+          secret:
+            secretName: {{ include "datuplet.appWorkerSecret" . | quote }}
+            # Project ONLY the service-token key — pipeline-api must not receive
+            # app-worker's viewer-cookie HMAC key (cookie-hmac-key).
+            items:
+              - key: service-token
+                path: service-token
+        {{- end }}

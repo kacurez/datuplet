@@ -1,0 +1,9 @@
+# charts/datuplet/.helmignore
+.DS_Store
+.git/
+.gitignore
+.idea/
+*.tmproj
+.vscode/
+# Golden renders for `make chart-render-check`, not part of the package.
+_render/

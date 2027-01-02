@@ -1,0 +1,53 @@
+{{- include "datuplet-dev.validateValues" . }}
+{{- /*
+The `provision` sidecar runs this on every start, so a first start that was cut
+short is completed by the next one: the image's own init scripts only run on an
+empty data directory. `check` is the server's readiness probe. Both go over TCP,
+which the image's init-time server does not listen on.
+*/}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: datuplet-dev-postgres-init
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "datuplet-dev.labels" . | nindent 4 }}
+data:
+  provision.sh: |
+    #!/bin/bash
+    set -euo pipefail
+    export PGHOST=127.0.0.1 PGUSER=postgres PGDATABASE=postgres PGPASSWORD="$POSTGRES_PASSWORD"
+    {{- with .Values.postgres.databases }}
+
+    if [ "${1:-}" = check ]; then
+      [ "$(psql -XtAq -c "SELECT count(*) FROM pg_database d JOIN pg_roles r ON r.oid = d.datdba
+        WHERE r.rolcanlogin AND (d.datname, r.rolname) IN (
+          ('{{ .pipelineApi.database }}', '{{ .pipelineApi.user }}'),
+          ('{{ .openfga.database }}', '{{ .openfga.user }}'),
+          ('{{ .lakekeeper.database }}', '{{ .lakekeeper.user }}'))")" = 3 ]
+      exit
+    fi
+
+    until pg_isready -q; do sleep 1; done
+
+    provision() { # database, role, password
+      local super
+      super=$(psql -XtAq -v ON_ERROR_STOP=1 -v role="$2" <<<"SELECT rolsuper FROM pg_roles WHERE rolname = :'role'")
+      if [ "$super" = t ]; then
+        echo "ERROR: role '$2' is a superuser; refusing to change it. Set another postgres.databases.*.user" >&2
+        exit 1
+      fi
+      psql -X -v ON_ERROR_STOP=1 -v db="$1" -v role="$2" -v pw="$3" <<'SQL'
+    SELECT format('CREATE ROLE %I', :'role')
+      WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname = :'role') \gexec
+    ALTER ROLE :"role" LOGIN PASSWORD :'pw';
+    SELECT format('CREATE DATABASE %I OWNER %I', :'db', :'role')
+      WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = :'db') \gexec
+    ALTER DATABASE :"db" OWNER TO :"role";
+    SQL
+    }
+
+    provision '{{ .pipelineApi.database }}' '{{ .pipelineApi.user }}' "$PIPELINE_API_PASSWORD"
+    provision '{{ .openfga.database }}' '{{ .openfga.user }}' "$OPENFGA_PASSWORD"
+    provision '{{ .lakekeeper.database }}' '{{ .lakekeeper.user }}' "$LAKEKEEPER_PASSWORD"
+    {{- end }}

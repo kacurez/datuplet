@@ -10,7 +10,7 @@ import (
 
 // TestLoadConfigDefaults asserts LoadConfig's zero-env defaults match the
 // spec §7 limits table verbatim (also mirrored in
-// charts/datuplet-app/values.yaml's appWorker.render.* block, per
+// charts/datuplet/values.yaml's appWorker.render.* block, per
 // contract-and-constraints.md).
 func TestLoadConfigDefaults(t *testing.T) {
 	cfg := LoadConfig()

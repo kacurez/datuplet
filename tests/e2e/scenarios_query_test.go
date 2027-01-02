@@ -5,7 +5,7 @@
 //   - E2E_K8S=1
 //   - SetupFGABootstrap ran in TestMain (SharedHarness != nil)
 //   - The query-worker Deployment is Running (queryWorker.enabled=true in the
-//     e2e helm install — wired in tests/e2e/values-app.yaml)
+//     e2e helm install — wired in tests/e2e/values-datuplet.yaml)
 //
 // The warehouse is resolved per request from the {pid} path segment (RFC
 // 025) — there is no post-bootstrap env patch step. {pid} is the Datuplet
@@ -1012,7 +1012,7 @@ spec:
 		}
 	}
 
-	// Seeded-table query must still succeed (lakekeeper + minio are in the allowlist).
+	// Seeded-table query must still succeed (lakekeeper + object store are in the allowlist).
 	ns, table, _ := ensureQueryTable(t)
 	goodSQL := fmt.Sprintf(`SELECT count(*) AS cnt FROM "%s"."%s"`, ns, table)
 	goodStatus, goodBody, err := postQuery(ctx, session, pid, queryRequest{SQL: goodSQL})
@@ -1036,7 +1036,7 @@ spec:
 //
 // The disabled path (501 query_disabled, h.Query == nil in
 // pkg/pipelineapi/storage/handlers.go Preview) is NOT exercised here: the e2e
-// cluster always installs with queryWorker.enabled=true (tests/e2e/values-app.yaml
+// cluster always installs with queryWorker.enabled=true (tests/e2e/values-datuplet.yaml
 // plus the chart's own default), so there is no disabled lane in this suite
 // to assert against.
 func TestQuery_StoragePreview(t *testing.T) {

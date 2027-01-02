@@ -30,7 +30,7 @@ graph LR
     PA -->|Check| FGA[OpenFGA]
     PO -->|Check| FGA
 
-    PA --- PG[(Postgres / CNPG)]
+    PA --- PG[(Postgres, yours)]
     LK --- PG
     FGA --- PG
 
@@ -331,8 +331,7 @@ objects using the vended STS credentials; see
 ### Lakekeeper
 
 Iceberg REST catalog. The single source of truth for table schemas, snapshots, and
-warehouse credentials. Stores state in its own logical Postgres database on the
-shared CNPG cluster.
+warehouse credentials. Stores state in its own Postgres database.
 
 - Holds the warehouse credentials (S3 key / GCS SA key) passed at bootstrap time.
 - Vends short-lived STS credentials scoped to each run's token (≤15 min lifetime,
@@ -350,11 +349,18 @@ call checks FGA. People hold project roles (`project_admin`, `data_admin`,
 `create` + `write` (read-only: `select`) on their warehouse at trigger time and
 lose every tuple when the run is cancelled or, via the reaper, completes.
 
-### CNPG (Postgres)
+### Postgres and the object store
 
-CloudNativePG cluster provisioned in Phase 2. Three logical databases:
-`pipeline-api` (runs, projects, users, sessions), `openfga`, `lakekeeper`. One
-Cluster, separate users, no cross-DB access.
+Both are prerequisites: the chart installs neither. Postgres holds three logical
+databases, each with its own role and connection Secret: pipeline-api (runs,
+projects, users, sessions), OpenFGA and Lakekeeper. The object store holds the
+Iceberg data. `datuplet-dev` provides both for development only.
+
+### Deployment
+
+One Helm chart, `datuplet`, with OpenFGA and Lakekeeper as subcharts (on by
+default). Either can be replaced by an external one; see
+[install.md](install.md#external-openfga-and-lakekeeper).
 
 ---
 
@@ -450,7 +456,7 @@ Gateway passes these verbatim. Only Lakekeeper interprets them.
   will change between minor versions.
 - Pipelines requiring sub-second SLAs. Pod scheduling + DG sidecar boot adds
   seconds of latency per stage.
-- Non-Kubernetes deployments. The four-chart Helm install is the only supported
+- Non-Kubernetes deployments. The Helm chart is the only supported install
   surface.
 - EKS or AKS deployments. Only GKE is validated for v0.1.
 - Incremental processing beyond time windows. A read returns the whole table or

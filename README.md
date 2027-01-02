@@ -6,7 +6,7 @@
 
 Datuplet is an experimental streaming ETL platform for Kubernetes. It orchestrates
 multi-stage pipelines where thin component containers (~300 LOC per SDK) write to
-Apache Iceberg tables on S3, GCS, or bundled MinIO — with no long-lived cloud
+Apache Iceberg tables on S3, GCS, or MinIO — with no long-lived cloud
 credentials on any running Deployment. A Data Gateway sidecar handles all storage
 I/O for each component via gRPC (control) and HTTP (data); Lakekeeper, an Iceberg
 REST catalog, holds warehouse credentials and vends short-lived STS credentials per
@@ -40,18 +40,18 @@ git clone https://github.com/kacurez/datuplet && cd datuplet
 make docker-build-k8s build-components-local
 # component images are tagged with the chart's components.tag (a stable vX.Y.Z);
 # derive it so this stays correct across release bumps
-CTAG=$(sed -n 's/^  tag: *//p' charts/datuplet-app/values.yaml | tail -1)
+CTAG=$(sed -n 's/^  tag: *//p' charts/datuplet/values.yaml | tail -1)
 for img in \
   datuplet/pipeline-api:latest datuplet/pipeline-observer:latest \
-  datuplet/pipeline-operator:latest datuplet/gateway:latest datuplet/query-worker:latest \
+  datuplet/pipeline-operator:latest datuplet/gateway:latest datuplet/query-worker:latest datuplet/app-worker:latest \
   "datuplet/data-generator:$CTAG" "datuplet/sql-transform:$CTAG" \
-  "datuplet/http-json-extractor:$CTAG" \
+  "datuplet/http-json-extractor:$CTAG" "datuplet/iceberg-maintenance:$CTAG" \
 ; do kind load docker-image --name datuplet "$img"; done
 
-# 4. Install the four charts + bootstrap warehouse/admin user (register.sh runs last)
-./scripts/install.sh --namespace datuplet \
-  -f-infra tests/local/values-local-infra.yaml \
-  -f-app tests/local/values-local-app.yaml
+# 4. Install a throwaway Postgres + RustFS object store (--with-dev-deps, development only),
+#    then Datuplet, then bootstrap warehouse/admin user (register.sh runs last)
+./scripts/install.sh --namespace datuplet --with-dev-deps \
+  -f-datuplet tests/local/values-local-datuplet.yaml
 
 # 5. Open the UI
 open http://localhost:8080/ui/
@@ -67,7 +67,7 @@ echo changeme | datuplet login --remote $DATUPLET_REMOTE \
   --email admin@datuplet.local --password-stdin
 datuplet pipeline put -f examples/pipelines/simple-http-extract.yaml
 datuplet trigger simple-pipeline
-kubectl get pipelineruns -n datuplet -w
+kubectl get pipelineruns -A -w   # runs live in datuplet-<project-uuid>
 ```
 
 Full step-by-step version: [docs/quickstart-kind.md](docs/quickstart-kind.md)
@@ -83,11 +83,12 @@ using a real GKE cluster and a GCS bucket as the Iceberg warehouse.
 
 ## What's in the box
 
-- Four-chart Helm install: `datuplet-operators`, `datuplet-infra`, `datuplet-app`,
-  `datuplet-lakekeeper` — each with its own upgrade cadence.
+- One Helm chart, `datuplet`, with OpenFGA and Lakekeeper as subcharts. You bring
+  Postgres and an object store; the development-only `datuplet-dev` chart provides
+  both on kind or OrbStack.
 - Streaming ETL via a Data Gateway sidecar (gRPC control + HTTP data) with
   a thin Go SDK.
-- Apache Iceberg table format on top of S3 / GCS / bundled MinIO.
+- Apache Iceberg table format on top of S3 / GCS / MinIO.
 - `pipeline-api` HTTP control plane and browser UI for pipelines, runs, secrets,
   storage browse, and the registry-driven component catalog.
 - `pipeline-observer` K8s informer that mirrors PipelineRun status into Postgres.
@@ -97,7 +98,7 @@ using a real GKE cluster and a GCS bucket as the Iceberg warehouse.
   No long-lived warehouse credentials on any Datuplet Deployment.
 - OpenFGA fine-grained authorization per project, run, and table.
 - Built-in component images: `data-generator`, `http-json-extractor`,
-  `sql-transform` (embedded DuckDB).
+  `sql-transform` (embedded DuckDB), `iceberg-maintenance`.
 
 ---
 
@@ -120,7 +121,7 @@ Full diagram and component descriptions: [docs/architecture.md](docs/architectur
 |---|---|
 | [docs/quickstart-kind.md](docs/quickstart-kind.md) | 10-minute install on a local kind cluster |
 | [docs/quickstart-gke.md](docs/quickstart-gke.md) | GKE + GCS deployment |
-| [docs/install.md](docs/install.md) | Full install guide (all clusters) |
+| [docs/install.md](docs/install.md) | Full install guide: prerequisites, external OpenFGA/Lakekeeper, registration |
 | [docs/architecture.md](docs/architecture.md) | System overview, data flow, auth |
 | [docs/components.md](docs/components.md) | Built-in component catalog + config-schema authoring guide |
 | [docs/warehouse-setup.md](docs/warehouse-setup.md) | S3 / GCS / MinIO warehouse prep |

@@ -29,9 +29,18 @@ func TestObjectKey(t *testing.T) {
 	}
 }
 
+// keys are the names that orphanNames gives paths outside S3.
+func keys(paths ...string) []string {
+	out := make([]string, len(paths))
+	for i, p := range paths {
+		out[i] = objectKey(p)
+	}
+	return out
+}
+
 func TestLiveFileGuard_BareKeyListing(t *testing.T) {
 	live := map[string]struct{}{objectKey("s3://bucket/wh/t/data/a.parquet"): {}}
-	err := liveFileGuard([]string{"wh/t/data/orphan.parquet", "wh/t/data/a.parquet"}, live)
+	err := liveFileGuard(keys("wh/t/data/orphan.parquet", "wh/t/data/a.parquet"), live)
 	if !errors.Is(err, ErrRefused) || !strings.Contains(err.Error(), "wh/t/data/a.parquet") {
 		t.Fatalf("err = %v, want ErrRefused naming the live file", err)
 	}
@@ -39,7 +48,7 @@ func TestLiveFileGuard_BareKeyListing(t *testing.T) {
 
 func TestLiveFileGuard_SchemeMismatchListing(t *testing.T) {
 	live := map[string]struct{}{objectKey("s3://bucket/wh/t/metadata/00001.metadata.json"): {}}
-	err := liveFileGuard([]string{"s3a://bucket/wh/t/metadata/00001.metadata.json"}, live)
+	err := liveFileGuard(keys("s3a://bucket/wh/t/metadata/00001.metadata.json"), live)
 	if !errors.Is(err, ErrRefused) {
 		t.Fatalf("err = %v, want ErrRefused", err)
 	}
@@ -47,7 +56,7 @@ func TestLiveFileGuard_SchemeMismatchListing(t *testing.T) {
 
 func TestLiveFileGuard_CleanPlan(t *testing.T) {
 	live := map[string]struct{}{objectKey("s3://bucket/wh/t/data/a.parquet"): {}}
-	if err := liveFileGuard([]string{"s3://bucket/wh/t/data/orphan.parquet"}, live); err != nil {
+	if err := liveFileGuard(keys("s3://bucket/wh/t/data/orphan.parquet"), live); err != nil {
 		t.Fatalf("err = %v, want nil", err)
 	}
 }
@@ -158,11 +167,11 @@ func TestLiveFiles_RetainedSnapshotsAndMetadataLog(t *testing.T) {
 		"mem://t/metadata/stats.puffin",
 		"mem://t/metadata/pstats.parquet",
 	} {
-		if err := liveFileGuard([]string{"mem://t/data/orphan.parquet", p}, live); !errors.Is(err, ErrRefused) {
+		if err := liveFileGuard(keys("mem://t/data/orphan.parquet", p), live); !errors.Is(err, ErrRefused) {
 			t.Errorf("guard on %s = %v, want ErrRefused", p, err)
 		}
 	}
-	if err := liveFileGuard([]string{"mem://t/data/orphan.parquet"}, live); err != nil {
+	if err := liveFileGuard(keys("mem://t/data/orphan.parquet"), live); err != nil {
 		t.Errorf("guard on a real orphan = %v", err)
 	}
 }

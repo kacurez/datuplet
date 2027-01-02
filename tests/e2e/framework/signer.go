@@ -39,7 +39,7 @@ func loadClusterSigner(ctx context.Context, keyID string) (*tokens.Signer, error
 		ns = "datuplet-e2e"
 	}
 	// The platform signing-key Secret is named "signing-key" by the charts
-	// (datuplet-infra keygen Job; the prefix helper is intentionally empty —
+	// (datuplet keygen hook; the prefix helper is intentionally empty —
 	// "namespace disambiguates" — and register.sh references
 	// SIGNING_KEY_SECRET="signing-key"). Overridable for non-default installs.
 	secretName := os.Getenv("DATUPLET_SIGNING_KEY_SECRET")

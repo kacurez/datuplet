@@ -286,9 +286,14 @@ func adminCreateProject(ctx context.Context, pool *pgxpool.Pool, args []string) 
 	// exists, look it up and reuse — subsequent steps (lakekeeper probe,
 	// FGA write, lakekeeper-id UPDATE) are already probe-then-set and
 	// tolerate previous-state.
+	// existed: the project was there before this call. Nothing below may then
+	// be undone on failure: the rollbacks delete the project row, and with it
+	// its pipelines, runs and apps, its Lakekeeper project and its admin grant.
+	existed := false
 	p, err := store.CreateProject(ctx, pool, *name)
 	if err != nil {
 		if errors.Is(err, store.ErrProjectAlreadyExists) {
+			existed = true
 			p, err = store.GetProjectByName(ctx, pool, *name)
 			if err != nil {
 				return fmt.Errorf("project %q already exists but lookup failed: %w", *name, err)
@@ -309,6 +314,9 @@ func adminCreateProject(ctx context.Context, pool *pgxpool.Pool, args []string) 
 	// before returning the error so Postgres + lakekeeper + FGA stay
 	// in sync after the call returns.
 	rollbackPostgres := func(reason error) error {
+		if existed {
+			return fmt.Errorf("%w (the existing project was left as it is; safe to retry)", reason)
+		}
 		if derr := store.DeleteProject(ctx, pool, p.ID); derr != nil {
 			return fmt.Errorf("%w (ALSO: rollback of project row failed: %v — clean up manually by DELETE FROM projects WHERE id = '%s')", reason, derr, p.ID)
 		}
@@ -322,7 +330,8 @@ func adminCreateProject(ctx context.Context, pool *pgxpool.Pool, args []string) 
 	if err != nil {
 		return rollbackPostgres(fmt.Errorf("find lakekeeper project: %w", err))
 	}
-	if lakekeeperID == "" {
+	createdLakekeeper := lakekeeperID == ""
+	if createdLakekeeper {
 		lakekeeperID, err = env.lkManager.CreateProject(ctx, *name)
 		if err != nil {
 			return rollbackPostgres(fmt.Errorf("create lakekeeper project: %w", err))
@@ -333,6 +342,9 @@ func adminCreateProject(ctx context.Context, pool *pgxpool.Pool, args []string) 
 	}
 
 	rollbackLakekeeper := func(reason error) error {
+		if existed || !createdLakekeeper {
+			return rollbackPostgres(reason)
+		}
 		if derr := env.lkManager.DeleteProject(ctx, lakekeeperID); derr != nil {
 			return fmt.Errorf("%w (ALSO: rollback of lakekeeper Project %s failed: %v — clean up manually)", reason, lakekeeperID, derr)
 		}
@@ -347,6 +359,9 @@ func adminCreateProject(ctx context.Context, pool *pgxpool.Pool, args []string) 
 	fmt.Printf("  FGA:         user:oidc~%s project_admin project:%s\n", env.creatorUserID, lakekeeperID)
 
 	rollbackFGA := func(reason error) error {
+		if existed {
+			return rollbackPostgres(reason)
+		}
 		// Best-effort delete of the tuple we just wrote. Failures here
 		// would leave an orphan tuple but no project to attach it to —
 		// the reconciler can clean those up on the next pass.

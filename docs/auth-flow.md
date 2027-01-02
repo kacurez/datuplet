@@ -8,7 +8,7 @@ boundary sits, which FGA relation is checked, and what can go wrong.
 Datuplet ships no authorization model. Lakekeeper installs its own into the
 OpenFGA store during `lakekeeper migrate` (model 4.15 with v0.15.3), and
 Datuplet checks and writes relations of that model. `fgaModel.version` in the
-app chart names the version the release is tested with.
+`datuplet` chart names the version the release is tested with.
 
 pipeline-api resolves that model in the background after it starts. Until it
 has, every route that needs authorization answers 503 `authz_not_ready`;

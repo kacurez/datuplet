@@ -1,0 +1,10 @@
+{{/* charts/datuplet-dev/templates/NOTES.txt */}}
+DEVELOPMENT ONLY: this release runs one Postgres{{ if .Values.objectStore.enabled }} and one object store{{ end }} with fixed
+passwords, no TLS and no backups. Do not use it in production.
+
+Next, install Datuplet in the same namespace, with the values file shipped in
+this chart:
+
+  helm install datuplet charts/datuplet -n {{ .Release.Namespace }} \
+    --wait --wait-for-jobs --timeout 15m \
+    -f charts/datuplet-dev/values-for-datuplet.yaml

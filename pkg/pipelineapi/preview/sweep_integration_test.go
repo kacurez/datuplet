@@ -30,20 +30,20 @@ import (
 )
 
 const (
-	// siloImage: the pinned drop-in from charts/datuplet-infra/values.yaml.
-	siloImage        = "docker.io/pgsty/silo:RELEASE.2026-10-26T00-00-00Z@sha256:7bb2aff6b89efe1cb1303c10fc21d579447434ed06649ac9ec05a5e2dbf30ad7"
-	siloRootUser     = "pv-it-root"
-	siloRootPassword = "pv-it-secret-pw"
-	siloBucket       = "pv-it-bucket"
-	lkAudience       = "datuplet-catalog"
+	// storeImage: the pin of charts/datuplet-dev/values.yaml.
+	storeImage        = "docker.io/rustfs/rustfs:1.1.0@sha256:2b7ab5b97481d4670de29826b09999ec809ad94e1825cec39642023477742620"
+	storeRootUser     = "pv-it-root"
+	storeRootPassword = "pv-it-secret-pw"
+	storeBucket       = "pv-it-bucket"
+	lkAudience        = "datuplet-catalog"
 )
 
 // lakekeeperEnv is a real Lakekeeper with token authentication, OpenFGA
 // authorization and one project whose admin is "admin".
 type lakekeeperEnv struct {
-	base, siloURL, projectID string
-	az                       authz.Authorizer
-	signer                   *tokens.Signer
+	base, storeURL, projectID string
+	az                        authz.Authorizer
+	signer                    *tokens.Signer
 }
 
 func startLakekeeper(t *testing.T) *lakekeeperEnv {
@@ -51,29 +51,33 @@ func startLakekeeper(t *testing.T) *lakekeeperEnv {
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Minute)
 	defer cancel()
 	stack := lakekeepertest.StartMigrated(t)
-	ports := lakekeepertest.FreePorts(t, 4)
-	siloPort, consolePort, lkPort, metricsPort := ports[0], ports[1], ports[2], ports[3]
+	ports := lakekeepertest.FreePorts(t, 3)
+	storePort, lkPort, metricsPort := ports[0], ports[1], ports[2]
 	e := &lakekeeperEnv{
-		base:    fmt.Sprintf("http://127.0.0.1:%d", lkPort),
-		siloURL: fmt.Sprintf("http://127.0.0.1:%d", siloPort),
-		signer:  testSigner(t),
+		base:     fmt.Sprintf("http://127.0.0.1:%d", lkPort),
+		storeURL: fmt.Sprintf("http://127.0.0.1:%d", storePort),
+		signer:   testSigner(t),
 	}
 
 	lakekeepertest.StartContainer(ctx, t, testcontainers.ContainerRequest{
-		Image: siloImage,
-		Env:   map[string]string{"MINIO_ROOT_USER": siloRootUser, "MINIO_ROOT_PASSWORD": siloRootPassword},
-		Cmd: []string{"server", "/data",
-			"--address", fmt.Sprintf("127.0.0.1:%d", siloPort),
-			"--console-address", fmt.Sprintf("127.0.0.1:%d", consolePort)},
+		Image: storeImage,
+		Env: map[string]string{
+			"RUSTFS_ACCESS_KEY": storeRootUser, "RUSTFS_SECRET_KEY": storeRootPassword,
+			// Without the region, RustFS refuses a bucket created for it.
+			"RUSTFS_REGION":         "local-01",
+			"RUSTFS_ADDRESS":        fmt.Sprintf("127.0.0.1:%d", storePort),
+			"RUSTFS_CONSOLE_ENABLE": "false",
+			"RUSTFS_CHECK_UPDATE":   "false",
+		},
 	})
-	lakekeepertest.WaitHTTP(ctx, t, e.siloURL+"/minio/health/live")
-	mc, err := minio.New(fmt.Sprintf("127.0.0.1:%d", siloPort), &minio.Options{
-		Creds: credentials.NewStaticV4(siloRootUser, siloRootPassword, ""), Region: "local-01",
+	lakekeepertest.WaitHTTP(ctx, t, e.storeURL+"/health/ready")
+	mc, err := minio.New(fmt.Sprintf("127.0.0.1:%d", storePort), &minio.Options{
+		Creds: credentials.NewStaticV4(storeRootUser, storeRootPassword, ""), Region: "local-01",
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := mc.MakeBucket(ctx, siloBucket, minio.MakeBucketOptions{Region: "local-01"}); err != nil {
+	if err := mc.MakeBucket(ctx, storeBucket, minio.MakeBucketOptions{Region: "local-01"}); err != nil {
 		t.Fatalf("make bucket: %v", err)
 	}
 
@@ -167,12 +171,12 @@ func (e *lakekeeperEnv) createWarehouse(t *testing.T, name string) string {
 	e.post(t, "/management/v1/warehouse", map[string]any{
 		"warehouse-name": name,
 		"storage-profile": map[string]any{
-			"type": "s3", "bucket": siloBucket, "key-prefix": name, "region": "local-01", "sts-enabled": true,
-			"flavor": "s3-compat", "endpoint": e.siloURL, "path-style-access": true,
+			"type": "s3", "bucket": storeBucket, "key-prefix": name, "region": "local-01", "sts-enabled": true,
+			"flavor": "s3-compat", "endpoint": e.storeURL, "path-style-access": true,
 		},
 		"storage-credential": map[string]any{
 			"type": "s3", "credential-type": "access-key",
-			"aws-access-key-id": siloRootUser, "aws-secret-access-key": siloRootPassword,
+			"aws-access-key-id": storeRootUser, "aws-secret-access-key": storeRootPassword,
 		},
 		"delete-profile": map[string]any{"type": "hard"},
 	}, &out)

@@ -6,7 +6,7 @@
 //
 //	go test -tags 'duckdb_arrow integration' -run TestAttachIntegration ./...
 //
-// This test provisions its OWN lakekeeper + MinIO + postgres on the HOST
+// This test provisions its OWN lakekeeper + RustFS + postgres on the HOST
 // network via the docker CLI (no testcontainers dependency, no Kubernetes).
 // Host-network containers are required because on OrbStack macOS the
 // cluster-internal DNS in the existing datuplet-e2e cluster is unreachable
@@ -22,7 +22,7 @@
 // The seed path reuses the repo's own iceberg-go write stack
 // (pkg/catalogwriter): CreateNamespace + CreateTable + Transaction.AppendTable
 // + Commit, all through lakekeeper-vended creds against the host-reachable
-// MinIO. Phase 2 wires this into `make`; for now it is manual + CI-ready.
+// RustFS. Phase 2 wires this into `make`; for now it is manual + CI-ready.
 package queryengine
 
 import (
@@ -55,9 +55,9 @@ import (
 )
 
 const (
-	minioRootUser     = "qe-it-root"
-	minioRootPassword = "qe-it-secret-pw"
-	minioBucket       = "qe-it-bucket"
+	storeRootUser     = "qe-it-root"
+	storeRootPassword = "qe-it-secret-pw"
+	storeBucket       = "qe-it-bucket"
 	pgPassword        = "qe-it-pg-pw"
 	// PG_ENCRYPTION_KEY is mandatory for lakekeeper; any non-empty value works
 	// for a throwaway fixture.
@@ -78,11 +78,9 @@ const (
 	// before any SQL is built, so the fixture must use a well-formed shape.
 	// lakekeeper authn is disabled here, so it is never actually validated.
 	dummyCatalogJWT = "eyJhbGciOiJub25lIn0.eyJzdWIiOiJxZSJ9.c2ln"
-	// siloImage is the S3 server + mc image for the fixture: the pinned
-	// drop-in from charts/datuplet-infra/values.yaml (MinIO's community
-	// images no longer pull). It serves `server /data --address :<port>` and
-	// bundles mc, so one image covers both the server and makeBucket.
-	siloImage = "docker.io/pgsty/silo:RELEASE.2026-10-26T00-00-00Z@sha256:7bb2aff6b89efe1cb1303c10fc21d579447434ed06649ac9ec05a5e2dbf30ad7"
+	// storeImage is the fixture's S3 server: the pin of
+	// charts/datuplet-dev/values.yaml. Its rc client creates the bucket.
+	storeImage = "docker.io/rustfs/rustfs:1.1.0@sha256:2b7ab5b97481d4670de29826b09999ec809ad94e1825cec39642023477742620"
 )
 
 func TestAttachIntegration(t *testing.T) {
@@ -227,7 +225,7 @@ func assertCount(ctx context.Context, t *testing.T, e *engine, query string, wan
 type fixture struct {
 	t             *testing.T
 	pgPort        int
-	minioPort     int
+	storePort     int
 	lkPort        int
 	projectID     string
 	warehouseName string
@@ -235,9 +233,9 @@ type fixture struct {
 
 func (f *fixture) lakekeeperBase() string { return fmt.Sprintf("http://127.0.0.1:%d", f.lkPort) }
 func (f *fixture) catalogURL() string     { return f.lakekeeperBase() + "/catalog" }
-func (f *fixture) minioEndpoint() string  { return fmt.Sprintf("http://127.0.0.1:%d", f.minioPort) }
+func (f *fixture) storeEndpoint() string  { return fmt.Sprintf("http://127.0.0.1:%d", f.storePort) }
 
-// provision spins up postgres + minio + lakekeeper on the host network, polls
+// provision spins up postgres + RustFS + lakekeeper on the host network, polls
 // each for readiness, then bootstraps lakekeeper and creates an S3 warehouse.
 // It registers teardown so containers are removed even on failure.
 func provision(ctx context.Context, t *testing.T) *fixture {
@@ -246,11 +244,11 @@ func provision(ctx context.Context, t *testing.T) *fixture {
 	f := &fixture{
 		t:             t,
 		pgPort:        freePort(t),
-		minioPort:     freePort(t),
+		storePort:     freePort(t),
 		lkPort:        freePort(t),
 		warehouseName: "qe-it-wh",
 	}
-	t.Logf("ports: pg=%d minio=%d lakekeeper=%d", f.pgPort, f.minioPort, f.lkPort)
+	t.Logf("ports: pg=%d store=%d lakekeeper=%d", f.pgPort, f.storePort, f.lkPort)
 
 	// 1. postgres (lakekeeper metadata DB) on a non-default port. Env (password
 	//    + db) must be set at launch; the `-c port=` arg moves it off 5432 to
@@ -262,14 +260,9 @@ func provision(ctx context.Context, t *testing.T) *fixture {
 	)
 	waitPostgres(ctx, t, f.pgPort)
 
-	// 2. MinIO + bucket.
-	runDetachedEnv(t, "qe-it-minio",
-		[]string{"MINIO_ROOT_USER=" + minioRootUser, "MINIO_ROOT_PASSWORD=" + minioRootPassword},
-		siloImage,
-		"server", "/data",
-		"--address", fmt.Sprintf(":%d", f.minioPort),
-	)
-	waitHTTP(ctx, t, fmt.Sprintf("%s/minio/health/live", f.minioEndpoint()))
+	// 2. RustFS + bucket.
+	runDetachedEnv(t, "qe-it-store", storeEnv(f.storePort), storeImage)
+	waitHTTP(ctx, t, fmt.Sprintf("%s/health/ready", f.storeEndpoint()))
 	makeBucket(ctx, t, f)
 
 	// 3. lakekeeper: migrate (one-shot) then serve. No OPENID / OPENFGA config
@@ -294,13 +287,13 @@ func provision(ctx context.Context, t *testing.T) *fixture {
 }
 
 func (f *fixture) teardown() {
-	for _, name := range []string{"qe-it-lk", "qe-it-lk-migrate", "qe-it-minio", "qe-it-pg", "qe-it-mc"} {
+	for _, name := range []string{"qe-it-lk", "qe-it-lk-migrate", "qe-it-store", "qe-it-pg"} {
 		_ = exec.Command("docker", "rm", "-f", "-v", name).Run()
 	}
 }
 
 func removeLeftovers() {
-	for _, name := range []string{"qe-it-lk", "qe-it-lk-migrate", "qe-it-minio", "qe-it-pg", "qe-it-mc"} {
+	for _, name := range []string{"qe-it-lk", "qe-it-lk-migrate", "qe-it-store", "qe-it-pg"} {
 		_ = exec.Command("docker", "rm", "-f", "-v", name).Run()
 	}
 }
@@ -349,8 +342,8 @@ func waitHTTP(ctx context.Context, t *testing.T, url string) {
 		resp, err := (&http.Client{Timeout: 3 * time.Second}).Do(req)
 		if err == nil {
 			resp.Body.Close()
-			// Both probed endpoints (lakekeeper /health, MinIO
-			// /minio/health/live) return 200 only when fully ready. A stricter
+			// Both probed endpoints (lakekeeper /health, RustFS
+			// /health/ready) return 200 only when fully ready. A stricter
 			// == 200 avoids treating a transient 4xx during startup as ready.
 			if resp.StatusCode == http.StatusOK {
 				return
@@ -375,19 +368,25 @@ func waitPostgres(ctx context.Context, t *testing.T, port int) {
 	t.Fatalf("timed out waiting for postgres on :%d", port)
 }
 
-// makeBucket creates the warehouse bucket via a one-shot silo container, which
-// bundles mc.
+// makeBucket creates the warehouse bucket with the rc client in the store's
+// container.
 func makeBucket(ctx context.Context, t *testing.T, f *fixture) {
 	t.Helper()
-	script := fmt.Sprintf(
-		"mc alias set local %s %s %s && mc mb --ignore-existing local/%s",
-		f.minioEndpoint(), minioRootUser, minioRootPassword, minioBucket,
-	)
-	out, err := exec.CommandContext(ctx, "docker", "run", "--rm", "--name", "qe-it-mc",
-		"--network", "host", "--entrypoint", "sh",
-		siloImage, "-c", script).CombinedOutput()
+	host := fmt.Sprintf("RC_HOST_local=http://%s:%s@127.0.0.1:%d", storeRootUser, storeRootPassword, f.storePort)
+	out, err := exec.CommandContext(ctx, "docker", "exec", "-e", host, "qe-it-store",
+		"rc", "bucket", "create", "local/"+storeBucket).CombinedOutput()
 	if err != nil {
 		t.Fatalf("create bucket: %v\n%s", err, out)
+	}
+}
+
+// storeEnv configures RustFS for port. Without the region, RustFS refuses a
+// bucket created for it.
+func storeEnv(port int) []string {
+	return []string{
+		"RUSTFS_ACCESS_KEY=" + storeRootUser, "RUSTFS_SECRET_KEY=" + storeRootPassword,
+		"RUSTFS_REGION=local-01", fmt.Sprintf("RUSTFS_ADDRESS=:%d", port), "RUSTFS_CONSOLE_ENABLE=false",
+		"RUSTFS_CHECK_UPDATE=false",
 	}
 }
 
@@ -399,7 +398,7 @@ func bootstrapLakekeeper(ctx context.Context, t *testing.T, f *fixture) {
 		map[string]any{"accept-terms-of-use": true}, http.StatusNoContent)
 }
 
-// createWarehouse POSTs an S3/MinIO warehouse mirroring buildWarehouseBody in
+// createWarehouse POSTs an S3 warehouse mirroring buildWarehouseBody in
 // cmd/pipeline-api/admin_lakekeeper.go, then reads the project-id back via the
 // warehouse list. Returns the lakekeeper project id (the default nil-UUID
 // project, since this fixture creates no extra projects).
@@ -409,18 +408,18 @@ func createWarehouse(ctx context.Context, t *testing.T, f *fixture) string {
 		"warehouse-name": f.warehouseName,
 		"storage-profile": map[string]any{
 			"type":              "s3",
-			"bucket":            minioBucket,
+			"bucket":            storeBucket,
 			"region":            "local-01",
 			"sts-enabled":       true,
 			"flavor":            "s3-compat",
-			"endpoint":          f.minioEndpoint(),
+			"endpoint":          f.storeEndpoint(),
 			"path-style-access": true,
 		},
 		"storage-credential": map[string]any{
 			"type":                  "s3",
 			"credential-type":       "access-key",
-			"aws-access-key-id":     minioRootUser,
-			"aws-secret-access-key": minioRootPassword,
+			"aws-access-key-id":     storeRootUser,
+			"aws-secret-access-key": storeRootPassword,
 		},
 		"delete-profile": map[string]any{"type": "hard"},
 	}
@@ -483,7 +482,7 @@ func postJSONNoAuth(ctx context.Context, t *testing.T, url string, body any, wan
 
 // seedPostsTable creates namespace "qe" + table "posts" through lakekeeper and
 // commits seedRowCount rows via Transaction.AppendTable (iceberg-go writes the
-// parquet to MinIO using lakekeeper-vended STS creds — same FS path the
+// parquet to RustFS using lakekeeper-vended STS creds — same FS path the
 // production writer uses). Uses a dummy bearer (authn disabled).
 func seedPostsTable(ctx context.Context, t *testing.T, f *fixture) {
 	t.Helper()
