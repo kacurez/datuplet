@@ -89,11 +89,15 @@ Kubernetes names.
   {{- fail "external.lakekeeper.url must end in /catalog" }}
 {{- end }}
 {{- /* Gateway limits that contradict each other; the ranges are checked by the
-     processes that read them. An empty value counts as the gateway's default.
+     processes that read them, except the upper one of maxPendingDeleteKeys, which
+     keeps the multiplication below from overflowing. An empty value counts as the gateway's default.
      A reader holds at most 96 bytes per deleted key (icebergjob.DeletedKeyBytes),
      so a pending limit above deletedKeyBytes / 96 can never be reached. */}}
 {{- $pending := include "datuplet.gatewayLimit" (dict "root" . "key" "maxPendingDeleteKeys") | default "2000000" | int64 }}
 {{- $keyBytes := include "datuplet.gatewayLimit" (dict "root" . "key" "deletedKeyBytes") | default "402653184" | int64 }}
+{{- if gt $pending 100000000 }}
+  {{- fail (printf "gatewayLimits.maxPendingDeleteKeys %d is more than 100000000, the largest supported" $pending) }}
+{{- end }}
 {{- if gt (mul $pending 96) $keyBytes }}
   {{- fail (printf "gatewayLimits.maxPendingDeleteKeys %d needs gatewayLimits.deletedKeyBytes of at least %d (96 bytes per key); it is %d" $pending (mul $pending 96) $keyBytes) }}
 {{- end }}

@@ -119,7 +119,7 @@ compacts the table.
 
 | Limit | Default |
 |---|---|
-| Keys one run writes to a table (`gateway.upsertMaxKeys`) | `maxPendingDeleteKeys` |
+| Keys one run writes to a table (`gateway.upsertMaxKeys`) | the smaller of the upsert ceiling and the effective `maxPendingDeleteKeys` |
 | Pending equality deletes of a table after the commit (`gateway.maxPendingDeleteKeys`) | 2 000 000 |
 | Memory of the keys a table's writers hold: what is allocated for the encoded keys plus 64 bytes each for the index | 512 MiB, fixed |
 
@@ -140,8 +140,9 @@ The operator sets this and the other gateway limits with the chart's
 
 Byte counts are plain integers. An invalid value stops pipeline-operator at
 start, and an invalid one of the first two stops pipeline-api as well. The chart
-also refuses `maxPendingDeleteKeys` × 96 above `deletedKeyBytes` and a
-`compactDeletedKeyBytes` below it. The gateway sidecar has no memory limit, so a
+also refuses a value of these, except `commitTimeout`, that is not a whole
+number, `maxPendingDeleteKeys` above 100000000 or, × 96, above
+`deletedKeyBytes`, and a `compactDeletedKeyBytes` below `deletedKeyBytes`. The gateway sidecar has no memory limit, so a
 raise is memory taken from the node. Running pods keep their limits; the next run
 gets the new ones.
 

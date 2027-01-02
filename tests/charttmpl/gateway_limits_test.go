@@ -2,6 +2,8 @@ package charttmpl
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"testing"
@@ -118,6 +120,15 @@ func TestGatewayLimitsRefused(t *testing.T) {
 			[]string{"compactDeletedKeyBytes=300000000"},
 			"gatewayLimits.compactDeletedKeyBytes 300000000 is less than gatewayLimits.deletedKeyBytes 402653184",
 		},
+		{
+			// Times 96 this overflows int64.
+			[]string{"maxPendingDeleteKeys=500000000000000000"},
+			"gatewayLimits.maxPendingDeleteKeys 500000000000000000 is more than 100000000",
+		},
+		{
+			[]string{"maxPendingDeleteKeys=100000001", "deletedKeyBytes=68719476736"},
+			"gatewayLimits.maxPendingDeleteKeys 100000001 is more than 100000000",
+		},
 	} {
 		refused(t, "datuplet", tc.want, setLimits(tc.values...)...)
 	}
@@ -130,6 +141,49 @@ func TestGatewayLimitsAccepted(t *testing.T) {
 		{"deletedKeyBytes=500000000", "compactDeletedKeyBytes=500000000"},
 	} {
 		render(t, "datuplet", setLimits(values...)...)
+	}
+}
+
+// TestGatewayLimitsWholeNumbers: what Helm's int64 would silently change is
+// refused, and every accepted form renders as plain digits.
+func TestGatewayLimitsWholeNumbers(t *testing.T) {
+	const key = "gatewayLimits.upsertMaxKeys"
+	for _, tc := range []struct{ flag, value, want string }{
+		{"--set-json", "1.5", "1.5 is not a whole number"},
+		{"--set", "true", "true is not a whole number"},
+		{"--set-string", "1Gi", `"1Gi" is not a whole number`},
+		{"--set-string", "2e+06", `"2e+06" is not a whole number`},
+		{"--set-json", "[1]", "[1] is not a whole number"},
+		{"--set-string", "5000000000000000009", `"5000000000000000009" is too large`},
+		{"--set-json", "1e19", "10000000000000000000 is too large"},
+	} {
+		refused(t, "datuplet", key+" "+tc.want, tc.flag, key+"="+tc.value)
+	}
+	// validate.yaml computes with these two.
+	for _, name := range []string{"maxPendingDeleteKeys", "deletedKeyBytes"} {
+		refused(t, "datuplet", "gatewayLimits."+name+` "1Gi" is not a whole number`, setLimits(name+"=1Gi")...)
+	}
+
+	for _, tc := range []struct{ flag, value, want string }{
+		{"--set-string", "050000000", "50000000"},
+		{"--set-string", "50000000", "50000000"},
+		{"--set-json", "50000000", "50000000"},
+		{"--set-json", "5e7", "50000000"},
+		{"--set-json", "10000000000", "10000000000"},
+	} {
+		env := map[string]string{gatewaylimits.UpsertMaxKeysEnv: tc.want}
+		want := map[string]map[string]string{operatorContainer: env, apiContainer: env}
+		if got := limitEnv(t, tc.flag, key+"="+tc.value); !reflect.DeepEqual(got, want) {
+			t.Errorf("%s %s: got %v, want %v", tc.flag, tc.value, got, want)
+		}
+	}
+	// A YAML int, from a values file.
+	file := filepath.Join(t.TempDir(), "values.yaml")
+	if err := os.WriteFile(file, []byte("gatewayLimits:\n  upsertMaxKeys: 50000000\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := limitEnv(t, "--values", file)[apiContainer][gatewaylimits.UpsertMaxKeysEnv]; got != "50000000" {
+		t.Errorf("values file: got %q", got)
 	}
 }
 

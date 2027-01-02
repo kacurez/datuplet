@@ -222,4 +222,7 @@ jobs:
           node-version: '22'
 
       - name: node --test
-        run: node --test ui/product/lib/*.test.mjs
+        # failglob: node --test passes with 0 tests when the glob matches nothing.
+        run: |
+          shopt -s failglob
+          node --test ui/product/lib/*.test.mjs

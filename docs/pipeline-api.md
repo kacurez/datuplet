@@ -412,7 +412,7 @@ The two settings are under the pipeline's top-level `gateway`:
 |---|---|---|---|
 | `bufferSize` | uncompressed bytes | 1048576 - 1073741824 (1 MiB - 1 GiB) | 67108864 (64 MiB) when the writer sorts; otherwise unset, and row groups end by rows only |
 | `rowGroupSize` | rows | 1024 - 1048576 | 229376 |
-| `upsertMaxKeys` | keys per run and table | 1 - 100000000, and the operator's ceiling | `maxPendingDeleteKeys` |
+| `upsertMaxKeys` | keys per run and table | 1 - 100000000, and the operator's ceiling | the smaller of its ceiling (2000000) and the effective `maxPendingDeleteKeys` |
 | `maxPendingDeleteKeys` | delete records per table | 1 - 100000000, and the operator's ceiling | the ceiling (2000000) |
 
 The last two can only lower the ceilings of the gateway, the chart values
