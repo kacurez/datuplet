@@ -1,0 +1,55 @@
+# New rows only — every run appends 100 events to raw.events, and a SQL transform
+# appends to curated.events_seen just the rows added since its last successful
+# run. The first run reads the whole table.
+#
+# A component with a `read.mode: new` input sets read.mode on every table it
+# reads and write.mode on every output.
+#
+# Each append output has one writer, which must be the only one: data-generator
+# for raw.events, events-seen for curated.events_seen. A full refresh replaces
+# curated.events_seen with the whole of raw.events.
+#
+# Components: data-generator, sql-transform
+# Prerequisites: running Datuplet install (lakekeeper + pipeline-api), see docs/install.md
+#
+# Run it:
+#   CLI:   datuplet pipeline put -f examples/pipelines/incremental-new.yaml
+#          datuplet trigger incremental-new
+#   UI:    Pipelines → New → paste this YAML → Save → Trigger
+#   REST:  PUT /api/v1/projects/{pid}/pipelines/incremental-new (see docs/pipeline-api.md)
+name: incremental-new
+
+stages:
+  - name: extract
+    components:
+      - name: data-generator
+        component: data-generator
+        config:
+          tables:
+            - name: events
+              random:
+                schema:
+                  id: uuid
+                  amount: double
+                limit:
+                  rowsCount: 100
+        outputs:
+          - table: raw.events
+            write: {mode: append}
+
+  - name: transform
+    components:
+      - name: events-seen
+        component: sql-transform
+        inputs:
+          - table: raw.events
+            read: {mode: new}     # onRewrite: fail (default) | rebuild
+        outputs:
+          - table: curated.events_seen
+            write: {mode: append}
+        config:
+          sql: |
+            CREATE TABLE events_seen AS
+            SELECT id, amount,
+                   getvariable('datuplet_to_snapshot_events') AS source_snapshot
+            FROM events;

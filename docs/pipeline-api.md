@@ -67,7 +67,7 @@ pipeline (see the [PUT example](#upload-a-pipeline) below).
 ### Inputs and outputs
 
 `inputs` and `outputs` are flat lists. Each entry names one table or one whole
-bucket.
+bucket. Which modes to combine: [pipeline-patterns.md](pipeline-patterns.md).
 
 ```yaml
 name: io-example

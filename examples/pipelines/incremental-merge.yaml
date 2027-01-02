@@ -1,0 +1,63 @@
+# Incremental merge — raw.order_changes grows with every run, and
+# curated.order_status keeps one row per order. The transform reads only the rows
+# added since its last successful run, keeps the latest one of each order and
+# upserts them by order_id. Other rows of the output stay.
+#
+# The deduplication is needed: a run takes one row per key, and the new rows can
+# hold several changes of one order (here they always do; after a failed run they
+# also span more than one load).
+#
+# An upsert leaves equality deletes that readers load until compaction removes
+# them, so the last stage compacts the table.
+#
+# data-generator must be the only writer of its append output
+# (raw.order_changes).
+#
+# Components: data-generator, sql-transform, iceberg-maintenance
+# Prerequisites: running Datuplet install (lakekeeper + pipeline-api), see docs/install.md
+#
+# Run it:
+#   CLI:   datuplet pipeline put -f examples/pipelines/incremental-merge.yaml
+#          datuplet trigger incremental-merge
+#   UI:    Pipelines → New → paste this YAML → Save → Trigger
+#   REST:  PUT /api/v1/projects/{pid}/pipelines/incremental-merge (see docs/pipeline-api.md)
+name: incremental-merge
+
+stages:
+  - name: extract
+    components:
+      - name: data-generator
+        component: data-generator
+        config:
+          tables:
+            - name: order_changes
+              literal:
+                columns: [order_id, revision, status]
+                rows: [[1, 1, open], [2, 1, open], [1, 2, paid], [3, 1, open], [2, 2, shipped]]
+        outputs:
+          - table: raw.order_changes
+            write: {mode: append}
+
+  - name: merge
+    components:
+      - name: order-status
+        component: sql-transform
+        inputs:
+          - table: raw.order_changes
+            read: {mode: new}
+        outputs:
+          - table: curated.order_status
+            write: {mode: upsert, key: [order_id]}
+        config:
+          sql: |
+            CREATE TABLE order_status AS
+            SELECT order_id, revision, status
+            FROM order_changes
+            QUALIFY row_number() OVER (PARTITION BY order_id ORDER BY revision DESC) = 1;
+
+  - name: maintain
+    components:
+      - name: maintain
+        component: iceberg-maintenance
+        outputs:
+          - table: curated.order_status

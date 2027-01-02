@@ -1,5 +1,8 @@
 # Incremental pipelines
 
+To choose a combination of modes, start with
+[pipeline-patterns.md](pipeline-patterns.md).
+
 Two ways to avoid reading everything in every run: recompute only recent data (read
 a time window, replace the partitions it covers), or process only the
 [new rows](#only-new-rows-readmode-new). To keep one row per key instead of

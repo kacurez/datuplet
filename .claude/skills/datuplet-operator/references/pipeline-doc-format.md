@@ -56,6 +56,8 @@ stages:
 
 ## inputs and outputs
 
+Which read and write modes to combine: `docs/pipeline-patterns.md`.
+
 Both are flat lists. Each entry names one `table` (`<bucket>.<table>`) or one
 whole `bucket`.
 
