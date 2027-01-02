@@ -1,6 +1,6 @@
 # Follow-ups of the incremental I/O model — design
 
-Status: draft, 2027-01-02, revised after one Codex design review; three decisions await the maintainer
+Status: draft, 2027-01-02, revised after one Codex design review; the maintainer accepted the three recommendations of §13 on 2027-01-02
 (section 13). Plan: [2027-01-02-incremental-followups.md](../plans/2027-01-02-incremental-followups.md).
 Implementation starts only on the maintainer's go.
 
@@ -504,17 +504,18 @@ S3-compatible storage only.
 4. **Limits** — A4. M. It waits for the e2e run on OrbStack.
 5. **B1 spike** — no code is merged, only the report; the numbers decide.
 
-## 13. Open questions for the maintainer
+## 13. Questions for the maintainer (decided)
 
-Not decided yet. Codex agrees with all three recommendations, and the plan assumes them; another answer
-changes only the tasks named.
+The maintainer accepted all three recommendations on 2027-01-02.
+
+Codex agreed with each, and the plan follows them.
 
 1. **Should PR CI run the UI unit tests?** One step, `node --test ui/product/lib/*.test.mjs`.
-   *Recommended, reviewer concurs:* yes, as its own small PR, because `.github/workflows/` makes
+   *Decided, as recommended:* yes, as its own small PR, because `.github/workflows/` makes
    whatever carries it High tier. "No" drops plan task 3.
-2. **Should a document above the operator's limit be an error or a warning?** *Recommended, reviewer
-   concurs:* error, the same for all users (5.4). Such a run can only fail. "Warning" changes the
+2. **Should a document above the operator's limit be an error or a warning?** *Decided, as
+   recommended:* error, the same for all users (5.4). Such a run can only fail. "Warning" changes the
    severity in plan task 8 and a sentence in task 9.
 3. **Is the B1 threshold right** (no slower than raw at 3 of 50 columns, at most 20% of the bytes)?
-   *Recommended, reviewer concurs:* yes. If pod disk is the real pain, accept slower reads and say so
+   *Decided, as recommended:* yes. If pod disk is the real pain, accept slower reads and say so
    before the spike. Another threshold changes only plan task 10.
