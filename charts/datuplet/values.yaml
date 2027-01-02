@@ -217,7 +217,8 @@ previews:
 # gateway's default. The sidecar has no memory request or limit
 # (docs/known-limitations.md), so a raise is memory taken from the node. The
 # chart refuses limits that contradict each other. A new value applies to runs
-# started after the upgrade.
+# started after the upgrade. Write whole decimal numbers: YAML reads an
+# unquoted number with a leading zero as octal before the chart sees it.
 gatewayLimits:
   # Most keys one run may upsert into a table, 1 - 100000000. Default: 2000000. A
   # document without gateway.upsertMaxKeys gets the lower of this and the pending
