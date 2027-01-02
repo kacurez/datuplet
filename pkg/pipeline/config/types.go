@@ -34,7 +34,8 @@ type GatewayConfig struct {
 
 	// UpsertMaxKeys is how many keys a run may write to a table with write.mode
 	// upsert, which the gateway keeps in memory.
-	// Default: MaxPendingDeleteKeys. The operator of the gateway sets the most.
+	// Default: the lower of the most the operator of the gateway allows and
+	// MaxPendingDeleteKeys.
 	UpsertMaxKeys *int64 `yaml:"upsertMaxKeys,omitempty" json:"upsertMaxKeys,omitempty"`
 
 	// MaxPendingDeleteKeys is how many equality deletes an upserted table may

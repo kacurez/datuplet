@@ -33,7 +33,8 @@ type Config struct {
 	BufferSize     int64  `yaml:"buffer_size,omitempty"`
 	RowGroupSize   int64  `yaml:"row_group_size,omitempty"`
 	// UpsertMaxKeys is how many keys a run may write to an upserted table, which
-	// the gateway keeps in memory; <=0 → MaxPendingDeleteKeys, which is how
+	// the gateway keeps in memory; <=0 → the lower of the operator's ceiling and
+	// MaxPendingDeleteKeys, which is how
 	// many records the equality delete files of such a table may have after the
 	// commit; <=0 → the operator's ceiling. Neither may be above its ceiling,
 	// see upsertLimits.

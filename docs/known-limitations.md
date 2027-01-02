@@ -709,7 +709,9 @@ named future work in the design spec (§10), not oversights.
 - **Deletes.** Data files that delete files apply to are rewritten whatever their
   size, and the same commit removes the delete files that no data file needs any
   more: equality deletes, and the position-delete files and deletion vectors that
-  only other engines write. A position-delete file stays until every data file it
+  only other engines write. It leaves a deletion vector that names no data file,
+  and every position delete and vector of a manifest that has an entry without
+  a sequence number, which the library cannot rewrite. A position-delete file stays until every data file it
   matches is rewritten (M5c above), which can take several runs on a table with
   more than `max_input_files` of them. The number removed is only in the gateway
   log (`deletes_removed=`). An upsert of rows that a running compaction rewrites

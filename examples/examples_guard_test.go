@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	datupletv1 "github.com/datuplet/datuplet/pkg/k8s/api/v1"
+	"github.com/datuplet/datuplet/pkg/pipeline/iospec"
 	"github.com/datuplet/datuplet/pkg/pipeline/validate"
 	"sigs.k8s.io/yaml"
 )
@@ -27,13 +28,15 @@ func TestExamplesAreValid(t *testing.T) {
 		t.Fatal("no example YAMLs found under examples/pipelines/")
 	}
 	reg := builtinRegistry(t)
+	// The ceilings of an installation that sets none.
+	defaultLimits := &validate.Limits{UpsertMaxKeys: iospec.DefaultMaxPendingDeleteKeys, MaxPendingDeleteKeys: iospec.DefaultMaxPendingDeleteKeys}
 	for _, f := range files {
 		t.Run(filepath.Base(f), func(t *testing.T) {
 			raw, err := os.ReadFile(f)
 			if err != nil {
 				t.Fatal(err)
 			}
-			_, findings := validate.ValidatePipelineDoc(raw, "", reg, nil, nil)
+			_, findings := validate.ValidatePipelineDoc(raw, "", reg, nil, defaultLimits)
 			for _, finding := range findings {
 				t.Errorf("%s: %s: %s", finding.Severity, finding.Path, finding.Message)
 			}
