@@ -65,6 +65,16 @@ export function entryView(e) {
   };
 }
 
+// advancedOpen says whether the "Advanced" disclosure of an entry starts open:
+// `strategy` of an output or `onRewrite` of an input is not the default, or a
+// finding (of placeFindings().row(e)) is about one of them.
+export function advancedOpen(e, list, findings) {
+  const v = entryView(e);
+  const [value, fallback] = list === 'outputs' ? [v.strategy, 'equality_delete'] : [v.onRewrite, 'fail'];
+  return (value !== '' && value !== fallback)
+    || findings.some((f) => /\.(read\.mode|read\.onRewrite|write\.strategy)$/.test(f.path));
+}
+
 // invalidFields lists the keys an entry carries that its kind does not allow.
 export function invalidFields(e, list) {
   const bad = entryKind(e) === 'bucket' ? TABLE_ONLY[list] : ['bucket'];
