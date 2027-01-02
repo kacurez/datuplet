@@ -771,8 +771,8 @@ func deleteManifest(t *testing.T, tbl *table.Table) (iceberg.ManifestFile, []ice
 }
 
 // editDeletes writes the delete manifest again in place, with EXISTING entries
-// that have the data sequence number seq, or for -1 none, and the files that edit
-// returns.
+// that have the data sequence number seq and the files that edit returns. For -1
+// the first entry has none, and the others keep theirs.
 func (pt *ptab) editDeletes(seq int64, edit func(iceberg.DataFile) iceberg.DataFile) {
 	pt.t.Helper()
 	tbl := pt.reload()
@@ -783,12 +783,16 @@ func (pt *ptab) editDeletes(seq int64, edit func(iceberg.DataFile) iceberg.DataF
 	if err != nil {
 		pt.t.Fatal(err)
 	}
-	for _, e := range entries {
-		id, df := e.SnapshotID(), edit(e.DataFile())
-		if seq < 0 {
+	var want []int64
+	for i, e := range entries {
+		id, num, df := e.SnapshotID(), seq, edit(e.DataFile())
+		if seq < 0 && i > 0 {
+			num = e.SequenceNum()
+		}
+		if want = append(want, num); num < 0 {
 			err = w.Add(iceberg.NewManifestEntry(iceberg.EntryStatusADDED, &id, nil, nil, df))
 		} else {
-			err = w.Existing(iceberg.NewManifestEntry(iceberg.EntryStatusEXISTING, &id, &seq, &seq, df))
+			err = w.Existing(iceberg.NewManifestEntry(iceberg.EntryStatusEXISTING, &id, &num, &num, df))
 		}
 		if err != nil {
 			pt.t.Fatal(err)
@@ -799,9 +803,6 @@ func (pt *ptab) editDeletes(seq int64, edit func(iceberg.DataFile) iceberg.DataF
 	}
 	manifest := buf.Bytes()
 	if seq < 0 {
-		if len(entries) != 1 {
-			pt.t.Fatalf("%d delete entries, want 1", len(entries))
-		}
 		manifest = addedToExisting(pt.t, manifest)
 	}
 	fs, err := tbl.FS(context.Background())
@@ -812,14 +813,14 @@ func (pt *ptab) editDeletes(seq int64, edit func(iceberg.DataFile) iceberg.DataF
 		pt.t.Fatal(err)
 	}
 	_, entries = deleteManifest(pt.t, pt.reload())
-	for _, e := range entries {
-		if e.Status() != iceberg.EntryStatusEXISTING || e.SequenceNum() != seq {
-			pt.t.Fatalf("precondition: status %v, sequence number %d", e.Status(), e.SequenceNum())
+	for i, e := range entries {
+		if e.Status() != iceberg.EntryStatusEXISTING || e.SequenceNum() != want[i] {
+			pt.t.Fatalf("precondition: status %v, sequence number %d, want %d", e.Status(), e.SequenceNum(), want[i])
 		}
 	}
 }
 
-// addedToExisting changes the status of the only entry of a manifest, an Avro
+// addedToExisting changes the status of the first entry of a manifest, an Avro
 // file of one deflated block. iceberg-go writes no EXISTING entry without a
 // sequence number.
 func addedToExisting(t *testing.T, manifest []byte) []byte {
@@ -828,14 +829,14 @@ func addedToExisting(t *testing.T, manifest []byte) []byte {
 	at := bytes.Index(manifest, sync) + len(sync) // the block: count, size, data, sync
 	count, n := binary.Varint(manifest[at:])
 	_, m := binary.Varint(manifest[at+n:])
-	entry, err := io.ReadAll(flate.NewReader(bytes.NewReader(manifest[at+n+m : len(manifest)-len(sync)])))
-	if err != nil || count != 1 || entry[0] != byte(iceberg.EntryStatusADDED)<<1 {
-		t.Fatalf("%d entries, the first %x: %v", count, entry, err)
+	entries, err := io.ReadAll(flate.NewReader(bytes.NewReader(manifest[at+n+m : len(manifest)-len(sync)])))
+	if err != nil || count < 1 || entries[0] != byte(iceberg.EntryStatusADDED)<<1 {
+		t.Fatalf("%d entries, the first of %x: %v", count, entries, err)
 	}
-	entry[0] = byte(iceberg.EntryStatusEXISTING) << 1
+	entries[0] = byte(iceberg.EntryStatusEXISTING) << 1
 	var data bytes.Buffer
 	w, _ := flate.NewWriter(&data, flate.DefaultCompression)
-	_, _ = w.Write(entry)
+	_, _ = w.Write(entries)
 	_ = w.Close()
 	out := binary.AppendVarint(slices.Clone(manifest[:at+n]), int64(data.Len()))
 	return slices.Concat(out, data.Bytes(), sync)
@@ -860,8 +861,9 @@ func withReference(t *testing.T, tbl *table.Table, df iceberg.DataFile, ref stri
 }
 
 // iceberg-go fails a commit that removes a delete without a sequence number, or a
-// vector that names no data file. No cleanup does: the rest of the commit is made
-// and the entry stays.
+// vector that names no data file, or any delete of a manifest in which an entry
+// without a sequence number stays. No cleanup does: the rest of the commit is made
+// and the entries stay.
 func TestCleanupKeepsUnremovableDelete(t *testing.T) {
 	same := func(_ *ptab, df iceberg.DataFile) iceberg.DataFile { return df }
 	noReference := func(pt *ptab, df iceberg.DataFile) iceberg.DataFile { return withReference(pt.t, pt.reload(), df, "") }
@@ -869,11 +871,14 @@ func TestCleanupKeepsUnremovableDelete(t *testing.T) {
 		name, version string
 		seq           int64
 		edit          func(*ptab, iceberg.DataFile) iceberg.DataFile
+		shared        bool // with a dead delete that has a sequence number
 		refusal       string
 	}{
-		{"position delete without sequence number", "2", -1, same, "has no data sequence number"},
-		{"vector without sequence number", "3", -1, same, "has no data sequence number"},
-		{"vector without data file", "3", 2, noReference, "referenced"},
+		{"position delete without sequence number", "2", -1, same, false, "has no data sequence number"},
+		{"vector without sequence number", "3", -1, same, false, "has no data sequence number"},
+		{"vector without data file", "3", 2, noReference, false, "referenced"},
+		{"position delete beside one without sequence number", "2", -1, same, true, "found unassigned sequence number"},
+		{"vector beside one without sequence number", "3", -1, same, true, "found unassigned sequence number"},
 	} {
 		for caller, rewrite := range map[string]func(*testing.T, *ptab) []evRow{
 			"compaction": func(t *testing.T, pt *ptab) []evRow {
@@ -895,24 +900,41 @@ func TestCleanupKeepsUnremovableDelete(t *testing.T) {
 			t.Run(tc.name+"/"+caller, func(t *testing.T) {
 				pt := newPartTable(t, eventSchema)
 				pt.recreate(tc.version, lakekeeper.Layout{PartitionBy: []lakekeeper.PartitionField{{SourceColumn: "name", Transform: "identity"}}})
-				pt.appendRows(evRow{1, "a", 1}, evRow{2, "a", 1})
+				names := []string{"a"}
+				if tc.shared {
+					names = append(names, "c")
+				}
+				var old, swapped []evRow
+				for _, n := range names {
+					old = append(old, evRow{1, n, 1}, evRow{2, n, 1})
+					swapped = append(swapped, evRow{1, n, 2})
+				}
+				pt.appendRows(old...)
 				pt.deleteRowOne()
 				data, _ := pt.files(0)
-				pt.swapFile(data[0], evRow{1, "a", 2})
+				for i, row := range swapped {
+					pt.swapFile(data[i], row)
+				}
 				pt.editDeletes(tc.seq, func(df iceberg.DataFile) iceberg.DataFile { return tc.edit(pt, df) })
 				pt.appendRows(evRow{1, "b", 1})
 				pt.appendRows(evRow{2, "b", 1})
-				pt.checkRows("appended", evRow{1, "a", 2}, evRow{1, "b", 1}, evRow{2, "b", 1})
+				pt.checkRows("appended", append([]evRow{{1, "b", 1}, {2, "b", 1}}, swapped...)...)
 				tbl := pt.reload()
-				left := deleteFiles(t, tbl)
-				if err := tbl.NewTransaction().ReplaceFiles(context.Background(), nil, nil, left, nil); err == nil || !strings.Contains(err.Error(), tc.refusal) {
+				_, before := deleteManifest(t, tbl)
+				if len(before) != len(names) {
+					t.Fatalf("precondition: %d delete entries, want %d", len(before), len(names))
+				}
+				last := before[len(before)-1].DataFile()
+				if err := tbl.NewTransaction().ReplaceFiles(context.Background(), nil, nil, []iceberg.DataFile{last}, nil); err == nil || !strings.Contains(err.Error(), tc.refusal) {
 					t.Fatalf("iceberg-go's removal: %v, want %q", err, tc.refusal)
 				}
 
-				pt.checkRows("rewritten", append(rewrite(t, pt), evRow{1, "a", 2})...)
-				_, entries := deleteManifest(t, pt.reload())
-				if len(entries) != 1 || entries[0].DataFile().FilePath() != left[0].FilePath() || entries[0].SequenceNum() != tc.seq {
-					t.Errorf("delete entries %v, want that of %s", entries, left[0].FilePath())
+				pt.checkRows("rewritten", append(rewrite(t, pt), swapped...)...)
+				_, after := deleteManifest(t, pt.reload())
+				if !slices.EqualFunc(after, before, func(a, b iceberg.ManifestEntry) bool {
+					return a.DataFile().FilePath() == b.DataFile().FilePath() && a.SequenceNum() == b.SequenceNum()
+				}) {
+					t.Errorf("delete entries %v, want %v", after, before)
 				}
 			})
 		}

@@ -63,8 +63,9 @@ func deleteIDOf(df iceberg.DataFile) deleteID {
 
 // removableDeletes returns the live delete files of tbl's current snapshot,
 // without those that iceberg-go fails a commit for if it removes them: position
-// deletes and deletion vectors without a data sequence number, and vectors that
-// name no data file. It reads only the delete manifests.
+// deletes and deletion vectors of a manifest that has an entry without a data
+// sequence number, which it can neither remove nor write to a new manifest, and
+// vectors that name no data file. It reads only the delete manifests.
 func removableDeletes(ctx context.Context, tbl *icebergtable.Table) ([]iceberg.DataFile, error) {
 	snap := tbl.CurrentSnapshot()
 	if snap == nil {
@@ -87,9 +88,10 @@ func removableDeletes(ctx context.Context, tbl *icebergtable.Table) ([]iceberg.D
 		if err != nil {
 			return nil, fmt.Errorf("read delete manifest: %w", err)
 		}
+		unsequenced := slices.ContainsFunc(entries, func(e iceberg.ManifestEntry) bool { return e.SequenceNum() < 0 })
 		for _, e := range entries {
 			df := e.DataFile()
-			if df.ContentType() == iceberg.EntryContentPosDeletes && e.SequenceNum() < 0 || icebergtable.IsDeletionVector(df) && df.ReferencedDataFile() == nil {
+			if df.ContentType() == iceberg.EntryContentPosDeletes && unsequenced || icebergtable.IsDeletionVector(df) && df.ReferencedDataFile() == nil {
 				continue
 			}
 			out = append(out, df)
