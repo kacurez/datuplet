@@ -1,9 +1,12 @@
 package datagateway
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"log"
+	"os"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -205,6 +208,23 @@ func TestCommitPool_CatalogUnknown(t *testing.T) {
 	resp, _ := commitResponse([]*outputTable{{bucket: "ns", table: "a"}}, res)
 	if resp.Success || !strings.Contains(resp.Error, "ns.a (outcome unknown)") {
 		t.Errorf("response = %+v", resp)
+	}
+}
+
+// A value of only spaces is unset: the default, and no warning.
+func TestCommitTimeoutBlankIsSilent(t *testing.T) {
+	var logged bytes.Buffer
+	log.SetOutput(&logged)
+	defer log.SetOutput(os.Stderr)
+	for _, v := range []string{"", "   "} {
+		t.Setenv(gatewaylimits.CommitTimeoutEnv, v)
+		if got := commitTimeoutFromEnv(); got != defaultCommitTimeout || logged.Len() != 0 {
+			t.Errorf("%q: %s, logged %q; want %s and nothing", v, got, logged.String(), defaultCommitTimeout)
+		}
+	}
+	t.Setenv(gatewaylimits.CommitTimeoutEnv, "x")
+	if commitTimeoutFromEnv(); logged.Len() == 0 {
+		t.Error("an invalid value logs a warning")
 	}
 }
 

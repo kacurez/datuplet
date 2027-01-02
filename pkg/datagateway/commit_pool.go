@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"os"
 	"strings"
 	"time"
 
@@ -39,9 +40,12 @@ const (
 	rewriteTimeout = 30 * time.Minute
 )
 
-// commitTimeoutFromEnv reads DATUPLET_GATEWAY_COMMIT_TIMEOUT: unset means the
-// default, an invalid value the default and a warning.
+// commitTimeoutFromEnv reads DATUPLET_GATEWAY_COMMIT_TIMEOUT: unset, empty or
+// only spaces means the default, an invalid value the default and a warning.
 func commitTimeoutFromEnv() time.Duration {
+	if strings.TrimSpace(os.Getenv(gatewaylimits.CommitTimeoutEnv)) == "" {
+		return defaultCommitTimeout
+	}
 	d, err := gatewaylimits.Duration(gatewaylimits.CommitTimeoutEnv)
 	if err != nil {
 		log.Printf("warning: %v; using %s", err, defaultCommitTimeout)
