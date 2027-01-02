@@ -273,6 +273,8 @@ nothing. A `replace` output whose writer is opened empties its table, so join a
 datuplet trigger daily-orders --full-refresh
 ```
 
+In the UI it is the **Full refresh** checkbox on the pipeline's trigger page.
+
 The run does for every component what `onRewrite: rebuild` does after a rewrite:
 all its `new` inputs are read in full, it is told so, and its `append` outputs
 are **replaced**. Every component also starts from no
