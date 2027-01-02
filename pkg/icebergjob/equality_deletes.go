@@ -22,7 +22,7 @@ import (
 // file. Data files that a later commit adds have higher sequence numbers and need
 // none of them.
 func deadDeletes(ctx context.Context, tbl *icebergtable.Table, removed map[string]bool) ([]iceberg.DataFile, error) {
-	deletes, err := liveDeletes(ctx, tbl)
+	deletes, err := removableDeletes(ctx, tbl)
 	if err != nil {
 		return nil, err
 	}
@@ -44,11 +44,7 @@ func deadDeletes(ctx context.Context, tbl *icebergtable.Table, removed map[strin
 			}
 		}
 	}
-	return slices.DeleteFunc(deletes, func(df iceberg.DataFile) bool {
-		// A vector that names no data file is in no plan, and iceberg-go fails a
-		// commit that removes it.
-		return needed[deleteIDOf(df)] || icebergtable.IsDeletionVector(df) && df.ReferencedDataFile() == nil
-	}), nil
+	return slices.DeleteFunc(deletes, func(df iceberg.DataFile) bool { return needed[deleteIDOf(df)] }), nil
 }
 
 // deleteID tells the delete files of a snapshot apart: by path, and deletion
@@ -65,9 +61,11 @@ func deleteIDOf(df iceberg.DataFile) deleteID {
 	return id
 }
 
-// liveDeletes returns the live delete files of tbl's current snapshot. It reads
-// only the delete manifests.
-func liveDeletes(ctx context.Context, tbl *icebergtable.Table) ([]iceberg.DataFile, error) {
+// removableDeletes returns the live delete files of tbl's current snapshot,
+// without those that iceberg-go fails a commit for if it removes them: position
+// deletes and deletion vectors without a data sequence number, and vectors that
+// name no data file. It reads only the delete manifests.
+func removableDeletes(ctx context.Context, tbl *icebergtable.Table) ([]iceberg.DataFile, error) {
 	snap := tbl.CurrentSnapshot()
 	if snap == nil {
 		return nil, nil
@@ -90,7 +88,11 @@ func liveDeletes(ctx context.Context, tbl *icebergtable.Table) ([]iceberg.DataFi
 			return nil, fmt.Errorf("read delete manifest: %w", err)
 		}
 		for _, e := range entries {
-			out = append(out, e.DataFile())
+			df := e.DataFile()
+			if df.ContentType() == iceberg.EntryContentPosDeletes && e.SequenceNum() < 0 || icebergtable.IsDeletionVector(df) && df.ReferencedDataFile() == nil {
+				continue
+			}
+			out = append(out, df)
 		}
 	}
 	return out, nil

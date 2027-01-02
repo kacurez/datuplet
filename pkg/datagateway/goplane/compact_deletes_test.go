@@ -1,8 +1,12 @@
 package goplane
 
 import (
+	"bytes"
+	"compress/flate"
 	"context"
+	"encoding/binary"
 	"fmt"
+	"io"
 	"os"
 	"slices"
 	"strings"
@@ -739,6 +743,284 @@ func TestReplacePartitionsPositionDeletes(t *testing.T) {
 			pt.checkRows("b replaced", evRow{1, "a", 2}, evRow{1, "b", 2}, evRow{1, "c", 2})
 			if deletes := deleteFiles(t, pt.reload()); len(deletes) != 0 {
 				t.Errorf("left delete files %v", deletes)
+			}
+		})
+	}
+}
+
+// deleteManifest returns the only delete manifest of tbl and its live entries.
+func deleteManifest(t *testing.T, tbl *table.Table) (iceberg.ManifestFile, []iceberg.ManifestEntry) {
+	t.Helper()
+	fs, err := tbl.FS(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifests, err := tbl.CurrentSnapshot().Manifests(fs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifests = slices.DeleteFunc(manifests, func(m iceberg.ManifestFile) bool { return m.ManifestContent() != iceberg.ManifestContentDeletes })
+	if len(manifests) != 1 {
+		t.Fatalf("%d delete manifests, want 1", len(manifests))
+	}
+	entries, err := manifests[0].FetchEntries(fs, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return manifests[0], entries
+}
+
+// editDeletes writes the delete manifest again in place, with EXISTING entries
+// that have the data sequence number seq, or for -1 none, and the files that edit
+// returns.
+func (pt *ptab) editDeletes(seq int64, edit func(iceberg.DataFile) iceberg.DataFile) {
+	pt.t.Helper()
+	tbl := pt.reload()
+	m, entries := deleteManifest(pt.t, tbl)
+	var buf bytes.Buffer
+	w, err := iceberg.NewManifestWriter(tbl.Metadata().Version(), &buf, *tbl.Metadata().PartitionSpecByID(int(m.PartitionSpecID())), tbl.Schema(),
+		m.SnapshotID(), iceberg.WithManifestWriterContent(iceberg.ManifestContentDeletes))
+	if err != nil {
+		pt.t.Fatal(err)
+	}
+	for _, e := range entries {
+		id, df := e.SnapshotID(), edit(e.DataFile())
+		if seq < 0 {
+			err = w.Add(iceberg.NewManifestEntry(iceberg.EntryStatusADDED, &id, nil, nil, df))
+		} else {
+			err = w.Existing(iceberg.NewManifestEntry(iceberg.EntryStatusEXISTING, &id, &seq, &seq, df))
+		}
+		if err != nil {
+			pt.t.Fatal(err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		pt.t.Fatal(err)
+	}
+	manifest := buf.Bytes()
+	if seq < 0 {
+		if len(entries) != 1 {
+			pt.t.Fatalf("%d delete entries, want 1", len(entries))
+		}
+		manifest = addedToExisting(pt.t, manifest)
+	}
+	fs, err := tbl.FS(context.Background())
+	if err != nil {
+		pt.t.Fatal(err)
+	}
+	if err := fs.(iceio.WriteFileIO).WriteFile(m.FilePath(), manifest); err != nil {
+		pt.t.Fatal(err)
+	}
+	_, entries = deleteManifest(pt.t, pt.reload())
+	for _, e := range entries {
+		if e.Status() != iceberg.EntryStatusEXISTING || e.SequenceNum() != seq {
+			pt.t.Fatalf("precondition: status %v, sequence number %d", e.Status(), e.SequenceNum())
+		}
+	}
+}
+
+// addedToExisting changes the status of the only entry of a manifest, an Avro
+// file of one deflated block. iceberg-go writes no EXISTING entry without a
+// sequence number.
+func addedToExisting(t *testing.T, manifest []byte) []byte {
+	t.Helper()
+	sync := manifest[len(manifest)-16:]
+	at := bytes.Index(manifest, sync) + len(sync) // the block: count, size, data, sync
+	count, n := binary.Varint(manifest[at:])
+	_, m := binary.Varint(manifest[at+n:])
+	entry, err := io.ReadAll(flate.NewReader(bytes.NewReader(manifest[at+n+m : len(manifest)-len(sync)])))
+	if err != nil || count != 1 || entry[0] != byte(iceberg.EntryStatusADDED)<<1 {
+		t.Fatalf("%d entries, the first %x: %v", count, entry, err)
+	}
+	entry[0] = byte(iceberg.EntryStatusEXISTING) << 1
+	var data bytes.Buffer
+	w, _ := flate.NewWriter(&data, flate.DefaultCompression)
+	_, _ = w.Write(entry)
+	_ = w.Close()
+	out := binary.AppendVarint(slices.Clone(manifest[:at+n]), int64(data.Len()))
+	return slices.Concat(out, data.Bytes(), sync)
+}
+
+// withReference returns a copy of the position delete df, without bounds, that
+// names the data file ref, or for "" none.
+func withReference(t *testing.T, tbl *table.Table, df iceberg.DataFile, ref string) iceberg.DataFile {
+	t.Helper()
+	b, err := iceberg.NewDataFileBuilder(*tbl.Metadata().PartitionSpecByID(int(df.SpecID())), df.ContentType(), df.FilePath(), df.FileFormat(),
+		df.Partition(), nil, nil, df.Count(), df.FileSizeBytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ref != "" {
+		b.ReferencedDataFile(ref)
+	}
+	if table.IsDeletionVector(df) {
+		b.ContentOffset(*df.ContentOffset()).ContentSizeInBytes(*df.ContentSizeInBytes())
+	}
+	return b.Build()
+}
+
+// iceberg-go fails a commit that removes a delete without a sequence number, or a
+// vector that names no data file. No cleanup does: the rest of the commit is made
+// and the entry stays.
+func TestCleanupKeepsUnremovableDelete(t *testing.T) {
+	same := func(_ *ptab, df iceberg.DataFile) iceberg.DataFile { return df }
+	noReference := func(pt *ptab, df iceberg.DataFile) iceberg.DataFile { return withReference(pt.t, pt.reload(), df, "") }
+	for _, tc := range []struct {
+		name, version string
+		seq           int64
+		edit          func(*ptab, iceberg.DataFile) iceberg.DataFile
+		refusal       string
+	}{
+		{"position delete without sequence number", "2", -1, same, "has no data sequence number"},
+		{"vector without sequence number", "3", -1, same, "has no data sequence number"},
+		{"vector without data file", "3", 2, noReference, "referenced"},
+	} {
+		for caller, rewrite := range map[string]func(*testing.T, *ptab) []evRow{
+			"compaction": func(t *testing.T, pt *ptab) []evRow {
+				res := pt.compact(icebergjob.CompactOpts{MinInputFiles: 2})
+				if res.Status != icebergjob.CompactCompacted || res.FilesRemoved != 2 || res.DeletesRemoved != 0 {
+					t.Fatalf("CompactTable = %+v", res)
+				}
+				return []evRow{{1, "b", 1}, {2, "b", 1}}
+			},
+			"replace_partitions": func(t *testing.T, pt *ptab) []evRow {
+				pt.commit(pt.write(pt.spec(), events(evRow{1, "b", 2})), icebergjob.WriteModeReplacePartitions)
+				return []evRow{{1, "b", 2}}
+			},
+			"copy_on_write": func(t *testing.T, pt *ptab) []evRow {
+				pt.upsertCOW(nameKey, events(evRow{1, "b", 2}))
+				return []evRow{{1, "b", 2}, {2, "b", 1}}
+			},
+		} {
+			t.Run(tc.name+"/"+caller, func(t *testing.T) {
+				pt := newPartTable(t, eventSchema)
+				pt.recreate(tc.version, lakekeeper.Layout{PartitionBy: []lakekeeper.PartitionField{{SourceColumn: "name", Transform: "identity"}}})
+				pt.appendRows(evRow{1, "a", 1}, evRow{2, "a", 1})
+				pt.deleteRowOne()
+				data, _ := pt.files(0)
+				pt.swapFile(data[0], evRow{1, "a", 2})
+				pt.editDeletes(tc.seq, func(df iceberg.DataFile) iceberg.DataFile { return tc.edit(pt, df) })
+				pt.appendRows(evRow{1, "b", 1})
+				pt.appendRows(evRow{2, "b", 1})
+				pt.checkRows("appended", evRow{1, "a", 2}, evRow{1, "b", 1}, evRow{2, "b", 1})
+				tbl := pt.reload()
+				left := deleteFiles(t, tbl)
+				if err := tbl.NewTransaction().ReplaceFiles(context.Background(), nil, nil, left, nil); err == nil || !strings.Contains(err.Error(), tc.refusal) {
+					t.Fatalf("iceberg-go's removal: %v, want %q", err, tc.refusal)
+				}
+
+				pt.checkRows("rewritten", append(rewrite(t, pt), evRow{1, "a", 2})...)
+				_, entries := deleteManifest(t, pt.reload())
+				if len(entries) != 1 || entries[0].DataFile().FilePath() != left[0].FilePath() || entries[0].SequenceNum() != tc.seq {
+					t.Errorf("delete entries %v, want that of %s", entries, left[0].FilePath())
+				}
+			})
+		}
+	}
+}
+
+// A commit attempt after a conflict removes the deletes that are dead then, not
+// those that were when the run planned.
+func TestCompactSelectsDeadDeletesAgain(t *testing.T) {
+	for _, version := range []string{"2", "3"} {
+		t.Run("v"+version, func(t *testing.T) {
+			pt := newPartTable(t, eventSchema)
+			pt.recreate(version, lakekeeper.Layout{})
+			pt.appendRows(evRow{1, "a", 1}, evRow{2, "a", 1})
+			// dead leaves a delete in the table whose data file is gone.
+			dead := func(ts int64) string {
+				pt.deleteRowOne()
+				data, _ := pt.files(0)
+				pt.swapFile(data[0], evRow{1, "a", ts}, evRow{2, "a", ts})
+				_, deletes := pt.files(0)
+				if len(deletes) != 1 {
+					t.Fatalf("precondition: delete files %v", deletes)
+				}
+				return deletes[0]
+			}
+			planned := dead(2)
+			hook := &commitHook{Catalog: pt.cat, before: func() {
+				if res := pt.compact(icebergjob.CompactOpts{}); res.DeletesRemoved != 1 {
+					t.Fatalf("the other compaction = %+v", res)
+				}
+				if now := dead(3); now == planned {
+					t.Fatal("precondition: the same delete file")
+				}
+			}}
+			res := pt.compactOn(hook, icebergjob.CompactOpts{})
+			if res.Status != icebergjob.CompactCompacted || res.FilesRemoved != 0 || res.DeletesRemoved != 1 || hook.commits != 2 {
+				t.Fatalf("CompactTable = %+v after %d commits", res, hook.commits)
+			}
+			if deletes := deleteFiles(t, pt.reload()); len(deletes) != 0 {
+				t.Errorf("left delete files %v", deletes)
+			}
+			pt.checkRows("compacted", evRow{1, "a", 3}, evRow{2, "a", 3})
+		})
+	}
+}
+
+// A position delete that names its data file, and has no bounds, stays as long as
+// that file does, and no other file needs it. iceberg-go writes the name to v3
+// manifests only, and the delete file in v2.
+func TestCompactFileScopedPositionDelete(t *testing.T) {
+	pt := newPartTable(t, eventSchema)
+	pt.recreate("2", lakekeeper.Layout{})
+	pt.appendRows(evRow{1, "a", 1}, evRow{2, "a", 1})
+	first, _ := pt.files(0)
+	pt.appendRows(evRow{3, "a", 1}, evRow{4, "a", 1})
+	pt.deleteRowOne()
+	deleted := pt.reload().CurrentSnapshot().SequenceNumber
+	txn := pt.reload().NewTransaction()
+	if err := txn.UpgradeFormatVersion(3); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := txn.Commit(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	pt.appendRows(evRow{5, "a", 1}) // with a v3 manifest list
+	pt.editDeletes(deleted, func(df iceberg.DataFile) iceberg.DataFile { return withReference(t, pt.reload(), df, first[0]) })
+	deletes := deleteFiles(t, pt.reload())
+	if ref := deletes[0].ReferencedDataFile(); ref == nil || *ref != first[0] || len(deletes[0].LowerBoundValues()) != 0 {
+		t.Fatalf("precondition: delete of %v with bounds %v", ref, deletes[0].LowerBoundValues())
+	}
+	pt.checkRows("deleted", evRow{2, "a", 1}, evRow{3, "a", 1}, evRow{4, "a", 1}, evRow{5, "a", 1})
+
+	pt.upsertCOW(nameKey, events(evRow{5, "a", 2}))
+	pt.checkRows("another file rewritten", evRow{2, "a", 1}, evRow{3, "a", 1}, evRow{4, "a", 1}, evRow{5, "a", 2})
+	if _, now := pt.files(0); !slices.Equal(now, []string{deletes[0].FilePath()}) {
+		t.Fatalf("delete files %v, want %s", now, deletes[0].FilePath())
+	}
+
+	pt.swapFile(first[0], evRow{1, "a", 2})
+	res := pt.compact(icebergjob.CompactOpts{})
+	if res.Status != icebergjob.CompactCompacted || res.FilesRemoved != 0 || res.DeletesRemoved != 1 {
+		t.Fatalf("CompactTable = %+v", res)
+	}
+	pt.checkRows("compacted", evRow{1, "a", 2}, evRow{3, "a", 1}, evRow{4, "a", 1}, evRow{5, "a", 2})
+}
+
+// A position delete or vector applies to a file with its own sequence number, so
+// it stays as long as the file does.
+func TestCompactKeepsDeleteOfEqualSequence(t *testing.T) {
+	for _, version := range []string{"2", "3"} {
+		t.Run("v"+version, func(t *testing.T) {
+			pt := newPartTable(t, eventSchema)
+			pt.recreate(version, lakekeeper.Layout{PartitionBy: []lakekeeper.PartitionField{{SourceColumn: "name", Transform: "identity"}}})
+			pt.appendRows(evRow{1, "a", 1}, evRow{2, "a", 1}, evRow{1, "b", 1}, evRow{2, "b", 1})
+			added := pt.reload().CurrentSnapshot().SequenceNumber
+			pt.deleteRowOne()
+			pt.editDeletes(added, func(df iceberg.DataFile) iceberg.DataFile { return df })
+			want := []evRow{{2, "a", 1}, {2, "b", 1}}
+			pt.checkRows("deleted", want...)
+			for left := 1; left >= 0; left-- {
+				res := pt.compact(icebergjob.CompactOpts{MaxInputFiles: 1})
+				if res.Status != icebergjob.CompactCompacted || res.FilesRemoved != 1 || res.DeletesRemoved != 1 {
+					t.Fatalf("CompactTable = %+v", res)
+				}
+				if deletes := deleteFiles(t, pt.reload()); len(deletes) != left {
+					t.Errorf("delete files %v, want %d", deletes, left)
+				}
+				pt.checkRows(fmt.Sprint(left, " left"), want...)
 			}
 		})
 	}
