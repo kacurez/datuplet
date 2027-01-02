@@ -399,6 +399,12 @@ raw. Results stay correct; reads are slower. The workaround is the table propert
 cancel-annotation path, aborting an open upload has no overall time bound for
 non-S3 sinks. S3 aborts are bounded at 30 s each.
 
+**Inputs are read with all their columns.** Selecting columns in the gateway
+was measured and not built: 3 of 50 columns transferred 7% of the bytes but
+took 2.9 times as long as passing the files through, with the object store on
+the same host
+([spike report](superpowers/specs/2027-01-02-column-projection-spike.md)).
+
 **Empty `FORMAT_ARROW_IPC` reads return one zero-row batch.** The chunk is the
 single last chunk, with the SDK wire schema.
 

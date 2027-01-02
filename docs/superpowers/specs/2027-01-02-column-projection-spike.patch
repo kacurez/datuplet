@@ -1,0 +1,767 @@
+From b7e05ae0f15abd78fe71d5d33bb4d1daf1ecf4d7 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 2 Jan 2027 09:58:01 +0000
+Subject: [PATCH] SPIKE: column projection prototype and benchmark (throwaway,
+ never pushed)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Tcevf3ZMMoTZkZJd2XgFuV
+---
+ pkg/datagateway/goplane/eligibility.go        |   3 +
+ pkg/datagateway/goplane/fixture_test.go       |   2 +-
+ pkg/datagateway/goplane/reader.go             |  19 +
+ .../spike_projection_integration_test.go      | 632 ++++++++++++++++++
+ pkg/datagateway/read_serialize.go             |  13 +-
+ 5 files changed, 664 insertions(+), 5 deletions(-)
+ create mode 100644 pkg/datagateway/goplane/spike_projection_integration_test.go
+
+diff --git a/pkg/datagateway/goplane/eligibility.go b/pkg/datagateway/goplane/eligibility.go
+index bf87278..eb429a3 100644
+--- a/pkg/datagateway/goplane/eligibility.go
++++ b/pkg/datagateway/goplane/eligibility.go
+@@ -18,6 +18,9 @@ import (
+ // in it. The footer is read through IO built from current
+ // credentials.
+ func (r *reader) rawEligible(ctx context.Context, task table.FileScanTask) (bool, error) {
++	if r.projected {
++		return false, nil
++	}
+ 	if !wholeFileTask(task) || hasDeletes(task) || task.File.FileFormat() != iceberg.ParquetFile {
+ 		return false, nil
+ 	}
+diff --git a/pkg/datagateway/goplane/fixture_test.go b/pkg/datagateway/goplane/fixture_test.go
+index 2d05043..e9d398b 100644
+--- a/pkg/datagateway/goplane/fixture_test.go
++++ b/pkg/datagateway/goplane/fixture_test.go
+@@ -190,7 +190,7 @@ func createWarehouse(ctx context.Context, t *testing.T, f *fixture) string {
+ 		"warehouse-name": f.warehouseName,
+ 		"storage-profile": map[string]any{
+ 			"type": "s3", "bucket": storeBucket, "region": "local-01", "sts-enabled": true,
+-			"flavor": "s3-compat", "endpoint": f.storeEndpoint(), "path-style-access": true,
++			"flavor": "s3-compat", "endpoint": spikeEndpoint(t, f), "path-style-access": true,
+ 		},
+ 		"storage-credential": map[string]any{
+ 			"type": "s3", "credential-type": "access-key",
+diff --git a/pkg/datagateway/goplane/reader.go b/pkg/datagateway/goplane/reader.go
+index cea52b8..17b4b84 100644
+--- a/pkg/datagateway/goplane/reader.go
++++ b/pkg/datagateway/goplane/reader.go
+@@ -6,6 +6,8 @@ import (
+ 	"fmt"
+ 	"io"
+ 	"iter"
++	"os"
++	"strings"
+ 	"sync"
+ 	"sync/atomic"
+ 
+@@ -44,6 +46,7 @@ type reader struct {
+ 	deletes     *icebergjob.DeletedKeys
+ 	keyFiles    sync.Map   // files that checkEqualityKeys accepted, by path and key
+ 	window      *rowWindow // nil reads every row
++	projected   bool       // SPIKE: decode every file
+ 
+ 	// Owned by the NextPart caller (parts are requested sequentially).
+ 	tasks []table.FileScanTask // coalesced, in planning order
+@@ -124,6 +127,18 @@ func (r *reader) init(ctx context.Context, loader TableLoader, pinned *pinnedTab
+ 		return fmt.Errorf("goplane: arrow schema of %s.%s: %w", r.spec.Namespace, r.spec.Table, err)
+ 	}
+ 	r.scan = tbl.Scan(table.WithMaxConcurrency(1))
++	// SPIKE: a hardcoded projection of the decoded path.
++	if cols := os.Getenv("DATUPLET_SPIKE_COLUMNS"); cols != "" {
++		r.projected = true
++		r.scan = tbl.Scan(table.WithMaxConcurrency(1), table.WithSelectedFields(strings.Split(cols, ",")...))
++		sc, err := r.scan.Projection()
++		if err != nil {
++			return fmt.Errorf("goplane: project %s.%s: %w", r.spec.Namespace, r.spec.Table, err)
++		}
++		if r.schema, err = table.SchemaToArrowSchema(sc, nil, false, false); err != nil {
++			return err
++		}
++	}
+ 	plan := r.scan
+ 	if r.spec.Window != nil {
+ 		if r.window, err = newRowWindow(r.tableSchema, *r.spec.Window); err != nil {
+@@ -167,6 +182,10 @@ func openIO(ctx context.Context, load ioLoader, creds datagateway.CredsSource, l
+ 			return nil, err
+ 		}
+ 	}
++	// SPIKE: go past the counting proxy.
++	if e := os.Getenv("DATUPLET_SPIKE_S3_ENDPOINT"); e != "" && props[iceio.S3EndpointURL] != "" {
++		props[iceio.S3EndpointURL] = e
++	}
+ 	fsys, err := load(ctx, props, location)
+ 	if err != nil {
+ 		return nil, fmt.Errorf("goplane: load IO for %s: %w", location, err)
+diff --git a/pkg/datagateway/goplane/spike_projection_integration_test.go b/pkg/datagateway/goplane/spike_projection_integration_test.go
+new file mode 100644
+index 0000000..d26f3ab
+--- /dev/null
++++ b/pkg/datagateway/goplane/spike_projection_integration_test.go
+@@ -0,0 +1,632 @@
++//go:build integration
++
++package goplane
++
++// SPIKE (throwaway): column projection against raw. See
++// docs/superpowers/specs/2027-01-02-column-projection-spike.md.
++
++import (
++	"bufio"
++	"context"
++	"encoding/json"
++	"fmt"
++	"io"
++	"log"
++	"math/rand"
++	"net"
++	"net/http"
++	"net/http/httputil"
++	"net/url"
++	"os"
++	"os/exec"
++	"path/filepath"
++	"runtime"
++	"runtime/pprof"
++	"strconv"
++	"strings"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/apache/arrow-go/v18/arrow"
++	"github.com/apache/arrow-go/v18/arrow/array"
++	"github.com/apache/arrow-go/v18/arrow/memory"
++	"github.com/apache/arrow-go/v18/parquet/file"
++	"github.com/apache/arrow-go/v18/parquet/pqarrow"
++	"github.com/minio/minio-go/v7"
++	"google.golang.org/grpc"
++	"google.golang.org/grpc/credentials/insecure"
++
++	"github.com/datuplet/datuplet/pkg/datagateway"
++	pb "github.com/datuplet/datuplet/pkg/datagateway/proto/v2"
++	"github.com/datuplet/datuplet/pkg/icebergjob"
++	"github.com/datuplet/datuplet/pkg/pipeline/iospec"
++)
++
++const (
++	spikeNS    = "spike"
++	spikeTable = "wide"
++	spikeBatch = 10_000
++)
++
++// ---- proxy in front of the object store ----
++
++type spikeReq struct {
++	Method, Path, Range string
++	Status              int
++	Length, Sent        int64 // Content-Length of the answer, body bytes written to the client
++}
++
++type spikeProxy struct {
++	mu    sync.Mutex
++	reqs  []spikeReq
++	delay time.Duration
++	rate  float64 // bytes/s over all connections; 0 is unlimited
++	next  time.Time
++	port  int
++}
++
++var spikeP *spikeProxy
++
++func (p *spikeProxy) set(delay time.Duration, rate float64) {
++	p.mu.Lock()
++	p.reqs, p.delay, p.rate, p.next = nil, delay, rate, time.Time{}
++	p.mu.Unlock()
++}
++
++// pace blocks until n more bytes fit in the rate.
++func (p *spikeProxy) pace(n int) {
++	p.mu.Lock()
++	if p.rate == 0 {
++		p.mu.Unlock()
++		return
++	}
++	now := time.Now()
++	if floor := now.Add(-20 * time.Millisecond); p.next.Before(floor) { // oversleeping is caught up
++		p.next = floor
++	}
++	p.next = p.next.Add(time.Duration(float64(n) / p.rate * 1e9))
++	until := p.next
++	p.mu.Unlock()
++	time.Sleep(time.Until(until))
++}
++
++func (p *spikeProxy) take() []spikeReq {
++	// Aborted answers are logged when their copy fails, a little later.
++	time.Sleep(300 * time.Millisecond)
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	r := p.reqs
++	p.reqs = nil
++	return r
++}
++
++type countBody struct {
++	io.ReadCloser
++	p    *spikeProxy
++	r    spikeReq
++	once sync.Once
++}
++
++func (b *countBody) Read(q []byte) (int, error) {
++	n, err := b.ReadCloser.Read(q)
++	b.p.pace(n)
++	b.r.Sent += int64(n)
++	return n, err
++}
++
++func (b *countBody) Close() error {
++	b.once.Do(func() { b.p.mu.Lock(); b.p.reqs = append(b.p.reqs, b.r); b.p.mu.Unlock() })
++	return b.ReadCloser.Close()
++}
++
++func spikeEndpoint(t *testing.T, f *fixture) string {
++	if os.Getenv("SPIKE") == "" {
++		return f.storeEndpoint()
++	}
++	p := &spikeProxy{port: freePort(t)}
++	target, _ := url.Parse(f.storeEndpoint())
++	rp := &httputil.ReverseProxy{
++		Director: func(r *http.Request) { r.URL.Scheme, r.URL.Host = target.Scheme, target.Host }, // Host stays: it is signed
++		ModifyResponse: func(resp *http.Response) error {
++			p.mu.Lock()
++			d := p.delay
++			p.mu.Unlock()
++			time.Sleep(d)
++			resp.Body = &countBody{ReadCloser: resp.Body, p: p, r: spikeReq{Method: resp.Request.Method, Path: resp.Request.URL.Path,
++				Range: resp.Request.Header.Get("Range"), Status: resp.StatusCode, Length: resp.ContentLength}}
++			return nil
++		},
++		ErrorLog: log.New(io.Discard, "", 0),
++	}
++	srv := &http.Server{Addr: fmt.Sprintf("127.0.0.1:%d", p.port), Handler: rp, ErrorLog: log.New(io.Discard, "", 0),
++		// A bounded send buffer, so that an abandoned GET is not charged megabytes of loopback socket buffer.
++		ConnState: func(c net.Conn, s http.ConnState) {
++			if tc, ok := c.(*net.TCPConn); ok && s == http.StateNew {
++				_ = tc.SetWriteBuffer(256 << 10)
++			}
++		}}
++	go srv.ListenAndServe()
++	t.Cleanup(func() { srv.Close() })
++	spikeP = p
++	return "http://" + srv.Addr
++}
++
++// ---- data: 50 columns ----
++
++func spikeSchema() *arrow.Schema {
++	var f []arrow.Field
++	add := func(typ arrow.DataType, names ...string) {
++		for _, n := range names {
++			f = append(f, arrow.Field{Name: n, Type: typ, Nullable: true})
++		}
++	}
++	add(arrow.PrimitiveTypes.Int64, "event_id", "customer_id")
++	add(arrow.PrimitiveTypes.Float64, "amount")
++	add(arrow.FixedWidthTypes.Timestamp_us, "ts0", "ts1", "ts2", "ts3")
++	for i := range 10 {
++		add(arrow.PrimitiveTypes.Int64, fmt.Sprintf("id%d", i)) // random in 1e6
++	}
++	for i := range 9 {
++		add(arrow.PrimitiveTypes.Float64, fmt.Sprintf("m%d", i)) // cents
++	}
++	for i := range 6 {
++		add(arrow.PrimitiveTypes.Int64, fmt.Sprintf("n%d", i)) // small ints
++	}
++	add(arrow.FixedWidthTypes.Boolean, "b0", "b1", "b2")
++	add(arrow.FixedWidthTypes.Date32, "d0", "d1")
++	for i := range 7 {
++		add(arrow.BinaryTypes.String, fmt.Sprintf("cat%d", i)) // 20 values
++	}
++	add(arrow.BinaryTypes.String, "code0", "code1", "code2", "code3") // 12 random letters
++	add(arrow.BinaryTypes.String, "text0", "text1")                   // 8 words
++	return arrow.NewSchema(f, nil)
++}
++
++var spikeWords = strings.Fields("order shipped customer refund late window blue large return package north invoice paid open review quality price store online pickup driver route weather delay small green urgent normal again never")
++
++func spikeRecord(sch *arrow.Schema, n int) arrow.RecordBatch {
++	rng := rand.New(rand.NewSource(int64(n)))
++	b := array.NewRecordBuilder(memory.DefaultAllocator, sch)
++	defer b.Release()
++	buf := make([]byte, 12)
++	for c, f := range sch.Fields() {
++		switch bd := b.Field(c).(type) {
++		case *array.Int64Builder:
++			for i := range spikeBatch {
++				switch {
++				case f.Name == "event_id":
++					bd.Append(int64(n*spikeBatch + i))
++				case f.Name[0] == 'n':
++					bd.Append(rng.Int63n(100))
++				case f.Name == "customer_id":
++					bd.Append(rng.Int63n(5_000_000))
++				default:
++					bd.Append(rng.Int63n(1_000_000))
++				}
++			}
++		case *array.Float64Builder:
++			for range spikeBatch {
++				bd.Append(float64(rng.Int63n(10_000_000)) / 100)
++			}
++		case *array.TimestampBuilder:
++			for i := range spikeBatch {
++				bd.Append(arrow.Timestamp(1_780_000_000_000_000 + int64(n*spikeBatch+i)*20_000 + rng.Int63n(1_000_000)))
++			}
++		case *array.BooleanBuilder:
++			for range spikeBatch {
++				bd.Append(rng.Intn(4) == 0)
++			}
++		case *array.Date32Builder:
++			for range spikeBatch {
++				bd.Append(arrow.Date32(20000 + rng.Intn(365)))
++			}
++		case *array.StringBuilder:
++			for range spikeBatch {
++				switch f.Name[:2] {
++				case "ca":
++					bd.Append("category-" + strconv.Itoa(rng.Intn(20)))
++				case "co":
++					for j := range buf {
++						buf[j] = byte('a' + rng.Intn(26))
++					}
++					bd.Append(string(buf))
++				default:
++					w := make([]string, 8)
++					for j := range w {
++						w[j] = spikeWords[rng.Intn(len(spikeWords))]
++					}
++					bd.Append(strings.Join(w, " "))
++				}
++			}
++		default:
++			panic(f.Name)
++		}
++	}
++	return b.NewRecordBatch()
++}
++
++// ---- gateway process ----
++
++// TestSpikeGateway is the gateway of one measured read, in its own process.
++func TestSpikeGateway(t *testing.T) {
++	if os.Getenv("SPIKE_CHILD") == "" {
++		t.Skip("only as the child of TestIntegrationSpikeProjection")
++	}
++	lk, _ := strconv.Atoi(os.Getenv("SPIKE_LK"))
++	fx := &fixture{lkPort: lk, projectID: os.Getenv("SPIKE_PROJECT"), warehouseName: os.Getenv("SPIKE_WH")}
++	_, addr := startReadServer(t, fx, "0123456789abcdef-spike", iospec.Input{Bucket: spikeNS}, iospec.Output{Bucket: spikeNS, Write: &iospec.Write{Mode: "append"}})
++	if p := os.Getenv("SPIKE_PROF"); p != "" {
++		f, _ := os.Create(p)
++		_ = pprof.StartCPUProfile(f)
++		defer pprof.StopCPUProfile()
++	}
++	fmt.Printf("SPIKE-ADDR %s\n", addr)
++	io.Copy(io.Discard, os.Stdin)
++}
++
++type spikeResult struct {
++	Mode, Arm     string
++	Round         int
++	Columns       int
++	Wall          float64 // s, OpenReader to the last staged file
++	CPU           float64 // s, gateway, user+sys
++	RSS           float64 // MiB, gateway VmHWM
++	Files         int     // staged by the component
++	Staged        int64   // bytes on the component's disk
++	Rows          int64
++	Gets          int
++	Bytes         int64   // body bytes the store sent, all GETs
++	RangeBytes    int64   // of them, answers to range requests
++	FullGets      int     // GETs of a whole data file
++	DataFileBytes int64   // of them, for data files
++	Busy          float64 // CPUs busy on the host just before the read
++}
++
++func procCPU(pid int) float64 {
++	b, _ := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
++	f := strings.Fields(string(b[strings.LastIndexByte(string(b), ')')+1:]))
++	u, _ := strconv.ParseFloat(f[11], 64)
++	s, _ := strconv.ParseFloat(f[12], 64)
++	return (u + s) / 100
++}
++
++// hostBusy is the number of CPUs in use over 300 ms, with nothing of this test running.
++func hostBusy() float64 {
++	idle := func() float64 {
++		b, _ := os.ReadFile("/proc/stat")
++		f := strings.Fields(string(b))
++		i, _ := strconv.ParseFloat(f[4], 64)
++		w, _ := strconv.ParseFloat(f[5], 64)
++		return (i + w) / 100
++	}
++	a, t0 := idle(), time.Now()
++	time.Sleep(300 * time.Millisecond)
++	return float64(runtime.NumCPU()) - (idle()-a)/time.Since(t0).Seconds()
++}
++
++func procHWM(pid int) float64 {
++	b, _ := os.ReadFile(fmt.Sprintf("/proc/%d/status", pid))
++	for l := range strings.Lines(string(b)) {
++		if f := strings.Fields(l); f[0] == "VmHWM:" {
++			k, _ := strconv.ParseFloat(f[1], 64)
++			return k / 1024
++		}
++	}
++	return 0
++}
++
++func spikeRead(t *testing.T, fx *fixture, mode, arm string, round int, columns []string, wantRows int64, check bool) spikeResult {
++	t.Helper()
++	ctx := context.Background()
++	cmd := exec.Command(os.Args[0], "-test.run", "^TestSpikeGateway$", "-test.v")
++	cmd.Env = append(os.Environ(), "SPIKE_CHILD=1", "SPIKE_LK="+strconv.Itoa(fx.lkPort), "SPIKE_PROJECT="+fx.projectID, "SPIKE_WH="+fx.warehouseName)
++	if columns != nil {
++		cmd.Env = append(cmd.Env, "DATUPLET_SPIKE_COLUMNS="+strings.Join(columns, ","))
++		if _, enc, ok := strings.Cut(arm, "/"); ok {
++			cmd.Env = append(cmd.Env, "DATUPLET_SPIKE_ENCODING="+enc)
++		}
++	}
++	if strings.HasPrefix(mode, "direct") {
++		cmd.Env = append(cmd.Env, "DATUPLET_SPIKE_S3_ENDPOINT="+fx.storeEndpoint())
++	}
++	if mode == "direct-1cpu" {
++		cmd.Env = append(cmd.Env, "GOMAXPROCS=1")
++	}
++	if mode == "prof" {
++		cmd.Env = append(cmd.Env, "SPIKE_PROF="+os.Getenv("SPIKE_DIR")+"/../cpu-"+arm+".prof")
++	}
++	in, _ := cmd.StdinPipe()
++	out, _ := cmd.StdoutPipe()
++	if err := cmd.Start(); err != nil {
++		t.Fatal(err)
++	}
++	defer func() { in.Close(); cmd.Wait() }()
++	var addr string
++	sc := bufio.NewScanner(out)
++	for sc.Scan() {
++		if a, ok := strings.CutPrefix(sc.Text(), "SPIKE-ADDR "); ok {
++			addr = a
++			break
++		}
++	}
++	if addr == "" {
++		t.Fatal("gateway did not start")
++	}
++	go func() {
++		for sc.Scan() {
++		}
++	}()
++	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer conn.Close()
++	client := pb.NewDataGatewayClient(conn)
++	dir, err := os.MkdirTemp(os.Getenv("SPIKE_DIR"), "stage")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer os.RemoveAll(dir)
++
++	res := spikeResult{Mode: mode, Arm: arm, Round: round, Busy: hostBusy()}
++	switch mode {
++	case "net":
++		spikeP.set(15*time.Millisecond, 125e6)
++	default:
++		spikeP.set(0, 0)
++	}
++	cpu0 := procCPU(cmd.Process.Pid)
++	t0 := time.Now()
++	open, err := client.OpenReader(ctx, &pb.OpenReaderRequest{Bucket: spikeNS, Table: spikeTable, OutputFormat: pb.DataFormat_FORMAT_PARQUET})
++	if err != nil {
++		t.Fatalf("OpenReader: %v", err)
++	}
++	var staged []string
++	for last := false; !last; {
++		resp, err := http.Get(open.HttpEndpoint)
++		if err != nil || resp.StatusCode != 200 {
++			t.Fatalf("GET: %v %v", resp, err)
++		}
++		path := filepath.Join(dir, fmt.Sprintf("in_%04d.parquet", res.Files))
++		f, err := os.Create(path)
++		if err != nil {
++			t.Fatal(err)
++		}
++		n, err := io.Copy(f, resp.Body)
++		resp.Body.Close()
++		if cerr := f.Close(); err != nil || cerr != nil || n != resp.ContentLength {
++			t.Fatalf("stage: %v %v %d of %d", err, cerr, n, resp.ContentLength)
++		}
++		rows, _ := strconv.ParseInt(resp.Header.Get("X-Datuplet-Rows"), 10, 64)
++		res.Rows += rows
++		res.Staged += n
++		res.Files++
++		staged = append(staged, path)
++		last = resp.Header.Get("X-Datuplet-Is-Last") == "true"
++	}
++	res.Wall = time.Since(t0).Seconds()
++	res.CPU = procCPU(cmd.Process.Pid) - cpu0
++	res.RSS = procHWM(cmd.Process.Pid)
++
++	// The assertions: the columns, in every staged file, and the rows.
++	want := spikeSchema()
++	if columns != nil {
++		var f []arrow.Field
++		for _, c := range want.Fields() {
++			for _, n := range columns {
++				if n == c.Name {
++					f = append(f, c)
++				}
++			}
++		}
++		want = arrow.NewSchema(f, nil)
++		if want.NumFields() != len(columns) {
++			t.Fatal("unknown column in arm " + arm)
++		}
++	}
++	if len(open.Schema.Columns) != want.NumFields() || res.Rows != wantRows {
++		t.Fatalf("%s: %d columns, %d rows; want %d, %d", arm, len(open.Schema.Columns), res.Rows, want.NumFields(), wantRows)
++	}
++	res.Columns = want.NumFields()
++	var got int64
++	for _, p := range staged {
++		pf, err := file.OpenParquetFile(p, false)
++		if err != nil {
++			t.Fatal(err)
++		}
++		fr, _ := pqarrow.NewFileReader(pf, pqarrow.ArrowReadProperties{}, memory.DefaultAllocator)
++		sch, err := fr.Schema()
++		if err != nil || !sameNamesAndTypes(sch, want) {
++			t.Fatalf("%s: staged schema %s (%v)", arm, sch, err)
++		}
++		got += pf.NumRows()
++		if check && columns != nil {
++			spikeCheckValues(t, fr, want)
++		}
++		pf.Close()
++	}
++	if got != wantRows {
++		t.Fatalf("staged %d rows", got)
++	}
++	if _, err := client.CloseReader(ctx, &pb.CloseReaderRequest{ReaderId: open.ReaderId}); err != nil {
++		t.Logf("CloseReader: %v", err)
++	}
++	if !strings.HasPrefix(mode, "direct") {
++		for _, r := range spikeP.take() {
++			if r.Method != http.MethodGet || (r.Status != 200 && r.Status != 206) {
++				continue
++			}
++			res.Gets++
++			res.Bytes += r.Sent
++			if r.Range != "" {
++				res.RangeBytes += r.Sent
++			}
++			if strings.HasSuffix(r.Path, ".parquet") {
++				res.DataFileBytes += r.Sent
++				if r.Range == "" {
++					res.FullGets++
++				}
++			}
++			if check {
++				t.Logf("REQ %s %s range=%q status=%d len=%d sent=%d", arm, r.Path[max(0, len(r.Path)-40):], r.Range, r.Status, r.Length, r.Sent)
++			}
++		}
++	}
++	j, _ := json.Marshal(res)
++	fmt.Printf("RESULT %s\n", j)
++	return res
++}
++
++// spikeCheckValues compares a staged file with the generator, by event_id.
++func spikeCheckValues(t *testing.T, fr *pqarrow.FileReader, want *arrow.Schema) {
++	t.Helper()
++	tbl, err := fr.ReadTable(context.Background())
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer tbl.Release()
++	tr := array.NewTableReader(tbl, 0)
++	defer tr.Release()
++	full := spikeSchema()
++	cur, batchNo := arrow.RecordBatch(nil), -1
++	for tr.Next() {
++		rec := tr.RecordBatch()
++		ids := rec.Column(0).(*array.Int64)
++		for i := 0; i < int(rec.NumRows()); i += 97 {
++			id := int(ids.Value(i))
++			if id/spikeBatch != batchNo {
++				batchNo = id / spikeBatch
++				cur = spikeRecord(full, batchNo)
++			}
++			for c, f := range want.Fields() {
++				src := cur.Column(full.FieldIndices(f.Name)[0])
++				if a, b := rec.Column(c).ValueStr(i), src.ValueStr(id%spikeBatch); a != b {
++					t.Fatalf("%s of event %d is %s, want %s", f.Name, id, a, b)
++				}
++			}
++		}
++	}
++}
++
++func TestIntegrationSpikeProjection(t *testing.T) {
++	if os.Getenv("SPIKE") == "" {
++		t.Skip("SPIKE is not set")
++	}
++	atoi := func(env string, def int) int {
++		if n, err := strconv.Atoi(os.Getenv(env)); err == nil {
++			return n
++		}
++		return def
++	}
++	rows := int64(atoi("SPIKE_ROWS", 2_000_000))
++	rounds := atoi("SPIKE_ROUNDS", 7)
++	fx := sharedFixture(t)
++	r := resolver(t, fx)
++	sch := spikeSchema()
++	if sch.NumFields() != 50 {
++		t.Fatalf("%d columns", sch.NumFields())
++	}
++	target := createTable(t, r, spikeNS, spikeTable, sch)
++	p := New(Config{})
++	w, err := p.OpenTableWriter(context.Background(), datagateway.WriterSpec{
++		DataPrefix: target.BasePath, FilePrefix: "part-spike", Schema: sch, Creds: target.VendedCreds})
++	if err != nil {
++		t.Fatal(err)
++	}
++	for n := range int(rows / spikeBatch) {
++		rec := spikeRecord(sch, n)
++		if err := w.Write(context.Background(), rec); err != nil {
++			t.Fatal(err)
++		}
++		rec.Release()
++	}
++	files, err := w.Close(context.Background())
++	if err != nil {
++		t.Fatal(err)
++	}
++	p.Close()
++	commit(t, r, spikeNS, spikeTable, files, icebergjob.WriteModeAppend, "spike")
++	for _, f := range files {
++		t.Logf("FILE rows=%d bytes=%d", f.Rows, f.Bytes)
++	}
++	spikeChunkSizes(t, fx, files[0].Path)
++
++	take := func(n int) []string { // evenly spread, always with event_id
++		var out []string
++		for i := range n {
++			out = append(out, sch.Field(i*50/n).Name)
++		}
++		return out
++	}
++	all := take(50)
++	arms := []struct {
++		name string
++		cols []string
++	}{
++		{"raw", nil},
++		{"3", []string{"event_id", "customer_id", "amount"}},
++		{"3-light", []string{"event_id", "n0", "cat0"}},
++		{"3-heavy", []string{"event_id", "code0", "text0"}},
++		{"10", take(10)},
++		{"25", take(25)},
++		{"50-decoded", all},
++	}
++	if os.Getenv("SPIKE_ENCODINGS") != "" { // the second run: cheaper encodings of the hop
++		base := arms
++		arms = arms[:1:1]
++		for _, a := range base[1:5] {
++			for _, enc := range []string{"", "/snappy", "/plain"} {
++				b := a
++				b.name += enc
++				arms = append(arms, b)
++			}
++		}
++	}
++	for _, a := range arms {
++		t.Logf("ARM %s %v", a.name, a.cols)
++		spikeRead(t, fx, "warmup", a.name, 0, a.cols, rows, true)
++	}
++	for _, mode := range strings.Split(os.Getenv("SPIKE_MODES"), ",") {
++		for round := 1; round <= rounds; round++ {
++			for i := range arms {
++				a := arms[(i+round)%len(arms)]
++				if round%2 == 0 {
++					a = arms[(len(arms)-1-i+round)%len(arms)]
++				}
++				spikeRead(t, fx, mode, a.name, round, a.cols, rows, false)
++			}
++		}
++	}
++}
++
++// spikeChunkSizes logs the compressed size of each column in the file.
++func spikeChunkSizes(t *testing.T, fx *fixture, path string) {
++	t.Helper()
++	key := strings.TrimPrefix(path, "s3://"+storeBucket+"/")
++	local := filepath.Join(t.TempDir(), "f.parquet")
++	c := fx.storeCore(t)
++	if err := c.Client.FGetObject(context.Background(), storeBucket, key, local, minio.GetObjectOptions{}); err != nil {
++		t.Fatal(err)
++	}
++	defer os.Remove(local)
++	pf, err := file.OpenParquetFile(local, false)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer pf.Close()
++	sizes := make([]int64, 50)
++	var total int64
++	for g := range pf.NumRowGroups() {
++		rg := pf.MetaData().RowGroup(g)
++		for i := range sizes {
++			cc, _ := rg.ColumnChunk(i)
++			sizes[i] += cc.TotalCompressedSize()
++			total += cc.TotalCompressedSize()
++		}
++		t.Logf("ROWGROUP %d rows=%d", g, rg.NumRows())
++	}
++	for i, n := range sizes {
++		t.Logf("COLUMN %s %.2f%%", pf.MetaData().Schema.Column(i).Name(), 100*float64(n)/float64(total))
++	}
++}
+diff --git a/pkg/datagateway/read_serialize.go b/pkg/datagateway/read_serialize.go
+index 1cd21ed..4aaf41f 100644
+--- a/pkg/datagateway/read_serialize.go
++++ b/pkg/datagateway/read_serialize.go
+@@ -5,6 +5,7 @@ import (
+ 	"context"
+ 	"errors"
+ 	"fmt"
++	"os"
+ 
+ 	"github.com/apache/arrow-go/v18/arrow"
+ 	"github.com/apache/arrow-go/v18/arrow/array"
+@@ -215,10 +216,14 @@ func sdkWireSchema(s *pb.Schema) (*arrow.Schema, error) {
+ // batches are small; a row group per batch would bloat the footer).
+ func encodeParquet(sch *arrow.Schema, batches []arrow.RecordBatch, mem memory.Allocator) ([]byte, error) {
+ 	var buf bytes.Buffer
+-	props := parquet.NewWriterProperties(
+-		parquet.WithCompression(compress.Codecs.Zstd),
+-		parquet.WithAllocator(mem),
+-	)
++	opts := []parquet.WriterProperty{parquet.WithCompression(compress.Codecs.Zstd), parquet.WithAllocator(mem)}
++	switch os.Getenv("DATUPLET_SPIKE_ENCODING") { // SPIKE: cheaper encodings of the hop to the component
++	case "snappy":
++		opts = append(opts, parquet.WithCompression(compress.Codecs.Snappy))
++	case "plain":
++		opts = append(opts, parquet.WithCompression(compress.Codecs.Uncompressed), parquet.WithDictionaryDefault(false), parquet.WithStats(false))
++	}
++	props := parquet.NewWriterProperties(opts...)
+ 	w, err := pqarrow.NewFileWriter(sch, &buf, props, pqarrow.NewArrowWriterProperties(pqarrow.WithAllocator(mem)))
+ 	if err != nil {
+ 		return nil, fmt.Errorf("open Parquet writer: %w", err)
+-- 
+2.43.0
+
