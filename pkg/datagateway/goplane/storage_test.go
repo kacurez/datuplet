@@ -308,27 +308,45 @@ func TestCreateUploadExclusiveIO(t *testing.T) {
 }
 
 // A taken survivor name fails the commit attempt only: the intent is neither
-// blocked nor retried in place.
+// blocked nor retried in place. The error is the one CommitTableFiles returns,
+// from a rewrite that found its survivor name taken.
 func TestSurvivorConflictIsRecoverable(t *testing.T) {
+	pt := newPartTable(t, eventSchema)
+	pt.upsertCOW(nameKey, events(evRow{1, "a", 1}, evRow{2, "a", 1}))
+	data, keys := pt.upsertFiles(nameKey, events(evRow{1, "a", 2}))
+
 	bucket := memblob.OpenBucket(nil)
 	defer bucket.Close()
 	fsys := &exclusiveIO{bucket: bucket}
-	const path = "gs://b/t/data/part-cow-x-00000.parquet"
-	var err error
-	for range 2 {
-		w, cerr := createUpload(context.Background(), fsys, path, nil)
-		if cerr != nil {
-			t.Fatal(cerr)
+	p := New(Config{Tables: &testTables{cat: pt.cat}})
+	defer p.Close()
+	taken := 0
+	p.openSink = func(ctx context.Context, _ map[string]string, path string, opts *blob.WriterOptions) (io.WriteCloser, error) {
+		// An upload of ours whose answer was lost has taken the name.
+		w, err := createUpload(ctx, fsys, path, opts)
+		if err != nil {
+			return nil, err
 		}
-		if _, werr := w.Write([]byte("rows")); werr != nil {
-			t.Fatal(werr)
+		if err := w.Close(); err != nil {
+			return nil, fmt.Errorf("first upload: %w", err)
 		}
-		err = w.Close()
+		taken++
+		return createUpload(ctx, fsys, path, opts)
 	}
-	// As the writer and then the copy-on-write commit wrap it.
-	err = fmt.Errorf("rewrite the files with replaced rows: %w", fmt.Errorf("goplane: upload %s: %w", path, err))
-	if gcerrors.Code(err) != gcerrors.FailedPrecondition {
-		t.Fatalf("second upload: %v", err)
+
+	files := append(data, keys...)
+	part := &icebergjob.PartitionedFiles{SpecID: files[0].SpecID}
+	var paths []string
+	for _, f := range files {
+		paths = append(paths, f.Path)
+		part.Tuples = append(part.Tuples, f.Partition)
+		part.SortOrderIDs = append(part.SortOrderIDs, f.SortOrderID)
+		part.EqualityIDs = append(part.EqualityIDs, f.EqualityIDs)
+	}
+	_, err := icebergjob.CommitTableFiles(context.Background(), pt.cat, pt.ident, paths, part, icebergjob.WriteModeUpsert, nil, files[0].Path,
+		icebergjob.WithRewriter(p.OpenRewriter("ns", "tbl")))
+	if taken != 1 || gcerrors.Code(err) != gcerrors.FailedPrecondition {
+		t.Fatalf("commit with %d names taken: %v", taken, err)
 	}
 	if icebergjob.IsNotApplicable(err) {
 		t.Errorf("%v blocks the intent", err)
