@@ -67,7 +67,7 @@ pipeline (see the [PUT example](#upload-a-pipeline) below).
 ### Inputs and outputs
 
 `inputs` and `outputs` are flat lists. Each entry names one table or one whole
-bucket.
+bucket. Which modes to combine: [pipeline-patterns.md](pipeline-patterns.md).
 
 ```yaml
 name: io-example
@@ -412,13 +412,17 @@ The two settings are under the pipeline's top-level `gateway`:
 |---|---|---|---|
 | `bufferSize` | uncompressed bytes | 1048576 - 1073741824 (1 MiB - 1 GiB) | 67108864 (64 MiB) when the writer sorts; otherwise unset, and row groups end by rows only |
 | `rowGroupSize` | rows | 1024 - 1048576 | 229376 |
-| `upsertMaxKeys` | keys per run and table | 1 - 100000000, and the operator's ceiling | `maxPendingDeleteKeys` |
+| `upsertMaxKeys` | keys per run and table | 1 - 100000000, and the operator's ceiling | the smaller of its ceiling (2000000) and the effective `maxPendingDeleteKeys` |
 | `maxPendingDeleteKeys` | delete records per table | 1 - 100000000, and the operator's ceiling | the ceiling (2000000) |
 
-The last two can only lower the ceilings of the gateway
-(`DATUPLET_GATEWAY_UPSERT_MAX_KEYS`, `DATUPLET_GATEWAY_MAX_PENDING_DELETE_KEYS`,
-default 2000000, see [incremental.md](incremental.md)). Validation does not know
-them: a larger value fails the run when the gateway starts.
+The last two can only lower the ceilings of the gateway, the chart values
+`gatewayLimits.upsertMaxKeys` and `gatewayLimits.maxPendingDeleteKeys` (default
+2000000, see [incremental.md](incremental.md#limits)). pipeline-api gets the same
+two values (`DATUPLET_GATEWAY_UPSERT_MAX_KEYS`,
+`DATUPLET_GATEWAY_MAX_PENDING_DELETE_KEYS`): `validate`, `PUT` and preview report a larger value as an
+error, to every user. A trigger does not check it, so after an operator lowers a
+ceiling, a document saved above it starts a run that fails when the gateway
+starts.
 
 Both also cut the row groups of outputs without `clusterBy`.
 
@@ -435,7 +439,7 @@ no value for the budget.
 
 | Endpoint | Behavior |
 |---|---|
-| `PUT /api/v1/projects/{pid}/pipelines/{name}` | Body is the doc, as `application/json` or YAML (any other Content-Type, or none, parsed as YAML). 1 MiB cap. `204` clean save / `200` + warning findings / `400` + error findings / `409` when it removes or renames a component whose commit is unresolved, or one that has run before while a run of the pipeline is unfinished. The checkpoints and state of a removed component are deleted. |
+| `PUT /api/v1/projects/{pid}/pipelines/{name}` | Body is the doc, as `application/json` or YAML (any other Content-Type, or none, parsed as YAML). 1 MiB cap. `204` clean save / `200` + warning findings / `400` + error findings / `403` (see below) / `409` when it removes or renames a component whose commit is unresolved, or one that has run before while a run of the pipeline is unfinished. The checkpoints and state of a removed component are deleted. |
 | `GET /api/v1/projects/{pid}/pipelines/{name}` | Returns `{"id", "name", "doc", "created_at", "updated_at"}` — `doc` is the canonical-JSON PipelineDoc. `?format=yaml` returns `text/yaml` instead, deterministically rendered (struct field order; sorted map keys). |
 | `GET /api/v1/projects/{pid}/pipelines` | List items are `{"name", "description", "created_at", "updated_at"}` (timestamps omitted when zero). |
 | `POST /api/v1/projects/{pid}/pipelines/validate` | **New.** Body = doc (JSON or YAML); `?name=` optional — when given, diffs against the stored doc for the resources/gateway gate (mirrors PUT's update semantics); when absent, validates with create semantics. Runs the full PUT-time validation (structure, registry resolution, configSchema, secret refs, IO capability, resource gate) without persisting. |
@@ -456,6 +460,14 @@ A finding looks like:
 ```json
 {"findings":[{"path":"stages[0].components[0].config.tables[0].random","message":"missing property 'limit'","severity":"error"}]}
 ```
+
+`PUT` and preview answer `403` instead of findings in two cases, both only for a
+user who is not a superadmin: the doc adds, changes or removes a `resources`
+block, or `gateway.chunkSize` or `gateway.targetFileSize` is above the bound of
+the pipeline policy. `validate` reports both as findings. Every other error is a
+`400` with findings, the same for every user: the fixed bounds of the gateway
+settings, the operator's ceilings (`gatewayLimits`) and `resources.max` hold for
+superadmins too.
 
 `path` is a dotted/indexed pointer into the doc, `message` is human-readable,
 `severity` is `"error"` or `"warning"`. `PUT` and `validate` share the exact
@@ -482,7 +494,7 @@ deployment has K8s, the DB, the signer and `DATUPLET_LAKEKEEPER_URL`
 
 | Endpoint | Behavior |
 |---|---|
-| `POST /api/v1/projects/{pid}/previews` | Create. Body `{"doc": <PipelineDoc>, "workspace", "row_limit", "timeout_seconds", "ttl_seconds", "until_stage"}`; only `doc` is required. `202 {"id","workspace","phase","scratch_namespaces","expires_at"}`. `400 {"error","findings"}` for validation findings (same gates as `PUT`, same finding shape) or a bad request (unknown `until_stage`, out-of-range value). `409 {"error":"too_many_previews","running_in_workspace","running_in_project","live_in_project"}` past a cap. |
+| `POST /api/v1/projects/{pid}/previews` | Create. Body `{"doc": <PipelineDoc>, "workspace", "row_limit", "timeout_seconds", "ttl_seconds", "until_stage"}`; only `doc` is required. `202 {"id","workspace","phase","scratch_namespaces","expires_at"}`. `400 {"error","findings"}` for validation findings (same gates as `PUT`, same finding shape, and the same `403`) or a bad request (unknown `until_stage`, out-of-range value). `409 {"error":"too_many_previews","running_in_workspace","running_in_project","live_in_project"}` past a cap. |
 | `GET /api/v1/projects/{pid}/previews?workspace=W` | List one workspace (default `default`; `*` = all), newest first. `{"previews":[{"id","workspace","phase","doc_name","until_stage","created_at","expires_at"}],"next_cursor"}`; `?limit=` and `?cursor=` page. |
 | `GET /api/v1/projects/{pid}/previews/{id}[?resample=true]` | The result document (below). `404` if unknown. After cleanup it still returns `200` until the row is evicted: the cached document if it was assembled before the purge, otherwise stages only with the warning `outputs purged before the result was assembled`. |
 | `POST /api/v1/projects/{pid}/previews/{id}/cancel` | `202`. Cancels a running preview; the running stage's output is discarded, tables committed by earlier stages stay until TTL. |

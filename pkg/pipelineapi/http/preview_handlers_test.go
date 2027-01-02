@@ -108,7 +108,7 @@ func dataGeneratorRegistry(t *testing.T) previewTestRegistry {
 
 // newPreviewServer serves the preview routes with fake as the service. The
 // test user holds relation on the project; superadmin answers the diff-gate.
-func newPreviewServer(t *testing.T, fake previewService, relation string, superadmin bool) *httptest.Server {
+func newPreviewServer(t *testing.T, fake previewService, relation string, superadmin bool, wire ...func(*Server)) *httptest.Server {
 	t.Helper()
 	fa := authztest.New()
 	fa.Allow(authz.UserObject(testUser.ID.String()).String(), relation, authz.ProjectObject(previewTestLK))
@@ -119,6 +119,9 @@ func newPreviewServer(t *testing.T, fake previewService, relation string, supera
 		WithRegistry(dataGeneratorRegistry(t)).
 		WithServerAdmin(stubServerAdmin{result: superadmin})
 	s.previews = fake
+	for _, w := range wire {
+		w(s)
+	}
 	ts := httptest.NewServer(s.Handler())
 	t.Cleanup(ts.Close)
 	return ts
@@ -256,6 +259,82 @@ func TestPostPreview_ResourcesNonSuperadmin403(t *testing.T) {
 			b, _ := io.ReadAll(resp.Body)
 			t.Errorf("superadmin=%v: status = %d, want %d: %s", tc.superadmin, resp.StatusCode, tc.want, b)
 		}
+	}
+}
+
+// previewLimits are ceilings that differ from each other and from the default.
+var previewLimits = &validate.Limits{UpsertMaxKeys: 3000, MaxPendingDeleteKeys: 5000}
+
+func postPreviewGateway(t *testing.T, superadmin bool, gateway string, wire ...func(*Server)) (int, string, *preview.CreateRequest) {
+	t.Helper()
+	fake := &fakePreviews{createResp: &preview.CreateResponse{ID: uuid.New()}}
+	ts := newPreviewServer(t, fake, "data_admin", superadmin, wire...)
+	doc := strings.Replace(previewDoc(validGeneratorTable, ""), `"name":"etl",`, `"name":"etl","gateway":`+gateway+`,`, 1)
+	resp := postPreview(t, ts, uuid.New(), `{"doc":`+doc+`}`)
+	b, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resp.StatusCode, string(b), fake.created
+}
+
+// A ceiling of the installation is a finding, also for a superadmin.
+func TestPostPreview_OverCeiling400(t *testing.T) {
+	for _, superadmin := range []bool{false, true} {
+		for gateway, want := range map[string]string{
+			`{"upsertMaxKeys":3001}`:        `"path":"gateway.upsertMaxKeys"`,
+			`{"maxPendingDeleteKeys":5001}`: `"path":"gateway.maxPendingDeleteKeys"`,
+		} {
+			code, body, created := postPreviewGateway(t, superadmin, gateway, func(s *Server) { s.WithGatewayLimits(previewLimits) })
+			if code != http.StatusBadRequest || !strings.Contains(body, want) || !strings.Contains(body, "than this installation allows") {
+				t.Errorf("superadmin=%v %s: status = %d, want 400 with %s: %s", superadmin, gateway, code, want, body)
+			}
+			if created != nil {
+				t.Errorf("superadmin=%v %s: Create was called", superadmin, gateway)
+			}
+		}
+	}
+}
+
+func TestPostPreview_WithinCeiling(t *testing.T) {
+	for _, superadmin := range []bool{false, true} {
+		for _, tc := range []struct {
+			limits  *validate.Limits
+			gateway string
+		}{
+			{previewLimits, `{"upsertMaxKeys":2999}`},
+			{previewLimits, `{"upsertMaxKeys":3000}`},
+			{previewLimits, `{"maxPendingDeleteKeys":4999}`},
+			{previewLimits, `{"maxPendingDeleteKeys":5000}`},
+			{nil, `{"upsertMaxKeys":100000000,"maxPendingDeleteKeys":100000000}`},
+		} {
+			code, body, created := postPreviewGateway(t, superadmin, tc.gateway, func(s *Server) { s.WithGatewayLimits(tc.limits) })
+			if code != http.StatusAccepted || created == nil {
+				t.Errorf("superadmin=%v %s: status = %d, want 202: %s", superadmin, tc.gateway, code, body)
+			}
+		}
+	}
+}
+
+func TestPostPreview_OverPolicy403(t *testing.T) {
+	code, body, created := postPreviewGateway(t, false, `{"chunkSize":200}`, func(s *Server) {
+		s.WithPipelinePolicy(&validate.Policy{Gateway: validate.GatewayBounds{MaxChunkSize: 100}}).WithGatewayLimits(previewLimits)
+	})
+	if code != http.StatusForbidden || !strings.Contains(body, "superadmin") || created != nil {
+		t.Errorf("status = %d, want 403 naming superadmin and nothing created: %s", code, body)
+	}
+}
+
+// Above the default ceiling and below a raised one.
+func TestPostPreview_RaisedCeiling202(t *testing.T) {
+	code, body, created := postPreviewGateway(t, false, `{"maxPendingDeleteKeys":3000000}`, func(s *Server) {
+		s.WithGatewayLimits(&validate.Limits{UpsertMaxKeys: 2000000, MaxPendingDeleteKeys: 5000000})
+	})
+	if code != http.StatusAccepted || created == nil {
+		t.Fatalf("status = %d, want 202: %s", code, body)
+	}
+	if n := created.Doc.Gateway.MaxPendingDeleteKeys; n == nil || *n != 3000000 {
+		t.Errorf("maxPendingDeleteKeys passed to Create = %v, want 3000000", n)
 	}
 }
 

@@ -455,6 +455,22 @@ func (g *gcsIO) Close() error {
 // Without this method, iceberg-go's type-assert to iceio.WriteFileIO panics
 // at write time (v0.2.0 regression fixed in v0.2.1).
 func (g *gcsIO) Create(name string) (iceio.FileWriter, error) {
+	return g.create(name, nil)
+}
+
+// ExclusiveCreator is an IO that can create a file only if no object has its
+// name. The write or the Close of the writer fails with
+// gcerrors.FailedPrecondition if one has.
+type ExclusiveCreator interface {
+	CreateExclusive(name string) (iceio.FileWriter, error)
+}
+
+// CreateExclusive is Create on the GCS precondition DoesNotExist.
+func (g *gcsIO) CreateExclusive(name string) (iceio.FileWriter, error) {
+	return g.create(name, &blob.WriterOptions{IfNotExist: true})
+}
+
+func (g *gcsIO) create(name string, opts *blob.WriterOptions) (iceio.FileWriter, error) {
 	key, err := g.preprocess(name)
 	if err != nil {
 		return nil, &fs.PathError{Op: "create", Path: name, Err: err}
@@ -462,7 +478,7 @@ func (g *gcsIO) Create(name string) (iceio.FileWriter, error) {
 	if !fs.ValidPath(key) {
 		return nil, &fs.PathError{Op: "create", Path: name, Err: fs.ErrInvalid}
 	}
-	w, err := g.bucket.NewWriter(g.ctx, key, nil)
+	w, err := g.bucket.NewWriter(g.ctx, key, opts)
 	if err != nil {
 		return nil, fmt.Errorf("gcsIO create %q: %w", name, err)
 	}
@@ -504,6 +520,8 @@ var _ io.Closer = (*gcsIO)(nil)
 // If iceberg-go's transaction.go assertion fails again, the panic
 // would surface here at build time instead — which is the whole point.
 var _ iceio.WriteFileIO = (*gcsIO)(nil)
+
+var _ ExclusiveCreator = (*gcsIO)(nil)
 
 // gcsFile satisfies iceio.File = fs.File + io.ReadSeekCloser + io.ReaderAt.
 //

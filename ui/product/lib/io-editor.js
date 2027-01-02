@@ -8,7 +8,7 @@ import {
   WRITE_MODES, TRANSFORMS, COLUMN_TYPES, isObject, entryKind, entryView, invalidFields,
   dropInvalidFields, setRef, setAlias, setKind, fieldsLostBy, setWriteMode, addRow, removeRow,
   setRowField, entryHints, transformHint, READ_MODES, ON_REWRITE, setReadMode, setReadField, setClusterBy,
-  STRATEGIES, setWriteKey, setStrategy,
+  STRATEGIES, setWriteKey, setStrategy, advancedOpen,
 } from '/ui/lib/io-entries.js';
 
 const CUSTOM = '__custom';
@@ -183,6 +183,7 @@ function entryHTML(e, i, list, findings) {
       ${invalid.length ? `<p class="hint">${esc(invalid.join(', '))} not allowed on a ${v.kind} entry.
         <button type="button" class="btn btn--ghost" data-act="drop-invalid">Remove</button></p>` : ''}
       ${findingsHTML(findings.row(e))}
+      ${advancedHTML(e, v, list, findings.row(e))}
       ${output && table ? partitionHTML(e, findings) + clusterHTML(v) + columnsHTML(e, findings) : ''}
     </div>`;
 }
@@ -192,17 +193,31 @@ function readHTML(v) {
     <select class="input" data-f="readMode">${optionsHTML([['', 'default (all)'], ...READ_MODES.map((m) => [m, m])], v.readMode)}</select>
   </label>
   ${v.readMode === 'window' ? textField('column', 'readColumn', v.readColumn, 'placeholder="timestamp column"')
-    + textField('last', 'readLast', v.readLast, 'placeholder="7d or 12h"') : ''}
-  ${v.readMode === 'new' ? `<label class="field">if the table was rewritten
-    <select class="input" data-f="onRewrite">${optionsHTML([['', 'default (fail)'], ...ON_REWRITE.map((m) => [m, m])], v.onRewrite)}</select>
-  </label>` : ''}`;
+    + textField('last', 'readLast', v.readLast, 'placeholder="7d or 12h"') : ''}`;
 }
 
 function upsertHTML(v) {
-  return `${textField('key (columns, comma-separated)', 'writeKey', v.writeKey, 'placeholder="order_id"')}
-  <label class="field">strategy
-    <select class="input" data-f="strategy">${optionsHTML([['', 'default (equality_delete)'], ...STRATEGIES], v.strategy)}</select>
+  return textField('key (columns, comma-separated)', 'writeKey', v.writeKey, 'placeholder="order_id"');
+}
+
+// advancedHTML holds the settings whose default is right for most users: only a
+// `new` input and an `upsert` output have one.
+function advancedHTML(e, v, list, findings) {
+  const select = (label, f, choices, value) => `<label class="field">${label}
+    <select class="input" data-f="${f}">${optionsHTML(choices, value)}</select>
   </label>`;
+  let field = '';
+  if (list === 'outputs' && v.mode === 'upsert') {
+    field = select('strategy', 'strategy', [['', 'default (equality_delete)'], ...STRATEGIES], v.strategy);
+  } else if (list === 'inputs' && v.kind === 'table' && v.readMode === 'new') {
+    field = select('if the table was rewritten', 'onRewrite', [['', 'default (fail)'], ...ON_REWRITE.map((m) => [m, m])], v.onRewrite);
+  }
+  if (!field) return '';
+  return `
+    <details class="sform-group sform-advanced"${advancedOpen(e, list, findings) ? ' open' : ''}>
+      <summary>Advanced</summary>
+      <div class="sform-group-body">${field}</div>
+    </details>`;
 }
 
 function clusterHTML(v) {

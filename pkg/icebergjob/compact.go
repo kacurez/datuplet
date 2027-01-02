@@ -22,6 +22,7 @@ import (
 	"github.com/apache/iceberg-go/table/compaction"
 
 	"github.com/datuplet/datuplet/pkg/catalogwriter"
+	"github.com/datuplet/datuplet/pkg/gatewaylimits"
 )
 
 const (
@@ -36,7 +37,7 @@ const (
 	DefaultCompactDeletedKeyBytes int64 = 1536 << 20
 	// CompactDeletedKeyBytesEnv is the gateway's setting of
 	// CompactOpts.DeletedKeyBytes.
-	CompactDeletedKeyBytesEnv = "DATUPLET_GATEWAY_COMPACT_DELETED_KEY_BYTES"
+	CompactDeletedKeyBytesEnv = gatewaylimits.CompactDeletedKeyBytesEnv
 )
 
 // CompactOpts tunes CompactTable. Zero values take the defaults: 128 MiB
@@ -73,7 +74,7 @@ type CompactResult struct {
 	FilesBefore, FilesRemoved, FilesAdded, FilesAfter int
 	FilesSkipped, FilesDeferred, Groups               int
 	BytesBefore, BytesAfter                           int64
-	DeletesRemoved                                    int // equality delete files
+	DeletesRemoved                                    int // delete files of any kind
 	SnapshotBefore, SnapshotAfter                     int64
 	Duration                                          time.Duration
 }
@@ -118,8 +119,8 @@ func CompactOperationKey(runID, componentName, bucket, tableName string) string 
 // without its deleted rows, whatever its size, and commits them as one replace
 // snapshot carrying auditProps, operationKey (as datuplet.commit-key) and the
 // datuplet.compaction.* counters (spec 2026-11-08-table-compaction §5, §6).
-// The same snapshot removes the equality delete files that no data file needs
-// any more (deadEqualityDeletes), also when there is nothing to rewrite.
+// The same snapshot removes the delete files that no data file needs any more
+// (deadDeletes), also when there is nothing to rewrite.
 //
 // The new files get the sequence number of the new snapshot, so that no delete
 // already applied is applied again. A delete committed since planning would miss
@@ -214,9 +215,9 @@ func compactTable(ctx context.Context, cat catalog.Catalog, ident icebergtable.I
 			rewritten[t.File.FilePath()] = true
 		}
 	}
-	dead, err := deadEqualityDeletes(ctx, tbl, rewritten)
+	dead, err := deadDeletes(ctx, tbl, rewritten)
 	if err != nil {
-		return nil, fmt.Errorf("CompactTable: list equality deletes: %w", err)
+		return nil, fmt.Errorf("CompactTable: list delete files: %w", err)
 	}
 	if len(groups) == 0 && len(dead) == 0 {
 		res.Status = CompactNothingToDo
@@ -262,8 +263,9 @@ func compactTable(ctx context.Context, cat catalog.Catalog, ident icebergtable.I
 	}
 	for i, g := range groups {
 		gr, err := rewriteGroup(ctx, in, g, target, deletes)
-		// v1 removes no delete files: iceberg-go's safe sets include
-		// position-delete files that also cover files outside the rewrite.
+		// Not iceberg-go's lists, which can have a position delete that a file
+		// outside the group needs: every commit attempt makes its own, with
+		// deadDeletes.
 		gr.SafePosDeletes, gr.SafeDeletionVectors = nil, nil
 		results = append(results, gr)
 		if err != nil {
@@ -302,12 +304,12 @@ func compactTable(ctx context.Context, cat catalog.Catalog, ident icebergtable.I
 				return fmt.Errorf("%w: %w", ErrHistoryUnverifiable, err)
 			}
 		}
-		dead, err := deadEqualityDeletes(ctx, fresh, rewritten)
+		dead, err := deadDeletes(ctx, fresh, rewritten)
 		if err != nil {
-			return fmt.Errorf("%w: list equality deletes: %w", ErrHistoryUnverifiable, err)
+			return fmt.Errorf("%w: list delete files: %w", ErrHistoryUnverifiable, err)
 		}
 		if len(planned)+len(dead) == 0 {
-			reason = "another commit removed the equality delete files that nothing needed"
+			reason = "another commit removed the delete files that nothing needed"
 		}
 		if reason != "" {
 			res.Reason = reason

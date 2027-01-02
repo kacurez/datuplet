@@ -15,6 +15,7 @@ import (
 
 	iceio "github.com/apache/iceberg-go/io"
 	"gocloud.dev/blob/memblob"
+	"gocloud.dev/gcerrors"
 	"golang.org/x/oauth2"
 )
 
@@ -428,5 +429,38 @@ func TestGCSWalkDir_RootWithTrailingSlash(t *testing.T) {
 		if _, ok := b[k]; !ok {
 			t.Errorf("%q missing with trailing slash", k)
 		}
+	}
+}
+
+// An exclusive create never replaces an object; Create does.
+func TestGcsIOCreateExclusive(t *testing.T) {
+	g := newTestGcsIO(t)
+	const name = "gs://test-bucket/t/data/part-cow-x.parquet"
+	write := func(create func(string) (iceio.FileWriter, error), content string) error {
+		w, err := create(name)
+		if err != nil {
+			return err
+		}
+		if _, err := w.Write([]byte(content)); err != nil {
+			return errors.Join(err, w.Close())
+		}
+		return w.Close()
+	}
+	content := func() string {
+		got, err := g.bucket.ReadAll(context.Background(), "t/data/part-cow-x.parquet")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(got)
+	}
+	if err := write(g.CreateExclusive, "first"); err != nil {
+		t.Fatal(err)
+	}
+	err := write(g.CreateExclusive, "second")
+	if gcerrors.Code(err) != gcerrors.FailedPrecondition || content() != "first" {
+		t.Fatalf("second exclusive create: %v, content %q", err, content())
+	}
+	if err := write(g.Create, "third"); err != nil || content() != "third" {
+		t.Fatalf("Create over an object: %v, content %q", err, content())
 	}
 }

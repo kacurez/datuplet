@@ -12,6 +12,9 @@ This directory contains runnable pipeline examples demonstrating Datuplet's core
 | `pipelines/drop-columns.yaml` | Generate data, then drop columns in a SQL transform | `data-generator`, `sql-transform` |
 | `pipelines/incremental-window.yaml` | Recompute the last 7 days on every run: a `window` input and a `replace_partitions` output | `data-generator`, `sql-transform` |
 | `pipelines/upsert.yaml` | Keep one row per key: `write.mode: upsert`, then compaction | `data-generator`, `iceberg-maintenance` |
+| `pipelines/api-cursor.yaml` | Fetch only newer records from an API (a cursor) and append them | `http-json-extractor` |
+| `pipelines/incremental-new.yaml` | Process each row once: a `new` input and an `append` output | `data-generator`, `sql-transform` |
+| `pipelines/incremental-merge.yaml` | Merge the new rows of a growing table into one row per key, then compact | `data-generator`, `sql-transform`, `iceberg-maintenance` |
 | `pipelines/secrets-http-auth.yaml` | HTTP extraction authenticated with a secret-backed header | `http-json-extractor` |
 
 `inputs` and `outputs` are lists of entries (`table: <bucket>.<table>` or
@@ -19,11 +22,15 @@ This directory contains runnable pipeline examples demonstrating Datuplet's core
 set `write: {mode: append}`. See
 [`docs/pipeline-api.md`](../docs/pipeline-api.md#inputs-and-outputs).
 
+To choose between the incremental examples, see
+[`docs/pipeline-patterns.md`](../docs/pipeline-patterns.md).
+
 ## How to Run
 
 Every file in this directory is envelope-free (RFC 027 §3 — no `apiVersion`/`kind`/`metadata`,
 just `name`/`description`/`gateway`/`stages` at the top level) and validated by the CI guard
-(`examples/examples_guard_test.go`), which checks each one parses via `config.Parse`.
+(`examples/examples_guard_test.go`), which checks that each one validates against the built-in
+components with no error and no warning.
 
 You can run a pipeline using any of these methods:
 

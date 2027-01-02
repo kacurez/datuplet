@@ -1,9 +1,12 @@
 package datagateway
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"log"
+	"os"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -14,6 +17,7 @@ import (
 	"github.com/apache/iceberg-go/catalog/rest"
 	icebergtable "github.com/apache/iceberg-go/table"
 
+	"github.com/datuplet/datuplet/pkg/gatewaylimits"
 	"github.com/datuplet/datuplet/pkg/icebergjob"
 )
 
@@ -207,12 +211,29 @@ func TestCommitPool_CatalogUnknown(t *testing.T) {
 	}
 }
 
+// A value of only spaces is unset: the default, and no warning.
+func TestCommitTimeoutBlankIsSilent(t *testing.T) {
+	var logged bytes.Buffer
+	log.SetOutput(&logged)
+	defer log.SetOutput(os.Stderr)
+	for _, v := range []string{"", "   "} {
+		t.Setenv(gatewaylimits.CommitTimeoutEnv, v)
+		if got := commitTimeoutFromEnv(); got != defaultCommitTimeout || logged.Len() != 0 {
+			t.Errorf("%q: %s, logged %q; want %s and nothing", v, got, logged.String(), defaultCommitTimeout)
+		}
+	}
+	t.Setenv(gatewaylimits.CommitTimeoutEnv, "x")
+	if commitTimeoutFromEnv(); logged.Len() == 0 {
+		t.Error("an invalid value logs a warning")
+	}
+}
+
 func TestCommitTimeoutFromEnv(t *testing.T) {
 	for v, want := range map[string]time.Duration{
 		"": defaultCommitTimeout, "90s": 90 * time.Second, " 10m ": 10 * time.Minute,
 		"300": defaultCommitTimeout, "1s": defaultCommitTimeout, "2h": defaultCommitTimeout, "x": defaultCommitTimeout,
 	} {
-		t.Setenv(commitTimeoutEnv, v)
+		t.Setenv(gatewaylimits.CommitTimeoutEnv, v)
 		if got := commitTimeoutFromEnv(); got != want {
 			t.Errorf("%q: %s, want %s", v, got, want)
 		}

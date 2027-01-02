@@ -560,7 +560,8 @@ func TestCompactTable_DeleteManifestSuperseded(t *testing.T) {
 
 // TestCompactTable_SharedPositionDeleteKept: one position-delete file covers
 // a row of the rewritten big file and a row of one deferred to the next run;
-// compaction must not remove it, or the deferred file's deleted row reappears.
+// compaction must not remove it, or the deferred file's deleted row reappears,
+// until the run that rewrites that one too.
 func TestCompactTable_SharedPositionDeleteKept(t *testing.T) {
 	e := newCmpEnv(t, "shared_posdel", false, iceberg.Properties{"format-version": "2", icebergtable.WriteDeleteModeKey: icebergtable.WriteModeMergeOnRead})
 	e.seed(6)
@@ -603,10 +604,16 @@ func TestCompactTable_SharedPositionDeleteKept(t *testing.T) {
 		}
 	}
 	check()
+	if _, deletes := liveCounts(t, e.load()); deletes != 1 || res.DeletesRemoved != 0 {
+		t.Fatalf("%d delete files, %d removed; want the shared one kept", deletes, res.DeletesRemoved)
+	}
 	if res, err = CompactTable(context.Background(), e.cat, e.ident, CompactOpts{TargetFileSizeBytes: skipTarget}, audit(), "k-next"); err != nil || res.Status != CompactCompacted || res.FilesRemoved != 6 {
 		t.Fatalf("the next run: %+v, %v; want the deferred files rewritten", res, err)
 	}
 	check()
+	if _, deletes := liveCounts(t, e.load()); deletes != 0 || res.DeletesRemoved != 1 {
+		t.Fatalf("%d delete files, %d removed; want none left", deletes, res.DeletesRemoved)
+	}
 }
 
 func TestCompactTable_RollbackSuperseded(t *testing.T) {

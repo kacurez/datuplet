@@ -76,6 +76,29 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - After `helm upgrade` or `helm rollback`, a `lakekeeper-restart` hook restarts
   the bundled Lakekeeper when the settings in its `lakekeeper-config` Secret
   changed.
+- The chart's new `gatewayLimits` values (`upsertMaxKeys`,
+  `maxPendingDeleteKeys`, `deletedKeyBytes`, `compactDeletedKeyBytes`,
+  `commitTimeout`) set the limits of every Data Gateway; the chart refuses
+  limits that contradict each other. `validate`, save and preview now refuse a
+  document above the installation's key ceilings, for every user. A setting
+  outside its fixed bounds is now a 400 with findings for non-superadmins, not
+  a 403.
+- The pipeline trigger page has a **Full refresh** checkbox, and the builder's
+  warnings list is headed "1 warning" / "N warnings" instead of "Saved with
+  warnings", which also showed after Validate.
+- UI: `write.strategy` of an upsert output and `read.onRewrite` of a `new`
+  input are under an "Advanced" disclosure on the entry, open when the value is
+  not the default or a finding is about it.
+- Docs: a new page, `docs/pipeline-patterns.md`, says which read and write
+  modes to combine, with three new example pipelines (`api-cursor`,
+  `incremental-new`, `incremental-merge`).
+- Compaction now also removes position-delete files and deletion vectors
+  (written by other engines) that no data file needs any more, not only
+  equality deletes; so do `replace_partitions` and `copy_on_write` upserts.
+- On GCS, the files a copy-on-write upsert rewrites are now created only if no
+  object has their name, as on S3; a taken name fails the commit attempt, and a
+  recovery writes under a new name.
+- PR CI runs the UI unit tests (`node --test ui/product/lib/*.test.mjs`).
 
 ### Removed
 

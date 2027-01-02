@@ -598,6 +598,28 @@ func TestBuildGatewaySidecarEnv_IterationID(t *testing.T) {
 	}
 }
 
+// Without limits the sidecar's environment is exactly what it is without the
+// feature; set ones come after it.
+func TestBuildGatewaySidecarEnv_Limits(t *testing.T) {
+	r := &PipelineRunReconciler{GatewayImage: "ttl.sh/datuplet-gateway-iter-abc1234:24h", GatewayDebug: true}
+	pr := minimalPipelineRun()
+	base := []corev1.EnvVar{
+		{Name: "RUN_ID", Value: pr.Status.RunID},
+		{Name: "DATUPLET_GATEWAY_DEBUG", Value: "true"},
+		{Name: "DATUPLET_ITERATION_ID", Value: "abc1234"},
+	}
+	if got := r.buildGatewaySidecarEnv(pr); !reflect.DeepEqual(got, base) {
+		t.Errorf("no limits: %v, want %v", got, base)
+	}
+	r.GatewayLimits = []corev1.EnvVar{
+		{Name: "DATUPLET_GATEWAY_MAX_PENDING_DELETE_KEYS", Value: "4000000"},
+		{Name: "DATUPLET_GATEWAY_COMMIT_TIMEOUT", Value: "10m"},
+	}
+	if got, want := r.buildGatewaySidecarEnv(pr), append(base, r.GatewayLimits...); !reflect.DeepEqual(got, want) {
+		t.Errorf("limits: %v, want %v", got, want)
+	}
+}
+
 // TestBuildComponentJob_RuntimePullPolicy pins the gateway sidecar and
 // component container pull policies. The RFC 020 iteration loop needs the
 // gateway to pick up a freshly pushed image (default PullAlways), and the

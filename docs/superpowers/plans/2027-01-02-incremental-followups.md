@@ -1,11 +1,14 @@
 # Plan: follow-ups of the incremental I/O model
 
 Design: [2027-01-02-incremental-followups-design.md](../specs/2027-01-02-incremental-followups-design.md)
-("spec" below). Status: written 2027-01-02, not started.
+("spec" below). Status: written 2027-01-02, in progress.
 
-**Execution starts only on the maintainer's explicit go, and only after PR 60
-(`kacurez/fervent-babbage-w78889`) is merged.** Every branch starts from the new `main`. Line numbers
-here are those of `3c9ffe8`; find the symbol, not the line.
+**Started 2027-01-02 on the maintainer's go, as one stacked pull request.** The maintainer asked for
+the implementation on top of PR 60 (`kacurez/fervent-babbage-w78889`) as one new PR: branch
+`claude/incremental-followups`, based on that branch, not five PRs off `main`. The rows of "Pull
+requests" below are now groups of commits in that one PR; their tiers and hand checks still hold, and
+the PR as a whole is **High** tier because task 3 edits `.github/workflows/`. Line numbers here are
+those of `3c9ffe8`; find the symbol, not the line.
 
 ## Rules
 

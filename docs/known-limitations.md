@@ -386,16 +386,24 @@ objects (as before). They are not referenced by any snapshot.
 rejects nanosecond timestamps, and uint64 values above `MaxInt64` cannot be
 read. The read failure surfaces when that chunk is served, not at `OpenReader`.
 
-**A merge-on-read delete makes every file of the table decode (M5c).**
-iceberg-go v0.7.0 matches an unpartitioned position-delete file to data files by
-its `file_path` bounds. Under the default `truncate(16)` metrics those bounds
-cover every file, so one delete file sends every data file of the table through
-the decoded path instead of raw. Results stay correct; reads are slower. The
-workaround is the table property `write.metadata.metrics.default=full`.
+**A merge-on-read delete makes files decode that it does not touch (M5c).**
+iceberg-go v0.7.0 matches a position-delete file that names no single data file
+to the data files of its partition, or of an unpartitioned table, that have the
+same or a lower sequence number and a path within its `file_path` bounds. Under
+the default `truncate(16)` metrics those bounds usually cover all of them, so one
+delete file sends every older data file there through the decoded path instead of
+raw. Results stay correct; reads are slower. The workaround is the table property
+`write.metadata.metrics.default=full`.
 
 **Cancel-path abort is unbounded for non-S3 sinks (M4b).** On the
 cancel-annotation path, aborting an open upload has no overall time bound for
 non-S3 sinks. S3 aborts are bounded at 30 s each.
+
+**Inputs are read with all their columns.** Selecting columns in the gateway
+was measured and not built: 3 of 50 columns transferred 7% of the bytes but
+took 2.9 times as long as passing the files through, with the object store on
+the same host
+([spike report](superpowers/specs/2027-01-02-column-projection-spike.md)).
 
 **Empty `FORMAT_ARROW_IPC` reads return one zero-row batch.** The chunk is the
 single last chunk, with the SDK wire schema.
@@ -501,11 +509,11 @@ too.
   `strategy: equality_delete` a run is
   refused when the table's pending deletes plus its keys would pass
   `gateway.maxPendingDeleteKeys` (2 million, the most unless the operator raises
-  it), even into an empty table. Load more than
+  `gatewayLimits.maxPendingDeleteKeys`), even into an empty table. Load more than
   that with `replace`.
 - `strategy: copy_on_write` rewrites whole files for one changed row, inside the
   commit. A rewrite that takes longer than 30 minutes, or than
-  `DATUPLET_GATEWAY_COMMIT_TIMEOUT` if that is more, fails, and so does every
+  `gatewayLimits.commitTimeout` if that is more, fails, and so does every
   later run that carries the commit out, until the operator raises the timeout.
   Rewritten files that a repeated attempt does not use stay behind until orphan
   cleanup, as do the files with the run's keys. In a table of format version 3
@@ -699,10 +707,15 @@ named future work in the design spec (§10), not oversights.
 - **v3 tables.** Compacted files materialize the lineage columns, so they are
   served decoded rather than raw: reads are correct but slower.
 - **Deletes.** Data files that delete files apply to are rewritten whatever their
-  size, and equality delete files that nothing needs any more are removed.
-  Position-delete files and deletion vectors, which only other engines write, are
-  applied but not removed, so dead ones remain. An upsert of rows that a running
-  compaction rewrites makes the compaction end `SUPERSEDED`.
+  size, and the same commit removes the delete files that no data file needs any
+  more: equality deletes, and the position-delete files and deletion vectors that
+  only other engines write. It leaves a deletion vector that names no data file,
+  and every position delete and vector of a manifest that has an entry without
+  a sequence number, which the library cannot rewrite. A position-delete file stays until every data file it
+  matches is rewritten (M5c above), which can take several runs on a table with
+  more than `max_input_files` of them. The number removed is only in the gateway
+  log (`deletes_removed=`). An upsert of rows that a running compaction rewrites
+  makes the compaction end `SUPERSEDED`.
 - **Preview.** A preview whose only stage is a compactor ends `FailedUser`
   ("table not found"), because preview redirects outputs to empty scratch
   namespaces.

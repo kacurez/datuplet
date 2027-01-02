@@ -2,6 +2,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"flag"
 	"fmt"
@@ -19,6 +20,8 @@ import (
 	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	"github.com/datuplet/datuplet/pkg/gatewaylimits"
+	"github.com/datuplet/datuplet/pkg/pipeline/iospec"
 	"github.com/datuplet/datuplet/pkg/pipeline/validate"
 	"github.com/datuplet/datuplet/pkg/pipelineapi"
 	"github.com/datuplet/datuplet/pkg/pipelineapi/auth"
@@ -96,6 +99,11 @@ func runServeCluster(ctx context.Context, cfg pipelineapi.Config) error {
 	fmt.Println("pipeline-api starting...")
 	fmt.Printf("  Mode: cluster\n")
 	fmt.Printf("  Addr: %s\n", cfg.Addr)
+
+	limits, err := gatewayLimitsFromEnv()
+	if err != nil {
+		return err
+	}
 
 	var pool *pgxpool.Pool
 	if cfg.DatabaseURL != "" {
@@ -494,6 +502,7 @@ func runServeCluster(ctx context.Context, cfg pipelineapi.Config) error {
 		// Pipeline-policy gateway bounds enforced on the PUT diff-gate for
 		// non-superadmins (RFC 026 §4.6). all-zero pol = no bounds.
 		WithPipelinePolicy(pol).
+		WithGatewayLimits(limits).
 		// Project-secrets endpoints reuse the same k8sClient as run-trigger
 		// (WithK8sClient above) — one client, one credential set. nil
 		// k8sClient (no KUBECONFIG / in-cluster hint) leaves the secrets
@@ -687,6 +696,23 @@ func previewCapsFromEnv() store.PreviewCaps {
 		RunningPerProject:   capOr("DATUPLET_PREVIEW_MAX_RUNNING_PER_PROJECT", 8),
 		MaxPerProject:       capOr("DATUPLET_PREVIEW_MAX_PER_PROJECT", 50),
 	}
+}
+
+// gatewayLimitsFromEnv returns the ceilings that the operator sets on the gateways,
+// with the gateway's default for one that is unset. An invalid one is an error.
+func gatewayLimitsFromEnv() (*validate.Limits, error) {
+	upsert, err := gatewaylimits.Keys(gatewaylimits.UpsertMaxKeysEnv)
+	if err != nil {
+		return nil, err
+	}
+	pending, err := gatewaylimits.Keys(gatewaylimits.MaxPendingDeleteKeysEnv)
+	if err != nil {
+		return nil, err
+	}
+	return &validate.Limits{
+		UpsertMaxKeys:        cmp.Or(upsert, iospec.DefaultMaxPendingDeleteKeys),
+		MaxPendingDeleteKeys: cmp.Or(pending, iospec.DefaultMaxPendingDeleteKeys),
+	}, nil
 }
 
 // envInt64Or parses the env var as a base-10 int64, returning def if absent or

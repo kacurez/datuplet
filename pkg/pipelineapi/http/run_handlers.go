@@ -111,7 +111,10 @@ func (s *Server) handleTriggerRun(w http.ResponseWriter, r *http.Request) {
 	// maps to the same 500 the pre-RFC-027 code used for its "cannot fail in
 	// practice" re-decode. No run row is inserted yet, so this doesn't leave
 	// a ghost row behind.
-	crd, findings := validate.ValidatePipelineDoc(pipe.Doc, pipelineName, nil, nil)
+	//
+	// Nil limits: a document saved before the operator lowered a ceiling would
+	// get that 500. The gateway refuses it with its own message instead.
+	crd, findings := validate.ValidatePipelineDoc(pipe.Doc, pipelineName, nil, nil, nil)
 	for _, f := range findings {
 		if f.Severity == "error" {
 			writeError(w, http.StatusInternalServerError, "re-validate pipeline")

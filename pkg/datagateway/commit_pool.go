@@ -22,6 +22,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/datuplet/datuplet/pkg/catalogwriter"
+	"github.com/datuplet/datuplet/pkg/gatewaylimits"
 	"github.com/datuplet/datuplet/pkg/icebergjob"
 	"github.com/datuplet/datuplet/pkg/pipeline/iospec"
 )
@@ -30,28 +31,26 @@ import (
 // in flight.
 const commitGrace = 30 * time.Second
 
-// Time one commit may take, all its catalog and storage requests and conflict
-// retries together: default and the bounds of DATUPLET_GATEWAY_COMMIT_TIMEOUT.
 const (
+	// defaultCommitTimeout is the time one commit may take, all its catalog and
+	// storage requests and conflict retries together.
 	defaultCommitTimeout = 5 * time.Minute
-	minCommitTimeout     = 10 * time.Second
-	maxCommitTimeout     = time.Hour
-	commitTimeoutEnv     = "DATUPLET_GATEWAY_COMMIT_TIMEOUT"
 	// rewriteTimeout is the least time a copy-on-write upsert gets: its commit
 	// rewrites data files, and one that never ends in time could never be made.
 	rewriteTimeout = 30 * time.Minute
 )
 
-// commitTimeoutFromEnv reads DATUPLET_GATEWAY_COMMIT_TIMEOUT: a Go duration in
-// 10s-1h; unset means the default, anything else the default and a warning.
+// commitTimeoutFromEnv reads DATUPLET_GATEWAY_COMMIT_TIMEOUT: unset, empty or
+// only spaces means the default, an invalid value the default and a warning.
 func commitTimeoutFromEnv() time.Duration {
-	v := strings.TrimSpace(os.Getenv(commitTimeoutEnv))
-	if v == "" {
+	if strings.TrimSpace(os.Getenv(gatewaylimits.CommitTimeoutEnv)) == "" {
 		return defaultCommitTimeout
 	}
-	d, err := time.ParseDuration(v)
-	if err != nil || d < minCommitTimeout || d > maxCommitTimeout {
-		log.Printf("warning: %s=%q is not a duration in %s-%s; using %s", commitTimeoutEnv, v, minCommitTimeout, maxCommitTimeout, defaultCommitTimeout)
+	d, err := gatewaylimits.Duration(gatewaylimits.CommitTimeoutEnv)
+	if err != nil {
+		log.Printf("warning: %v; using %s", err, defaultCommitTimeout)
+	}
+	if d == 0 {
 		return defaultCommitTimeout
 	}
 	return d
@@ -225,7 +224,7 @@ func (p *CommitPool) commit(ctx context.Context, j CommitJob) CommitResult {
 			// Its last request may have reached the catalog.
 			switch {
 			case errors.Is(jobCtx.Err(), context.DeadlineExceeded):
-				err = fmt.Errorf("%w: it did not end within %s (%s): %w", errCommitUnknown, timeout, commitTimeoutEnv, err)
+				err = fmt.Errorf("%w: it did not end within %s (%s): %w", errCommitUnknown, timeout, gatewaylimits.CommitTimeoutEnv, err)
 			case jobCtx.Err() != nil:
 				err = fmt.Errorf("%w: it was cancelled: %w", errCommitUnknown, err)
 			case catalogwriter.IsCommitStateUnknown(err):

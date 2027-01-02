@@ -1,0 +1,44 @@
+# API cursor — every run asks an API only for the records after the last one the
+# pipeline has committed, and appends them. The source is GitHub's list of
+# public repositories: `since` returns the repositories with a larger id, in
+# ascending order, one page per request, so each run takes the next page.
+#
+# The API does the filtering. It has to return records strictly newer than the
+# parameter: an inclusive filter would append the last record again every run.
+#
+# The component must be the only writer of its append output
+# (raw.github_repositories): a full refresh replaces it.
+#
+# Starting over does not fetch everything at once. A full refresh replaces all
+# the pages accumulated so far with the first page only, and after a state reset
+# the runs append the old pages again, one per run.
+#
+# Components: http-json-extractor
+# Prerequisites: running Datuplet install (lakekeeper + pipeline-api), see docs/install.md.
+# The run calls api.github.com without a token, which GitHub rate-limits.
+#
+# Run it:
+#   CLI:   datuplet pipeline put -f examples/pipelines/api-cursor.yaml
+#          datuplet trigger api-cursor
+#   UI:    Pipelines → New → paste this YAML → Save → Trigger
+#   REST:  PUT /api/v1/projects/{pid}/pipelines/api-cursor (see docs/pipeline-api.md)
+name: api-cursor
+
+stages:
+  - name: extract
+    components:
+      - name: repositories
+        component: http-json-extractor
+        config:
+          url: "https://api.github.com/repositories"
+          table_name: github_repositories
+          fields:
+            - {path: id, name: id}
+            - {path: full_name, name: full_name}
+            - {path: fork, name: fork}
+          cursor:
+            field: id        # dot-path in the source record, before `fields`
+            param: since     # sent with the largest id of the last committed run
+        outputs:
+          - table: raw.github_repositories
+            write: {mode: append}   # must be explicit with a cursor

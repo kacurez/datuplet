@@ -31,7 +31,7 @@ export function renderFindings(findings) {
   const cls = errCount > 0 ? 'callout callout--warn' : 'callout';
   const heading = errCount > 0
     ? `${errCount} validation error${errCount !== 1 ? 's' : ''}`
-    : 'Saved with warnings';
+    : `${findings.length} warning${findings.length !== 1 ? 's' : ''}`;
   return `
     <div class="${cls} findings-block">
       <strong>${esc(heading)}</strong>

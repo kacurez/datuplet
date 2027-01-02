@@ -72,11 +72,12 @@ jobs:
 
       - name: go test (integration — goplane + datupleticeio + authz + preview)
         # Validates pkg/datagateway/goplane (Lakekeeper + object-store
-        # fixtures), pkg/datupleticeio (fsouza/fake-gcs-server),
-        # pkg/pipelineapi/authz (OpenFGA + Lakekeeper) and
+        # fixtures), pkg/pipelineapi/authz (OpenFGA + Lakekeeper) and
         # pkg/pipelineapi/preview (grant scope on a real Lakekeeper) via
         # Docker/testcontainers. Docker is available on ubuntu-latest
-        # runners by default; no extra setup.
+        # runners by default; no extra setup. pkg/datupleticeio has no
+        # integration-tagged tests; its one fake-gcs-server test is a
+        # placeholder that always skips.
         # See RFC 019 §B.3-B.4 for what this covers.
         env:
           # Set, a DuckDB that does not work fails the tests; unset, they skip it.
@@ -207,3 +208,21 @@ jobs:
         run: |
           make sync-appshell-schema
           git diff --exit-code ui/appshell/vegaspec.schema.json
+
+  ui-unit:
+    name: UI unit tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Set up Node
+        uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+
+      - name: node --test
+        # failglob: node --test passes with 0 tests when the glob matches nothing.
+        run: |
+          shopt -s failglob
+          node --test ui/product/lib/*.test.mjs

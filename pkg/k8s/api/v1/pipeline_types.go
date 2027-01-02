@@ -63,7 +63,8 @@ type GatewaySpec struct {
 	RowGroupSize int64 `json:"rowGroupSize,omitempty"`
 
 	// UpsertMaxKeys is how many keys a run may write to a table with write.mode
-	// upsert, which the gateway keeps in memory (default MaxPendingDeleteKeys).
+	// upsert, which the gateway keeps in memory (default: the lower of what the
+	// operator allows and MaxPendingDeleteKeys).
 	// It can only lower what the operator of the gateway allows (2000000)
 	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:validation:Maximum=100000000

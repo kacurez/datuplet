@@ -8,6 +8,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/datuplet/datuplet/pkg/gatewaylimits"
 	datupletv1 "github.com/datuplet/datuplet/pkg/k8s/api/v1"
 	"github.com/datuplet/datuplet/pkg/k8s/controllers"
 
@@ -93,6 +94,32 @@ func validateToleration(t corev1.Toleration) error {
 	return nil
 }
 
+// gatewayLimitsFromEnv returns the gateway limits that are set in the operator's
+// environment, for every gateway sidecar. An invalid one is an error that names it.
+func gatewayLimitsFromEnv() ([]corev1.EnvVar, error) {
+	var set []corev1.EnvVar
+	for _, l := range []struct {
+		env string
+		err error
+	}{
+		{gatewaylimits.UpsertMaxKeysEnv, errOf(gatewaylimits.Keys(gatewaylimits.UpsertMaxKeysEnv))},
+		{gatewaylimits.MaxPendingDeleteKeysEnv, errOf(gatewaylimits.Keys(gatewaylimits.MaxPendingDeleteKeysEnv))},
+		{gatewaylimits.DeletedKeyBytesEnv, errOf(gatewaylimits.Bytes(gatewaylimits.DeletedKeyBytesEnv))},
+		{gatewaylimits.CompactDeletedKeyBytesEnv, errOf(gatewaylimits.Bytes(gatewaylimits.CompactDeletedKeyBytesEnv))},
+		{gatewaylimits.CommitTimeoutEnv, errOf(gatewaylimits.Duration(gatewaylimits.CommitTimeoutEnv))},
+	} {
+		if l.err != nil {
+			return nil, l.err
+		}
+		if v := os.Getenv(l.env); v != "" {
+			set = append(set, corev1.EnvVar{Name: l.env, Value: v})
+		}
+	}
+	return set, nil
+}
+
+func errOf[T any](_ T, err error) error { return err }
+
 func main() {
 	var probeAddr string
 	var gatewayImage string
@@ -145,6 +172,12 @@ func main() {
 	runTolerations, err := loadRuntimeTolerations()
 	if err != nil {
 		setupLog.Error(err, "invalid DATUPLET_RUN_TOLERATIONS_JSON")
+		os.Exit(1)
+	}
+
+	gatewayLimits, err := gatewayLimitsFromEnv()
+	if err != nil {
+		setupLog.Error(err, "invalid gateway limit")
 		os.Exit(1)
 	}
 
@@ -222,6 +255,7 @@ func main() {
 		GatewayProfilingServerAddress: gatewayProfilingAddr,
 		GatewayProfilingUsername:      gatewayProfilingUser,
 		GatewayProfilingPassword:      gatewayProfilingPass,
+		GatewayLimits:                 gatewayLimits,
 		RuntimePullPolicy:             runtimePullPolicy,
 		// Registry resolves component/version references at run admission
 		// against cluster-scoped ComponentDefinitions via the manager cache.

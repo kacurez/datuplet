@@ -24,6 +24,9 @@ type Finding struct {
 	Path     string `json:"path"`
 	Message  string `json:"message"`
 	Severity string `json:"severity"` // "error" | "warning"
+	// OverPolicy marks a setting above a bound of Policy, which a superadmin may
+	// exceed: the save and preview routes answer 403 for it, not 400.
+	OverPolicy bool `json:"-"`
 }
 
 const (
@@ -40,13 +43,13 @@ const (
 // reg resolves each component against the component registry and validates its
 // config against the resolved version's JSON Schema; a nil reg skips all
 // registry resolution and schema checks (the non-registry semantic checks still
-// run). Phase 3 extends this signature with a pol *Policy argument.
-func ValidatePipeline(data []byte, reg RegistryView, pol *Policy) (*datupletv1.Pipeline, []Finding, error) {
+// run). pol and limits are as in ValidateTyped.
+func ValidatePipeline(data []byte, reg RegistryView, pol *Policy, limits *Limits) (*datupletv1.Pipeline, []Finding, error) {
 	var p datupletv1.Pipeline
 	if err := yaml.UnmarshalStrict(data, &p); err != nil {
 		return nil, []Finding{{Path: "", Message: err.Error(), Severity: severityError}}, nil
 	}
-	return &p, ValidateTyped(&p, reg, pol), nil
+	return &p, ValidateTyped(&p, reg, pol, limits), nil
 }
 
 // ValidatePipelineDoc is the doc-shaped front door for pipeline validation
@@ -64,9 +67,10 @@ func ValidatePipeline(data []byte, reg RegistryView, pol *Policy) (*datupletv1.P
 // referenced under another. An empty contextName (POST /validate, no routing
 // name) skips the equality check.
 //
-// reg and pol behave exactly as in ValidateTyped: a nil reg skips registry
-// resolution and config-schema checks; a nil pol disables gateway-bound checks.
-func ValidatePipelineDoc(raw []byte, contextName string, reg RegistryView, pol *Policy) (*datupletv1.Pipeline, []Finding) {
+// reg, pol and limits behave exactly as in ValidateTyped: a nil reg skips
+// registry resolution and config-schema checks; a nil pol disables gateway-bound
+// checks, nil limits the ceilings of the installation.
+func ValidatePipelineDoc(raw []byte, contextName string, reg RegistryView, pol *Policy, limits *Limits) (*datupletv1.Pipeline, []Finding) {
 	doc, err := config.Parse(raw)
 	if err != nil {
 		return nil, []Finding{{Path: "", Message: err.Error(), Severity: severityError}}
@@ -101,7 +105,7 @@ func ValidatePipelineDoc(raw []byte, contextName string, reg RegistryView, pol *
 	// ("name" is optional in the body when the route/CLI supplies contextName).
 	doc.Name = effectiveName
 	cr := config.DocToCR(doc)
-	findings = append(findings, ValidateTyped(cr, reg, pol)...)
+	findings = append(findings, ValidateTyped(cr, reg, pol, limits)...)
 	return cr, findings
 }
 
@@ -113,7 +117,10 @@ func ValidatePipelineDoc(raw []byte, contextName string, reg RegistryView, pol *
 // gateway-bounds findings (a nil *Policy disables all bound checks). Resource
 // reject rules (over-max / unlisted names) run whenever reg resolves a
 // component, independent of pol (RFC 026 §4.4, §4.6).
-func ValidateTyped(p *datupletv1.Pipeline, reg RegistryView, pol *Policy) []Finding {
+//
+// limits adds an error for each setting above a ceiling of the installation. Nil
+// means that the ceilings are not enforced.
+func ValidateTyped(p *datupletv1.Pipeline, reg RegistryView, pol *Policy, limits *Limits) []Finding {
 	if p == nil {
 		return []Finding{{Path: "", Message: "pipeline is nil", Severity: severityError}}
 	}
@@ -176,7 +183,7 @@ func ValidateTyped(p *datupletv1.Pipeline, reg RegistryView, pol *Policy) []Find
 	findings = append(findings, checkUniqueComponentNames(p)...)
 	findings = append(findings, checkIncrementSources(p)...)
 	findings = append(findings, checkSoleWriters(p)...)
-	findings = append(findings, checkUpserts(p)...)
+	findings = append(findings, checkUpserts(p, limits)...)
 
 	// Secret-reference syntax validation (pkg/lib/secrets). $[name] markers are
 	// restricted to component.config — we walk only that subtree per component
@@ -189,6 +196,9 @@ func ValidateTyped(p *datupletv1.Pipeline, reg RegistryView, pol *Policy) []Find
 	}
 
 	findings = append(findings, checkRowGroupSettings(p)...)
+	if limits != nil {
+		findings = append(findings, checkGatewayCeilings(p, limits)...)
+	}
 
 	// Phase 3: gateway-knob bounds are enforced only when a policy is supplied.
 	if pol != nil {
@@ -314,7 +324,7 @@ func checkSoleWriters(p *datupletv1.Pipeline) []Finding {
 // for the rest of the pipeline. An equality delete upsert leaves delete files
 // that only compaction removes, and every upsert rewrites its table, so a
 // component cannot read it in read.mode new.
-func checkUpserts(p *datupletv1.Pipeline) []Finding {
+func checkUpserts(p *datupletv1.Pipeline, limits *Limits) []Finding {
 	compacted := map[string]bool{}
 	for _, stage := range p.Spec.Stages {
 		for i := range stage.Components {
@@ -328,6 +338,8 @@ func checkUpserts(p *datupletv1.Pipeline) []Finding {
 	limit := int64(iospec.DefaultMaxPendingDeleteKeys)
 	if n := p.Spec.Gateway.MaxPendingDeleteKeys; n != nil && *n > 0 {
 		limit = *n
+	} else if limits != nil {
+		limit = limits.MaxPendingDeleteKeys
 	}
 	var findings []Finding
 	upserted := map[string]string{} // table -> the component that upserts it

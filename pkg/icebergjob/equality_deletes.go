@@ -14,13 +14,15 @@ import (
 	icebergtable "github.com/apache/iceberg-go/table"
 )
 
-// deadEqualityDeletes returns the equality delete files of tbl's current
-// snapshot that no data file needs once those of removed are gone. A file needs a
-// delete that iceberg-go's scan would apply to it: one of the whole table or of
-// its partition, with a higher sequence number and bounds that overlap its own.
-// Data files that a later commit adds do not need them either.
-func deadEqualityDeletes(ctx context.Context, tbl *icebergtable.Table, removed map[string]bool) ([]iceberg.DataFile, error) {
-	deletes, err := equalityDeleteFiles(ctx, tbl)
+// deadDeletes returns the delete files of tbl's current snapshot, of any kind,
+// that no data file needs once those of removed are gone. A file needs a delete
+// that iceberg-go's scan plan gives it, as every reader here does: a position
+// delete stays while a file that its path bounds can name does, and one of a file
+// with a deletion vector, which has all its positions, is not needed for that
+// file. Data files that a later commit adds have higher sequence numbers and need
+// none of them.
+func deadDeletes(ctx context.Context, tbl *icebergtable.Table, removed map[string]bool) ([]iceberg.DataFile, error) {
+	deletes, err := removableDeletes(ctx, tbl)
 	if err != nil {
 		return nil, err
 	}
@@ -31,21 +33,40 @@ func deadEqualityDeletes(ctx context.Context, tbl *icebergtable.Table, removed m
 	if err != nil {
 		return nil, fmt.Errorf("plan files: %w", err)
 	}
-	needed := map[string]bool{}
+	needed := map[deleteID]bool{}
 	for _, t := range tasks {
 		if removed[t.File.FilePath()] {
 			continue
 		}
-		for _, d := range t.EqualityDeleteFiles {
-			needed[d.FilePath()] = true
+		for _, files := range [][]iceberg.DataFile{t.EqualityDeleteFiles, t.DeleteFiles, t.DeletionVectorFiles} {
+			for _, d := range files {
+				needed[deleteIDOf(d)] = true
+			}
 		}
 	}
-	return slices.DeleteFunc(deletes, func(df iceberg.DataFile) bool { return needed[df.FilePath()] }), nil
+	return slices.DeleteFunc(deletes, func(df iceberg.DataFile) bool { return needed[deleteIDOf(df)] }), nil
 }
 
-// equalityDeleteFiles returns the live equality delete files of tbl's current
-// snapshot. It reads only the delete manifests.
-func equalityDeleteFiles(ctx context.Context, tbl *icebergtable.Table) ([]iceberg.DataFile, error) {
+// deleteID tells the delete files of a snapshot apart: by path, and deletion
+// vectors, of which one Puffin file can have several, also by their data file.
+type deleteID struct {
+	path, dataFile string
+}
+
+func deleteIDOf(df iceberg.DataFile) deleteID {
+	id := deleteID{path: df.FilePath()}
+	if ref := df.ReferencedDataFile(); ref != nil && icebergtable.IsDeletionVector(df) {
+		id.dataFile = *ref
+	}
+	return id
+}
+
+// removableDeletes returns the live delete files of tbl's current snapshot,
+// without those that iceberg-go fails a commit for if it removes them: position
+// deletes and deletion vectors of a manifest that has an entry without a data
+// sequence number, which it can neither remove nor write to a new manifest, and
+// vectors that name no data file. It reads only the delete manifests.
+func removableDeletes(ctx context.Context, tbl *icebergtable.Table) ([]iceberg.DataFile, error) {
 	snap := tbl.CurrentSnapshot()
 	if snap == nil {
 		return nil, nil
@@ -67,10 +88,13 @@ func equalityDeleteFiles(ctx context.Context, tbl *icebergtable.Table) ([]iceber
 		if err != nil {
 			return nil, fmt.Errorf("read delete manifest: %w", err)
 		}
+		unsequenced := slices.ContainsFunc(entries, func(e iceberg.ManifestEntry) bool { return e.SequenceNum() < 0 })
 		for _, e := range entries {
-			if df := e.DataFile(); df.ContentType() == iceberg.EntryContentEqDeletes {
-				out = append(out, df)
+			df := e.DataFile()
+			if df.ContentType() == iceberg.EntryContentPosDeletes && unsequenced || icebergtable.IsDeletionVector(df) && df.ReferencedDataFile() == nil {
+				continue
 			}
+			out = append(out, df)
 		}
 	}
 	return out, nil

@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import {
   WRITE_MODES, expandAliases, entryView, setRef, setWriteMode, setReadMode, setReadField,
   setClusterBy, entryHints, invalidFields, READ_MODES, setWriteKey, setStrategy, setKind, fieldsLostBy,
+  advancedOpen,
 } from './io-entries.js';
 import { load, dump } from '../vendor/js-yaml.mjs';
 
@@ -163,4 +164,27 @@ test('an upsert table turned into a bucket loses the write settings a bucket can
   assert.deepEqual(fieldsLostBy(append, 'outputs', 'bucket'), []);
   setKind(append, 'outputs', 'bucket');
   assert.deepEqual(append, { bucket: 'raw', write: { mode: 'append' } });
+});
+
+test('advanced is closed for defaults', () => {
+  assert.equal(advancedOpen({ table: 'raw.a', write: { mode: 'upsert', key: ['id'] } }, 'outputs', []), false);
+  assert.equal(advancedOpen({ table: 'raw.a', write: { mode: 'upsert', strategy: 'equality_delete' } }, 'outputs', []), false);
+  assert.equal(advancedOpen({ table: 'raw.a', read: { mode: 'new' } }, 'inputs', []), false);
+  assert.equal(advancedOpen({ table: 'raw.a', read: { mode: 'new', onRewrite: 'fail' } }, 'inputs', []), false);
+});
+
+test('advanced is open for other values', () => {
+  assert.equal(advancedOpen({ table: 'raw.a', write: { mode: 'upsert', strategy: 'copy_on_write' } }, 'outputs', []), true);
+  assert.equal(advancedOpen({ table: 'raw.a', write: { mode: 'upsert', strategy: 'nope' } }, 'outputs', []), true);
+  assert.equal(advancedOpen({ table: 'raw.a', read: { mode: 'new', onRewrite: 'rebuild' } }, 'inputs', []), true);
+});
+
+test('advanced is open for its findings', () => {
+  const at = (list, field) => [{ path: `stages[0].components[0].${list}[0].${field}`, message: 'm' }];
+  for (const field of ['read.mode', 'read.onRewrite']) {
+    assert.equal(advancedOpen({ table: 'raw.a', read: { mode: 'new' } }, 'inputs', at('inputs', field)), true, field);
+  }
+  const upsert = { table: 'raw.a', write: { mode: 'upsert', key: ['id'] } };
+  assert.equal(advancedOpen(upsert, 'outputs', at('outputs', 'write.strategy')), true);
+  assert.equal(advancedOpen(upsert, 'outputs', at('outputs', 'write.key')), false);
 });

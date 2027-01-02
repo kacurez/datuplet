@@ -2,7 +2,8 @@
 Renders nothing. Refuses combinations of bundled and external OpenFGA and
 Lakekeeper that cannot work (values.yaml describes them under `external`),
 unusable endpoint URLs, bundled OpenFGA settings this chart cannot work with,
-and Secret names that are not Kubernetes names.
+gateway limits that contradict each other, and Secret names that are not
+Kubernetes names.
 */}}
 {{- /* Helm's dependency `condition` ignores anything but a boolean, and null
        removes the key: either way the subchart stays on while the templates
@@ -86,6 +87,24 @@ and Secret names that are not Kubernetes names.
   {{- fail "external.lakekeeper.url must be http:// or https:// and a host" }}
 {{- else if not (hasSuffix "/catalog" $lk.url) }}
   {{- fail "external.lakekeeper.url must end in /catalog" }}
+{{- end }}
+{{- /* Gateway limits that contradict each other; the ranges are checked by the
+     processes that read them, except the upper one of maxPendingDeleteKeys, which
+     keeps the multiplication below from overflowing. An empty value counts as the gateway's default.
+     A reader holds at most 96 bytes per deleted key (icebergjob.DeletedKeyBytes),
+     so a pending limit above deletedKeyBytes / 96 can never be reached. */}}
+{{- $pending := include "datuplet.gatewayLimit" (dict "root" . "key" "maxPendingDeleteKeys") | default "2000000" | int64 }}
+{{- $keyBytes := include "datuplet.gatewayLimit" (dict "root" . "key" "deletedKeyBytes") | default "402653184" | int64 }}
+{{- if gt $pending 100000000 }}
+  {{- fail (printf "gatewayLimits.maxPendingDeleteKeys %d is more than 100000000, the largest supported" $pending) }}
+{{- end }}
+{{- if gt (mul $pending 96) $keyBytes }}
+  {{- fail (printf "gatewayLimits.maxPendingDeleteKeys %d needs gatewayLimits.deletedKeyBytes of at least %d (96 bytes per key); it is %d" $pending (mul $pending 96) $keyBytes) }}
+{{- end }}
+{{- with include "datuplet.gatewayLimit" (dict "root" . "key" "compactDeletedKeyBytes") }}
+  {{- if lt (int64 .) $keyBytes }}
+    {{- fail (printf "gatewayLimits.compactDeletedKeyBytes %d is less than gatewayLimits.deletedKeyBytes %d: a compaction has to load at least the keys that a read loads" (int64 .) $keyBytes) }}
+  {{- end }}
 {{- end }}
 {{- /* Secret names reach shell scripts (prerequisite-check, keygen), where
        anything but a Kubernetes name could be executed. Each is checked when a

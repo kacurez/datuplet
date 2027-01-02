@@ -14,6 +14,59 @@ pipeline no longer rewrites values). Usage:
 {{- /* Empty prefix — namespace disambiguates cross-install collisions. */ -}}
 {{- end -}}
 
+{{- /* The value of gatewayLimits.<key>, or nothing when it is unset (null or ""):
+     0 is set, so that it is refused and not ignored. All but commitTimeout must
+     be a whole number or a string of decimal digits, checked before int64, which
+     would silently turn 1.5 into 1 and read 050 as octal. int64, because Helm
+     reads large numbers as floats and would print 5e+07.
+     Takes (dict "root" $ "key" <key>). */ -}}
+{{- define "datuplet.gatewayLimit" -}}
+{{- $v := index (.root.Values.gatewayLimits | default dict) .key -}}
+{{- if not (or (kindIs "invalid" $v) (eq (toString $v) "")) -}}
+{{- if eq .key "commitTimeout" -}}
+{{- $v -}}
+{{- else -}}
+{{- $n := $v -}}
+{{- if kindIs "string" $v -}}
+  {{- if not (regexMatch "^[0-9]+$" (toString $v)) -}}
+    {{- fail (printf "gatewayLimits.%s %s is not a whole number" .key (toJson $v)) -}}
+  {{- end -}}
+  {{- $n = regexReplaceAll "^0+([0-9])" (toString $v) "${1}" -}}
+  {{- if gt (len $n) 18 -}}
+    {{- fail (printf "gatewayLimits.%s %s is too large" .key (toJson $v)) -}}
+  {{- end -}}
+{{- else if has (kindOf $v) (list "int" "int64" "float64") -}}
+  {{- if or (ge (float64 $v) 1e18) (le (float64 $v) -1e18) -}}
+    {{- fail (printf "gatewayLimits.%s %s is too large" .key (toJson $v)) -}}
+  {{- end -}}
+  {{- if ne (float64 (int64 $v)) (float64 $v) -}}
+    {{- fail (printf "gatewayLimits.%s %s is not a whole number" .key (toJson $v)) -}}
+  {{- end -}}
+{{- else -}}
+  {{- fail (printf "gatewayLimits.%s %s is not a whole number" .key (toJson $v)) -}}
+{{- end -}}
+{{- int64 $n -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{- /* The environment variables of the set limits among keys, under the gateway's
+     own names. Takes (dict "root" $ "keys" (list <key>...)). */ -}}
+{{- define "datuplet.gatewayLimitEnv" -}}
+{{- $names := dict
+      "upsertMaxKeys" "DATUPLET_GATEWAY_UPSERT_MAX_KEYS"
+      "maxPendingDeleteKeys" "DATUPLET_GATEWAY_MAX_PENDING_DELETE_KEYS"
+      "deletedKeyBytes" "DATUPLET_GATEWAY_DELETED_KEY_BYTES"
+      "compactDeletedKeyBytes" "DATUPLET_GATEWAY_COMPACT_DELETED_KEY_BYTES"
+      "commitTimeout" "DATUPLET_GATEWAY_COMMIT_TIMEOUT" -}}
+{{- range $key := .keys }}
+{{- with include "datuplet.gatewayLimit" (dict "root" $.root "key" $key) }}
+- name: {{ get $names $key }}
+  value: {{ . | quote }}
+{{- end }}
+{{- end }}
+{{- end -}}
+
 {{- define "datuplet.labels" -}}
 helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
 app.kubernetes.io/managed-by: {{ .Release.Service }}

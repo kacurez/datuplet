@@ -12,9 +12,9 @@ Gateway. Config is nested per task and tasks run per table in a fixed order:
    location (`DeleteOrphanFiles`; floor: 25 h).
 
 `compact` holds the keys that upserts deleted in gateway memory, one partition at
-a time. The operator limits them with the gateway environment variable
-`DATUPLET_GATEWAY_COMPACT_DELETED_KEY_BYTES` (default 1536 MiB, or four times
-`DATUPLET_GATEWAY_DELETED_KEY_BYTES` if that is more); at most 96 bytes count per
+a time. The operator limits them with the chart value
+`gatewayLimits.compactDeletedKeyBytes` (default 1536 MiB, or four times
+`gatewayLimits.deletedKeyBytes` if that is more); at most 96 bytes count per
 key. A partition with more fails the task and commits nothing.
 
 `dry_run` makes every enabled task report without changing anything. A failed

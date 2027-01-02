@@ -339,11 +339,14 @@ kubectl logs -n datuplet-<project-uuid> <component-pod-name> -c gateway
     partition columns to the key.
   - `more than N keys in one run (gateway.upsertMaxKeys)` or `the keys of one run
     take more than 512 MiB`: write in smaller runs, or use a shorter key. Raising
-    `upsertMaxKeys` above `maxPendingDeleteKeys` does not help.
+    `upsertMaxKeys` above `maxPendingDeleteKeys` helps only a `copy_on_write`
+    upsert, which leaves no pending deletes.
     What counts is the memory allocated for the keys, a little more than they are
     long.
   - `is more than this gateway allows`: lower the setting in the pipeline, or
-    have the operator raise the environment variable the message names.
+    have the operator raise the chart value `gatewayLimits.upsertMaxKeys` or
+    `gatewayLimits.maxPendingDeleteKeys`, which sets the environment variable the
+    message names (see [limits](incremental.md#limits)).
   - `has at least N pending equality deletes, and this run would add M: the limit
     is L`: compact the table with `iceberg-maintenance` and run again, or use
     `write.strategy: copy_on_write`.

@@ -383,7 +383,7 @@ spec:
 
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			_, findings, err := ValidatePipeline([]byte(c.yaml), nil, nil)
+			_, findings, err := ValidatePipeline([]byte(c.yaml), nil, nil, nil)
 			if err != nil {
 				t.Fatalf("ValidatePipeline returned unexpected error: %v", err)
 			}
@@ -433,7 +433,7 @@ func TestValidateTyped_Direct(t *testing.T) {
 		},
 	}
 	// Empty metadata.name is the only violation.
-	findings := ValidateTyped(p, nil, nil)
+	findings := ValidateTyped(p, nil, nil, nil)
 	if len(findings) != 1 {
 		t.Fatalf("want exactly 1 finding, got %d: %+v", len(findings), findings)
 	}
@@ -446,12 +446,12 @@ func TestValidateTyped_Direct(t *testing.T) {
 
 	// Filling the name yields zero findings.
 	p.Name = "ok"
-	if findings := ValidateTyped(p, nil, nil); len(findings) != 0 {
+	if findings := ValidateTyped(p, nil, nil, nil); len(findings) != 0 {
 		t.Fatalf("want 0 findings for valid typed pipeline, got %+v", findings)
 	}
 
 	t.Run("nil pipeline", func(t *testing.T) {
-		findings := ValidateTyped(nil, nil, nil)
+		findings := ValidateTyped(nil, nil, nil, nil)
 		if len(findings) == 0 {
 			t.Fatal("want a non-empty findings slice for a nil pipeline, got none")
 		}
@@ -474,7 +474,7 @@ func TestValidatePipelineDocEffectiveName(t *testing.T) {
 	}
 
 	t.Run("name absent, contextName supplies it", func(t *testing.T) {
-		cr, fs := ValidatePipelineDoc(validBody(""), "my-pipeline", nil, nil)
+		cr, fs := ValidatePipelineDoc(validBody(""), "my-pipeline", nil, nil, nil)
 		forbidFinding(t, fs, "metadata.name is required")
 		if cr == nil || cr.Name != "my-pipeline" {
 			t.Fatalf("want cr.Name == %q, got %+v", "my-pipeline", cr)
@@ -482,7 +482,7 @@ func TestValidatePipelineDocEffectiveName(t *testing.T) {
 	})
 
 	t.Run("name present and matches contextName", func(t *testing.T) {
-		cr, fs := ValidatePipelineDoc(validBody("name: my-pipeline\n"), "my-pipeline", nil, nil)
+		cr, fs := ValidatePipelineDoc(validBody("name: my-pipeline\n"), "my-pipeline", nil, nil, nil)
 		forbidFinding(t, fs, "metadata.name is required")
 		forbidFinding(t, fs, "does not match")
 		if cr == nil || cr.Name != "my-pipeline" {
@@ -491,13 +491,13 @@ func TestValidatePipelineDocEffectiveName(t *testing.T) {
 	})
 
 	t.Run("name present and mismatches contextName still flagged", func(t *testing.T) {
-		_, fs := ValidatePipelineDoc(validBody("name: other\n"), "my-pipeline", nil, nil)
+		_, fs := ValidatePipelineDoc(validBody("name: other\n"), "my-pipeline", nil, nil, nil)
 		requireFinding(t, fs, "error", `name "other" does not match`)
 	})
 
 	// Empty context (POST /validate, no name): the equality check is skipped.
 	t.Run("empty contextName skips equality check", func(t *testing.T) {
-		_, fs := ValidatePipelineDoc(validBody("name: other\n"), "", nil, nil)
+		_, fs := ValidatePipelineDoc(validBody("name: other\n"), "", nil, nil, nil)
 		forbidFinding(t, fs, "does not match")
 	})
 }
@@ -515,7 +515,7 @@ stages:
         inputs: [{table: staging.preexisting}]
         outputs: [{bucket: out}]
 `)
-	_, fs := ValidatePipelineDoc(body, "p", nil, nil)
+	_, fs := ValidatePipelineDoc(body, "p", nil, nil, nil)
 	f := findByPath(t, fs, "stages[1].components[0].inputs[0]")
 	if f.Severity != "warning" || !strings.Contains(f.Message, "assumed to pre-exist in storage") {
 		t.Fatalf("want warning about pre-existing storage table, got %+v", f)
@@ -539,12 +539,12 @@ func TestIOFindingPaths(t *testing.T) {
         component: y
         inputs: [{table: raw.t, read: {mode: window, column: ts, last: 7d}}]
         outputs: [{table: out.m, write: {mode: replace_partitions}, partitionBy: [{column: ts, transform: month}]}]
-`), "p", nil, nil)
+`), "p", nil, nil, nil)
 	want := []Finding{
-		{"stages[1].components[0].inputs[3].table", `component c2: table "nodot" must be <bucket>.<table>`, "error"},
-		{"stages[1].components[0].outputs[1].table", `component c2: table name "T" is invalid: must match ^[a-z_][a-z0-9_]{0,127}$`, "error"},
-		{"stages[1].components[0].inputs[2]", `component c2: input bucket "nope" not available from previous stages`, "error"},
-		{"stages[1].components[1].outputs[0].partitionBy[0].transform", `component c3: a window in days cannot safely replace monthly partitions: the first one can begin before the window, and its older rows would be lost`, "error"},
+		{Path: "stages[1].components[0].inputs[3].table", Message: `component c2: table "nodot" must be <bucket>.<table>`, Severity: "error"},
+		{Path: "stages[1].components[0].outputs[1].table", Message: `component c2: table name "T" is invalid: must match ^[a-z_][a-z0-9_]{0,127}$`, Severity: "error"},
+		{Path: "stages[1].components[0].inputs[2]", Message: `component c2: input bucket "nope" not available from previous stages`, Severity: "error"},
+		{Path: "stages[1].components[1].outputs[0].partitionBy[0].transform", Message: `component c3: a window in days cannot safely replace monthly partitions: the first one can begin before the window, and its older rows would be lost`, Severity: "error"},
 	}
 	if !reflect.DeepEqual(fs, want) {
 		t.Fatalf("findings = %+v, want %+v", fs, want)
@@ -605,7 +605,7 @@ spec:
 }
 
 func TestValidateColumnsVariant(t *testing.T) {
-	_, findings, err := ValidatePipeline([]byte(columnsPipelineYAML("variant")), nil, nil)
+	_, findings, err := ValidatePipeline([]byte(columnsPipelineYAML("variant")), nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -613,7 +613,7 @@ func TestValidateColumnsVariant(t *testing.T) {
 		t.Fatalf("variant column type: want no findings, got %+v", findings)
 	}
 
-	_, findings, err = ValidatePipeline([]byte(columnsPipelineYAML("json")), nil, nil)
+	_, findings, err = ValidatePipeline([]byte(columnsPipelineYAML("json")), nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -654,7 +654,7 @@ func TestValidateComponentName_DNSLabel(t *testing.T) {
 			}
 			p.Name = "ok"
 			var got []Finding
-			for _, f := range ValidateTyped(p, nil, nil) {
+			for _, f := range ValidateTyped(p, nil, nil, nil) {
 				if f.Path == path {
 					got = append(got, f)
 				}
@@ -684,7 +684,7 @@ func TestValidateComponentName_DNSLabel(t *testing.T) {
 		}}}}
 		p.Name = "ok"
 		var got []Finding
-		for _, f := range ValidateTyped(p, nil, nil) {
+		for _, f := range ValidateTyped(p, nil, nil, nil) {
 			if f.Path == path {
 				got = append(got, f)
 			}
@@ -726,7 +726,7 @@ func TestValidateIncrementSources(t *testing.T) {
 					Outputs: []iospec.Output{output("mart.sums", "", "append")}}}},
 			}
 			got := ""
-			for _, f := range ValidateTyped(p, nil, nil) {
+			for _, f := range ValidateTyped(p, nil, nil, nil) {
 				if strings.Contains(f.Path, "read.mode") {
 					got += f.Severity
 				}
@@ -775,7 +775,7 @@ func TestValidateSoleWriter(t *testing.T) {
 					Inputs: []iospec.Input{{Table: "raw.orders", Read: &iospec.Read{Mode: tc.mode}}}},
 			}}}
 			got := ""
-			for _, f := range ValidateTyped(p, nil, nil) {
+			for _, f := range ValidateTyped(p, nil, nil, nil) {
 				if f.Path == "stages[0].components[1].outputs[0]" {
 					got += f.Severity
 				}
@@ -833,13 +833,28 @@ stages:
 		{"reader of all", upsert(reader("{mode: all}"), maintain("raw.orders", "{}")), nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, findings := ValidatePipelineDoc([]byte(tc.doc), "", nil, nil)
+			_, findings := ValidatePipelineDoc([]byte(tc.doc), "", nil, nil, nil)
 			if len(findings) != len(tc.want) {
 				t.Fatalf("findings = %+v, want %q", findings, tc.want)
 			}
 			for _, want := range tc.want {
 				requireFinding(t, findings, "warning", want)
 			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name, gateway string
+		limits        *Limits
+		want          string
+	}{
+		{"the document's", "gateway: {maxPendingDeleteKeys: 4000}\n", &Limits{UpsertMaxKeys: 10, MaxPendingDeleteKeys: 5000}, "past 4000 pending"},
+		{"the ceiling", "", &Limits{UpsertMaxKeys: 10, MaxPendingDeleteKeys: 5000}, "past 5000 pending"},
+		{"the default", "", nil, "past 2000000 pending"},
+	} {
+		t.Run("limit is "+tc.name, func(t *testing.T) {
+			_, findings := ValidatePipelineDoc([]byte(tc.gateway+upsert("", "")), "", nil, nil, tc.limits)
+			requireFinding(t, findings, "warning", tc.want)
 		})
 	}
 }

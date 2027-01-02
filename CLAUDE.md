@@ -45,10 +45,12 @@ Test gates — `go test ./...` must stay green on a bare machine:
 
 - DB-backed tests under `pkg/pipelineapi/{apps,auth,db,http,k8s,store}` skip
   unless `TEST_DATABASE_URL` points at a Postgres, e.g.
-  `postgres://postgres:test@localhost:55432/test?sslmode=disable`.
+  `postgres://postgres:test@localhost:55432/test?sslmode=disable`. No CI
+  workflow sets `TEST_DATABASE_URL`, so these tests run only where a Postgres
+  is provided.
 - `//go:build integration` tests need Docker (testcontainers). CI runs
   `go test -tags=integration ./pkg/datagateway/goplane/... ./pkg/icebergjob/... ./pkg/datupleticeio/... ./pkg/pipelineapi/authz/... ./pkg/pipelineapi/preview/...`
-  (Postgres + Lakekeeper + RustFS fixtures, fake-gcs-server, OpenFGA).
+  (Postgres + Lakekeeper + RustFS fixtures, OpenFGA).
 - `tests/charttmpl` renders `charts/datuplet` and skips until its subcharts
   are built: `helm dependency build charts/datuplet` (CI does, and fails
   without them).
@@ -92,6 +94,7 @@ OrbStack dev loop (namespace `datuplet`; `K8S_NS=datuplet-e2e` retargets):
 5. `make sync-appshell-schema` + `git diff --exit-code ui/appshell/vegaspec.schema.json`.
 6. `duckdb-modules` — `go test -tags duckdb_arrow` for `components/queryengine`
    and `components/sql-transform` (warmed lockdown probes skip in CI).
+7. `ui-unit` — `node --test ui/product/lib/*.test.mjs` (Node 22).
 
 Not in PR CI, so run them yourself before a PR: `deadcode` and the chart
 golden-render diff (both only in `make lint`). The e2e suite runs in `e2e.yml`
@@ -160,7 +163,8 @@ on the same triggers; `release*.yml` is maintainer territory.
 - Feature docs: [docs/secrets.md](docs/secrets.md),
   [docs/user-apps.md](docs/user-apps.md) (RFC 028),
   [docs/ad-hoc-query.md](docs/ad-hoc-query.md),
-  [docs/incremental.md](docs/incremental.md) (window reads, write modes).
+  [docs/incremental.md](docs/incremental.md) (window reads, write modes),
+  [docs/pipeline-patterns.md](docs/pipeline-patterns.md) (which modes to combine).
 - Project skills (committed in `.claude/skills/`): `datuplet-operator` for
   building, running and debugging pipelines from the CLI, and
   `datuplet-component-author` for adding a new component — use the skill
@@ -397,6 +401,7 @@ These are conventions a new contributor wouldn't infer from the code:
 | `pkg/datupleticeio/` | iceberg-go `gs://` IO factory override (vended OAuth tokens). |
 | `pkg/icebergjob/` | Shared iceberg-commit library (`CommitTableFiles` / `CommitTable`); used by the DG commit pool. |
 | `pkg/commitproto/` | Commit protocol between the Data Gateway and pipeline-api (begin / prepare / complete / block): JSON shapes, strict decoding, commit keys. |
+| `pkg/gatewaylimits/` | Names, ranges and parsers of the gateway limits an operator sets; used by the gateway, pipeline-operator (passes them to the sidecar) and pipeline-api (ceilings in validation). |
 | `pkg/catalogwriter/` | Shared lakekeeper REST client + VendedCreds. |
 | `pkg/k8s/api/v1/` | CRD types (Pipeline, PipelineRun). |
 | `pkg/k8s/controllers/` | PipelineRun controller; builds per-stage component Jobs. |

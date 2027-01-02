@@ -90,7 +90,7 @@ spec:
             - bucket: raw
               write: {mode: append}
 `)
-	_, findings, err := validate.ValidatePipeline(pipelineYAML, v, nil)
+	_, findings, err := validate.ValidatePipeline(pipelineYAML, v, nil, nil)
 	if err != nil {
 		t.Fatalf("ValidatePipeline: %v", err)
 	}

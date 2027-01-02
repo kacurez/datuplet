@@ -126,6 +126,11 @@ type PipelineRunReconciler struct {
 	GatewayProfilingUsername string
 	GatewayProfilingPassword string
 
+	// GatewayLimits are the limits of pkg/gatewaylimits that are set in the
+	// operator's environment, checked at start. Every gateway sidecar gets them;
+	// for the others it uses its defaults.
+	GatewayLimits []corev1.EnvVar
+
 	// RuntimePullPolicy is applied to every container the operator
 	// builds at runtime (gateway sidecar, component container). Sourced from
 	// DATUPLET_RUNTIME_PULL_POLICY env
@@ -464,7 +469,7 @@ func (r *PipelineRunReconciler) handlePending(ctx context.Context, pr *datupletv
 	// unresolvable version) surfaces as a finding here, before any Job. A
 	// TRANSIENT registry error (checked first) never fails the run — see the
 	// taxonomy comment on ComponentRegistry.Resolve.
-	admissionFindings := validate.ValidateTyped(pipeline, r.Registry, nil)
+	admissionFindings := validate.ValidateTyped(pipeline, r.Registry, nil, nil)
 	if tf, ok := firstTransientFinding(admissionFindings); ok {
 		return r.requeueOnTransientAdmissionError(ctx, pr, tf.Message)
 	}

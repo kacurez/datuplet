@@ -485,6 +485,14 @@ see [query-worker egress](warehouse-setup.md#query-worker-egress-for-external-st
 With the bundled OpenFGA, an ingress policy admits only Datuplet's pods and
 registration Jobs to it.
 
+## Gateway limits
+
+The `gatewayLimits.*` values set the limits of every Data Gateway sidecar:
+`upsertMaxKeys`, `maxPendingDeleteKeys`, `deletedKeyBytes`,
+`compactDeletedKeyBytes` and `commitTimeout`. All are empty by default, which
+means the gateway's own default. Ranges, defaults and what the chart refuses:
+[incremental.md](incremental.md#limits).
+
 ## Registration
 
 `register.sh` creates the warehouse, the admin user and the project, and grants

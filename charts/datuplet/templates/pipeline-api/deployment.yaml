@@ -163,6 +163,11 @@ spec:
               value: {{ .Values.pipelinePolicy.gateway.maxChunkSize | int64 | quote }}
             - name: PIPELINE_POLICY_GATEWAY_MAX_TARGET_FILE_SIZE
               value: {{ .Values.pipelinePolicy.gateway.maxTargetFileSize | int64 | quote }}
+            {{- /* The gateway's two key limits, so that validation refuses a document
+                   above them. */}}
+            {{- with include "datuplet.gatewayLimitEnv" (dict "root" . "keys" (list "upsertMaxKeys" "maxPendingDeleteKeys")) }}
+            {{- . | trim | nindent 12 }}
+            {{- end }}
             # Pipeline preview caps; past one, preview create is a 409.
             - name: DATUPLET_PREVIEW_MAX_RUNNING_PER_WORKSPACE
               value: {{ .Values.previews.maxRunningPerWorkspace | int64 | quote }}

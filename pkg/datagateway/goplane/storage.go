@@ -21,6 +21,7 @@ import (
 
 	"github.com/datuplet/datuplet/pkg/catalogwriter"
 	"github.com/datuplet/datuplet/pkg/datagateway"
+	"github.com/datuplet/datuplet/pkg/datupleticeio"
 )
 
 // minCredsValidity is the floor of the validity a file needs at its start
@@ -76,13 +77,18 @@ func openIOSink(ctx context.Context, props map[string]string, path string, opts 
 
 // createUpload creates the file at path on fsys. An S3 path on a gocloud
 // blob IO is opened with opts when given (with ctx, the context the IO was
-// loaded with, as Create does); anything else uses Create. A survivor file on
-// such an S3 IO is written on the condition that no object has its name
-// (If-None-Match: *), which fails the upload's last request if one has.
+// loaded with, as Create does); anything else uses Create. A survivor file is
+// written on the condition that no object has its name: on such an S3 IO with
+// If-None-Match: *, on a datupleticeio.ExclusiveCreator (GCS) with
+// CreateExclusive. A taken name fails the upload (a 412). That does not say
+// whose object is there (it can be ours, from an upload whose answer was lost),
+// so it is never taken for ours: the commit attempt fails, the intent stays
+// recoverable, and a recovery writes under a new name.
 func createUpload(ctx context.Context, fsys iceio.IO, path string, opts *blob.WriterOptions) (io.WriteCloser, error) {
 	bfs, ok := fsys.(*blobfs.FileIO)
 	ok = ok && strings.HasPrefix(path, "s3://")
-	if ok && strings.HasPrefix(path[strings.LastIndexByte(path, '/')+1:], survivorPrefix) {
+	survivor := strings.HasPrefix(path[strings.LastIndexByte(path, '/')+1:], survivorPrefix)
+	if ok && survivor {
 		once := blob.WriterOptions{}
 		if opts != nil {
 			once = *opts
@@ -100,7 +106,11 @@ func createUpload(ctx context.Context, fsys iceio.IO, path string, opts *blob.Wr
 	if !ok {
 		return nil, fmt.Errorf("goplane: IO %T for %s is not writable", fsys, path)
 	}
-	fw, err := wfs.Create(path)
+	create := wfs.Create
+	if x, ok := fsys.(datupleticeio.ExclusiveCreator); ok && survivor {
+		create = x.CreateExclusive
+	}
+	fw, err := create(path)
 	if err != nil {
 		return nil, fmt.Errorf("goplane: create %s: %w", path, err)
 	}

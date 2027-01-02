@@ -78,6 +78,10 @@ spec:
             - name: DATUPLET_RUN_TOLERATIONS_JSON
               value: {{ . | toJson | quote }}
             {{- end }}
+            {{- /* The operator puts the set limits on every gateway sidecar. */}}
+            {{- with include "datuplet.gatewayLimitEnv" (dict "root" . "keys" (list "upsertMaxKeys" "maxPendingDeleteKeys" "deletedKeyBytes" "compactDeletedKeyBytes" "commitTimeout")) }}
+            {{- . | trim | nindent 12 }}
+            {{- end }}
             # Per-PipelineRun gateway-sidecar instrumentation toggles.
             # See values.yaml::pipelineOperator.gatewayInstrumentation.
             {{- if .Values.pipelineOperator.gatewayInstrumentation.debug }}
