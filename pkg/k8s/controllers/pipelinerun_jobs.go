@@ -612,8 +612,9 @@ func (r *PipelineRunReconciler) generateGatewayConfig(pr *datupletv1.PipelineRun
 // buildGatewaySidecarEnv returns the env-var slice attached to every
 // gateway sidecar this reconciler spawns. Centralised so per-iteration
 // (DATUPLET_ITERATION_ID) and instrumentation (DATUPLET_GATEWAY_DEBUG,
-// DATUPLET_GATEWAY_PROFILING + Pyroscope auth) plumbing live in one
-// place rather than scattered through the Pod-spec builder.
+// DATUPLET_GATEWAY_PROFILING + Pyroscope auth) plumbing and the
+// operator's limits (GatewayLimits) live in one place rather than scattered
+// through the Pod-spec builder.
 func (r *PipelineRunReconciler) buildGatewaySidecarEnv(pr *datupletv1.PipelineRun) []corev1.EnvVar {
 	// Gateway environment. No long-lived S3 credentials — per-write
 	// vended STS creds come from lakekeeper.
@@ -674,7 +675,7 @@ func (r *PipelineRunReconciler) buildGatewaySidecarEnv(pr *datupletv1.PipelineRu
 		})
 	}
 
-	return env
+	return append(env, r.GatewayLimits...)
 }
 
 func int32Ptr(i int32) *int32 {

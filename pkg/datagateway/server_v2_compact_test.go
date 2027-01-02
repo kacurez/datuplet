@@ -17,6 +17,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	pb "github.com/datuplet/datuplet/pkg/datagateway/proto/v2"
+	"github.com/datuplet/datuplet/pkg/gatewaylimits"
 	"github.com/datuplet/datuplet/pkg/icebergjob"
 	"github.com/datuplet/datuplet/pkg/pipeline/iospec"
 )
@@ -225,7 +226,7 @@ func TestCompactDeletedKeyBudget(t *testing.T) {
 		{"", "1", 1536 << 20},
 		{"", "2GiB", 1536 << 20},
 	} {
-		t.Setenv(deletedKeyBytesEnv, tc.read)
+		t.Setenv(gatewaylimits.DeletedKeyBytesEnv, tc.read)
 		t.Setenv(icebergjob.CompactDeletedKeyBytesEnv, tc.compact)
 		if got := CompactDeletedKeyBudget(); got != tc.want {
 			t.Errorf("read %q, compact %q: %d, want %d", tc.read, tc.compact, got, tc.want)

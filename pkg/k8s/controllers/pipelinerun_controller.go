@@ -126,6 +126,11 @@ type PipelineRunReconciler struct {
 	GatewayProfilingUsername string
 	GatewayProfilingPassword string
 
+	// GatewayLimits are the limits of pkg/gatewaylimits that are set in the
+	// operator's environment, checked at start. Every gateway sidecar gets them;
+	// for the others it uses its defaults.
+	GatewayLimits []corev1.EnvVar
+
 	// RuntimePullPolicy is applied to every container the operator
 	// builds at runtime (gateway sidecar, component container). Sourced from
 	// DATUPLET_RUNTIME_PULL_POLICY env

@@ -22,6 +22,7 @@ import (
 	"github.com/apache/iceberg-go/table/compaction"
 
 	"github.com/datuplet/datuplet/pkg/catalogwriter"
+	"github.com/datuplet/datuplet/pkg/gatewaylimits"
 )
 
 const (
@@ -36,7 +37,7 @@ const (
 	DefaultCompactDeletedKeyBytes int64 = 1536 << 20
 	// CompactDeletedKeyBytesEnv is the gateway's setting of
 	// CompactOpts.DeletedKeyBytes.
-	CompactDeletedKeyBytesEnv = "DATUPLET_GATEWAY_COMPACT_DELETED_KEY_BYTES"
+	CompactDeletedKeyBytesEnv = gatewaylimits.CompactDeletedKeyBytesEnv
 )
 
 // CompactOpts tunes CompactTable. Zero values take the defaults: 128 MiB

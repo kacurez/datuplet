@@ -3,31 +3,20 @@ package datagateway
 import (
 	"fmt"
 	"log"
-	"os"
-	"strconv"
-	"strings"
 
+	"github.com/datuplet/datuplet/pkg/gatewaylimits"
 	"github.com/datuplet/datuplet/pkg/pipeline/iospec"
 )
 
-// The keys of an upsert are kept in memory, by the writing gateway and by every
-// reader of the table. The operator of the gateway sets how many there may be; a
-// document can only lower that.
-const (
-	upsertMaxKeysEnv        = "DATUPLET_GATEWAY_UPSERT_MAX_KEYS"
-	maxPendingDeleteKeysEnv = "DATUPLET_GATEWAY_MAX_PENDING_DELETE_KEYS"
-)
-
-// ceilingFromEnv reads a limit of 1 to iospec.MaxUpsertKeys: unset means the
-// default, anything else the default and a warning.
+// ceilingFromEnv reads the operator's limit on the keys of an upsert, which the
+// writing gateway and every reader of the table keep in memory; a document can only
+// lower it. Unset means the default, an invalid value the default and a warning.
 func ceilingFromEnv(name string) int64 {
-	v := os.Getenv(name)
-	if v == "" {
-		return iospec.DefaultMaxPendingDeleteKeys
+	n, err := gatewaylimits.Keys(name)
+	if err != nil {
+		log.Printf("data gateway: warning: %v; using %d", err, int64(iospec.DefaultMaxPendingDeleteKeys))
 	}
-	n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
-	if err != nil || n < 1 || n > iospec.MaxUpsertKeys {
-		log.Printf("data gateway: warning: %s=%q is not an integer in 1-%d; using %d", name, v, int64(iospec.MaxUpsertKeys), int64(iospec.DefaultMaxPendingDeleteKeys))
+	if n == 0 {
 		return iospec.DefaultMaxPendingDeleteKeys
 	}
 	return n
@@ -47,10 +36,10 @@ func upsertLimits(cfg *Config) (maxKeys, maxPending int64, err error) {
 		}
 		return value, nil
 	}
-	if maxPending, err = limit("maxPendingDeleteKeys", cfg.MaxPendingDeleteKeys, maxPendingDeleteKeysEnv); err != nil {
+	if maxPending, err = limit("maxPendingDeleteKeys", cfg.MaxPendingDeleteKeys, gatewaylimits.MaxPendingDeleteKeysEnv); err != nil {
 		return 0, 0, err
 	}
-	if maxKeys, err = limit("upsertMaxKeys", cfg.UpsertMaxKeys, upsertMaxKeysEnv); err != nil {
+	if maxKeys, err = limit("upsertMaxKeys", cfg.UpsertMaxKeys, gatewaylimits.UpsertMaxKeysEnv); err != nil {
 		return 0, 0, err
 	}
 	// By default no more than can be pending: Commit would refuse them.

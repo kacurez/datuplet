@@ -14,6 +14,7 @@ import (
 	"github.com/apache/iceberg-go/catalog/rest"
 	icebergtable "github.com/apache/iceberg-go/table"
 
+	"github.com/datuplet/datuplet/pkg/gatewaylimits"
 	"github.com/datuplet/datuplet/pkg/icebergjob"
 )
 
@@ -212,7 +213,7 @@ func TestCommitTimeoutFromEnv(t *testing.T) {
 		"": defaultCommitTimeout, "90s": 90 * time.Second, " 10m ": 10 * time.Minute,
 		"300": defaultCommitTimeout, "1s": defaultCommitTimeout, "2h": defaultCommitTimeout, "x": defaultCommitTimeout,
 	} {
-		t.Setenv(commitTimeoutEnv, v)
+		t.Setenv(gatewaylimits.CommitTimeoutEnv, v)
 		if got := commitTimeoutFromEnv(); got != want {
 			t.Errorf("%q: %s, want %s", v, got, want)
 		}
