@@ -180,9 +180,11 @@ test('advanced is open for other values', () => {
 });
 
 test('advanced is open for its findings', () => {
-  const at = (field) => [{ path: `stages[0].components[0].inputs[0].${field}`, message: 'm' }];
-  for (const field of ['read.mode', 'read.onRewrite', 'write.strategy']) {
-    assert.equal(advancedOpen({ table: 'raw.a' }, 'inputs', at(field)), true, field);
+  const at = (list, field) => [{ path: `stages[0].components[0].${list}[0].${field}`, message: 'm' }];
+  for (const field of ['read.mode', 'read.onRewrite']) {
+    assert.equal(advancedOpen({ table: 'raw.a', read: { mode: 'new' } }, 'inputs', at('inputs', field)), true, field);
   }
-  assert.equal(advancedOpen({ table: 'raw.a' }, 'outputs', at('write.key')), false);
+  const upsert = { table: 'raw.a', write: { mode: 'upsert', key: ['id'] } };
+  assert.equal(advancedOpen(upsert, 'outputs', at('outputs', 'write.strategy')), true);
+  assert.equal(advancedOpen(upsert, 'outputs', at('outputs', 'write.key')), false);
 });
